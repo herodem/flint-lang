@@ -67,15 +67,14 @@ The full description is in the specification: **[SPEC.md](SPEC.md)** (English) �
 
 ## Download
 
-Ready-made builds for Windows, Linux and macOS are made by GitHub Actions:
+Builds for Windows, Linux and macOS are made by GitHub Actions, only when started by hand:
 
-- **[Releases](https://github.com/herodem/flint-lang/releases)**: builds of tagged versions.
-- **[Actions → Build](https://github.com/herodem/flint-lang/actions/workflows/build.yml)**: open the latest
-  green run and download `flint-windows-x64`, `flint-linux-x64`, `flint-macos-arm64` or the VS Code
-  extension `flint-vscode` from *Artifacts* (needs a GitHub login).
-
-To build it yourself with one click, open
-[Actions → Build](https://github.com/herodem/flint-lang/actions/workflows/build.yml) and press **Run workflow**.
+1. Open **[Actions → Build](https://github.com/herodem/flint-lang/actions/workflows/build.yml)** and press **Run workflow**.
+2. Choose the platform (`all`, `windows`, `linux`, `macos`), whether to run the tests, whether to package
+   the VS Code extension and, if you want, a GitHub Release with a version such as `v0.2.0`.
+3. When the run finishes, download `flint-windows-x64`, `flint-linux-x64`, `flint-macos-arm64` or
+   `flint-vscode` from its *Artifacts* (needs a GitHub login), or from
+   **[Releases](https://github.com/herodem/flint-lang/releases)** if you published one.
 
 Each download (`.zip` for Windows, `.tar.gz` for Linux and macOS) contains the `flint` program, the `std` folder (keep it next to the program),
 the examples and the specification.
