@@ -1,0 +1,1702 @@
+//! Modules: a program made of several files.
+//!
+//! Every file is a module. `use physics;` loads `physics.fl` next to the main
+//! file, `use game::physics;` loads `game/physics.fl`, and `use std::math;` loads
+//! `math.fl` from the standard library folder `std/`. Everything is private to
+//! its file unless it is marked `pub`.
+//!
+//! The modules are merged into one `Program` for the checker and the
+//! interpreter: the items of a module get its name in front (`physics.Body`,
+//! `std::math::max`), and every use of a name is replaced by the full name. All
+//! files share one range of byte offsets (each file starts at its own `base`),
+//! so every span tells which file it belongs to.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::ast::*;
+use crate::error::Diag;
+use crate::lexer::{self, Token};
+use crate::parser::{self, ExtraNames};
+
+/// One file of the program.
+pub struct SourceFile {
+    /// Name for messages: as given for the main file, otherwise relative to
+    /// the project folder (`game/physics.fl`) or `std/math.fl`.
+    pub name: String,
+    pub path: PathBuf,
+    /// `""` for the main file, `physics`, `game::physics`, `std::math`.
+    pub module: String,
+    pub src: String,
+    /// Offset of the file's first byte in the shared range of all files.
+    pub base: usize,
+}
+
+/// All files of a program and the `use` declarations that connect them.
+pub struct Project {
+    pub files: Vec<SourceFile>,
+    /// (file with the `use`, span of the `use` declaration, file it loads)
+    pub links: Vec<(usize, Span, usize)>,
+}
+
+impl Project {
+    /// The file a (shared) byte offset belongs to.
+    pub fn file_at(&self, offset: usize) -> usize {
+        self.files
+            .iter()
+            .rposition(|f| f.base <= offset)
+            .unwrap_or(0)
+    }
+
+    /// Files reached from `file` through `use` (also `file` itself).
+    pub fn reachable(&self, file: usize) -> HashSet<usize> {
+        let mut seen = HashSet::from([file]);
+        let mut todo = vec![file];
+        while let Some(f) = todo.pop() {
+            for (from, _, to) in &self.links {
+                if *from == f && seen.insert(*to) {
+                    todo.push(*to);
+                }
+            }
+        }
+        seen
+    }
+}
+
+/// Where the standard library is: `FLINT_STD`, or a folder `std` next to the
+/// `flint` program or in one of the folders above it (so that a compiler built
+/// in `target/debug` finds the `std` of its project).
+/// `#![noStd]` at the start of the main file: no standard library beyond `std::core`
+/// (no C runtime, no heap, no `print`), like Rust's `#![no_std]`.
+pub static NO_STD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `#![noMain]`: nothing calls `main`; the program's own entry point is exported (Rust's `#![no_main]`).
+pub static NO_MAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `[modules]` of flint.toml: a module name that stands for a file (`board` →
+/// `boards/esp32.fl`), like renaming a dependency in Cargo.toml.
+pub static MODULE_MAP: std::sync::Mutex<std::collections::BTreeMap<String, PathBuf>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `--no-heap`: the program may not use `std::heap` (for targets without a heap).
+pub static NO_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn find_std() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("FLINT_STD") {
+        let p = PathBuf::from(p);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent();
+    for _ in 0..5 {
+        let d = dir?;
+        let std = d.join("std");
+        if std.join("math.fl").is_file() {
+            return Some(std);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The project folder of a file: the nearest folder (the file's own or one
+/// above it) that has a `main.fl`, otherwise the file's own folder.
+pub fn project_root(file: &Path) -> PathBuf {
+    let own = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut dir = Some(own.as_path());
+    while let Some(d) = dir {
+        if d.join("main.fl").is_file() {
+            return d.to_path_buf();
+        }
+        dir = d.parent();
+    }
+    own
+}
+
+/// `use a.b.c;`, `use a.b.{x, y as z};`, `use a.b as c;`
+struct UseDecl {
+    path: Vec<Spanned<String>>,
+    items: Option<Vec<(Spanned<String>, Option<Spanned<String>>)>>,
+    alias: Option<Spanned<String>>,
+    span: Span,
+    /// `use c "zlib.h";` – the header to import (its module is made by `cimport`).
+    c_header: Option<Spanned<String>>,
+    /// `pub use ...;`: the names are also items of this module for other files.
+    is_pub: bool,
+    /// `use std::core::*;`: every `pub` name of the module.
+    glob: bool,
+}
+
+/// What kind of item a name is (for messages).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Func,
+    Struct,
+    Enum,
+    Trait,
+    Alias,
+    Global,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Func => "function",
+            Kind::Struct => "struct",
+            Kind::Enum => "enum",
+            Kind::Trait => "trait",
+            Kind::Alias => "type",
+            Kind::Global => "global variable",
+        }
+    }
+}
+
+struct ItemInfo {
+    module: String,
+    is_pub: bool,
+    kind: Kind,
+}
+
+struct Module {
+    file: usize,
+    tokens: Vec<(Token, Span)>,
+    uses: Vec<UseDecl>,
+    /// `physics` → module `physics`, `m` → `std.math` (with the span of the name in `use`).
+    aliases: HashMap<String, (String, Span)>,
+    /// `List` → `std.collections.List` (with the span of the name in `use`).
+    imports: HashMap<String, (String, Span)>,
+    deps: Vec<usize>,
+    program: Option<Program>,
+    /// `use std::core::*;` (also the prelude): the modules whose `pub` names are all visible.
+    globs: Vec<String>,
+    /// `#![noStd]` at its start: the module needs nothing beyond `std::core` and other `#![noStd]` modules.
+    no_std: bool,
+}
+
+struct Loader<'a> {
+    /// The modules marked `#![noStd]` (for the checker: no `print` there).
+    no_std_modules: HashSet<String>,
+    root: PathBuf,
+    std_dir: Option<PathBuf>,
+    read: &'a dyn Fn(&Path) -> std::io::Result<String>,
+    files: Vec<SourceFile>,
+    mods: Vec<Module>,
+    by_module: HashMap<String, usize>,
+    links: Vec<(usize, Span, usize)>,
+    errors: Vec<Diag>,
+    next_base: usize,
+    /// `pub use std::heap::String;` in module `M`: `M::String` → `std::heap::String`.
+    reexports: HashMap<String, String>,
+    /// `pub use std::core::*;` in module `M`: `M` → `[std::core]`.
+    glob_exports: HashMap<String, Vec<String>>,
+}
+
+/// The item a name stands for, through `pub use` (`std::prelude::String` → `std::heap::String`).
+fn chase(reexports: &HashMap<String, String>, full: &str) -> String {
+    let mut f = full.to_string();
+    for _ in 0..32 {
+        match reexports.get(&f) {
+            Some(n) => f = n.clone(),
+            None => break,
+        }
+    }
+    f
+}
+
+/// Every name `use module::*` brings: (local name, full name before `chase`), recursively
+/// through `pub use ...::*`. `pub_items` gives the `pub` items of a module.
+fn glob_names(module: &str, reexports: &HashMap<String, String>, glob_exports: &HashMap<String, Vec<String>>, pub_items: &dyn Fn(&str) -> Vec<String>, seen: &mut HashSet<String>) -> Vec<(String, String)> {
+    if !seen.insert(module.to_string()) {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String)> = pub_items(module).into_iter().map(|n| (n.clone(), format!("{module}::{n}"))).collect();
+    let prefix = format!("{module}::");
+    let mut re: Vec<(&String, &String)> = reexports.iter().filter(|(k, _)| k.starts_with(&prefix) && !k[prefix.len()..].contains("::")).collect();
+    re.sort();
+    for (k, _) in re {
+        out.push((k[prefix.len()..].to_string(), k.clone()));
+    }
+    for g in glob_exports.get(module).cloned().unwrap_or_default() {
+        for x in glob_names(&g, reexports, glob_exports, pub_items, seen) {
+            if !out.iter().any(|o| o.0 == x.0) {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Loads the program that starts with `entry` (whose text is `src`), with all
+/// modules it uses. `read` reads the other files. `check_only`: the program is
+/// only checked, so a file that is a module (it has `pub` items and no `main`)
+/// may be checked on its own.
+pub fn load(
+    entry: &Path,
+    entry_name: &str,
+    src: String,
+    root: &Path,
+    std_dir: Option<PathBuf>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    check_only: bool,
+) -> (Project, Result<Program, Vec<Diag>>) {
+    NO_STD.store(false, std::sync::atomic::Ordering::Relaxed);
+    NO_MAIN.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut l = Loader {
+        root: root.to_path_buf(),
+        std_dir,
+        read,
+        files: Vec::new(),
+        mods: Vec::new(),
+        by_module: HashMap::new(),
+        links: Vec::new(),
+        errors: Vec::new(),
+        next_base: 0,
+        reexports: HashMap::new(),
+        glob_exports: HashMap::new(),
+        no_std_modules: HashSet::new(),
+    };
+    // A file inside the standard library checked on its own is that module.
+    let entry_module = l
+        .std_dir
+        .as_ref()
+        .and_then(|s| {
+            let s = std::fs::canonicalize(s).ok()?;
+            let e = std::fs::canonicalize(entry).ok()?;
+            let rel = e.strip_prefix(&s).ok()?.with_extension("");
+            let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+            Some(format!("std::{}", parts.join("::")))
+        })
+        .unwrap_or_default();
+    l.add_file(entry.to_path_buf(), entry_name.to_string(), entry_module, src);
+    let mut i = 0;
+    while i < l.mods.len() {
+        l.scan(i);
+        i += 1;
+    }
+    // A `#![noStd]` module may only use other `#![noStd]` modules.
+    for (from, span, to) in l.links.clone() {
+        if l.mods.get(from).is_some_and(|m| m.no_std) && l.mods.get(to).is_some_and(|m| !m.no_std) {
+            let name = l.files[l.mods[to].file].module.clone();
+            let mut d = Diag::new(span, format!("`{name}` needs the standard library (it is not marked `#![noStd]`), so a `#![noStd]` module cannot use it"));
+            d.help("use only modules that start with `#![noStd]` (e.g. `std::core`, `std::ptr`, `std::math`)");
+            l.errors.push(d);
+        }
+    }
+    let no_std_modules: HashSet<String> = l.mods.iter().filter(|m| m.no_std).map(|m| l.files[m.file].module.clone()).collect();
+    l.no_std_modules = no_std_modules;
+    let result = l.finish(check_only);
+    (
+        Project {
+            files: l.files,
+            links: l.links,
+        },
+        result,
+    )
+}
+
+impl Loader<'_> {
+    fn add_file(&mut self, path: PathBuf, name: String, module: String, src: String) -> usize {
+        let base = self.next_base;
+        self.next_base += src.len() + 1;
+        let idx = self.files.len();
+        self.by_module.insert(module.clone(), idx);
+        self.files.push(SourceFile { name, path, module, src, base });
+        self.mods.push(Module {
+            file: idx,
+            tokens: Vec::new(),
+            uses: Vec::new(),
+            aliases: HashMap::new(),
+            imports: HashMap::new(),
+            deps: Vec::new(),
+            program: None,
+            globs: Vec::new(),
+            no_std: false,
+        });
+        idx
+    }
+
+    /// Lexes file `i`, reads its `use` declarations and loads the files they name.
+    fn scan(&mut self, i: usize) {
+        let base = self.files[i].base;
+        let tokens = match lexer::lex(&self.files[i].src) {
+            Ok(t) => t,
+            Err(diags) => {
+                for mut d in diags {
+                    shift_diag(&mut d, base);
+                    self.errors.push(d);
+                }
+                return;
+            }
+        };
+        let tokens: Vec<(Token, Span)> = tokens.into_iter().map(|(t, s)| (t, s.start + base..s.end + base)).collect();
+        let tokens = self.take_inner_attrs(i, tokens);
+        let (tokens, uses) = self.take_uses(tokens);
+        self.mods[i].tokens = tokens;
+        for u in uses {
+            self.resolve_use(i, &u);
+            self.mods[i].uses.push(u);
+        }
+        // The prelude: every file sees the `pub` names of `std::prelude` (`String`,
+        // `drop`...) as if it had `use std::prelude::*;` (with `--no-heap`: `std::core`).
+        // Its own declarations and its `use` win over them.
+        let prelude = if NO_HEAP.load(std::sync::atomic::Ordering::Relaxed) || self.mods[i].no_std { "core" } else { "prelude" };
+        let module = self.files[self.mods[i].file].module.clone();
+        if module != format!("std::{prelude}") {
+            if let Some(target) = self.std_module(prelude) {
+                let full = format!("std::{prelude}");
+                if !self.mods[i].globs.contains(&full) {
+                    self.mods[i].globs.push(full);
+                }
+                if !self.mods[i].deps.contains(&target) {
+                    self.mods[i].deps.push(target);
+                }
+                // Like a `use` at the start of the file (the native compiler
+                // compiles what a file reaches through its links).
+                let base = self.files[self.mods[i].file].base;
+                self.links.push((i, base..base, target));
+            }
+        }
+    }
+
+    /// A module of the standard library (`std::prelude`), loaded when it is not yet.
+    fn std_module(&mut self, name: &str) -> Option<usize> {
+        let module = format!("std::{name}");
+        if let Some(&t) = self.by_module.get(&module) {
+            return Some(t);
+        }
+        let path = self.std_dir.as_ref()?.join(format!("{name}.fl"));
+        let src = (self.read)(&path).ok()?;
+        Some(self.add_file(path, format!("std/{name}.fl"), module, src))
+    }
+
+    /// Takes the `use` declarations out of the tokens of a file.
+    /// `#![noStd]`, `#![noMain]` at the start of a file (Rust's inner attributes):
+    /// they belong to the whole program, so only the main file may have them.
+    fn take_inner_attrs(&mut self, i: usize, tokens: Vec<(Token, Span)>) -> Vec<(Token, Span)> {
+        let mut k = 0;
+        while matches!(tokens.get(k), Some((Token::Hash, _))) && matches!(tokens.get(k + 1), Some((Token::Bang, _))) {
+            let start = tokens[k].1.start;
+            let (Some((Token::LBracket, _)), Some((Token::Ident(name), name_span)), Some((Token::RBracket, end))) =
+                (tokens.get(k + 2), tokens.get(k + 3), tokens.get(k + 4))
+            else {
+                self.errors.push(Diag::new(tokens[k].1.clone(), "write an attribute of the whole program as `#![noStd]` or `#![noMain]`"));
+                break;
+            };
+            let span = start..end.end;
+            match name.as_str() {
+                // Any module may say it needs no standard library; in the main file it
+                // makes the whole program one without it.
+                "noStd" => {
+                    self.mods[i].no_std = true;
+                    if i == 0 {
+                        NO_STD.store(true, std::sync::atomic::Ordering::Relaxed);
+                        NO_HEAP.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                "noMain" if i == 0 => NO_MAIN.store(true, std::sync::atomic::Ordering::Relaxed),
+                "noMain" => {
+                    let mut d = Diag::new(span.clone(), "`#![noMain]` belongs to the whole program, so it is written only at the start of the main file");
+                    d.help("move it to the main file");
+                    self.errors.push(d);
+                }
+                _ => self.errors.push(Diag::new(name_span.clone(), format!("unknown attribute `{name}`; a module knows `#![noStd]` (and the main file `#![noMain]`)"))),
+            }
+            k += 5;
+        }
+        tokens.into_iter().skip(k).collect()
+    }
+
+    fn take_uses(&mut self, tokens: Vec<(Token, Span)>) -> (Vec<(Token, Span)>, Vec<UseDecl>) {
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut uses = Vec::new();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < tokens.len() {
+            let (t, span) = &tokens[i];
+            match t {
+                Token::LBrace => depth += 1,
+                Token::RBrace => depth -= 1,
+                _ => {}
+            }
+            // `pub use ...;`: passes the names on to the files that use this one.
+            let is_pub = *t == Token::Pub && matches!(tokens.get(i + 1), Some((Token::Use, _)));
+            if is_pub {
+                i += 1;
+            }
+            let t = &tokens[i].0;
+            if *t != Token::Use {
+                out.push(tokens[i].clone());
+                i += 1;
+                continue;
+            }
+            // Find the end of the declaration (`;`).
+            let start = i;
+            let mut end = i + 1;
+            while end < tokens.len()
+                && !matches!(
+                    tokens[end].0,
+                    Token::Semi | Token::Use | Token::Fn | Token::RBrace | Token::Struct | Token::Enum | Token::Impl
+                        | Token::Trait | Token::Pub | Token::Type | Token::Copy | Token::Const | Token::Static | Token::Mut
+                )
+                // two names in a row: the `;` is missing (`use physics` `void fn ...`)
+                && !(matches!(tokens[end].0, Token::Ident(_)) && matches!(tokens[end - 1].0, Token::Ident(_)))
+            {
+                if tokens[end].0 == Token::LBrace {
+                    // `{ a, b }` of the item list
+                    while end < tokens.len() && !matches!(tokens[end].0, Token::RBrace | Token::Semi) {
+                        end += 1;
+                    }
+                    if end < tokens.len() && tokens[end].0 == Token::RBrace {
+                        end += 1;
+                    }
+                    continue;
+                }
+                end += 1;
+            }
+            if depth > 0 {
+                let mut d = Diag::new(span.clone(), "`use` must be written at the top level of a file");
+                d.label("inside `{ }`");
+                d.help("move the `use` to the start of the file, outside of functions and other declarations");
+                self.errors.push(d);
+            } else {
+                match parse_use(&tokens[start..end.min(tokens.len())], tokens.get(end)) {
+                    Ok(mut u) => {
+                        u.is_pub = is_pub;
+                        if is_pub && u.c_header.is_some() {
+                            let mut d = Diag::new(span.clone(), "`pub use c` is not supported");
+                            d.help("write `use c \"...\";` in each file that needs the C functions");
+                            self.errors.push(d);
+                        }
+                        uses.push(u)
+                    }
+                    Err(d) => self.errors.push(d),
+                }
+            }
+            i = if end < tokens.len() && tokens[end].0 == Token::Semi { end + 1 } else { end };
+        }
+        (out, uses)
+    }
+
+    /// Finds the file a `use` names, loads it, and records the names it brings in.
+    fn resolve_use(&mut self, i: usize, u: &UseDecl) {
+        if let Some(h) = &u.c_header {
+            return self.resolve_c_use(i, u, h);
+        }
+        let segs: Vec<&str> = u.path.iter().map(|s| s.0.as_str()).collect();
+        let whole = u.path.first().unwrap().1.start..u.path.last().unwrap().1.end;
+        let is_std = segs[0] == "std";
+        let (dir, rest, dir_name) = if is_std {
+            let Some(std) = self.std_dir.clone() else {
+                let mut d = Diag::new(u.path[0].1.clone(), "the standard library (folder `std`) was not found");
+                d.help("Flint looks for `std` next to the `flint` program and in the folders above it; you can also set the environment variable FLINT_STD to its path");
+                self.errors.push(d);
+                return;
+            };
+            (std, &segs[1..], "std/".to_string())
+        } else {
+            (self.root.clone(), &segs[..], String::new())
+        };
+        if is_std && rest.first() == Some(&"heap") && NO_HEAP.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut d = Diag::new(whole, if NO_STD.load(std::sync::atomic::Ordering::Relaxed) { "a `#![noStd]` program has no heap, so `std::heap` cannot be used" } else { "the heap is turned off (`--no-heap`), so `std::heap` cannot be used" });
+            d.label("needs the heap");
+            d.help("use the fixed-capacity types of `std::heapless` instead (e.g. `use std::heapless::List;`), or run without `--no-heap`");
+            self.errors.push(d);
+            return;
+        }
+        if is_std && rest.first() == Some(&"collections") {
+            let mut d = Diag::new(whole, "`std::collections` was split into `std::heapless` and `std::heap`");
+            d.label("no module `std::collections`");
+            d.help("fixed-capacity `List<T, N>` and `Set<E>` are in `std::heapless` (e.g. `use std::heapless::{List, Set};`); the growing `List<T>` is in `std::heap`");
+            self.errors.push(d);
+            return;
+        }
+        if rest.is_empty() {
+            let mut d = Diag::new(whole, "`use std;` names the whole standard library");
+            d.help("name a module of it, e.g. `use std::math;` or `use std::math::max;`");
+            self.errors.push(d);
+            return;
+        }
+        let file_of = |parts: &[&str]| dir.join(parts.join("/")).with_extension("fl");
+        // `[modules] board = "boards/esp32.fl"` in flint.toml: the name stands for that file.
+        let mapped = if is_std { None } else { MODULE_MAP.lock().ok().and_then(|m| m.get(segs[0]).cloned()) };
+        let (n_mod, item, path, module, name) = if let Some(file) = mapped {
+            if !file.is_file() {
+                let mut d = Diag::new(whole, format!("`{}` stands for `{}` (in flint.toml), but there is no such file", segs[0], file.display()));
+                d.help("fix the path under [modules] in flint.toml");
+                self.errors.push(d);
+                return;
+            }
+            if segs.len() > 2 || (segs.len() == 2 && u.items.is_some()) {
+                let mut d = Diag::new(whole, format!("`{}` is one file, so it has no modules inside", segs[0]));
+                d.help(format!("write `use {};` or `use {}::Name;`", segs[0], segs[0]));
+                self.errors.push(d);
+                return;
+            }
+            let item = (segs.len() == 2).then(|| u.path.last().unwrap().clone());
+            let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            (1, item, file, segs[0].to_string(), name)
+        } else {
+            // `use a.b;` where `a/b.fl` is a module, or `use a.b;` where `b` is an item of `a.fl`.
+            let (n_mod, item) = if u.items.is_some() || file_of(rest).is_file() {
+                (rest.len(), None)
+            } else if rest.len() >= 2 && file_of(&rest[..rest.len() - 1]).is_file() {
+                (rest.len() - 1, Some(u.path.last().unwrap().clone()))
+            } else {
+                self.module_not_found(&dir, rest, &dir_name, u, whole);
+                return;
+            };
+            let mod_parts = &rest[..n_mod];
+            let path = file_of(mod_parts);
+            if !path.is_file() {
+                self.module_not_found(&dir, mod_parts, &dir_name, u, whole);
+                return;
+            }
+            let module = if is_std {
+                format!("std::{}", mod_parts.join("::"))
+            } else {
+                mod_parts.join("::")
+            };
+            (n_mod, item, path, module, format!("{dir_name}{}.fl", mod_parts.join("/")))
+        };
+        let mod_span = u.path[0].1.start..u.path[segs.len() - rest.len() + n_mod - 1].1.end;
+        if same_file(&path, &self.files[0].path) && self.files[0].module.is_empty() {
+            let mut d = Diag::new(mod_span, "the main file cannot be used as a module");
+            d.help("move the shared code to its own file, e.g. `shared.fl`, and `use shared;` in both files");
+            self.errors.push(d);
+            return;
+        }
+        let target = match self.by_module.get(&module) {
+            Some(&t) => t,
+            None => {
+                let src = match (self.read)(&path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.errors.push(Diag::new(mod_span, format!("cannot read `{}`: {e}", path.display())));
+                        return;
+                    }
+                };
+                self.add_file(path, name, module.clone(), src)
+            }
+        };
+        self.links.push((i, u.span.clone(), target));
+        if !self.mods[i].deps.contains(&target) {
+            self.mods[i].deps.push(target);
+        }
+        let here = self.files[self.mods[i].file].module.clone();
+        if u.glob {
+            if u.alias.is_some() || item.is_some() {
+                let mut d = Diag::new(whole, "`*` must follow the name of a module");
+                d.help("write e.g. `use std::math::*;`");
+                self.errors.push(d);
+                return;
+            }
+            if !self.mods[i].globs.contains(&module) {
+                self.mods[i].globs.push(module.clone());
+            }
+            if u.is_pub {
+                self.glob_exports.entry(here).or_default().push(module);
+            }
+            return;
+        }
+        if u.is_pub && u.items.is_none() && item.is_none() {
+            let mut d = Diag::new(whole, "`pub use` of a whole module is not supported");
+            d.help(format!("pass on single names (`pub use {}::{{...}};`) or all of them (`pub use {}::*;`)", module, module));
+            self.errors.push(d);
+            return;
+        }
+        let is_pub = u.is_pub;
+        let bring = |l: &mut Self, local: Spanned<String>, full: Option<String>| {
+            if let (true, Some(full)) = (is_pub, &full) {
+                l.reexports.insert(qualify(&here, &local.0), full.clone());
+            }
+            if let Some(prev) = l.mods[i].aliases.get(&local.0).map(|a| a.1.clone()).or_else(|| l.mods[i].imports.get(&local.0).map(|a| a.1.clone())) {
+                let mut d = Diag::new(local.1.clone(), format!("`{}` is already used by another `use`", local.0));
+                d.note(prev, "first used here");
+                d.help(format!("give one of them another name with `as`, e.g. `as {}2`", local.0));
+                l.errors.push(d);
+                return;
+            }
+            match full {
+                None => {
+                    l.mods[i].aliases.insert(local.0, (module.clone(), local.1));
+                }
+                Some(full) => {
+                    l.mods[i].imports.insert(local.0, (full, local.1));
+                }
+            }
+        };
+        match (&u.items, item) {
+            (Some(items), _) => {
+                for (name, alias) in items {
+                    let full = format!("{module}::{}", name.0);
+                    let local = alias.clone().unwrap_or_else(|| name.clone());
+                    bring(self, local, Some(full));
+                }
+            }
+            (None, Some(item)) => {
+                let full = format!("{module}::{}", item.0);
+                let local = u.alias.clone().unwrap_or(item);
+                bring(self, local, Some(full));
+            }
+            (None, None) => {
+                let local = u.alias.clone().unwrap_or_else(|| u.path.last().unwrap().clone());
+                bring(self, local, None);
+            }
+        }
+    }
+
+    /// `use c "zlib.h";`: clang reads the header, Flint makes a module of
+    /// its declarations (cached in `build/c/`), and the module is used like
+    /// `use zlib;` (`zlib::compress(...)`).
+    fn resolve_c_use(&mut self, i: usize, u: &UseDecl, h: &Spanned<String>) {
+        let stem = u.path[0].0.clone();
+        let module = format!("c::{stem}");
+        let target = match self.by_module.get(&module) {
+            Some(&t) => t,
+            None => {
+                let here = self.files[i].path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let mut dirs = vec![here.clone()];
+                if !same_file(&here, &self.root) {
+                    dirs.push(self.root.clone());
+                }
+                match crate::cimport::import(&h.0, &dirs, &self.root.join("build").join("c"), &stem) {
+                    Ok(g) => {
+                        let name = g.path.strip_prefix(&self.root).map(|p| p.display().to_string()).unwrap_or_else(|_| g.path.display().to_string());
+                        self.add_file(g.path, name, module.clone(), g.src)
+                    }
+                    Err(e) => {
+                        let mut d = Diag::new(h.1.clone(), e);
+                        d.label("this C header");
+                        d.help("the header is looked for in the folder of this file, the project folder, folders given with `-I DIR`, and clang's system folders");
+                        self.errors.push(d);
+                        return;
+                    }
+                }
+            }
+        };
+        self.links.push((i, u.span.clone(), target));
+        if !self.mods[i].deps.contains(&target) {
+            self.mods[i].deps.push(target);
+        }
+        let local = u.alias.clone().unwrap_or_else(|| u.path[0].clone());
+        if let Some(prev) = self.mods[i].aliases.get(&local.0).map(|a| a.1.clone()).or_else(|| self.mods[i].imports.get(&local.0).map(|a| a.1.clone())) {
+            let mut d = Diag::new(local.1.clone(), format!("`{}` is already used by another `use`", local.0));
+            d.note(prev, "first used here");
+            d.help(format!("give one of them another name with `as`, e.g. `use c \"{}\" as {}2;`", h.0, local.0));
+            self.errors.push(d);
+            return;
+        }
+        self.mods[i].aliases.insert(local.0, (module, local.1));
+    }
+
+    fn module_not_found(&mut self, dir: &Path, parts: &[&str], dir_name: &str, u: &UseDecl, whole: Span) {
+        let shown = format!("{dir_name}{}", parts.join("/"));
+        let folder = dir.join(parts.join("/"));
+        let mut d = Diag::new(whole, format!("module `{}` not found", u.path.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join("::")));
+        if folder.is_dir() {
+            let mut names: Vec<String> = std::fs::read_dir(&folder)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter_map(|e| {
+                            let p = e.path();
+                            (p.extension().is_some_and(|x| x == "fl")).then(|| p.file_stem().unwrap().to_string_lossy().to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            d.label("this is a folder");
+            if names.is_empty() {
+                d.help(format!("`{shown}` is a folder without `.fl` files; name a module (a file) in a `use`"));
+            } else {
+                let path: Vec<&str> = u.path.iter().map(|s| s.0.as_str()).collect();
+                d.help(format!(
+                    "`{shown}` is a folder; name a module in it, e.g. `use {}::{};` (it has: {})",
+                    path.join("::"),
+                    names[0],
+                    names.join(", ")
+                ));
+            }
+        } else {
+            d.help(format!("Flint looked for the file `{shown}.fl`; paths start in the folder of the main file (`std::` starts in the standard library)"));
+        }
+        self.errors.push(d);
+    }
+
+    /// Parses all files, checks the names they use and merges them into one program.
+    fn finish(&mut self, check_only: bool) -> Result<Program, Vec<Diag>> {
+        // Names that the parser of each file must know: structs, enums and
+        // generics declared in every module (with the module in front).
+        let mut decl_names: Vec<ExtraNames> = Vec::new();
+        for m in &self.mods {
+            let mut x = ExtraNames::default();
+            let t = &m.tokens;
+            for w in t.windows(2) {
+                match (&w[0].0, &w[1].0) {
+                    (Token::Struct, Token::Ident(n)) => {
+                        x.structs.insert(n.clone());
+                    }
+                    (Token::Enum, Token::Ident(n)) => {
+                        x.enums.insert(n.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for w in t.windows(3) {
+                if let (Token::Fn | Token::Struct | Token::Enum, Token::Ident(n), Token::Lt) = (&w[0].0, &w[1].0, &w[2].0) {
+                    x.generics.insert(n.clone());
+                }
+            }
+            decl_names.push(x);
+        }
+        for i in 0..self.mods.len() {
+            let mut extra = ExtraNames::default();
+            for (j, x) in decl_names.iter().enumerate() {
+                let module = &self.files[self.mods[j].file].module;
+                if module.is_empty() {
+                    continue;
+                }
+                extra.structs.extend(x.structs.iter().map(|n| format!("{module}::{n}")));
+                extra.enums.extend(x.enums.iter().map(|n| format!("{module}::{n}")));
+                extra.generics.extend(x.generics.iter().map(|n| format!("{module}::{n}")));
+            }
+            // `geo::Point` through `pub use`.
+            for k in self.reexports.keys() {
+                let full = chase(&self.reexports, k);
+                let Some((m, name)) = full.rsplit_once("::") else { continue };
+                let Some(&j) = self.by_module.get(m) else { continue };
+                let x = &decl_names[j];
+                if x.structs.contains(name) {
+                    extra.structs.insert(k.clone());
+                }
+                if x.enums.contains(name) {
+                    extra.enums.insert(k.clone());
+                }
+                if x.generics.contains(name) {
+                    extra.generics.insert(k.clone());
+                }
+            }
+            // The names of `use ...::*` (and the prelude), for the parser.
+            let mut seen = HashSet::new();
+            let mut globbed: Vec<(String, (String, Span))> = Vec::new();
+            for g in self.mods[i].globs.clone() {
+                let by_module = &self.by_module;
+                let decl = &decl_names;
+                let items = |m: &str| -> Vec<String> {
+                    by_module.get(m).map(|&j| decl[j].structs.iter().chain(&decl[j].enums).chain(&decl[j].generics).cloned().collect()).unwrap_or_default()
+                };
+                for (local, full) in glob_names(&g, &self.reexports, &self.glob_exports, &items, &mut seen) {
+                    globbed.push((local, (full, 0..0)));
+                }
+            }
+            let explicit: Vec<(String, (String, Span))> = self.mods[i].imports.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+            for (local, (full, _)) in explicit.iter().chain(&globbed) {
+                let full = &chase(&self.reexports, full);
+                let Some((module, name)) = full.rsplit_once("::") else { continue };
+                let Some(&j) = self.by_module.get(module) else { continue };
+                let x = &decl_names[j];
+                if x.structs.contains(name) {
+                    extra.structs.insert(local.clone());
+                }
+                if x.enums.contains(name) {
+                    extra.enums.insert(local.clone());
+                }
+                if x.generics.contains(name) {
+                    extra.generics.insert(local.clone());
+                }
+            }
+            let tokens = merge_paths(std::mem::take(&mut self.mods[i].tokens), &self.mods[i].aliases, &mut self.errors);
+            let f = &self.files[self.mods[i].file];
+            match parser::parse_module(tokens, f.base + f.src.len(), &extra) {
+                Ok(p) => self.mods[i].program = Some(p),
+                Err(diags) => self.errors.extend(diags),
+            }
+        }
+        if !self.errors.is_empty() {
+            return Err(std::mem::take(&mut self.errors));
+        }
+
+        // Every top-level item by its full name.
+        let mut table: HashMap<String, ItemInfo> = HashMap::new();
+        for m in &self.mods {
+            let module = self.files[m.file].module.clone();
+            let p = m.program.as_ref().unwrap();
+            for (name, kind) in item_names(p) {
+                let full = qualify(&module, &name);
+                table.insert(
+                    full,
+                    ItemInfo {
+                        module: module.clone(),
+                        is_pub: p.vis.pub_items.contains(&name),
+                        kind,
+                    },
+                );
+            }
+        }
+
+        // Check what each `use` brings in, then rename.
+        for i in 0..self.mods.len() {
+            let module = self.files[self.mods[i].file].module.clone();
+            let own: HashSet<String> = item_names(self.mods[i].program.as_ref().unwrap()).into_iter().map(|x| x.0).collect();
+            let mut imports: Vec<(String, (String, Span))> = self.mods[i].imports.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+            imports.sort_by_key(|x| x.1 .1.start);
+            for (_, (full, _)) in imports.iter_mut() {
+                *full = chase(&self.reexports, full);
+            }
+            for (local, (full, span)) in &imports {
+                self.check_item(&table, full, span, &module);
+                if own.contains(local) {
+                    let mut d = Diag::new(span.clone(), format!("`{local}` is both brought in by `use` and declared in this file"));
+                    d.help(format!("give the imported one another name: `use {} as {local}2;`", full));
+                    self.errors.push(d);
+                }
+            }
+            let mut aliases: Vec<(String, (String, Span))> = self.mods[i].aliases.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+            aliases.sort_by_key(|x| x.1 .1.start);
+            for (alias, (m, span)) in &aliases {
+                if own.contains(alias) {
+                    let mut d = Diag::new(span.clone(), format!("`{alias}` is both the name of a module here and declared in this file"));
+                    d.help(format!("give the module another name: `use {m} as {alias}Module;`"));
+                    self.errors.push(d);
+                }
+            }
+            let mut names: HashMap<String, String> = HashMap::new();
+            if !module.is_empty() {
+                for n in &own {
+                    names.insert(n.clone(), qualify(&module, n));
+                }
+            }
+            for (local, (full, _)) in &imports {
+                names.insert(local.clone(), full.clone());
+            }
+            // `use ...::*` and the prelude: only names not declared or imported here.
+            let mut seen = HashSet::new();
+            for g in self.mods[i].globs.clone() {
+                let items = |m: &str| -> Vec<String> {
+                    table.iter().filter(|(k, v)| v.is_pub && k.rsplit_once("::").is_some_and(|(km, _)| km == m)).map(|(k, _)| k.rsplit_once("::").unwrap().1.to_string()).collect()
+                };
+                for (local, full) in glob_names(&g, &self.reexports, &self.glob_exports, &items, &mut seen) {
+                    if own.contains(&local) || names.contains_key(&local) || self.mods[i].aliases.contains_key(&local) {
+                        continue;
+                    }
+                    let full = chase(&self.reexports, &full);
+                    // A private item passed on by `pub use` is still private.
+                    if table.get(&full).is_some_and(|t| t.is_pub || t.module == module) {
+                        names.insert(local, full);
+                    }
+                }
+            }
+            let mut r = Renamer {
+                reexports: &self.reexports,
+                module: module.clone(),
+                names,
+                aliases: self.mods[i].aliases.iter().map(|(a, (m, _))| (a.clone(), m.clone())).collect(),
+                table: &table,
+                scopes: Vec::new(),
+                errors: Vec::new(),
+                files: &self.files,
+                by_module: &self.by_module,
+            };
+            let mut p = self.mods[i].program.take().unwrap();
+            r.program(&mut p);
+            self.errors.extend(r.errors);
+            self.mods[i].program = Some(p);
+        }
+
+        // The merged program: used modules first (so their globals are set first).
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        fn visit(i: usize, mods: &[Module], seen: &mut HashSet<usize>, order: &mut Vec<usize>) {
+            if !seen.insert(i) {
+                return;
+            }
+            for &d in &mods[i].deps {
+                visit(d, mods, seen, order);
+            }
+            order.push(i);
+        }
+        visit(0, &self.mods, &mut seen, &mut order);
+
+        let mut out = Program {
+            aliases: Vec::new(),
+            structs: Vec::new(),
+            enums: vec![parser::option_decl()],
+            impls: Vec::new(),
+            traits: Vec::new(),
+            funcs: Vec::new(),
+            globals: Vec::new(),
+            global_asm: Vec::new(),
+            vis: Visibility::default(),
+        };
+        for f in &self.files {
+            out.vis.files.push((f.base..f.base + f.src.len(), f.module.clone(), f.name.clone()));
+        }
+        for (full, info) in &table {
+            out.vis.item_module.insert(full.clone(), info.module.clone());
+        }
+        let entry_is_library = {
+            let p = self.mods[0].program.as_ref().unwrap();
+            !p.funcs.iter().any(|f| f.name.0 == "main" || f.name.0.ends_with(".main")) && !p.vis.pub_items.is_empty()
+        };
+        out.vis.library = check_only && entry_is_library;
+        out.vis.no_std_modules = std::mem::take(&mut self.no_std_modules);
+        for i in order {
+            let module = self.files[self.mods[i].file].module.clone();
+            let p = self.mods[i].program.take().unwrap();
+            for s in &p.structs {
+                for f in &s.fields {
+                    if !f.is_pub {
+                        out.vis.private_fields.insert((s.name.0.clone(), f.name.0.clone()));
+                    }
+                }
+            }
+            for imp in &p.impls {
+                let owner = table.get(&imp.target.0).map(|t| t.module.clone());
+                if imp.trait_name.is_none() {
+                    if let Some(owner) = &owner {
+                        if *owner != module && !imp.target.0.contains('<') {
+                            let mut d = Diag::new(imp.target.1.clone(), format!("methods of `{}` can only be added in the file where it is declared", imp.target.0));
+                            d.help(format!(
+                                "add them in `{}`, or write a function here that takes a `{}`",
+                                file_name(&self.files, &self.by_module, owner),
+                                imp.target.0
+                            ));
+                            self.errors.push(d);
+                        }
+                    }
+                    for m in &imp.methods {
+                        if m.pub_span.is_none() {
+                            out.vis.private_methods.insert((imp.target.0.clone(), m.func.name.0.clone()));
+                        }
+                    }
+                } else {
+                    for m in &imp.methods {
+                        if let Some(s) = &m.pub_span {
+                            let mut d = Diag::new(s.clone(), "methods of a trait are public with the trait; `pub` is not written here");
+                            d.help("remove `pub`");
+                            self.errors.push(d);
+                        }
+                    }
+                }
+            }
+            out.aliases.extend(p.aliases);
+            out.structs.extend(p.structs);
+            out.enums.extend(p.enums);
+            out.impls.extend(p.impls);
+            out.traits.extend(p.traits);
+            out.funcs.extend(p.funcs);
+            out.globals.extend(p.globals);
+            out.global_asm.extend(p.global_asm);
+        }
+        if !self.errors.is_empty() {
+            return Err(std::mem::take(&mut self.errors));
+        }
+        Ok(out)
+    }
+
+    fn check_item(&mut self, table: &HashMap<String, ItemInfo>, full: &str, span: &Span, here: &str) {
+        if let Some(d) = item_error(table, full, span, here, &self.files, &self.by_module) {
+            self.errors.push(d);
+        }
+    }
+}
+
+fn file_name(files: &[SourceFile], by_module: &HashMap<String, usize>, module: &str) -> String {
+    by_module
+        .get(module)
+        .map(|&i| files[i].name.clone())
+        .unwrap_or_else(|| format!("{}.fl", module.replace("::", "/")))
+}
+
+/// The error for using the item `full` (`std.math.max`) from module `here`, if any.
+fn item_error(
+    table: &HashMap<String, ItemInfo>,
+    full: &str,
+    span: &Span,
+    here: &str,
+    files: &[SourceFile],
+    by_module: &HashMap<String, usize>,
+) -> Option<Diag> {
+    let (module, name) = full.rsplit_once("::")?;
+    match table.get(full) {
+        Some(info) if info.is_pub || info.module == here => None,
+        Some(info) => {
+            let mut d = Diag::new(span.clone(), format!("{} `{name}` is private in module `{module}`", info.kind.word()));
+            d.label("not marked `pub`");
+            d.help(format!(
+                "write `pub` before its declaration in `{}` to use it in other files",
+                file_name(files, by_module, module)
+            ));
+            Some(d)
+        }
+        None if module.starts_with("c::") => {
+            // A module made from a C header: say why a name was not imported.
+            let file = by_module.get(module).map(|&f| &files[f]);
+            let why = file.and_then(|f| f.src.lines().find_map(|l| l.strip_prefix(&format!("// skipped: {name}: ")).map(str::to_string)));
+            let shown = file.map(|f| f.name.clone()).unwrap_or_default();
+            Some(match why {
+                Some(why) => {
+                    let mut d = Diag::new(span.clone(), format!("`{name}` of the C header was not imported"));
+                    d.label(why);
+                    d.help(format!("declare it yourself with `extern \"C\"` if a simpler form works for you; `{shown}` lists what was imported"));
+                    d
+                }
+                None => {
+                    let mut d = Diag::new(span.clone(), format!("the C header has no `{name}`"));
+                    d.help(format!("`{shown}` lists what was imported from it"));
+                    d
+                }
+            })
+        }
+        None => {
+            let mut public: Vec<&str> = table
+                .iter()
+                .filter(|(k, v)| v.is_pub && k.rsplit_once("::").is_some_and(|(m, _)| m == module))
+                .map(|(k, _)| k.rsplit_once("::").unwrap().1)
+                .collect();
+            public.sort();
+            let mut d = Diag::new(span.clone(), format!("module `{module}` has no `{name}`"));
+            if public.is_empty() {
+                d.help(format!("`{}` has no `pub` items", file_name(files, by_module, module)));
+            } else {
+                d.help(format!("it has: {}", public.join(", ")));
+            }
+            Some(d)
+        }
+    }
+}
+
+fn qualify(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.to_string()
+    } else {
+        format!("{module}::{name}")
+    }
+}
+
+fn shift_diag(d: &mut Diag, base: usize) {
+    d.span = d.span.start + base..d.span.end + base;
+    for (s, _) in &mut d.notes {
+        *s = s.start + base..s.end + base;
+    }
+}
+
+/// Top-level names declared in a file.
+fn item_names(p: &Program) -> Vec<(String, Kind)> {
+    let mut v = Vec::new();
+    v.extend(p.aliases.iter().map(|a| (a.name.0.clone(), Kind::Alias)));
+    v.extend(p.structs.iter().map(|a| (a.name.0.clone(), Kind::Struct)));
+    v.extend(p.enums.iter().map(|a| (a.name.0.clone(), Kind::Enum)));
+    v.extend(p.traits.iter().map(|a| (a.name.0.clone(), Kind::Trait)));
+    v.extend(p.funcs.iter().map(|a| (a.name.0.clone(), Kind::Func)));
+    v.extend(p.globals.iter().map(|a| (a.name.0.clone(), Kind::Global)));
+    v
+}
+
+/// Reads one `use` declaration (its tokens without the final `;`).
+fn parse_use(t: &[(Token, Span)], after: Option<&(Token, Span)>) -> Result<UseDecl, Diag> {
+    let span = t[0].1.start..t.last().unwrap().1.end;
+    let fail = |at: &Span, what: &str| {
+        let mut d = Diag::new(at.clone(), format!("expected {what} in `use`"));
+        d.help("write e.g. `use physics;`, `use std::math::max;`, `use std::math::{min, max};` or `use std::math as m;`");
+        d
+    };
+    let ident = |i: usize| match t.get(i) {
+        Some((Token::Ident(n), s)) => Some((n.clone(), s.clone())),
+        _ => None,
+    };
+    // `use std.math;` – the old separator.
+    if let Some((_, at)) = t.iter().find(|(tok, _)| *tok == Token::Dot) {
+        let text: String = t
+            .iter()
+            .map(|(tok, _)| match tok {
+                Token::Ident(n) => n.clone(),
+                Token::Dot | Token::ColonColon => "::".to_string(),
+                Token::Comma => ", ".to_string(),
+                Token::As => " as ".to_string(),
+                Token::Use => "use ".to_string(),
+                Token::LBrace => "{".to_string(),
+                Token::RBrace => "}".to_string(),
+                other => other.to_string().trim_matches('`').to_string(),
+            })
+            .collect();
+        let mut d = Diag::new(at.clone(), "Flint uses `::` between modules (`.` is for values)");
+        d.help(format!("write `{text};`"));
+        return Err(d);
+    }
+    // `use c "zlib.h";` / `use c "zlib.h" as z;`
+    if let (Some((Token::Ident(c), _)), Some((Token::Str(h), hs))) = (t.get(1), t.get(2)) {
+        if c == "c" {
+            let stem: String = Path::new(h).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            let mut alias = None;
+            let mut i = 3;
+            if matches!(t.get(i), Some((Token::As, _))) {
+                let Some(a) = ident(i + 1) else {
+                    return Err(fail(&t[i].1, "a name after `as`"));
+                };
+                alias = Some(a);
+                i += 2;
+            }
+            if i < t.len() {
+                return Err(fail(&t[i].1, "`;` or `as`"));
+            }
+            if !matches!(after, Some((Token::Semi, _))) {
+                let at = t.last().unwrap().1.end..t.last().unwrap().1.end;
+                let mut d = Diag::new(at, "missing `;` after `use`");
+                d.help("end the declaration with `;`");
+                return Err(d);
+            }
+            if alias.is_none() && (stem.is_empty() || stem.as_bytes()[0].is_ascii_digit()) {
+                let mut d = Diag::new(hs.clone(), format!("`{h}` does not make a usable name"));
+                d.help(format!("give it a name: `use c \"{h}\" as lib;`"));
+                return Err(d);
+            }
+            return Ok(UseDecl { path: vec![(stem, hs.clone())], items: None, alias, span, c_header: Some((h.clone(), hs.clone())), is_pub: false, glob: false });
+        }
+    }
+    let mut i = 1;
+    let mut path = Vec::new();
+    let mut items = None;
+    let mut glob = false;
+    loop {
+        // `use std::core::*;`
+        if !path.is_empty() && matches!(t.get(i), Some((Token::Star, _))) {
+            glob = true;
+            i += 1;
+            break;
+        }
+        let Some(id) = ident(i) else {
+            return Err(fail(t.get(i).map(|x| &x.1).unwrap_or(&t[i - 1].1), "a name"));
+        };
+        path.push(id);
+        i += 1;
+        if !matches!(t.get(i), Some((Token::ColonColon, _))) {
+            break;
+        }
+        i += 1;
+        if matches!(t.get(i), Some((Token::LBrace, _))) {
+            i += 1;
+            let mut list = Vec::new();
+            loop {
+                if matches!(t.get(i), Some((Token::RBrace, _))) {
+                    i += 1;
+                    break;
+                }
+                let Some(name) = ident(i) else {
+                    return Err(fail(t.get(i).map(|x| &x.1).unwrap_or(&t[i - 1].1), "a name or `}`"));
+                };
+                i += 1;
+                let mut alias = None;
+                if matches!(t.get(i), Some((Token::As, _))) {
+                    let Some(a) = ident(i + 1) else {
+                        return Err(fail(&t[i].1, "a name after `as`"));
+                    };
+                    alias = Some(a);
+                    i += 2;
+                }
+                list.push((name, alias));
+                match t.get(i) {
+                    Some((Token::Comma, _)) => i += 1,
+                    Some((Token::RBrace, _)) => {}
+                    other => return Err(fail(other.map(|x| &x.1).unwrap_or(&t[i - 1].1), "`,` or `}`")),
+                }
+            }
+            if list.is_empty() {
+                return Err(fail(&t[i - 1].1, "at least one name inside `{ }`"));
+            }
+            items = Some(list);
+            break;
+        }
+    }
+    let mut alias = None;
+    if matches!(t.get(i), Some((Token::As, _))) {
+        if items.is_some() {
+            let mut d = Diag::new(t[i].1.clone(), "`as` after `{ }` is not allowed");
+            d.help("rename single names inside the braces: `use std::math::{max as maxOf};`");
+            return Err(d);
+        }
+        let Some(a) = ident(i + 1) else {
+            return Err(fail(&t[i].1, "a name after `as`"));
+        };
+        alias = Some(a);
+        i += 2;
+    }
+    if i < t.len() {
+        return Err(fail(&t[i].1, "`;`"));
+    }
+    if !matches!(after, Some((Token::Semi, _))) {
+        let at = t.last().unwrap().1.end..t.last().unwrap().1.end;
+        let mut d = Diag::new(at, "missing `;` after `use`");
+        d.help("end the declaration with `;`");
+        return Err(d);
+    }
+    Ok(UseDecl { path, items, alias, span, c_header: None, is_pub: false, glob })
+}
+
+/// Joins `m :: name` into one name `std::math::name` when `m` names a module in this file.
+/// The old `m.name` is joined too, with an error that explains `::`.
+fn merge_paths(tokens: Vec<(Token, Span)>, aliases: &HashMap<String, (String, Span)>, errors: &mut Vec<Diag>) -> Vec<(Token, Span)> {
+    if aliases.is_empty() {
+        return tokens;
+    }
+    let mut out: Vec<(Token, Span)> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if let (Token::Ident(a), span) = &tokens[i] {
+            let after_dot = matches!(out.last(), Some((Token::Dot | Token::ColonColon, _)));
+            if let (Some((module, _)), false, Some((sep @ (Token::Dot | Token::ColonColon), sep_span)), Some((Token::Ident(b), bspan))) =
+                (aliases.get(a), after_dot, tokens.get(i + 1), tokens.get(i + 2))
+            {
+                if *sep == Token::Dot {
+                    let mut d = Diag::new(sep_span.clone(), "Flint uses `::` between modules (`.` is for values)");
+                    d.help(format!("write `{a}::{b}`"));
+                    errors.push(d);
+                }
+                out.push((Token::Ident(format!("{module}::{b}")), span.start..bspan.end));
+                i += 3;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+// ----- renaming ----------------------------------------------------------------
+
+/// Gives every use of a top-level name its full name (`std.math.max`) and
+/// checks that names from other modules are `pub`.
+struct Renamer<'a> {
+    reexports: &'a HashMap<String, String>,
+    module: String,
+    /// Short name → full name (items of this file, names brought in by `use`).
+    names: HashMap<String, String>,
+    /// Module names of this file (`m` → `std.math`).
+    aliases: HashMap<String, String>,
+    table: &'a HashMap<String, ItemInfo>,
+    /// Local variables and type parameters (they hide top-level names).
+    scopes: Vec<HashSet<String>>,
+    errors: Vec<Diag>,
+    files: &'a [SourceFile],
+    by_module: &'a HashMap<String, usize>,
+}
+
+impl Renamer<'_> {
+    fn is_local(&self, n: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains(n))
+    }
+
+    fn declare(&mut self, n: &Spanned<String>) {
+        if let Some(m) = self.aliases.get(&n.0) {
+            let mut d = Diag::new(n.1.clone(), format!("`{}` is the name of a module in this file (`use {m}`)", n.0));
+            d.help("give the variable another name, or the module another name with `as`");
+            self.errors.push(d);
+        }
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(n.0.clone());
+        }
+    }
+
+    fn push(&mut self) {
+        self.scopes.push(HashSet::new());
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// A use of a name: a local stays, a top-level name gets its full name.
+    fn name(&mut self, n: &mut String, span: &Span) {
+        if n.contains("::") && self.reexports.contains_key(n.as_str()) {
+            // `prelude::String` through `pub use`.
+            *n = chase(self.reexports, n);
+        }
+        if n.contains("::") {
+            // `T::Output`: an associated type of a type parameter.
+            let first = n.split("::").next().unwrap_or_default().to_string();
+            if first == "Self" || self.is_local(&first) {
+                return;
+            }
+            // `physics::Body`, made from `physics :: Body` by `merge_paths`.
+            if let Some(d) = item_error(self.table, n, span, &self.module, self.files, self.by_module) {
+                self.errors.push(d);
+            }
+            return;
+        }
+        if self.is_local(n) {
+            return;
+        }
+        if let Some(full) = self.names.get(n.as_str()) {
+            *n = full.clone();
+        }
+    }
+
+    /// The name of a top-level declaration of this file.
+    fn decl(&mut self, n: &mut String) {
+        if !self.module.is_empty() {
+            *n = qualify(&self.module, n);
+        }
+    }
+
+    fn generics(&mut self, g: &[GenericParam]) {
+        for p in g {
+            if let Some(s) = self.scopes.last_mut() {
+                s.insert(p.name.0.clone());
+            }
+        }
+    }
+
+    fn wheres(&mut self, w: &mut [WhereClause]) {
+        for c in w {
+            for t in &mut c.traits {
+                self.name(&mut t.0, &t.1);
+            }
+            for args in &mut c.trait_args {
+                args.iter_mut().for_each(|a| self.ty(a));
+            }
+        }
+    }
+
+    fn program(&mut self, p: &mut Program) {
+        for a in &mut p.aliases {
+            self.decl(&mut a.name.0);
+            self.ty(&mut a.target);
+        }
+        for s in &mut p.structs {
+            self.decl(&mut s.name.0);
+            self.push();
+            self.generics(&s.generics);
+            self.wheres(&mut s.wheres);
+            for f in &mut s.fields {
+                self.ty(&mut f.ty);
+            }
+            self.pop();
+        }
+        for e in &mut p.enums {
+            self.decl(&mut e.name.0);
+            self.push();
+            self.generics(&e.generics);
+            self.wheres(&mut e.wheres);
+            for v in &mut e.variants {
+                match &mut v.data {
+                    VariantData::None => {}
+                    VariantData::Tuple(ts) => ts.iter_mut().for_each(|t| self.ty(t)),
+                    VariantData::Named(fs) => fs.iter_mut().for_each(|f| self.ty(&mut f.ty)),
+                }
+            }
+            self.pop();
+        }
+        for t in &mut p.traits {
+            self.decl(&mut t.name.0);
+            for s in &mut t.supers {
+                self.name(&mut s.0, &s.1);
+            }
+            self.push();
+            self.generics(&t.generics);
+            for m in &mut t.methods {
+                self.func(&mut m.func, false);
+            }
+            self.pop();
+        }
+        for imp in &mut p.impls {
+            self.push();
+            self.generics(&imp.generics);
+            if let Some(t) = &mut imp.trait_name {
+                self.name(&mut t.0, &t.1);
+            }
+            self.name(&mut imp.target.0, &imp.target.1);
+            for a in &mut imp.target_args {
+                self.ty(a);
+            }
+            for a in &mut imp.trait_args {
+                self.ty(a);
+            }
+            for (_, a) in &mut imp.assoc {
+                self.ty(a);
+            }
+            self.wheres(&mut imp.wheres);
+            for m in &mut imp.methods {
+                self.func(&mut m.func, false);
+            }
+            self.pop();
+        }
+        for g in &mut p.globals {
+            self.decl(&mut g.name.0);
+            if let Some(t) = &mut g.ty {
+                self.ty(t);
+            }
+            if let Some(v) = &mut g.value {
+                self.expr(v);
+            }
+        }
+        for f in &mut p.funcs {
+            self.func(f, true);
+        }
+        // `pub` names stay as written: the loader looks them up by short name.
+    }
+
+    fn func(&mut self, f: &mut Func, top: bool) {
+        if top {
+            self.decl(&mut f.name.0);
+        }
+        self.push();
+        self.generics(&f.generics);
+        self.wheres(&mut f.wheres);
+        self.ty(&mut f.ret);
+        for p in &mut f.params {
+            self.ty(&mut p.ty);
+        }
+        for p in &f.params {
+            self.declare(&p.name);
+        }
+        self.block(&mut f.body);
+        self.pop();
+    }
+
+    fn ty(&mut self, t: &mut Spanned<TypeExpr>) {
+        let span = t.1.clone();
+        match &mut t.0 {
+            TypeExpr::Named { name, .. } => self.name(name, &span),
+            TypeExpr::Tuple { elems, .. } => elems.iter_mut().for_each(|e| self.ty(e)),
+            TypeExpr::Generic { name, args, .. } => {
+                self.name(name, &span);
+                args.iter_mut().for_each(|e| self.ty(e));
+            }
+            TypeExpr::Array { elem, len, .. } => {
+                self.ty(elem);
+                if let Some(l) = len {
+                    if !l.0.starts_with(|c: char| c.is_ascii_digit()) {
+                        let s = l.1.clone();
+                        self.name(&mut l.0, &s);
+                    }
+                }
+            }
+            TypeExpr::Ptr { elem, .. } => self.ty(elem),
+            TypeExpr::Func { ret, params, .. } => {
+                self.ty(ret);
+                params.iter_mut().for_each(|p| self.ty(&mut p.1));
+            }
+        }
+    }
+
+    fn block(&mut self, b: &mut Block) {
+        self.push();
+        for s in b {
+            self.stmt(s);
+        }
+        self.pop();
+    }
+
+    fn place(&mut self, p: &mut Place) {
+        let span = p.root.1.clone();
+        self.name(&mut p.root.0, &span);
+        for seg in &mut p.path {
+            if let Seg::Index(i, _) = seg {
+                self.expr(i);
+            }
+        }
+    }
+
+    fn stmt(&mut self, s: &mut Spanned<Stmt>) {
+        match &mut s.0 {
+            Stmt::Let { ty, name, value, .. } => {
+                if let Some(t) = ty {
+                    self.ty(t);
+                }
+                self.expr(value);
+                self.declare(name);
+            }
+            Stmt::LetTuple { names, value } => {
+                self.expr(value);
+                for (_, n) in names.iter() {
+                    if n.0 != "_" {
+                        self.declare(n);
+                    }
+                }
+            }
+            Stmt::Match { value, arms } => {
+                self.expr(value);
+                for arm in arms {
+                    if let Some(e) = &mut arm.enum_name {
+                        let sp = e.1.clone();
+                        self.name(&mut e.0, &sp);
+                    }
+                    self.push();
+                    for n in arm.bindings.names() {
+                        let n = n.clone();
+                        self.declare(&n);
+                    }
+                    self.block(&mut arm.body);
+                    self.pop();
+                }
+            }
+            Stmt::Asm { operands, .. } => {
+                for o in operands {
+                    self.expr(&mut o.value);
+                    if let Some(p) = &mut o.place {
+                        self.place(p);
+                    }
+                }
+            }
+            Stmt::Assign { target, value } => {
+                self.place(target);
+                self.expr(value);
+            }
+            Stmt::If { cond, then_block, else_block } => {
+                self.expr(cond);
+                self.block(then_block);
+                if let Some(b) = else_block {
+                    self.block(b);
+                }
+            }
+            Stmt::While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            Stmt::DoWhile { body, cond } => {
+                self.block(body);
+                self.expr(cond);
+            }
+            Stmt::For { init, cond, step, body } => {
+                self.push();
+                for s in init {
+                    self.stmt(s);
+                }
+                if let Some(c) = cond {
+                    self.expr(c);
+                }
+                for s in step {
+                    self.stmt(s);
+                }
+                self.block(body);
+                self.pop();
+            }
+            Stmt::Foreach { var, iter, body, .. } => {
+                match iter {
+                    ForeachIter::Items(e) => self.expr(e),
+                    ForeachIter::Range { lo, hi, .. } => {
+                        self.expr(lo);
+                        self.expr(hi);
+                    }
+                }
+                self.push();
+                let v = var.clone();
+                self.declare(&v);
+                self.block(body);
+                self.pop();
+            }
+            Stmt::Const { ty, name, value } => {
+                self.ty(ty);
+                self.expr(value);
+                self.declare(name);
+            }
+            Stmt::Uninit { ty, name, .. } => {
+                self.ty(ty);
+                let n = name.clone();
+                self.declare(&n);
+            }
+            Stmt::Break | Stmt::Continue => {}
+            Stmt::Return(v) => {
+                if let Some(v) = v {
+                    self.expr(v);
+                }
+            }
+            Stmt::Expr(e) => self.expr(e),
+            Stmt::DerefAssign { target, value } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b),
+        }
+    }
+
+    fn expr(&mut self, e: &mut Spanned<Expr>) {
+        let span = e.1.clone();
+        match &mut e.0 {
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::Var(n) => self.name(n, &span),
+            Expr::Own(x) | Expr::MutOf(x) | Expr::Unary(_, x) | Expr::Try(x) | Expr::Deref(x) => self.expr(x),
+            Expr::Legacy { inner, .. } => self.expr(inner),
+            Expr::MutRef(p) => self.place(p),
+            Expr::Cast { ty, inner } => {
+                let s = ty.1.clone();
+                self.name(&mut ty.0, &s);
+                self.expr(inner);
+            }
+            Expr::Binary(a, _, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Tuple(xs) | Expr::Array(xs) => xs.iter_mut().for_each(|x| self.expr(x)),
+            Expr::Ternary(a, b, c) => {
+                self.expr(a);
+                self.expr(b);
+                self.expr(c);
+            }
+            Expr::Call(f, args) => {
+                self.expr(f);
+                args.iter_mut().for_each(|x| self.expr(x));
+            }
+            Expr::Lambda(f) => self.func(f, false),
+            Expr::ArrayRepeat { value, counts } => {
+                self.expr(value);
+                counts.iter_mut().for_each(|x| self.expr(x));
+            }
+            Expr::Index { base, index } => {
+                self.expr(base);
+                self.expr(index);
+            }
+            Expr::Slice { base, lo, hi, .. } => {
+                self.expr(base);
+                self.expr(lo);
+                self.expr(hi);
+            }
+            Expr::StructLit { name, targs, fields } => {
+                let s = name.1.clone();
+                self.name(&mut name.0, &s);
+                targs.iter_mut().for_each(|t| self.ty(t));
+                fields.iter_mut().for_each(|f| self.expr(&mut f.1));
+            }
+            Expr::Field { base, .. } => self.expr(base),
+            Expr::MethodCall { recv, args, .. } => {
+                self.expr(recv);
+                args.iter_mut().for_each(|x| self.expr(x));
+            }
+            Expr::IncDec { place, .. } => self.place(place),
+            Expr::Variant { ty, targs, args, .. } => {
+                let s = ty.1.clone();
+                self.name(&mut ty.0, &s);
+                targs.iter_mut().for_each(|t| self.ty(t));
+                match args {
+                    VariantArgs::None => {}
+                    VariantArgs::Tuple(xs, _) => xs.iter_mut().for_each(|x| self.expr(x)),
+                    VariantArgs::Named(fs) => fs.iter_mut().for_each(|f| self.expr(&mut f.1)),
+                }
+            }
+            Expr::AddrOf { inner, .. } => self.expr(inner),
+            Expr::PtrCast { ty, inner } => {
+                self.ty(ty);
+                self.expr(inner);
+            }
+            Expr::DerefIncDec { target, .. } => self.expr(target),
+            Expr::Path { ty, targs, .. } => {
+                let s = ty.1.clone();
+                self.name(&mut ty.0, &s);
+                targs.iter_mut().for_each(|t| self.ty(t));
+            }
+            Expr::GenericFn { name, targs } => {
+                let s = name.1.clone();
+                self.name(&mut name.0, &s);
+                targs.iter_mut().for_each(|t| self.ty(t));
+            }
+        }
+    }
+}

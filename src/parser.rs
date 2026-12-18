@@ -1,0 +1,2460 @@
+//! Parser built with `chumsky` (0.9) on top of the token stream from the lexer.
+
+use chumsky::error::SimpleReason;
+use chumsky::prelude::*;
+use chumsky::Stream;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use crate::ast::*;
+use crate::error::Diag;
+use crate::lexer::Token;
+
+type PErr = Simple<Token>;
+
+/// Names of the enums declared in the program. The parser needs them to tell
+/// `(Status)n` (a cast) and `Color::Red` (a variant) from other expressions.
+type EnumNames = Rc<HashSet<String>>;
+
+fn ident() -> impl Parser<Token, Spanned<String>, Error = PErr> + Clone {
+    select! { Token::Ident(name) => name.clone() }
+        .map_with_span(|name, span| (name, span))
+        .labelled("identifier")
+}
+
+/// A variable name, including `this`.
+fn name() -> impl Parser<Token, Spanned<String>, Error = PErr> + Clone {
+    ident().or(just(Token::This).map_with_span(|_, span| ("this".to_string(), span)))
+}
+
+/// A tuple element after `.`: `0`, or `0.1` (the lexer reads `t.0.1` as `t`, `.`, `0.1`).
+fn tuple_index() -> impl Parser<Token, Vec<Spanned<String>>, Error = PErr> + Clone {
+    select! {
+        Token::Int(v) => v.clone(),
+        Token::Float(v) => v.clone(),
+    }
+    .map_with_span(|text: String, span: Span| {
+        match text.split_once('.') {
+            Some((a, b)) => {
+                let mid = span.start + a.len();
+                vec![(a.to_string(), span.start..mid), (b.to_string(), mid + 1..span.end)]
+            }
+            None => vec![(text, span)],
+        }
+    })
+}
+
+/// `x`, `p.x`, `p.pos.y`, `t.0`, `a[i]`, `m[r][c].x`
+fn place<E>(expr: E) -> impl Parser<Token, Place, Error = PErr> + Clone
+where
+    E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone,
+{
+    let field = just(Token::Dot)
+        .ignore_then(ident().map(|i| vec![i]).or(tuple_index()))
+        .map(|fs| fs.into_iter().map(Seg::Field).collect::<Vec<_>>());
+    let index = expr
+        .delimited_by(just(Token::LBracket), just(Token::RBracket))
+        .map_with_span(|i, span: Span| vec![Seg::Index(Box::new(i), span)]);
+    // `.x` inside `using (p := ...) { }`: the `.` is left for `field`.
+    let using_root = just(Token::Dot)
+        .rewind()
+        .map_with_span(|_, span: Span| (crate::ast::USING_DOT.to_string(), span.start..span.start + 1));
+    name()
+        .or(using_root)
+        .then(field.or(index).repeated().flatten())
+        .map(|(root, path)| Place { root, path })
+}
+
+/// `mut` / `own` in front of a parameter (or a parameter type in a function type).
+fn mode() -> impl Parser<Token, Option<(Mode, Span)>, Error = PErr> + Clone {
+    just(Token::Mut)
+        .then_ignore(just(Token::Star).not().rewind())
+        .to(Mode::Mut)
+        .or(just(Token::Own).to(Mode::Own))
+        .map_with_span(|m, span| (m, span))
+        .or_not()
+}
+
+/// Joins the `mut` written in front of a variable or parameter with the first
+/// `const*` / `mut*` of a pointer type: `mut* mut u8 p` is a variable that may
+/// change. `mut` in front of a pointer type is an error (it is written `mut*`).
+fn slot_mode(m: Option<(Mode, Span)>, ty: &mut Spanned<TypeExpr>, emit: &mut dyn FnMut(PErr)) -> Option<(Mode, Span)> {
+    if let TypeExpr::Ptr { qual: PtrQual::Bare { span }, .. } = &ty.0 {
+        let span = span.clone();
+        let t = ty.0.to_string();
+        emit(Simple::custom(
+            span.clone(),
+            format!(
+                "a pointer variable or parameter says whether it may point elsewhere: write `const{t}` or `mut{t}` (a bare `*` is only for fields, elements, return types and casts)"
+            ),
+        ));
+        return m;
+    }
+    if let Some((mutable, span)) = ty.0.ptr_outer() {
+        ty.0.mark_ptr_slot();
+        match m {
+            Some((Mode::Mut, s)) => {
+                let fixed = ty.0.to_string().replacen("const*", "mut*", 1);
+                emit(Simple::custom(
+                    s,
+                    format!("a pointer says whether it may change with its first `const*` / `mut*`, not with `mut` in front: write `{fixed}`"),
+                ));
+                Some((Mode::Mut, span))
+            }
+            Some(other) => Some(other),
+            None if mutable => Some((Mode::Mut, span)),
+            None => None,
+        }
+    } else {
+        ty.0.mark_ptr_slot();
+        if let Some((Mode::Mut, _)) = m {
+            ty.0.note_legacy_var_mut();
+        }
+        m
+    }
+}
+
+/// The keyword `const` (a constant, a `const fn`), but not the `const*` of a
+/// pointer: `const* const u8 p` is a pointer variable, while `const * const u8 fn`
+/// (with a space) is a `const fn` returning `* const u8`.
+fn const_kw() -> impl Parser<Token, (), Error = PErr> + Clone {
+    just(Token::Const)
+        .map_with_span(|_, s: Span| s)
+        .then(just(Token::Star).map_with_span(|_, s: Span| s).rewind().or_not())
+        .try_map(|(c, star), span| match star {
+            Some(st) if st.start == c.end => Err(Simple::expected_input_found(span, None, None)),
+            _ => Ok(()),
+        })
+}
+
+/// `i32`, `Count`, `own string`, `i32 fn(i32, mut i32)`, `i32 fn(i32) fn(bool)`
+fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
+    recursive(|ty| {
+        // `own T` / `mut T` (return types only). `&T`, `&mut T`, `ref T` and
+        // `ref mut T` are old syntax, parsed only to report a helpful error.
+        let old = just(Token::Ref)
+            .to(OldType::Ref)
+            .or(just(Token::Amp).to(OldType::Amp))
+            .then(just(Token::Mut).or_not())
+            .map(|(old, m)| (if m.is_some() { Mode::Mut } else { Mode::Read }, Some(old)));
+        // `mut` in front of a type, but not the `mut*` of a pointer.
+        let mark = just(Token::Own)
+            .to(Mode::Own)
+            .or(just(Token::Mut).then_ignore(just(Token::Star).not().rewind()).to(Mode::Mut))
+            .map(|m| (m, None));
+        // `Result<i32, string>` – type arguments; `(i32, string)` – a tuple.
+        // A number is an argument for a constant parameter: `List<u8, 16>`.
+        let number_arg = select! { Token::Int(v) => v.clone() }.map_with_span(|v, span| {
+            (TypeExpr::Named { name: v, mark: Mode::Read, legacy: None }, span)
+        });
+        let type_args = ty
+            .clone()
+            .or(number_arg)
+            .separated_by(just(Token::Comma))
+            .at_least(1)
+            .delimited_by(just(Token::Lt), just(Token::Gt));
+        let tuple = ty
+            .clone()
+            .separated_by(just(Token::Comma))
+            .at_least(2)
+            .allow_trailing()
+            .delimited_by(just(Token::LParen), just(Token::RParen));
+        // `(const* mut i32)` – a pointer type in parentheses, for an array of pointers.
+        let paren = ty
+            .clone()
+            .delimited_by(just(Token::LParen), just(Token::RParen))
+            .try_map(|t: Spanned<TypeExpr>, span: Span| match t.0 {
+                TypeExpr::Ptr { .. } => Ok(t),
+                _ => Err(Simple::expected_input_found(span, None, None)),
+            });
+        #[derive(Clone)]
+        enum Base {
+            Named(String, Option<Vec<Spanned<TypeExpr>>>),
+            Tuple(Vec<Spanned<TypeExpr>>),
+            Paren(Spanned<TypeExpr>),
+        }
+        // `T::Output`: an associated type of a type parameter.
+        let base = ident()
+            .then(just(Token::ColonColon).ignore_then(ident()).or_not())
+            .map(|((name, span), assoc)| match assoc {
+                Some((a, aspan)) => (format!("{name}::{a}"), span.start..aspan.end),
+                None => (name, span),
+            })
+            .then(type_args.or_not())
+            .map(|((name, _), args)| Base::Named(name, args))
+            .or(tuple.map(Base::Tuple))
+            .or(paren.map(Base::Paren));
+        // `[3]` / `[]` after a type: an array / a slice.
+        // The length is a number or the name of a global constant (`i32[MAX]`).
+        let dim = select! { Token::Int(v) => v.clone(), Token::Ident(v) => v.clone() }
+            .map_with_span(|v, span| (v, span))
+            .or_not()
+            .delimited_by(just(Token::LBracket), just(Token::RBracket))
+            .map_with_span(|len, span: Span| (len, span));
+        // `i32*`, `i32* mut` – the old postfix pointers, parsed only to explain them.
+        let stars = just(Token::Star)
+            .ignore_then(just(Token::Mut).or_not())
+            .map_with_span(|m, span: Span| (m.is_some(), span))
+            .repeated();
+        // A type without pointers in front: `i32`, `Point[4]`, `(const* u8)[2]`.
+        let core = base
+            .map_with_span(|b, span| (b, span))
+            .then(stars.clone())
+            .then(dim.repeated())
+            .then(stars)
+            .map(|((((base, base_span), stars1), dims), stars2)| {
+                let t = match base {
+                    Base::Named(name, None) => TypeExpr::Named { name, mark: Mode::Read, legacy: None },
+                    Base::Named(name, Some(args)) => TypeExpr::Generic { name, args, mark: Mode::Read },
+                    Base::Tuple(elems) => TypeExpr::Tuple { elems, mark: Mode::Read },
+                    Base::Paren(t) => t.0,
+                };
+                let legacy = !stars1.is_empty() || !stars2.is_empty();
+                let mut t = (t, base_span.clone());
+                for (writable, s) in stars1 {
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, qual: PtrQual::Inner }, base_span.start..s.end);
+                }
+                // `i32[2][3]` = 2 arrays of `i32[3]`: the last dimension is the innermost.
+                let mut inner = t;
+                let dims_end = dims.last().map(|d| d.1.end);
+                for (len, _) in dims.into_iter().rev() {
+                    inner = (
+                        TypeExpr::Array {
+                            elem: Box::new(inner),
+                            len,
+                            mark: Mode::Read,
+                        },
+                        base_span.start..dims_end.unwrap(),
+                    );
+                }
+                let mut t = inner;
+                for (writable, s) in stars2 {
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, qual: PtrQual::Inner }, base_span.start..s.end);
+                }
+                if legacy {
+                    if let TypeExpr::Ptr { qual, .. } = &mut t.0 {
+                        *qual = PtrQual::Legacy { var_mut: false, slot: false };
+                    }
+                }
+                t
+            });
+        // `const* mut i32`, `mut* mut* const u8`: every `*` has `const` or `mut`
+        // in front of it (the first one: whether the pointer itself may change),
+        // and so has the type pointed to. Read left to right; the `*` applies
+        // to everything on its right (`const* const i32[4]` points to an array).
+        let qual = just(Token::Const)
+            .to(false)
+            .or(just(Token::Mut).to(true))
+            .map_with_span(|m, span: Span| (m, span));
+        // The first `*` may also stand alone (`* mut u8`): a pointer type
+        // that is not a variable (a field, an element, a return type, a cast).
+        let first = qual
+            .clone()
+            .or_not()
+            .then(just(Token::Star).map_with_span(|_, s: Span| s))
+            .map(|(q, star)| (q.as_ref().map(|q| q.0), q.as_ref().map(|q| q.1.start).unwrap_or(star.start), star.end));
+        let inner = qual
+            .clone()
+            .then(just(Token::Star).map_with_span(|_, s: Span| s))
+            .map(|(q, star)| (Some(q.0), q.1.start, star.end));
+        let prefix_ptr = first
+            .then(inner.repeated())
+            .map(|(f, mut rest)| {
+                rest.insert(0, f);
+                rest
+            })
+            .then(qual.or_not())
+            // A bare `*` must be followed by `const` / `mut`: `(*p)[2]` and
+            // `(*p).x` are expressions, not types.
+            .try_map(|(quals, last): (Vec<(Option<bool>, usize, usize)>, Option<(bool, Span)>), span: Span| {
+                if last.is_none() && quals[0].0.is_none() {
+                    Err(Simple::expected_input_found(span, None, None))
+                } else {
+                    Ok((quals, last))
+                }
+            })
+            .then(core.clone())
+            .validate(|((quals, last), core), _span, emit| {
+                if last.is_none() {
+                    emit(Simple::custom(
+                        core.1.clone(),
+                        format!(
+                            "say whether the data a pointer points to may change: write `const {0}` (read only) or `mut {0}` (may be written)",
+                            core.0
+                        ),
+                    ));
+                }
+                (quals, last, core)
+            })
+            .map(|(quals, last, core)| {
+                let end = core.1.end;
+                let mut writable = last.map(|l| l.0).unwrap_or(false);
+                let mut t = core;
+                for (i, (m, start, star_end)) in quals.iter().enumerate().rev() {
+                    let qual = match (i, m) {
+                        (0, Some(m)) => PtrQual::Outer { mutable: *m, span: *start..*star_end, slot: false },
+                        (0, None) => PtrQual::Bare { span: *start..*star_end },
+                        _ => PtrQual::Inner,
+                    };
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, qual }, *start..end);
+                    writable = m.unwrap_or(false);
+                }
+                t
+            });
+        let named = old
+            .or(mark)
+            .or_not()
+            .then(prefix_ptr.or(core))
+            .map_with_span(|(prefix, t), span| {
+                let (mark, legacy) = prefix.unwrap_or((Mode::Read, None));
+                let mut t = t;
+                if let (Some(old), TypeExpr::Named { legacy: l, .. }) = (legacy, &mut t.0) {
+                    *l = Some(old);
+                }
+                // The mark belongs to the whole type, i.e. the outermost part.
+                set_mark(&mut t.0, mark);
+                (t.0, span)
+            });
+
+        let param_type = mode().then(ty).validate(|(m, mut t), _span, emit| {
+            let m = slot_mode(m, &mut t, &mut |e| emit(e));
+            (m.map(|m| m.0).unwrap_or(Mode::Read), t)
+        });
+        let param_types = param_type
+            .separated_by(just(Token::Comma))
+            .allow_trailing()
+            .delimited_by(just(Token::LParen), just(Token::RParen));
+
+        // Each `fn(...)` turns the type on its left into a function returning it.
+        // When `=>` follows, the `fn(...)` belongs to a lambda, not to the type.
+        let suffix = just(Token::Fn)
+            .ignore_then(param_types)
+            .then_ignore(just(Token::FatArrow).not().rewind())
+            .map_with_span(|params, span: Span| (params, span));
+
+        let plain = named.then(suffix.repeated()).foldl(
+            |ret: Spanned<TypeExpr>, (params, span): (Vec<(Mode, Spanned<TypeExpr>)>, Span)| {
+                let whole = ret.1.start..span.end;
+                (
+                    TypeExpr::Func {
+                        ret: Box::new(ret),
+                        params,
+                        c_abi: false,
+                    },
+                    whole,
+                )
+            },
+        );
+        // `extern "C" i32 fn(i32)`: the outermost function is a C function,
+        // like in the declaration `extern "C" i32 fn name(i32 x)`.
+        extern_c()
+            .map_with_span(|_, span: Span| span)
+            .or_not()
+            .then(plain)
+            .try_map(|(ext, mut t), _span| {
+                if let Some(ext) = ext {
+                    match &mut t.0 {
+                        TypeExpr::Func { c_abi, .. } => *c_abi = true,
+                        _ => return Err(Simple::custom(ext, "`extern \"C\"` in a type must be followed by a function type, e.g. `extern \"C\" void fn(const* mut void)`")),
+                    }
+                    t.1 = ext.start..t.1.end;
+                }
+                Ok(t)
+            })
+    })
+    .labelled("type")
+}
+
+/// The `;` that ends a statement. When it is missing right before `}` (a
+/// common slip in one-line blocks like `=> { return x * 2 }`), the statement is
+/// still accepted and a clear error is reported instead of a confusing one.
+fn end_semi() -> impl Parser<Token, (), Error = PErr> + Clone {
+    just(Token::Semi).ignored().or(just(Token::RBrace)
+        .rewind()
+        .validate(|_, span: Span, emit| {
+            emit(Simple::custom(
+                span.start..span.start,
+                "missing `;` – every statement ends with `;`, also the last one before `}`",
+            ))
+        })
+        .ignored())
+}
+
+/// `[mut | own] type name`
+fn param() -> impl Parser<Token, Param, Error = PErr> + Clone {
+    mode()
+        .then(type_expr())
+        .then(ident())
+        .validate(|((m, mut ty), name), _span, emit| {
+            let m = slot_mode(m, &mut ty, &mut |e| emit(e));
+            ((m, ty), name)
+        })
+        .map(|((m, mut ty), name)| {
+            // `own T fn() f`: a function is always copied, so `own` belongs to
+            // what the function returns (a read parameter of type `own T fn()`).
+            let m = match m {
+                Some((Mode::Own, _)) if matches!(ty.0, TypeExpr::Func { .. }) => {
+                    let mut ret = &mut ty.0;
+                    while let TypeExpr::Func { ret: r, .. } = ret {
+                        ret = &mut r.0;
+                    }
+                    set_mark(ret, Mode::Own);
+                    None
+                }
+                m => m,
+            };
+            Param {
+                mode: m.as_ref().map(|m| m.0).unwrap_or(Mode::Read),
+                mode_span: m.map(|m| m.1),
+                ty,
+                name,
+            }
+        })
+}
+
+/// `[mut | own] type name, ...` without the parentheses
+fn params_inner() -> impl Parser<Token, Vec<Param>, Error = PErr> + Clone {
+    param().separated_by(just(Token::Comma)).allow_trailing()
+}
+
+/// `([mut | own] type name, ...)`
+/// `extern "C"` (the only ABI for now).
+/// The text of `asm(...)`: one or more strings separated by `,` (joined with newlines).
+fn asm_text() -> impl Parser<Token, Spanned<String>, Error = PErr> + Clone {
+    select! { Token::Str(s) => s }
+        .separated_by(just(Token::Comma))
+        .at_least(1)
+        .map_with_span(|lines, span: Span| (lines.join("\n"), span))
+        .labelled("assembler text `\"...\"`")
+}
+
+fn extern_c() -> impl Parser<Token, (), Error = PErr> + Clone {
+    just(Token::Extern)
+        .ignore_then(select! { Token::Str(s) => s })
+        .validate(|s, span, emit| {
+            if s != "C" {
+                emit(Simple::custom(span, format!("unknown ABI \"{s}\"; only `extern \"C\"` is supported")));
+            }
+        })
+}
+
+fn params() -> impl Parser<Token, Vec<Param>, Error = PErr> + Clone {
+    param()
+        .separated_by(just(Token::Comma))
+        .allow_trailing()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .labelled("parameters")
+}
+
+
+/// `<T, U, i32 N>` after the name of a function, struct or `impl`.
+fn generic_params() -> impl Parser<Token, Vec<GenericParam>, Error = PErr> + Clone {
+    ident()
+        .then(ident().or_not())
+        .map(|(first, second)| match second {
+            Some(name) => GenericParam { name, const_ty: Some(first) },
+            None => GenericParam { name: first, const_ty: None },
+        })
+        .separated_by(just(Token::Comma))
+        .at_least(1)
+        .allow_trailing()
+        .delimited_by(just(Token::Lt), just(Token::Gt))
+        .labelled("type parameters `<T>`")
+}
+
+/// `where T : Comparable, Printable where U : Copy` – any number of clauses.
+fn where_clauses() -> impl Parser<Token, Vec<WhereClause>, Error = PErr> + Clone {
+    just(Token::Where)
+        .ignore_then(ident().then(just(Token::ColonColon).ignore_then(ident()).or_not()).map(|((n, s), a)| match a {
+            // `where T::Output : Printable`
+            Some((a, aspan)) => (format!("{n}::{a}"), s.start..aspan.end),
+            None => (n, s),
+        }))
+        .then_ignore(just(Token::Colon))
+        .then(ident().then(type_args().or_not()).separated_by(just(Token::Comma)).at_least(1))
+        .map(|(param, items)| {
+            let (traits, trait_args) = items.into_iter().map(|(t, a)| (t, a.unwrap_or_default())).unzip();
+            WhereClause { param, traits, trait_args }
+        })
+        .repeated()
+}
+
+/// Type arguments in an expression: `<i32>`, `<u8, 16>`.
+fn type_args() -> impl Parser<Token, Vec<Spanned<TypeExpr>>, Error = PErr> + Clone {
+    let number_arg = select! { Token::Int(v) => v.clone() }.map_with_span(|v, span| {
+        (TypeExpr::Named { name: v, mark: Mode::Read, legacy: None }, span)
+    });
+    type_expr()
+        .or(number_arg)
+        .separated_by(just(Token::Comma))
+        .at_least(1)
+        .delimited_by(just(Token::Lt), just(Token::Gt))
+}
+
+/// The error for the old `Point.origin()`, `Color.Red`, `i32.parse(s)`.
+const TYPE_DOT_MSG: &str = "Flint uses `::` for things of a type (`.` is for values)";
+
+fn legacy(msg: &str, help: String, inner: Spanned<Expr>) -> Expr {
+    Expr::Legacy {
+        msg: msg.to_string(),
+        help,
+        inner: Box::new(inner),
+    }
+}
+
+enum Suffix {
+    Call(Vec<Spanned<Expr>>, Span),
+    /// `[i]`, `[lo..hi]`, `[lo..<hi]` with the span of the brackets.
+    Bracket(Spanned<Expr>, Option<(bool, Spanned<Expr>)>, Span),
+    /// `.name` / `.name(args)`; the flag marks the old `->`.
+    Member(Spanned<String>, bool, Option<(Vec<Spanned<Expr>>, Span)>),
+    /// `.0`, `.0.1`
+    TupleIndex(Vec<Spanned<String>>),
+    /// `::name` / `::name(args)` – a function or variant of a type.
+    Path(Spanned<String>, Option<(Vec<Spanned<Expr>>, Span)>),
+}
+
+/// A lambda whose return type has no `own` / `mut` yet.
+fn lambda_takes_mark(e: &Spanned<Expr>) -> bool {
+    match &e.0 {
+        Expr::Lambda(f) => matches!(
+            f.ret.0,
+            TypeExpr::Named { mark: Mode::Read, .. }
+                | TypeExpr::Tuple { mark: Mode::Read, .. }
+                | TypeExpr::Generic { mark: Mode::Read, .. }
+                | TypeExpr::Array { mark: Mode::Read, .. }
+                | TypeExpr::Ptr { mark: Mode::Read, .. }
+        ),
+        _ => false,
+    }
+}
+
+fn set_mark(t: &mut TypeExpr, m: Mode) {
+    match t {
+        TypeExpr::Named { mark, .. }
+        | TypeExpr::Tuple { mark, .. }
+        | TypeExpr::Generic { mark, .. }
+        | TypeExpr::Array { mark, .. }
+        | TypeExpr::Ptr { mark, .. } => *mark = m,
+        TypeExpr::Func { .. } => {}
+    }
+}
+
+/// Takes the `own` / `mut` written before a type off it (on a global, `mut`
+/// belongs to the variable) and returns it.
+fn take_mark(t: &mut TypeExpr) -> Mode {
+    match t {
+        TypeExpr::Named { mark, .. } | TypeExpr::Tuple { mark, .. } | TypeExpr::Generic { mark, .. } | TypeExpr::Array { mark, .. } | TypeExpr::Ptr { mark, .. } => {
+            std::mem::replace(mark, Mode::Read)
+        }
+        TypeExpr::Func { .. } => Mode::Read,
+    }
+}
+
+fn bin(lhs: Spanned<Expr>, (op, rhs): (BinOp, Spanned<Expr>)) -> Spanned<Expr> {
+    let span = lhs.1.start..rhs.1.end;
+    (Expr::Binary(Box::new(lhs), op, Box::new(rhs)), span)
+}
+
+fn expr_parser<E, B>(expr: E, block: B, enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Parser<Token, Spanned<Expr>, Error = PErr> + Clone
+where
+    E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
+    B: Parser<Token, Block, Error = PErr> + Clone + 'static,
+{
+    let literal = select! {
+        Token::Int(v) => Expr::Int(v.clone()),
+        Token::Float(v) => Expr::Float(v.clone()),
+        Token::Str(v) => Expr::Str(v.clone()),
+        Token::True => Expr::Bool(true),
+        Token::False => Expr::Bool(false),
+        Token::Undefined => Expr::Undefined,
+    }
+    .labelled("value");
+
+    // `ret fn(params) => { ... }` or `ret fn(params) => expr`
+    let lambda_body = block.or(expr.clone().map(|e: Spanned<Expr>| {
+        let span = e.1.clone();
+        vec![(Stmt::Return(Some(e)), span)]
+    }));
+    let lambda = type_expr()
+        .then_ignore(just(Token::Fn))
+        .then(params())
+        .then_ignore(just(Token::FatArrow))
+        .then(lambda_body)
+        .map_with_span(|((ret, params), body), span| {
+            Expr::Lambda(Box::new(Func {
+                is_const: false,
+                c_abi: false,
+                intrinsic: false,
+            variadic: false,
+            c_export: false,
+            export: false,
+            section: None,
+            panic_handler: false,
+                ret,
+                name: ("<lambda>".to_string(), span),
+                generics: Vec::new(),
+                params,
+                wheres: Vec::new(),
+                body,
+            }))
+        });
+
+    // `Point { x = 1, y = 2 }`
+    let field_init = ident()
+        .then_ignore(just(Token::Eq))
+        .then(expr.clone());
+    let struct_lit = ident()
+        .then(
+            field_init
+                .separated_by(just(Token::Comma))
+                .allow_trailing()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+        )
+        .map(|(name, fields)| Expr::StructLit { name, targs: Vec::new(), fields });
+
+    // `max<i32>(...)`, `Pair<i32, string> { ... }`, `List<u8, 16>::empty()` –
+    // only names of generic functions and structs take `<...>` here, so `a < b`
+    // stays a comparison.
+    let generic_name = ident().try_map(move |(name, span), span2: Span| {
+        if generics.contains(&name) {
+            Ok((name, span))
+        } else {
+            Err(Simple::expected_input_found(span2, None, None))
+        }
+    });
+    let generic_fields = ident()
+        .then_ignore(just(Token::Eq))
+        .then(expr.clone())
+        .separated_by(just(Token::Comma))
+        .allow_trailing()
+        .delimited_by(just(Token::LBrace), just(Token::RBrace));
+    let enums_ref = enums.clone();
+    let generic_ref = generic_name
+        .then(type_args())
+        .then(
+            generic_fields
+                .clone()
+                .map(Ok)
+                .or(just(Token::ColonColon).to(false).or(just(Token::Dot).to(true)).then(ident()).then(generic_fields.or_not()).map(Err))
+                .or_not(),
+        )
+        .map_with_span(move |((name, targs), rest), span: Span| match rest {
+            // `Option<i32>::None`, `Tree<i32>::Node { ... }` – a variant of a generic enum.
+            Some(Err(((old, variant), fields))) if enums_ref.contains(&name.0) => {
+                let help = format!("write `{}<...>::{}`", name.0, variant.0);
+                let e = Expr::Variant {
+                    ty: name,
+                    targs,
+                    variant,
+                    args: match fields {
+                        Some(f) => VariantArgs::Named(f),
+                        None => VariantArgs::None,
+                    },
+                };
+                if old {
+                    legacy(TYPE_DOT_MSG, help, (e, span))
+                } else {
+                    e
+                }
+            }
+            Some(Err(((_, fname), Some(_)))) => Expr::Path { ty: name, targs, name: fname },
+            Some(Ok(fields)) => Expr::StructLit { name, targs, fields },
+            Some(Err(((old, fname), None))) => {
+                let help = format!("write `{}<...>::{}`", name.0, fname.0);
+                let e = Expr::Path { ty: name, targs, name: fname };
+                if old {
+                    legacy(TYPE_DOT_MSG, help, (e, span))
+                } else {
+                    e
+                }
+            }
+            None => Expr::GenericFn { name, targs },
+        });
+
+    // `Shape::Rect { w = 2.0, h = 3.0 }` – a variant with named fields
+    // (`Shape.Rect { ... }` is the old form, parsed only to explain it).
+    let enums_lit = enums.clone();
+    let enum_name = ident().try_map(move |(name, span), span2: Span| {
+        if enums_lit.contains(&name) {
+            Ok((name, span))
+        } else {
+            Err(Simple::expected_input_found(span2, None, None))
+        }
+    });
+    let variant_lit = enum_name
+        .then(just(Token::ColonColon).to(false).or(just(Token::Dot).to(true)))
+        .then(ident())
+        .then(
+            ident()
+                .then_ignore(just(Token::Eq))
+                .then(expr.clone())
+                .separated_by(just(Token::Comma))
+                .allow_trailing()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+        )
+        .map_with_span(|(((ty, old), variant), fields), span: Span| {
+            let help = format!("write `{}::{} {{ ... }}`", ty.0, variant.0);
+            let e = Expr::Variant {
+                ty,
+                targs: Vec::new(),
+                variant,
+                args: VariantArgs::Named(fields),
+            };
+            if old {
+                legacy(TYPE_DOT_MSG, help, (e, span))
+            } else {
+                e
+            }
+        });
+
+    // `None` is the empty case of the built-in `Option`.
+    let var = name().map(|(name, span)| {
+        if name == "None" {
+            Expr::Variant { ty: ("Option".to_string(), span.clone()), targs: Vec::new(), variant: (name, span), args: VariantArgs::None }
+        } else {
+            Expr::Var(name)
+        }
+    });
+    // `mut x`, `mut p.pos` – lend for changing
+    // Old syntax, parsed only to explain the new one.
+    let old_move = just(Token::At)
+        .ignore_then(name())
+        .map(|(n, span)| {
+            legacy(
+                "Flint has no `@` any more",
+                format!("write `own {n}` to give the value away"),
+                (Expr::Own(Box::new((Expr::Var(n), span.clone()))), span),
+            )
+        });
+    // `++i`, `--p.x`, `i++`, `p.x--`
+    let inc_op = just(Token::PlusPlus)
+        .to(true)
+        .or(just(Token::MinusMinus).to(false));
+    let prefix_inc = inc_op
+        .clone()
+        .then(place(expr.clone()))
+        .map(|(increment, place)| Expr::IncDec {
+            place,
+            increment,
+            prefix: true,
+        });
+    let postfix_inc = place(expr.clone())
+        .then(inc_op.clone())
+        .map(|(place, increment)| Expr::IncDec {
+            place,
+            increment,
+            prefix: false,
+        });
+
+    // `(*p)++`, `++(*p)` – through a pointer.
+    let paren_deref = expr
+        .clone()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .try_map(|e: Spanned<Expr>, span: Span| {
+            if is_deref_place(&e.0) {
+                Ok(e)
+            } else {
+                Err(Simple::expected_input_found(span, None, None))
+            }
+        });
+    let deref_postfix_inc = paren_deref
+        .clone()
+        .then(inc_op.clone())
+        .map(|(target, increment)| Expr::DerefIncDec {
+            target: Box::new(target),
+            increment,
+            prefix: false,
+        });
+    let deref_prefix_inc = inc_op
+        .clone()
+        .then(paren_deref)
+        .map(|(increment, target)| Expr::DerefIncDec {
+            target: Box::new(target),
+            increment,
+            prefix: true,
+        });
+
+    // `[1, 2, 3]`, `[0; 100]`, `[0; 2, 3]`, `[]`
+    let array_lit = expr
+        .clone()
+        .then(
+            just(Token::Semi)
+                .ignore_then(expr.clone().separated_by(just(Token::Comma)).at_least(1))
+                .map(Ok)
+                .or(just(Token::Comma)
+                    .ignore_then(expr.clone())
+                    .repeated()
+                    .then_ignore(just(Token::Comma).or_not())
+                    .map(Err)),
+        )
+        .or_not()
+        .delimited_by(just(Token::LBracket), just(Token::RBracket))
+        .map(|content| match content {
+            None => Expr::Array(Vec::new()),
+            Some((value, Ok(counts))) => Expr::ArrayRepeat {
+                value: Box::new(value),
+                counts,
+            },
+            Some((first, Err(rest))) => {
+                let mut items = vec![first];
+                items.extend(rest);
+                Expr::Array(items)
+            }
+        });
+    let dollar = just(Token::Dollar).to(Expr::Dollar);
+    // `.x`, `.heal(5)` inside `using (p := ...) { }`: the `.` is left for the member.
+    let using_dot = just(Token::Dot).rewind().to(Expr::Var(crate::ast::USING_DOT.to_string()));
+
+    let atom = choice((
+        deref_prefix_inc,
+        deref_postfix_inc,
+        prefix_inc,
+        postfix_inc,
+        array_lit,
+        dollar,
+        literal,
+        lambda,
+        variant_lit,
+        generic_ref,
+        struct_lit,
+        var,
+        old_move,
+        using_dot,
+    ))
+        .map_with_span(|e, span: Span| {
+            if matches!(&e, Expr::Var(n) if n == crate::ast::USING_DOT) {
+                let at = span.start;
+                return (e, at..at + 1);
+            }
+            (e, span)
+        })
+        // `(x)` groups, `(a, b)` is a tuple.
+        .or(expr
+            .clone()
+            .separated_by(just(Token::Comma))
+            .at_least(1)
+            .then(just(Token::Comma).or_not())
+            .delimited_by(just(Token::LParen), just(Token::RParen))
+            .map_with_span(|(mut items, trailing), span: Span| {
+                if items.len() == 1 && trailing.is_none() {
+                    items.pop().unwrap()
+                } else {
+                    (Expr::Tuple(items), span)
+                }
+            }))
+        .boxed();
+
+    // Calls: `f(1)`, `make(true)(5)`
+    let args = expr
+        .clone()
+        .separated_by(just(Token::Comma))
+        .allow_trailing()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map_with_span(|args, span: Span| (args, span));
+    // `.name`, `.name(args)` (and the old `->`)
+    // `copy` is a keyword (`copy struct`) and also the built-in method `x.copy()`.
+    let member_name = ident().or(just(Token::Copy).map_with_span(|_, span| ("copy".to_string(), span)));
+    let member = just(Token::Dot)
+        .to(false)
+        .or(just(Token::Arrow).to(true))
+        .then(member_name.clone())
+        .then(args.clone().or_not())
+        .map(|((arrow, name), call)| Suffix::Member(name, arrow, call));
+    let index = just(Token::Dot).ignore_then(tuple_index()).map(Suffix::TupleIndex);
+    // `::name`, `::name(args)`
+    let type_member = just(Token::ColonColon)
+        .ignore_then(member_name.clone())
+        .then(args.clone().or_not())
+        .map(|(name, call)| Suffix::Path(name, call));
+    // `[i]`, `[lo..hi]`, `[lo..<hi]`
+    let range_op = just(Token::DotDot).to(true).or(just(Token::DotDotLt).to(false));
+    let bracket = expr
+        .clone()
+        .then(range_op.then(expr.clone()).or_not())
+        .delimited_by(just(Token::LBracket), just(Token::RBracket))
+        .map_with_span(|(i, range), span: Span| Suffix::Bracket(i, range, span));
+    let suffix = args
+        .map(|(a, span)| Suffix::Call(a, span))
+        .or(index)
+        .or(bracket)
+        .or(type_member)
+        .or(member);
+
+    let enums_post = enums.clone();
+    let structs_post = structs.clone();
+    let postfix = atom
+        .then(suffix.repeated())
+        .foldl(move |base: Spanned<Expr>, suffix: Suffix| {
+            let start = base.1.start;
+            // `Some(x)` – a value of the built-in `Option`.
+            if let (Expr::Var(n), Suffix::Call(a, span)) = (&base.0, &suffix) {
+                if n == "Some" {
+                    return (
+                        Expr::Variant {
+                            ty: ("Option".to_string(), base.1.clone()),
+                            targs: Vec::new(),
+                            variant: (n.clone(), base.1.clone()),
+                            args: VariantArgs::Tuple(a.clone(), span.clone()),
+                        },
+                        start..span.end,
+                    );
+                }
+            }
+            // `Option<i32>::Some(3)` – the values of a variant written with its type arguments.
+            if let (Expr::Variant { args: VariantArgs::None, targs, .. }, Suffix::Call(a, span)) = (&base.0, &suffix) {
+                if !targs.is_empty() {
+                    let mut e = base.0.clone();
+                    if let Expr::Variant { args, .. } = &mut e {
+                        *args = VariantArgs::Tuple(a.clone(), span.clone());
+                    }
+                    return (e, start..span.end);
+                }
+            }
+            // `Color::Red`, `Shape::Circle(2.5)`, `Status::from(n)`, `Point::origin()`,
+            // `i32::parse(s)` – things of a type, not of a value. The old forms with `.`
+            // (`Color.Red`, `Point.origin()`) are parsed only to explain them.
+            let of_type = match (&base.0, &suffix) {
+                (Expr::Var(n), Suffix::Path(name, call)) => Some((n.clone(), name.clone(), call.clone(), false)),
+                (Expr::Var(n), Suffix::Member(name, false, call))
+                    if enums_post.contains(n) || structs_post.contains(n) || crate::types::Type::from_name(n).is_some() =>
+                {
+                    Some((n.clone(), name.clone(), call.clone(), true))
+                }
+                _ => None,
+            };
+            if let Some((n, name, call, old)) = of_type {
+                let end = call.as_ref().map(|c| c.1.end).unwrap_or(name.1.end);
+                let ty = (n.clone(), base.1.clone());
+                let e = if enums_post.contains(&n) {
+                    Expr::Variant {
+                        ty,
+                        targs: Vec::new(),
+                        variant: name.clone(),
+                        args: match &call {
+                            None => VariantArgs::None,
+                            Some((a, span)) => VariantArgs::Tuple(a.clone(), span.clone()),
+                        },
+                    }
+                } else if structs_post.contains(&n) {
+                    let path = (Expr::Path { ty, targs: Vec::new(), name: name.clone() }, start..name.1.end);
+                    match &call {
+                        None => path.0,
+                        Some((a, _)) => Expr::Call(Box::new(path), a.clone()),
+                    }
+                } else {
+                    // A built-in type (`i32::parse`), a type parameter (`E::count()`),
+                    // or a name that is no type – the checker explains that.
+                    match &call {
+                        None => Expr::Path { ty, targs: Vec::new(), name: name.clone() },
+                        Some((a, _)) => Expr::MethodCall { recv: Box::new(base.clone()), method: name.clone(), args: a.clone(), path: true },
+                    }
+                };
+                if old {
+                    let help = format!("write `{n}::{}{}`", name.0, if call.is_some() { "(...)" } else { "" });
+                    return (legacy(TYPE_DOT_MSG, help, (e, start..end)), start..end);
+                }
+                return (e, start..end);
+            }
+            // `p.pos::x` – `::` only follows the name of a type or a module.
+            if let Suffix::Path(name, call) = &suffix {
+                let end = call.as_ref().map(|c| c.1.end).unwrap_or(name.1.end);
+                let help = format!("for a value write `.{}`", name.0);
+                let e = match call {
+                    None => Expr::Field { base: Box::new(base), field: name.clone() },
+                    Some((a, _)) => Expr::MethodCall { recv: Box::new(base), method: name.clone(), args: a.clone(), path: false },
+                };
+                return (legacy("`::` goes only after the name of a type or a module", help, (e, start..end)), start..end);
+            }
+            let (e, span) = match suffix {
+                Suffix::Bracket(index, None, span) => {
+                    return (
+                        Expr::Index {
+                            base: Box::new(base),
+                            index: Box::new(index),
+                        },
+                        start..span.end,
+                    )
+                }
+                Suffix::Bracket(lo, Some((inclusive, hi)), span) => {
+                    return (
+                        Expr::Slice {
+                            base: Box::new(base),
+                            lo: Box::new(lo),
+                            hi: Box::new(hi),
+                            inclusive,
+                            mutable: false,
+                        },
+                        start..span.end,
+                    )
+                }
+                Suffix::TupleIndex(parts) => {
+                    return parts.into_iter().fold(base, |base, field| {
+                        let span = start..field.1.end;
+                        (
+                            Expr::Field {
+                                base: Box::new(base),
+                                field,
+                            },
+                            span,
+                        )
+                    })
+                }
+                Suffix::Call(args, span) => {
+                    return (Expr::Call(Box::new(base), args), start..span.end)
+                }
+                Suffix::Path(..) => unreachable!("handled above"),
+                Suffix::Member(name, arrow, None) => {
+                    let end = name.1.end;
+                    let help = format!("write `.{}`", name.0);
+                    let e = (
+                        Expr::Field {
+                            base: Box::new(base),
+                            field: name,
+                        },
+                        start..end,
+                    );
+                    if !arrow {
+                        return e;
+                    }
+                    (legacy("Flint has no `->` any more", help, e), start..end)
+                }
+                Suffix::Member(name, arrow, Some((args, span))) => {
+                    let help = format!("write `.{}(...)`", name.0);
+                    let e = (
+                        Expr::MethodCall {
+                            recv: Box::new(base),
+                            method: name,
+                            args,
+                            path: false,
+                        },
+                        start..span.end,
+                    );
+                    if !arrow {
+                        return e;
+                    }
+                    (legacy("Flint has no `->` any more", help, e), start..span.end)
+                }
+            };
+            (e, span)
+        })
+        .boxed();
+
+    // `-x`, `!x`, `own x`; `*x` is the old dereference, parsed only to explain it.
+    #[derive(Clone)]
+    enum Prefix {
+        Op(UnOp),
+        Own,
+        Mut,
+        Try,
+        Star,
+        Addr(bool),
+        Cast(Spanned<String>),
+        PtrCast(Spanned<TypeExpr>),
+    }
+    // `(f32)` – a cast. Built-in type names cannot name variables, so
+    // `(i32)` in front of a value is always a cast, never a value in parentheses.
+    // `(Status)n` – a cast to an enum (its name is known from the declarations).
+    let enums_cast = enums.clone();
+    let cast = select! { Token::Ident(name) => name.clone() }
+        .try_map(move |name, span: Span| {
+            if crate::types::Type::from_name(&name).is_some() || enums_cast.contains(&name) {
+                Ok((name, span))
+            } else {
+                Err(Simple::expected_input_found(span, None, None))
+            }
+        })
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map(Prefix::Cast);
+    // `(u32*)0x40021000` – a pointer cast (`(a*)` can never be an expression).
+    let ptr_cast = type_expr()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .try_map(|t: Spanned<TypeExpr>, span: Span| match t.0 {
+            TypeExpr::Ptr { .. } => Ok(t),
+            _ => Err(Simple::expected_input_found(span, None, None)),
+        })
+        .map(Prefix::PtrCast);
+    let unary_op = choice((
+        cast,
+        ptr_cast,
+        just(Token::Amp)
+            .ignore_then(just(Token::Mut).or_not())
+            .map(|m| Prefix::Addr(m.is_some())),
+        just(Token::Minus).to(Prefix::Op(UnOp::Neg)),
+        just(Token::Bang).to(Prefix::Op(UnOp::Not)),
+        just(Token::Tilde).to(Prefix::Op(UnOp::Tilde)),
+        just(Token::Own).to(Prefix::Own),
+        just(Token::Mut).to(Prefix::Mut),
+        just(Token::Try).to(Prefix::Try),
+        just(Token::Star).to(Prefix::Star),
+    ))
+    .map_with_span(|op, span| (op, span));
+    let unary = unary_op
+        .repeated()
+        .then(postfix)
+        .foldr(|(op, op_span): (Prefix, Span), rhs: Spanned<Expr>| {
+            let span = op_span.start..rhs.1.end;
+            match op {
+                Prefix::Op(op) => (Expr::Unary(op, Box::new(rhs)), span),
+                Prefix::Cast(ty) => (
+                    Expr::Cast {
+                        ty,
+                        inner: Box::new(rhs),
+                    },
+                    span,
+                ),
+                // `own T fn(...) => ...` is a lambda returning a new value.
+                Prefix::Own | Prefix::Mut if lambda_takes_mark(&rhs) => {
+                    let mut rhs = rhs;
+                    if let Expr::Lambda(f) = &mut rhs.0 {
+                        let m = if matches!(op, Prefix::Own) { Mode::Own } else { Mode::Mut };
+                        set_mark(&mut f.ret.0, m);
+                        f.ret.1 = op_span.start..f.ret.1.end;
+                    }
+                    (rhs.0, span)
+                }
+                Prefix::Own => (Expr::Own(Box::new(rhs)), span),
+                Prefix::Try => (Expr::Try(Box::new(rhs)), span),
+                // `mut p.pos` lends a place; `mut pick(...)` keeps a returned borrow.
+                Prefix::Mut => match expr_to_place(&rhs) {
+                    Some(place) => (Expr::MutRef(place), span),
+                    None => match rhs.0 {
+                        // `mut a[1..3]` – a slice for changing.
+                        Expr::Slice {
+                            base,
+                            lo,
+                            hi,
+                            inclusive,
+                            mutable: false,
+                        } => (
+                            Expr::Slice {
+                                base,
+                                lo,
+                                hi,
+                                inclusive,
+                                mutable: true,
+                            },
+                            span,
+                        ),
+                        other => (Expr::MutOf(Box::new((other, rhs.1))), span),
+                    },
+                },
+                Prefix::Star => (Expr::Deref(Box::new(rhs)), span),
+                Prefix::Addr(mutable) => (
+                    Expr::AddrOf {
+                        mutable,
+                        inner: Box::new(rhs),
+                    },
+                    span,
+                ),
+                Prefix::PtrCast(ty) => (
+                    Expr::PtrCast {
+                        ty,
+                        inner: Box::new(rhs),
+                    },
+                    span,
+                ),
+            }
+        })
+        .boxed();
+
+    let product = unary
+        .clone()
+        .then(
+            choice((
+                just(Token::Star).to(BinOp::Mul),
+                just(Token::Slash).to(BinOp::Div),
+                just(Token::Percent).to(BinOp::Rem),
+            ))
+            .then(unary)
+            .repeated(),
+        )
+        .foldl(bin)
+        .boxed();
+
+    let sum = product
+        .clone()
+        .then(
+            choice((
+                just(Token::Plus).to(BinOp::Add),
+                just(Token::Minus).to(BinOp::Sub),
+            ))
+            .then(product)
+            .repeated(),
+        )
+        .foldl(bin)
+        .boxed();
+
+    // `<<` / `>>` are two `<` / `>` written together (so `List<List<i32>>` still closes twice).
+    let two = |t: Token| {
+        just(t.clone())
+            .map_with_span(|_, s: Span| s)
+            .then(just(t).map_with_span(|_, s: Span| s))
+            .try_map(|(a, b), span| if a.end == b.start { Ok(()) } else { Err(Simple::expected_input_found(span, None, None)) })
+    };
+    let shift = sum
+        .clone()
+        .then(choice((two(Token::Lt).to(BinOp::Shl), two(Token::Gt).to(BinOp::Shr))).then(sum).repeated())
+        .foldl(bin)
+        .boxed();
+    // Like Rust (not C): bit operators bind tighter than comparisons, so `x & 1 == 0` is `(x & 1) == 0`.
+    let bit_and = shift
+        .clone()
+        .then(just(Token::Amp).to(BinOp::BitAnd).then(shift).repeated())
+        .foldl(bin)
+        .boxed();
+    let bit_xor = bit_and
+        .clone()
+        .then(just(Token::Caret).to(BinOp::BitXor).then(bit_and).repeated())
+        .foldl(bin)
+        .boxed();
+    let bit_or = bit_xor
+        .clone()
+        .then(just(Token::Pipe).to(BinOp::BitOr).then(bit_xor).repeated())
+        .foldl(bin)
+        .boxed();
+
+    let compare = bit_or
+        .clone()
+        .then(
+            choice((
+                just(Token::Le).to(BinOp::Le),
+                just(Token::Ge).to(BinOp::Ge),
+                just(Token::Lt).to(BinOp::Lt),
+                just(Token::Gt).to(BinOp::Gt),
+            ))
+            .then(bit_or)
+            .repeated(),
+        )
+        .foldl(bin)
+        .boxed();
+
+    let equality = compare
+        .clone()
+        .then(
+            choice((
+                just(Token::EqEq).to(BinOp::Eq),
+                just(Token::NotEq).to(BinOp::Ne),
+            ))
+            .then(compare)
+            .repeated(),
+        )
+        .foldl(bin)
+        .boxed();
+
+    let and = equality
+        .clone()
+        .then(just(Token::AndAnd).to(BinOp::And).then(equality).repeated())
+        .foldl(bin)
+        .boxed();
+
+    let or = and
+        .clone()
+        .then(just(Token::OrOr).to(BinOp::Or).then(and).repeated())
+        .foldl(bin)
+        .boxed();
+
+    // `cond ? a : b` – lowest precedence, right-associative
+    or.then(
+        just(Token::Question)
+            .ignore_then(expr.clone())
+            .then_ignore(just(Token::Colon))
+            .then(expr)
+            .or_not(),
+    )
+    .map(|(cond, rest)| match rest {
+        None => cond,
+        Some((a, b)) => {
+            let span = cond.1.start..b.1.end;
+            (Expr::Ternary(Box::new(cond), Box::new(a), Box::new(b)), span)
+        }
+    })
+    .boxed()
+}
+
+fn stmt_parser<S, E, B>(stmt: S, expr: E, block: B) -> impl Parser<Token, Spanned<Stmt>, Error = PErr> + Clone
+where
+    S: Parser<Token, Spanned<Stmt>, Error = PErr> + Clone + 'static,
+    E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
+    B: Parser<Token, Block, Error = PErr> + Clone + 'static,
+{
+    let condition = expr
+        .clone()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .labelled("condition in `( )`");
+
+    // `else if (...)` is parsed as an else block containing the nested `if`.
+    let else_branch = just(Token::Else).ignore_then(
+        block.clone().or(just(Token::If)
+            .rewind()
+            .ignore_then(stmt)
+            .map(|s| vec![s])),
+    );
+
+    let if_stmt = just(Token::If)
+        .ignore_then(condition.clone())
+        .then(block.clone())
+        .then(else_branch.or_not())
+        .map(|((cond, then_block), else_block)| Stmt::If {
+            cond,
+            then_block,
+            else_block,
+        });
+
+    let while_stmt = just(Token::While)
+        .ignore_then(condition.clone())
+        .then(block.clone())
+        .map(|(cond, body)| Stmt::While { cond, body });
+
+    // `do { ... } while (cond);`
+    let do_while = just(Token::Do)
+        .ignore_then(block.clone())
+        .then_ignore(just(Token::While))
+        .then(condition)
+        .then_ignore(end_semi())
+        .map(|(body, cond)| Stmt::DoWhile { body, cond });
+
+    let break_stmt = just(Token::Break).then_ignore(end_semi()).to(Stmt::Break);
+    let continue_stmt = just(Token::Continue).then_ignore(end_semi()).to(Stmt::Continue);
+
+    let return_stmt = just(Token::Return)
+        .ignore_then(expr.clone().or_not())
+        .then_ignore(end_semi())
+        .map(Stmt::Return);
+
+    let mut_flag = just(Token::Mut).or_not().map(|m| m.is_some());
+    // `mut` in front of a typed variable (not the `mut*` of a pointer type).
+    let mut_kw = just(Token::Mut)
+        .then_ignore(just(Token::Star).not().rewind())
+        .map_with_span(|_, span: Span| (Mode::Mut, span))
+        .or_not();
+
+    // The statements below are written without their `;` so that the header of
+    // `for (...)` can use them too.
+
+    // `[mut] type name = value`  (`type name := value` is parsed too, so the
+    // checker can report a clear error)
+    let typed_let = mut_kw
+        .clone()
+        .then(type_expr())
+        .validate(|(m, mut ty), _span, emit| {
+            let m = slot_mode(m, &mut ty, &mut |e| emit(e));
+            (m.is_some(), ty)
+        })
+        .then(ident())
+        .then(
+            just(Token::Eq)
+                .to(false)
+                .or(just(Token::ColonEq).to(true))
+                .map_with_span(|colon, span| (colon, span)),
+        )
+        .then(expr.clone())
+        .map(|((((mutable, ty), name), (colon, colon_span)), value)| Stmt::Let {
+            mutable,
+            ty: Some(ty),
+            name,
+            value,
+            colon_eq_with_type: if colon { Some(colon_span) } else { None },
+        });
+
+    // `[mut] name := value`
+    let infer_let = mut_flag
+        .then(ident())
+        .then_ignore(just(Token::ColonEq))
+        .then(expr.clone())
+        .map(|((mutable, name), value)| Stmt::Let {
+            mutable,
+            ty: None,
+            name,
+            value,
+            colon_eq_with_type: None,
+        });
+
+    // `q, r := value;`, `mut a, _ := value;`
+    let tuple_name = just(Token::Mut).or_not().map(|m| m.is_some()).then(ident());
+    let let_tuple = tuple_name
+        .clone()
+        .then(just(Token::Comma).ignore_then(tuple_name).repeated().at_least(1))
+        .then_ignore(just(Token::ColonEq))
+        .then(expr.clone())
+        .then_ignore(just(Token::Semi))
+        .map(|((first, rest), value)| {
+            let mut names = vec![first];
+            names.extend(rest);
+            Stmt::LetTuple { names, value }
+        });
+
+    // `match (value) { Ok(n) => { ... } Err(e) => { ... } }`, and for enums
+    // `Shape::Circle(r) => { ... }`, `Shape::Rect { w, h } => { ... }`, `_ => { ... }`
+    let binds = ident()
+        .separated_by(just(Token::Comma))
+        .allow_trailing()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map(PatBinds::Tuple)
+        .or(ident()
+            .separated_by(just(Token::Comma))
+            .allow_trailing()
+            .delimited_by(just(Token::LBrace), just(Token::RBrace))
+            .map(PatBinds::Named))
+        .or_not()
+        .map(|b| b.unwrap_or(PatBinds::None));
+    // `Shape::Circle(r) =>`; the old `Shape.Circle(r) =>` is explained.
+    let arm = ident()
+        .then(
+            just(Token::ColonColon)
+                .to(false)
+                .or(just(Token::Dot).to(true))
+                .then(ident())
+                .validate(|(old, v): (bool, Spanned<String>), span: Span, emit| {
+                    if old {
+                        emit(Simple::custom(span, format!("{TYPE_DOT_MSG}; write `::{}` in the pattern", v.0)));
+                    }
+                    v
+                })
+                .or_not(),
+        )
+        .then(binds)
+        .then_ignore(just(Token::FatArrow))
+        .then(block.clone())
+        .map(|(((first, second), bindings), body)| {
+            let (enum_name, pattern) = match second {
+                Some(v) => (Some(first), v),
+                None => (None, first),
+            };
+            MatchArm {
+                enum_name,
+                pattern,
+                bindings,
+                body,
+            }
+        });
+    let match_stmt = just(Token::Match)
+        .ignore_then(
+            expr.clone()
+                .delimited_by(just(Token::LParen), just(Token::RParen))
+                .labelled("value in `( )`"),
+        )
+        .then(arm.repeated().delimited_by(just(Token::LBrace), just(Token::RBrace)))
+        .map(|(value, arms)| Stmt::Match { value, arms });
+
+    // `x = value`, `p.x = value`
+    let assign = place(expr.clone())
+        .then_ignore(just(Token::Eq))
+        .then(expr.clone())
+        .map(|(target, value)| Stmt::Assign { target, value });
+
+    // `x += value` is stored as `x = x + value`
+    let compound_op = choice((
+        just(Token::PlusEq).to(BinOp::Add),
+        just(Token::MinusEq).to(BinOp::Sub),
+        just(Token::StarEq).to(BinOp::Mul),
+        just(Token::SlashEq).to(BinOp::Div),
+        just(Token::PercentEq).to(BinOp::Rem),
+        just(Token::AmpEq).to(BinOp::BitAnd),
+        just(Token::PipeEq).to(BinOp::BitOr),
+        just(Token::CaretEq).to(BinOp::BitXor),
+        // `<<=` / `>>=`: `<` + `<=` / `>` + `>=` written together.
+        just(Token::Lt)
+            .map_with_span(|_, s: Span| s)
+            .then(just(Token::Le).map_with_span(|_, s: Span| s))
+            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shl) } else { Err(Simple::expected_input_found(span, None, None)) }),
+        just(Token::Gt)
+            .map_with_span(|_, s: Span| s)
+            .then(just(Token::Ge).map_with_span(|_, s: Span| s))
+            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shr) } else { Err(Simple::expected_input_found(span, None, None)) }),
+    ));
+    let compound_assign = place(expr.clone())
+        .then(compound_op.clone())
+        .then(expr.clone())
+        .map_with_span(|((target, op), value), span: Span| {
+            let current = target.to_expr();
+            let value_span = current.1.start.min(value.1.start)..value.1.end.max(span.start);
+            let value = (
+                Expr::Binary(Box::new(current), op, Box::new(value)),
+                value_span,
+            );
+            Stmt::Assign { target, value }
+        });
+
+    // `*p = value`, `(*p).x = value`, `*p += 1` – writing through a pointer.
+    let deref_target = expr.clone().try_map(|e: Spanned<Expr>, span: Span| {
+        if is_deref_place(&e.0) {
+            Ok(e)
+        } else {
+            Err(Simple::expected_input_found(span, None, None))
+        }
+    });
+    let deref_assign = deref_target
+        .clone()
+        .then_ignore(just(Token::Eq))
+        .then(expr.clone())
+        .map(|(target, value)| Stmt::DerefAssign { target, value });
+    let deref_compound = deref_target
+        .then(compound_op.clone())
+        .then(expr.clone())
+        .map(|((target, op), value)| {
+            let span = target.1.start..value.1.end;
+            let value = (Expr::Binary(Box::new(target.clone()), op, Box::new(value)), span);
+            Stmt::DerefAssign { target, value }
+        });
+
+    let expr_stmt = expr.clone().map(Stmt::Expr);
+
+    // `for (mut i := 0, mut j := 9; i < j; i++, j--) { ... }`
+    let header_stmt = choice((
+        typed_let.clone(),
+        infer_let.clone(),
+        assign.clone(),
+        compound_assign.clone(),
+        deref_assign.clone(),
+        deref_compound.clone(),
+        expr_stmt.clone(),
+    ))
+    .map_with_span(|s, span| (s, span));
+    let header_list = header_stmt
+        .separated_by(just(Token::Comma))
+        .boxed();
+    let for_stmt = just(Token::For)
+        .ignore_then(
+            header_list
+                .clone()
+                .then_ignore(just(Token::Semi))
+                .then(expr.clone().or_not())
+                .then_ignore(just(Token::Semi))
+                .then(header_list)
+                .delimited_by(just(Token::LParen), just(Token::RParen))
+                .labelled("`for (start; condition; step)`"),
+        )
+        .then(block.clone())
+        .map(|(((init, cond), step), body)| Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        });
+
+    // `foreach (x in a) { ... }`, `foreach (mut x in a)`, `foreach (i in 1..10)`
+    let range_op = just(Token::DotDot).to(true).or(just(Token::DotDotLt).to(false));
+    let foreach_stmt = just(Token::Foreach)
+        .ignore_then(
+            just(Token::Mut)
+                .or_not()
+                .then(ident())
+                .then_ignore(just(Token::In))
+                .then(expr.clone())
+                .then(range_op.then(expr.clone()).or_not())
+                .delimited_by(just(Token::LParen), just(Token::RParen))
+                .labelled("`foreach (item in array)`"),
+        )
+        .then(block.clone())
+        .map(|((((m, var), first), range), body)| Stmt::Foreach {
+            mutable: m.is_some(),
+            var,
+            iter: match range {
+                None => ForeachIter::Items(first),
+                Some((inclusive, hi)) => ForeachIter::Range {
+                    lo: first,
+                    hi,
+                    inclusive,
+                },
+            },
+            body,
+        });
+
+    // `i32 x;` / `mut i32 x;` – the value comes later by `x = ...;`.
+    let uninit = mut_kw
+        .then(type_expr())
+        .validate(|(m, mut ty), _span, emit| {
+            let m = slot_mode(m, &mut ty, &mut |e| emit(e));
+            (m.is_some(), ty)
+        })
+        .then(ident())
+        .then_ignore(just(Token::Semi))
+        .map(|((mutable, ty), name)| Stmt::Uninit { mutable, ty, name });
+
+    // `const i32 N = 4;` inside a function.
+    let const_stmt = const_kw()
+        .ignore_then(type_expr())
+        .then(ident())
+        .then_ignore(just(Token::Eq))
+        .then(expr.clone())
+        .then_ignore(end_semi())
+        .map(|((ty, name), value)| Stmt::Const { ty, name, value });
+
+    let semi = end_semi;
+    // `using (mut g := own DATA.lock()) { .push(x); }` – a variable for the block,
+    // cleaned up at its end; `.x` / `.m()` inside mean its members.
+    let using_stmt = just(Token::Using)
+        .ignore_then(
+            typed_let
+                .clone()
+                .or(infer_let.clone())
+                .map_with_span(|s, span: Span| (s, span))
+                // `using (DATA.lock())`: the value needs a name.
+                .or(expr.clone().validate(|e, span: Span, emit| {
+                    emit(Simple::custom(
+                        span.clone(),
+                        "`using` needs a named variable: write `using (g := own ...) { }`",
+                    ));
+                    (
+                        Stmt::Let {
+                            mutable: true,
+                            ty: None,
+                            name: ("_using".to_string(), span.clone()),
+                            value: e,
+                            colon_eq_with_type: None,
+                        },
+                        span,
+                    )
+                }))
+                .delimited_by(just(Token::LParen), just(Token::RParen)),
+        )
+        .then(block.clone())
+        .map(|((decl, decl_span), mut body)| {
+            if let Stmt::Let { name, .. } = &decl {
+                crate::ast::resolve_using(&mut body, &name.0);
+            }
+            let mut all = vec![(decl, decl_span)];
+            all.extend(body);
+            Stmt::Block(all)
+        });
+    let typed_let = typed_let.then_ignore(semi());
+    let infer_let = infer_let.then_ignore(semi());
+    let assign = assign.then_ignore(semi());
+    let compound_assign = compound_assign.then_ignore(semi());
+    let deref_assign = deref_assign.then_ignore(semi());
+    let deref_compound = deref_compound.then_ignore(semi());
+    let expr_stmt = expr_stmt.then_ignore(semi());
+
+    // `asm("line", "line", in(reg) x, out("a2") y, const N);`
+    let asm_reg = choice((
+        select! { Token::Ident(r) if r == "reg" => None },
+        select! { Token::Str(r) => Some(r) },
+    ))
+    .delimited_by(just(Token::LParen), just(Token::RParen))
+    .labelled("`(reg)` or a register name like `(\"a2\")`");
+    let asm_dir = choice((
+        just(Token::In).to(AsmDir::In),
+        select! { Token::Ident(d) if d == "out" => AsmDir::Out },
+        select! { Token::Ident(d) if d == "lateout" => AsmDir::LateOut },
+        select! { Token::Ident(d) if d == "inout" => AsmDir::InOut },
+    ));
+    let asm_operand = choice((
+        just(Token::Const).ignore_then(expr.clone()).map(|value| AsmOperand { dir: AsmDir::Const, reg: None, value, place: None }),
+        asm_dir.then(asm_reg).then(expr.clone()).try_map(|((dir, reg), value), span| {
+            if dir == AsmDir::In {
+                return Ok(AsmOperand { dir, reg, value, place: None });
+            }
+            match crate::ast::expr_to_place(&value) {
+                Some(place) => Ok(AsmOperand { dir, reg, value, place: Some(place) }),
+                None => Err(Simple::custom(span, "the result of `asm` goes into a variable or a field (`out(reg) x`)")),
+            }
+        }),
+    ));
+    let asm_stmt = just(Token::Asm)
+        .ignore_then(
+            asm_text()
+                .then(just(Token::Comma).ignore_then(asm_operand).repeated())
+                .then_ignore(just(Token::Comma).or_not())
+                .delimited_by(just(Token::LParen), just(Token::RParen)),
+        )
+        .then_ignore(semi())
+        .map(|(template, operands)| Stmt::Asm { template, operands });
+
+    // `unsafe { ... }`
+    let unsafe_stmt = just(Token::Unsafe).ignore_then(block.clone()).map(Stmt::Unsafe);
+    // `{ ... }` – a block of its own.
+    let block_stmt = block.clone().map(Stmt::Block);
+
+    choice((
+        if_stmt,
+        while_stmt,
+        do_while,
+        for_stmt,
+        foreach_stmt,
+        break_stmt,
+        continue_stmt,
+        match_stmt,
+        return_stmt,
+        let_tuple,
+        const_stmt,
+        uninit,
+        typed_let,
+        infer_let,
+        assign,
+        compound_assign,
+        deref_assign,
+        deref_compound,
+        unsafe_stmt,
+        asm_stmt,
+        using_stmt,
+        block_stmt,
+        expr_stmt,
+    ))
+    .map_with_span(|s, span| (s, span))
+    .boxed()
+}
+
+fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Parser<Token, Program, Error = PErr> {
+    let mut expr: Recursive<'_, Token, Spanned<Expr>, PErr> = Recursive::declare();
+    let mut stmt: Recursive<'_, Token, Spanned<Stmt>, PErr> = Recursive::declare();
+
+    let block = stmt
+        .clone()
+        .repeated()
+        .delimited_by(just(Token::LBrace), just(Token::RBrace))
+        .labelled("block `{ ... }`");
+
+    expr.define(expr_parser(expr.clone(), block.clone(), enums, generics, structs));
+    stmt.define(stmt_parser(stmt.clone(), expr.clone(), block.clone()));
+
+    // `ret fn name<T>(params) where T : Trait { body }`
+    let func = const_kw()
+        .or_not()
+        .then(type_expr())
+        .then_ignore(just(Token::Fn))
+        .then(ident())
+        .then(generic_params().or_not())
+        .then(params())
+        .then(where_clauses())
+        .then(block.clone().labelled("function body"))
+        .map(|((((((c, ret), name), generics), params), wheres), body)| Func {
+            is_const: c.is_some(),
+            c_abi: false,
+            intrinsic: false,
+            variadic: false,
+            c_export: false,
+            export: false,
+            section: None,
+            panic_handler: false,
+            ret,
+            name,
+            generics: generics.unwrap_or_default(),
+            params,
+            wheres,
+            body,
+        });
+
+    // `extern "C" ret fn name(params);` – a function of a C library.
+    // `extern "C" i32 fn printf(u8* fmt, ...);` – `...` at the end: more arguments may follow.
+    let c_params = param()
+        .then_ignore(just(Token::Comma))
+        .repeated()
+        .then(param().map(Some).or(just(Token::Ellipsis).to(None)).or_not())
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map(|(mut ps, last)| {
+            let variadic = matches!(last, Some(None));
+            if let Some(Some(p)) = last {
+                ps.push(p);
+            }
+            (ps, variadic)
+        })
+        .labelled("parameters");
+    // `extern "C" ret fn name(params) { body }` – a Flint function C can call.
+    let c_func = extern_c()
+        .ignore_then(type_expr())
+        .then_ignore(just(Token::Fn))
+        .then(ident())
+        .then(c_params)
+        .then(
+            just(Token::Semi)
+                .to(None)
+                .or(block.clone().labelled("function body").map(Some))
+                .labelled("`;` (a C function) or a body `{ ... }` (a Flint function C can call)"),
+        )
+        .validate(|(((ret, name), (params, variadic)), body), span, emit| {
+            if variadic && body.is_some() {
+                emit(Simple::custom(span, "a Flint function cannot take `...`; only C functions declared without a body can"));
+            }
+            (((ret, name), (params, variadic)), body)
+        })
+        .map(|(((ret, name), (params, variadic)), body)| Func {
+            is_const: false,
+            c_abi: body.is_none(),
+            intrinsic: false,
+            variadic: variadic && body.is_none(),
+            c_export: body.is_some(),
+            export: false,
+            section: None,
+            panic_handler: false,
+            ret,
+            name,
+            generics: Vec::new(),
+            params,
+            wheres: Vec::new(),
+            body: body.unwrap_or_default(),
+        });
+
+    // `extern T fn atomicLoad<T>(...) where T : Copy;` – a function the
+    // compiler provides (only in the standard library).
+    let intrinsic = just(Token::Extern)
+        .ignore_then(type_expr())
+        .then_ignore(just(Token::Fn))
+        .then(ident())
+        .then(generic_params().or_not())
+        .then(params())
+        .then(where_clauses())
+        .then_ignore(just(Token::Semi).labelled("`;` (an `extern` function has no body)"))
+        .map(|((((ret, name), generics), params), wheres)| Func {
+            is_const: false,
+            c_abi: false,
+            intrinsic: true,
+            variadic: false,
+            c_export: false,
+            export: false,
+            section: None,
+            panic_handler: false,
+            ret,
+            name,
+            generics: generics.unwrap_or_default(),
+            params,
+            wheres,
+            body: Vec::new(),
+        });
+
+    // `[extern "C"] [copy] struct Name { type field; ... }`
+    let field_decl = just(Token::Pub)
+        .or_not()
+        .then(type_expr())
+        .then(ident())
+        .then_ignore(just(Token::Semi))
+        .map(|((p, ty), name)| FieldDecl { ty, name, is_pub: p.is_some() });
+    let struct_decl = extern_c()
+        .or_not()
+        .then(just(Token::Copy).or_not())
+        .then_ignore(just(Token::Struct))
+        .then(ident())
+        .then(generic_params().or_not())
+        .then(where_clauses())
+        .then(
+            field_decl
+                .repeated()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+        )
+        .map(|(((((c, copy), name), generics), wheres), fields)| StructDecl {
+            name,
+            copy: copy.is_some(),
+            c_layout: c.is_some(),
+            generics: generics.unwrap_or_default(),
+            wheres,
+            fields,
+        });
+
+    // `[copy] enum Name [: type] { A, B = 2, C(f32), D { f32 w, f32 h }, } [= A;]`
+    let variant_value = just(Token::Minus)
+        .or_not()
+        .then(select! { Token::Int(v) => v.clone() })
+        .map_with_span(|(neg, v), span| (v, neg.is_some(), span));
+    let variant_field = type_expr().then(ident()).map(|(ty, name)| FieldDecl { ty, name, is_pub: true });
+    let variant_data = type_expr()
+        .separated_by(just(Token::Comma))
+        .at_least(1)
+        .allow_trailing()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map(VariantData::Tuple)
+        .or(variant_field
+            .separated_by(just(Token::Comma))
+            .at_least(1)
+            .allow_trailing()
+            .delimited_by(just(Token::LBrace), just(Token::RBrace))
+            .map(VariantData::Named))
+        .or_not()
+        .map(|d| d.unwrap_or(VariantData::None));
+    let variant = ident()
+        .then(variant_data)
+        .then(just(Token::Eq).ignore_then(variant_value).or_not())
+        .map(|((name, data), value)| VariantDecl { name, data, value });
+    let enum_decl = just(Token::Copy)
+        .map_with_span(|_, span| span)
+        .or_not()
+        .then_ignore(just(Token::Enum))
+        .then(ident())
+        .then(generic_params().or_not())
+        .then(just(Token::Colon).ignore_then(ident()).or_not())
+        .then(where_clauses())
+        .then(
+            variant
+                .separated_by(just(Token::Comma))
+                .allow_trailing()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+        )
+        .then(just(Token::Eq).ignore_then(ident()).then_ignore(just(Token::Semi)).or_not())
+        .map(|((((((copy, name), generics), repr), wheres), variants), default)| EnumDecl {
+            name,
+            generics: generics.unwrap_or_default(),
+            wheres,
+            copy,
+            repr,
+            variants,
+            default,
+        });
+
+    // methods: `ret fn name([mut | own] this, params) { body }` or without `this`
+    let receiver = mode()
+        .then_ignore(just(Token::This))
+        .map_with_span(|m, span| (m.map(|m| m.0).unwrap_or(Mode::Read), span));
+    let method_params = receiver
+        .map(Some)
+        .then(just(Token::Comma).ignore_then(param()).repeated())
+        .then_ignore(just(Token::Comma).or_not())
+        .or(params_inner().map(|ps| (None, ps)))
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .labelled("parameters");
+    let method_head = type_expr()
+        .then_ignore(just(Token::Fn))
+        .then(ident())
+        .then(generic_params().or_not())
+        .then(method_params)
+        .then(where_clauses());
+    let method = just(Token::Pub)
+        .map_with_span(|_, span: Span| span)
+        .or_not()
+        .then(const_kw().or_not())
+        .then(just(Token::Extern).or_not())
+        .then(method_head.clone())
+        .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
+        .map(|((((pub_span, c), ext), ((((ret, name), generics), (receiver, params)), wheres)), body)| Method {
+            receiver,
+            has_body: body.is_some(),
+            is_extern: ext.is_some(),
+            pub_span,
+            func: Func {
+                is_const: c.is_some(),
+                c_abi: false,
+                intrinsic: false,
+            variadic: false,
+            c_export: false,
+            export: false,
+            section: None,
+            panic_handler: false,
+                ret,
+                name,
+                generics: generics.unwrap_or_default(),
+                params,
+                wheres,
+                body: body.unwrap_or_default(),
+            },
+        });
+    // `impl Name`, `impl<T> Pair<T>`, `impl Trait for Name`, `impl<T> Trait for Pair<T>`
+    let impl_target = ident().then(type_args().or_not());
+    let impl_block = just(Token::Impl)
+        .ignore_then(generic_params().or_not())
+        .then(
+            ident()
+                .then(type_args().or_not())
+                .then_ignore(just(Token::For))
+                .then(impl_target.clone())
+                .map(|((tr, targs), target)| (Some((tr, targs.unwrap_or_default())), target))
+                .or(impl_target.map(|target| (None, target))),
+        )
+        .then(where_clauses())
+        .then(
+            just(Token::Type)
+                .ignore_then(ident())
+                .then_ignore(just(Token::Eq))
+                .then(type_expr())
+                .then_ignore(just(Token::Semi))
+                .map(Err)
+                .or(method.map(Ok))
+                .repeated()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+        )
+        .map(|(((generics, (trait_name, (target, args))), wheres), items)| {
+            let mut methods = Vec::new();
+            let mut assoc = Vec::new();
+            for it in items {
+                match it {
+                    Ok(m) => methods.push(m),
+                    Err(a) => assoc.push(a),
+                }
+            }
+            let (trait_name, trait_args) = match trait_name {
+                Some((t, a)) => (Some(t), a),
+                None => (None, Vec::new()),
+            };
+            // An impl of a generic trait (`impl Mul<f64>`, `impl Index<string>`):
+            // a type may have it once for each list of arguments, so the names
+            // of its methods include them (`mul[f64]`).
+            if trait_name.is_some() {
+                if !trait_args.is_empty() {
+                    for m in &mut methods {
+                        m.func.name.0 = variant_name(&m.func.name.0, &trait_args);
+                    }
+                }
+            }
+            ImplBlock {
+            generics: generics.unwrap_or_default(),
+            trait_name,
+            trait_args,
+            target,
+            target_args: args.unwrap_or_default(),
+            wheres,
+            methods,
+            assoc,
+        }});
+
+    // `trait Name { ret fn name(this, Self other); ... }`
+    // A method with a body is the default for types whose `impl` leaves it out.
+    let trait_method = method_head
+        .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
+        .map(|(((((ret, name), generics), (receiver, params)), wheres), body)| {
+            Method {
+                receiver,
+                has_body: body.is_some(),
+                is_extern: false,
+                pub_span: None,
+                func: Func {
+                    is_const: false,
+                    c_abi: false,
+                    intrinsic: false,
+            variadic: false,
+            c_export: false,
+            export: false,
+            section: None,
+            panic_handler: false,
+                    ret,
+                    name,
+                    generics: generics.unwrap_or_default(),
+                    params,
+                    wheres,
+                    body: body.unwrap_or_default(),
+                },
+            }
+        });
+    let trait_decl = just(Token::Trait)
+        .ignore_then(ident())
+        .then(generic_params().or_not())
+        .then(just(Token::Colon).ignore_then(ident().separated_by(just(Token::Comma)).at_least(1)).or_not())
+        .then(
+            just(Token::Type)
+                .ignore_then(ident())
+                .then_ignore(just(Token::Semi))
+                .map(Err)
+                .or(trait_method.map(Ok))
+                .repeated()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+        )
+        .map(|(((name, generics), supers), items)| {
+            let mut methods = Vec::new();
+            let mut assoc = Vec::new();
+            for it in items {
+                match it {
+                    Ok(m) => methods.push(m),
+                    Err(a) => assoc.push(a),
+                }
+            }
+            TraitDecl { name, generics: generics.unwrap_or_default(), assoc, supers: supers.unwrap_or_default(), methods }
+        });
+
+    // `type Name = Target;`
+    let type_alias = just(Token::Type)
+        .ignore_then(ident())
+        .then_ignore(just(Token::Eq))
+        .then(type_expr())
+        .then_ignore(just(Token::Semi))
+        .map(|(name, target)| TypeAlias { name, target });
+
+    // Global variables: `const type NAME = value;`, `static [mut] type NAME = value;`
+    // (`mut` is parsed as the mark of the type and taken off here). The old forms
+    // without a keyword and with `inline` / `readonly` are parsed to explain them.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kw {
+        Const,
+        Static,
+        Inline,
+        Readonly,
+    }
+    let old_kw = ident().try_map(|(n, span): Spanned<String>, _| match n.as_str() {
+        "inline" => Ok(Kw::Inline),
+        "readonly" => Ok(Kw::Readonly),
+        _ => Err(Simple::custom(span, "")),
+    });
+    let global_kw = const_kw()
+        .to(Kw::Const)
+        .or(just(Token::Static).to(Kw::Static))
+        .or(old_kw)
+        .map_with_span(|k, span| (k, span));
+    let typed_global = global_kw
+        .or_not()
+        .then(type_expr())
+        .then(ident())
+        .then(just(Token::Eq).ignore_then(expr.clone()).or_not())
+        .then_ignore(end_semi())
+        .map(|(((kw, mut ty), name), value)| {
+            ty.0.mark_ptr_slot();
+            let mark = take_mark(&mut ty.0);
+            let mut bad = None;
+            let t = ty.0.to_string();
+            let n = name.0.clone();
+            let kind = match (kw, mark) {
+                (Some((Kw::Const, _)), Mode::Mut) => {
+                    bad = Some((
+                        ty.1.start..ty.1.start + 3,
+                        "a `const` cannot be `mut`".to_string(),
+                        format!("a `const` never changes; for a global that changes write `static mut {t} {n} = ...;`"),
+                    ));
+                    GlobalKind::Const
+                }
+                (Some((Kw::Const, _)), _) => GlobalKind::Const,
+                (Some((Kw::Static, _)), Mode::Mut) => GlobalKind::Mut,
+                (Some((Kw::Static, _)), _) => GlobalKind::Static,
+                (Some((Kw::Inline, s)), _) => {
+                    bad = Some((
+                        s,
+                        "`inline` is not used any more".to_string(),
+                        format!("write `const {t} {n} = ...;` – a `const` is put in at every place where it is used"),
+                    ));
+                    GlobalKind::Const
+                }
+                (Some((Kw::Readonly, s)), _) => {
+                    bad = Some((
+                        s,
+                        "`readonly` is not used any more".to_string(),
+                        format!(
+                            "globals get their values when the program is compiled: write `static {t} {n} = ...;` (the value may call `const fn` functions); a value computed while the program runs belongs in a variable in `main`"
+                        ),
+                    ));
+                    GlobalKind::Static
+                }
+                (None, m) => {
+                    let mut_ = m == Mode::Mut;
+                    bad = Some((
+                        name.1.clone(),
+                        format!("a global variable must be declared `const` or `static`"),
+                        if mut_ {
+                            format!("write `static mut {t} {n} = ...;`")
+                        } else {
+                            format!("write `const {t} {n} = ...;` (put in at every use) or `static {t} {n} = ...;` (stored once)")
+                        },
+                    ));
+                    if mut_ { GlobalKind::Mut } else { GlobalKind::Static }
+                }
+            };
+            if mark == Mode::Own && bad.is_none() {
+                bad = Some((
+                    ty.1.clone(),
+                    "`own` is not used on global variables".to_string(),
+                    "a global always owns its value; remove `own`".to_string(),
+                ));
+            }
+            GlobalDecl {
+                kind,
+                ty: Some(ty),
+                name,
+                value,
+                bad,
+                export: false,
+                section: None,
+            }
+        });
+    // `NAME := value;` – parsed only to explain that a global needs a type.
+    let untyped_global = just(Token::Mut)
+        .or_not()
+        .then(ident())
+        .then_ignore(just(Token::ColonEq))
+        .then(expr.clone())
+        .then_ignore(end_semi())
+        .map(|((m, name), value)| GlobalDecl {
+            kind: if m.is_some() { GlobalKind::Mut } else { GlobalKind::Static },
+            ty: None,
+            name,
+            value: Some(value),
+            bad: None,
+            export: false,
+            section: None,
+        });
+
+    // `#[unsafe(export)]`, `#[unsafe(section(".iram1"))]` before an item.
+    let attr_body = ident().then(
+        select! { Token::Str(s) => s }
+            .delimited_by(just(Token::LParen), just(Token::RParen))
+            .or_not(),
+    );
+    let attr = just(Token::Hash)
+        .ignore_then(
+            just(Token::Unsafe)
+                .ignore_then(attr_body.clone().delimited_by(just(Token::LParen), just(Token::RParen)))
+                .map(|a| (true, a))
+                .or(attr_body.map(|a| (false, a)))
+                .delimited_by(just(Token::LBracket), just(Token::RBracket)),
+        )
+        .map_with_span(|(is_unsafe, (name, value)), span: Span| Attr { is_unsafe, name, value, span })
+        .labelled("attribute `#[unsafe(...)]`");
+    let pub_kw = just(Token::Pub).map_with_span(|_, span: Span| span).or_not();
+    attr.repeated()
+        .then(pub_kw)
+        .then(choice((
+            type_alias.map(Item::Alias),
+            struct_decl.map(Item::Struct),
+            enum_decl.map(Item::Enum),
+            impl_block.map(Item::Impl),
+            trait_decl.map(Item::Trait),
+            c_func.map(Item::Func),
+            func.map(Item::Func),
+            intrinsic.map(Item::Func),
+            typed_global.map(Item::Global),
+            untyped_global.map(Item::Global),
+            just(Token::Asm)
+                .ignore_then(asm_text().then_ignore(just(Token::Comma).or_not()).delimited_by(just(Token::LParen), just(Token::RParen)))
+                .then_ignore(just(Token::Semi).labelled("`;`"))
+                .map(Item::Asm),
+        )))
+        .validate(|((attrs, p), item), _span, emit| {
+            let item = apply_attrs(attrs, item, &mut |span, msg| emit(Simple::custom(span, msg)));
+            if let (Some(p), Item::Impl(_)) = (&p, &item) {
+                emit(Simple::custom(
+                    p.clone(),
+                    "`pub` is not written on `impl`; mark the methods inside it with `pub`",
+                ));
+            }
+            (p.is_some(), item)
+        })
+    .repeated()
+    .then_ignore(end())
+    .map(|items| {
+        let mut program = Program {
+            aliases: Vec::new(),
+            structs: Vec::new(),
+            enums: Vec::new(),
+            impls: Vec::new(),
+            traits: Vec::new(),
+            funcs: Vec::new(),
+            globals: Vec::new(),
+            global_asm: Vec::new(),
+            vis: Visibility::default(),
+        };
+        for (is_pub, item) in items {
+            if is_pub {
+                let name = match &item {
+                    Item::Alias(a) => Some(&a.name.0),
+                    Item::Struct(s) => Some(&s.name.0),
+                    Item::Enum(e) => Some(&e.name.0),
+                    Item::Trait(t) => Some(&t.name.0),
+                    Item::Func(f) => Some(&f.name.0),
+                    Item::Global(g) => Some(&g.name.0),
+                    Item::Impl(_) | Item::Asm(_) => None,
+                };
+                if let Some(n) = name {
+                    program.vis.pub_items.insert(n.clone());
+                }
+            }
+            match item {
+                Item::Alias(a) => program.aliases.push(a),
+                Item::Struct(s) => program.structs.push(s),
+                Item::Enum(e) => program.enums.push(e),
+                Item::Impl(i) => program.impls.push(i),
+                Item::Trait(t) => program.traits.push(t),
+                Item::Func(f) => program.funcs.push(f),
+                Item::Global(g) => program.globals.push(g),
+                Item::Asm(a) => program.global_asm.push(a),
+            }
+        }
+        program
+    })
+}
+
+/// Names declared in other modules that the parser must know about (see `parse`).
+#[derive(Default, Clone)]
+pub struct ExtraNames {
+    pub enums: HashSet<String>,
+    pub generics: HashSet<String>,
+    pub structs: HashSet<String>,
+}
+
+#[allow(dead_code)]
+pub fn parse(tokens: Vec<(Token, Span)>, src_len: usize) -> Result<Program, Vec<Diag>> {
+    parse_module(tokens, src_len, &ExtraNames::default()).map(|mut p| {
+        p.enums.insert(0, option_decl());
+        p
+    })
+}
+
+/// Parses one file; `end` is the offset just after its last byte. The built-in
+/// `Option` is not added (the module loader adds it once).
+pub fn parse_module(tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) -> Result<Program, Vec<Diag>> {
+    let enums: HashSet<String> = tokens
+        .windows(2)
+        .filter_map(|w| match (&w[0].0, &w[1].0) {
+            (Token::Enum, Token::Ident(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .chain(std::iter::once("Option".to_string()))
+        .chain(extra.enums.iter().cloned())
+        .collect();
+    // Generic functions and structs (`fn max<`, `struct Pair<`): only their
+    // names take type arguments inside expressions (`max<i32>(..)`).
+    let generics: HashSet<String> = tokens
+        .windows(3)
+        .filter_map(|w| match (&w[0].0, &w[1].0, &w[2].0) {
+            (Token::Fn | Token::Struct | Token::Enum, Token::Ident(name), Token::Lt) => Some(name.clone()),
+            _ => None,
+        })
+        .chain(std::iter::once("Option".to_string()))
+        .chain(extra.generics.iter().cloned())
+        .collect();
+    // Struct names: `Point::origin()` calls a function of the struct.
+    let structs: HashSet<String> = tokens
+        .windows(2)
+        .filter_map(|w| match (&w[0].0, &w[1].0) {
+            (Token::Struct, Token::Ident(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .chain(extra.structs.iter().cloned())
+        .collect();
+    let stream = Stream::from_iter(end..end + 1, tokens.into_iter());
+    program(Rc::new(enums), Rc::new(generics), Rc::new(structs))
+        .parse(stream)
+        .map_err(|errors| errors.into_iter().map(to_diag).collect())
+}
+
+/// The built-in `enum Option<T> { Some(T), None }`. Its spans are empty, so it
+/// is never confused with code in the file.
+pub fn option_decl() -> EnumDecl {
+    let at = |n: &str| (n.to_string(), 0..0);
+    EnumDecl {
+        name: at("Option"),
+        generics: vec![GenericParam { name: at("T"), const_ty: None }],
+        wheres: Vec::new(),
+        copy: None,
+        repr: None,
+        variants: vec![
+            VariantDecl {
+                name: at("Some"),
+                data: VariantData::Tuple(vec![(TypeExpr::Named { name: "T".to_string(), mark: Mode::Read, legacy: None }, 0..0)]),
+                value: None,
+            },
+            VariantDecl { name: at("None"), data: VariantData::None, value: None },
+        ],
+        default: None,
+    }
+}
+
+fn to_diag(e: PErr) -> Diag {
+    let found = e
+        .found()
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| "end of file".to_string());
+
+    let mut expected: Vec<String> = e
+        .expected()
+        .map(|t| match t {
+            Some(t) => t.to_string(),
+            None => "end of file".to_string(),
+        })
+        .collect();
+    expected.sort();
+    expected.dedup();
+
+    let mut d = match e.reason() {
+        SimpleReason::Unclosed { span, delimiter } => {
+            let mut d = Diag::new(e.span(), format!("unclosed delimiter {delimiter}"));
+            d.note(span.clone(), "opened here");
+            d
+        }
+        SimpleReason::Custom(msg) => Diag::new(e.span(), msg.clone()),
+        SimpleReason::Unexpected => match e.label() {
+            Some(what) => Diag::new(e.span(), format!("expected {what}, found {found}")),
+            None => Diag::new(e.span(), format!("unexpected {found}")),
+        },
+    };
+    if !expected.is_empty() {
+        d.label(format!("expected {}", expected.join(", ")));
+    }
+    d
+}
+
+/// `#[unsafe(name)]` or `#[unsafe(name("value"))]` before an item.
+#[derive(Clone)]
+struct Attr {
+    is_unsafe: bool,
+    name: Spanned<String>,
+    value: Option<String>,
+    span: Span,
+}
+
+/// Puts the attributes on the function or static they stand before, and reports
+/// the ones that do not fit.
+fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, String)) -> Item {
+    let mut seen: Vec<String> = Vec::new();
+    for a in attrs {
+        let name = a.name.0.as_str();
+        if !matches!(name, "export" | "section" | "panicHandler") {
+            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]` and `#[panicHandler]`"));
+            continue;
+        }
+        let written = if name == "section" { format!("section(\"{}\")", a.value.clone().unwrap_or_else(|| ".name".into())) } else { name.to_string() };
+        if name == "panicHandler" {
+            if a.is_unsafe {
+                emit(a.span.clone(), "`panicHandler` is not unsafe: write `#[panicHandler]`".to_string());
+            }
+            if a.value.is_some() {
+                emit(a.span.clone(), "`panicHandler` takes no value: `#[panicHandler]`".to_string());
+            }
+            match &mut item {
+                Item::Func(f) if !f.c_abi && !f.intrinsic && !f.c_export && f.generics.is_empty() => f.panic_handler = true,
+                _ => emit(a.span.clone(), "`#[panicHandler]` is written before a plain function: `#[panicHandler] void fn onPanic(PanicInfo info) { ... }`".to_string()),
+            }
+            continue;
+        }
+        if !a.is_unsafe {
+            emit(a.span.clone(), format!("`{name}` must be written `#[unsafe({written})]`: it changes what the linker does, which the compiler cannot check (as in Rust)"));
+        }
+        if seen.iter().any(|s| s == name) {
+            emit(a.span.clone(), format!("`{name}` is written twice"));
+            continue;
+        }
+        seen.push(name.to_string());
+        match (name, &a.value) {
+            ("export", Some(_)) => {
+                emit(a.span.clone(), "`export` takes no value: `#[unsafe(export)]` (C sees the plain name)".to_string());
+                continue;
+            }
+            ("section", None) => {
+                emit(a.span.clone(), "write the section name: `#[unsafe(section(\".iram1\"))]`".to_string());
+                continue;
+            }
+            ("section", Some(v)) if v.is_empty() || v.contains('"') || v.contains('\\') => {
+                emit(a.span.clone(), "a section name cannot be empty or contain `\"` or `\\`".to_string());
+                continue;
+            }
+            _ => {}
+        }
+        match &mut item {
+            Item::Func(f) if name == "export" && !f.c_export => {
+                emit(
+                    a.span.clone(),
+                    if f.c_abi {
+                        "only a function with a body can be exported; a C function without a body comes from C".to_string()
+                    } else {
+                        format!("C can call only `extern \"C\"` functions: write `#[unsafe(export)] extern \"C\" ... fn {}(...)`", f.name.0)
+                    },
+                );
+            }
+            Item::Func(f) if f.c_abi || f.intrinsic => {
+                emit(a.span.clone(), format!("`{name}` needs a function with a body"));
+            }
+            Item::Func(f) if !f.generics.is_empty() => {
+                emit(a.span.clone(), format!("`{name}` cannot be used on a generic function (it has no single machine code)"));
+            }
+            Item::Func(f) => {
+                if name == "export" {
+                    f.export = true;
+                } else {
+                    f.section = a.value.clone();
+                }
+            }
+            Item::Global(g) if g.kind == GlobalKind::Const => {
+                emit(a.span.clone(), format!("`{name}` cannot be used on a `const` (it has no storage); use `static`"));
+            }
+            Item::Global(g) => {
+                if name == "export" {
+                    g.export = true;
+                } else {
+                    g.section = a.value.clone();
+                }
+            }
+            _ => emit(a.span.clone(), format!("`{name}` can be written only before a function or a `static`")),
+        }
+    }
+    item
+}

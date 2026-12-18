@@ -1,0 +1,129 @@
+// std::term – the terminal: keys without Enter, cursor, colors.
+//
+//     use std::term;
+//     use std::term::{Key, Color};
+//
+//     term::start();                     // keys come without Enter and without echo
+//     term::clear();
+//     term::moveTo(10, 5);               // column 10, row 5 (both from 0)
+//     term::color(Color::Yellow, Color::Default);
+//     term::write("Hello");              // no new line; shown after `flush()`
+//     term::flush();
+//     match (term::readKey()) { Key::Left => { ... } _ => {} }
+//     term::stop();                      // done by itself when the program ends
+//
+// The functions are written in the C runtime of native programs and in the
+// interpreter (`flint_term_*`).
+
+extern "C" void fn flint_term_start();
+extern "C" void fn flint_term_stop();
+extern "C" void fn flint_term_write(string text);
+extern "C" void fn flint_term_flush();
+extern "C" void fn flint_term_clear();
+extern "C" void fn flint_term_move(i32 col, i32 row);
+extern "C" void fn flint_term_cursor(bool visible);
+extern "C" void fn flint_term_color(i32 fg, i32 bg);
+extern "C" i32 fn flint_term_key();
+
+/// A key read by `readKey()`.
+pub copy enum Key {
+    /// No key was pressed.
+    None,
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Space,
+    Backspace,
+    Tab,
+    /// Any other key: its byte (`'a'` = 97, `'A'` = 65, `'1'` = 49).
+    Char(u8),
+}
+
+/// Colors of the terminal; `Default` is the terminal's own color.
+pub enum Color {
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    Gray,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+}
+
+/// Starts working with the terminal: keys come without Enter and are not shown,
+/// the cursor is hidden. On Windows it also turns on ANSI colors and UTF-8.
+pub void fn start() {
+    unsafe { flint_term_start(); }
+}
+
+/// Puts the terminal back as it was (also done when the program ends).
+pub void fn stop() {
+    unsafe { flint_term_stop(); }
+}
+
+/// Writes text where the cursor is, without a new line.
+/// It is shown after `flush()` (or when the program prints a whole line).
+pub void fn write(string text) {
+    unsafe { flint_term_write(text); }
+}
+
+/// Shows everything written so far.
+pub void fn flush() {
+    unsafe { flint_term_flush(); }
+}
+
+/// Clears the screen and moves the cursor to the top left corner.
+pub void fn clear() {
+    unsafe { flint_term_clear(); }
+}
+
+/// Moves the cursor to column `col` and row `row` (both from 0).
+pub void fn moveTo(i32 col, i32 row) {
+    unsafe { flint_term_move(col, row); }
+}
+
+/// Shows or hides the cursor.
+pub void fn showCursor(bool visible) {
+    unsafe { flint_term_cursor(visible); }
+}
+
+/// The color of the text and of its background for what is written next.
+pub void fn color(Color fg, Color bg) {
+    unsafe { flint_term_color((i32)fg.index(), (i32)bg.index()); }
+}
+
+/// Back to the terminal's own colors.
+pub void fn resetColor() {
+    unsafe { flint_term_color(0, 0); }
+}
+
+/// The key pressed since the last call, or `Key::None`. It never waits.
+/// Works after `start()`.
+pub Key fn readKey() {
+    mut i32 k = -1;
+    unsafe { k = flint_term_key(); }
+    if (k < 0) { return Key::None; }
+    if (k == 1001) { return Key::Up; }
+    if (k == 1002) { return Key::Down; }
+    if (k == 1003) { return Key::Left; }
+    if (k == 1004) { return Key::Right; }
+    if (k == 13 || k == 10) { return Key::Enter; }
+    if (k == 27) { return Key::Escape; }
+    if (k == 32) { return Key::Space; }
+    if (k == 8 || k == 127) { return Key::Backspace; }
+    if (k == 9) { return Key::Tab; }
+    return Key::Char((u8)k);
+}

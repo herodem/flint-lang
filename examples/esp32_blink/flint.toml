@@ -1,0 +1,24 @@
+# Blink an LED on an ESP32 board, without ESP-IDF: Flint + clang + espflash.
+#   flint build              -> esp32_blink.elf
+#   espflash flash --monitor esp32_blink.elf
+#
+# Another board = change the two marked places ([modules] and [target]).
+
+[project]
+name = "esp32_blink"
+main = "main.fl"
+
+[modules]
+# the board module the program uses as `board` (Cargo-like rename)
+#board = "boards/esp32.fl"                 # ESP32 (Xtensa), LED on GPIO2
+board = "boards/esp32c3.fl"             # ESP32-C3 (RISC-V), LED on GPIO8
+
+[target]
+# ESP32: Espressif's clang (FLINT_CLANG), which knows Xtensa
+#triple = "xtensa-esp-elf"
+#flags = ["-mcpu=esp32", "-fno-zero-initialized-in-bss"]
+#linkerScript = "boards/esp32.ld"
+# ESP32-C3: a normal clang is enough
+triple = "riscv32-unknown-none-elf"
+flags = ["-march=rv32imc", "-mabi=ilp32", "-fno-zero-initialized-in-bss"]
+linkerScript = "boards/esp32c3.ld"

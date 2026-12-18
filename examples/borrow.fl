@@ -1,0 +1,89 @@
+// Flint v0.2 – borrowing without `&` and `*`
+
+// A plain parameter only reads: the caller lends the value.
+void fn show(string s) {
+    print(s);
+}
+
+// `mut` lets the function change the caller's variable.
+// Inside, the parameter is used like any other variable.
+void fn increment(mut i32 x) {
+    x = x + 1;
+}
+
+// `own` before the return type: the function gives a new value.
+own String fn greeting(string who) {
+    return "Hello, " + who;
+}
+
+// `own` takes the value over; the caller cannot use it any more.
+void fn consume(own String s) {
+    print("consumed " + s);
+}
+
+struct Person {
+    string name;
+    i32 age;
+}
+
+// Without a marker a function returns a borrow of a parameter.
+string fn longer(string a, string b) {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+void fn main() {
+    // A literal is borrowed text (`string`); `String` owns its text on the heap.
+    name := own String::from("Flint");
+    show(name);              // reading is never marked
+    show(name);              // still ours, it was only lent
+    print(name);
+
+    mut counter := 0;
+    increment(mut counter);  // `mut` at the definition and at the call
+    increment(mut counter);
+    print(counter);          // 2
+
+    first := "apple";
+    second := "pear";
+    winner := longer(first, second);   // a borrow of first or second
+    print(winner);           // pear
+    hello := own greeting(name);       // a new value: the call says `own`
+    print(hello);            // Hello, Flint
+
+    // Local borrows: an existing variable on the right is borrowed.
+    mut text := own String::from("hello");
+    view := text;            // read borrow
+    print(view);             // last use of view – the borrow ends here
+    text += "!";             // so text can be changed again
+    print(text);
+
+    // A struct borrowed for changing: fields and methods change the original.
+    mut jan := Person { name = "Jan", age = 30 };
+    mut who := mut jan;
+    who.age = 31;
+    print(jan.age);          // 31 (last use of who was above)
+
+    // `=` only changes what the variable itself holds, never the original.
+    mut a := own String::from("A");
+    b := own String::from("B");
+    mut cursor := mut a;     // borrows a for changing
+    cursor = b;              // now borrows b for reading
+    print(cursor);           // B
+    cursor = own b.copy();   // now owns its own copy
+    cursor += "!";
+    print(cursor);           // B!
+    print(a);                // A – never overwritten
+    a = own cursor;          // to replace a, assign to a itself
+    print(a);                // B!
+
+    // Simple values (numbers, bool, copy structs) are always copied.
+    n := counter;            // a copy
+    print(n);
+
+    keep := own name.copy(); // an independent copy
+    consume(own name);       // name is given away here
+    print(keep);
+}

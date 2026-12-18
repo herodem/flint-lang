@@ -1,0 +1,208 @@
+#![noStd]
+// The core of the standard library: what every program sees without `use`,
+// also without the heap (`--no-heap`). `std::prelude` passes it on.
+
+pub use std::mem::drop;
+
+// ----- The traits of the language -------------------------------------------
+// The compiler knows these traits by their path `std::core::...` and gives
+// them their meaning (an operator, `print`, `foreach`, the end of a value...).
+// Types get them with `impl`, like any trait. Built-in types (numbers, `bool`,
+// `string`) have the ones that fit them from the compiler.
+
+/// Copied instead of moved. Numbers, `bool`, pointers, `copy struct`s and
+/// enums without data have it; it cannot be written with `impl`.
+pub trait Copy { }
+
+/// `==` and `!=`.
+pub trait Equatable {
+    bool fn equals(this, Self other);
+}
+
+/// `<`, `>`, `<=`, `>=`: negative when `this` comes first, 0 when equal.
+pub trait Comparable {
+    i32 fn compare(this, Self other);
+}
+
+/// `print(x)`, `"{0}"` and `x.toString()`.
+pub trait Printable {
+    void fn write(this, mut Writer out);
+}
+
+/// Every enum without data has it from the compiler: `e.index()`,
+/// `E::count()`, `E::fromIndex(i)`; it cannot be written with `impl`.
+pub trait Enum {
+    i32 fn index(this);
+}
+
+/// Runs when the owner of the value ends.
+pub trait Drop {
+    void fn drop(mut this);
+}
+
+/// `x.field` and `x.method()` reach the value inside (automatic dereference), `*x` is it.
+pub trait Deref {
+    type Target;
+    Target fn deref(this);
+}
+
+/// Changes through `x.field`, `x.method()` and `*x`.
+pub trait DerefMut : Deref {
+    mut Target fn derefMut(mut this);
+}
+
+/// `x[key]`.
+pub trait Index<K> {
+    type Output;
+    Output fn index(this, K key);
+}
+
+/// Changes of `x[key]` (the type has `Index<K>` too).
+pub trait IndexMut<K> {
+    type Output;
+    mut Output fn indexMut(mut this, K key);
+}
+
+/// `x[a..b]`, `foreach` and `.length` over elements stored in the value.
+pub trait Sliceable {
+    type Item;
+    Item[] fn slice(this);
+}
+
+/// `foreach (v in x)` over what `iter` gives.
+pub trait Iterable {
+    type Iter;
+    own Iter fn iter(this);
+}
+
+/// The place read as a value: `x := c`, `print(c)`.
+pub trait Get<T> {
+    T fn get(this);
+}
+
+/// `c = v`.
+pub trait Set<T> {
+    void fn set(mut this, T value);
+}
+
+/// `c += v` (and `c++;` with an integer `T`).
+pub trait AddAssign<T> { void fn addAssign(mut this, T value); }
+/// `c -= v` (and `c--;` with an integer `T`).
+pub trait SubAssign<T> { void fn subAssign(mut this, T value); }
+/// `c *= v`.
+pub trait MulAssign<T> { void fn mulAssign(mut this, T value); }
+/// `c /= v`.
+pub trait DivAssign<T> { void fn divAssign(mut this, T value); }
+/// `c %= v`.
+pub trait RemAssign<T> { void fn remAssign(mut this, T value); }
+/// `c &= v`.
+pub trait BitAndAssign<T> { void fn bitAndAssign(mut this, T value); }
+/// `c |= v`.
+pub trait BitOrAssign<T> { void fn bitOrAssign(mut this, T value); }
+/// `c ^= v`.
+pub trait BitXorAssign<T> { void fn bitXorAssign(mut this, T value); }
+/// `c <<= v`.
+pub trait ShlAssign<T> { void fn shlAssign(mut this, T value); }
+/// `c >>= v`.
+pub trait ShrAssign<T> { void fn shrAssign(mut this, T value); }
+
+/// A place of the type may be used only once in a statement (`c = c + 1` is an error).
+pub trait OneAccessPerStatement { }
+
+/// The value may change through a read-only borrow (`this`): inside `unsafe`
+/// its methods may make a writable pointer into it.
+pub trait InnerMut { }
+
+/// `a + b` with `b` of type `T`.
+pub trait Add<T> { type Output; own Output fn add(this, T other); }
+/// `a - b`.
+pub trait Sub<T> { type Output; own Output fn sub(this, T other); }
+/// `a * b`.
+pub trait Mul<T> { type Output; own Output fn mul(this, T other); }
+/// `a / b`.
+pub trait Div<T> { type Output; own Output fn div(this, T other); }
+/// `a % b`.
+pub trait Rem<T> { type Output; own Output fn rem(this, T other); }
+/// `a & b`.
+pub trait BitAnd<T> { type Output; own Output fn bitAnd(this, T other); }
+/// `a | b`.
+pub trait BitOr<T> { type Output; own Output fn bitOr(this, T other); }
+/// `a ^ b`.
+pub trait BitXor<T> { type Output; own Output fn bitXor(this, T other); }
+/// `a << b`.
+pub trait Shl<T> { type Output; own Output fn shl(this, T other); }
+/// `a >> b`.
+pub trait Shr<T> { type Output; own Output fn shr(this, T other); }
+/// `-a`.
+pub trait Neg { type Output; own Output fn neg(this); }
+/// `!a`.
+pub trait Not { type Output; own Output fn not(this); }
+
+/// How an atomic operation orders the memory accesses around it (the C++ /
+/// Rust memory model). Every atomic operation takes it, like in Rust:
+///
+///     READY.store(true, Ordering::Release);
+///     if (READY.load(Ordering::Acquire)) { ... }
+///
+/// - `Relaxed`: only this value is atomic, nothing around it is ordered (counters).
+/// - `Acquire` (reads): what another thread wrote before its `Release` is visible after this.
+/// - `Release` (writes): what this thread wrote before is visible to an `Acquire` that sees this value.
+/// - `AcqRel` (read and write at once: swap, add, compare-exchange): both.
+/// - `SeqCst`: like `AcqRel`, and all `SeqCst` operations happen in one order every thread sees.
+pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
+
+// Atomic operations on the value a pointer points to. The compiler provides
+// them (`extern` without "C": LLVM atomic instructions, or a short lock of
+// the runtime for values without such instructions). Anyone can call them
+// inside `unsafe { }`; `std::sync::Atomic<T>` is built on them. The value
+// must not be changed in other ways at the same time.
+
+/// Reads the value.
+pub extern T fn atomicLoad<T>(const* const T p, Ordering order) where T : Copy;
+
+/// Writes a new value.
+pub extern void fn atomicStore<T>(const* mut T p, T value, Ordering order) where T : Copy;
+
+/// Writes a new value and gives back the old one.
+pub extern T fn atomicSwap<T>(const* mut T p, T value, Ordering order) where T : Copy;
+
+/// Writes `desired` only if the value is `expected` (compared bit by bit):
+/// `Ok(old)` when it was written, `Err(current)` when the value was different.
+pub extern Result<T, T> fn atomicCompareExchange<T>(const* mut T p, T expected, T desired, Ordering order) where T : Copy;
+
+/// Adds to the value (numbers; integers wrap around), gives back the old one.
+pub extern T fn atomicAdd<T>(const* mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
+
+/// Subtracts from the value (numbers; integers wrap around), gives back the old one.
+pub extern T fn atomicSub<T>(const* mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
+
+/// Bitwise AND with the value (integers and `bool`), gives back the old one.
+pub extern T fn atomicAnd<T>(const* mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+
+/// Bitwise OR with the value (integers and `bool`), gives back the old one.
+pub extern T fn atomicOr<T>(const* mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+
+/// Bitwise XOR with the value (integers and `bool`), gives back the old one.
+pub extern T fn atomicXor<T>(const* mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+
+/// Whether the processor does atomic operations on this value without a
+/// lock (1, 2, 4 or 8 bytes usually are).
+pub extern bool fn atomicIsLockFree<T>(const* const T p) where T : Copy;
+
+/// An error that can never happen (Rust's `Infallible`): an enum without
+/// variants has no values, so `Result<T, Infallible>` is always `Ok`. A GPIO
+/// pin that cannot fail uses it as its `Error`.
+pub enum Infallible { }
+
+// ----- Panics without the standard library ---------------------------------
+
+/// What a `#[panicHandler]` function of a `#![noStd]` program gets when the
+/// program panics (Rust's `PanicInfo`). The compiler fills it in.
+pub struct PanicInfo {
+    /// What went wrong, e.g. `index out of bounds`.
+    pub string message;
+    /// Where: the source file, its line and column (from 1).
+    pub string file;
+    pub u32 line;
+    pub u32 column;
+}

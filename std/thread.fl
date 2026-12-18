@@ -1,0 +1,82 @@
+// std::thread – threads of the operating system.
+//
+//     use std::thread;
+//
+//     static Atomic<i32> HITS = own Atomic::new(0);
+//
+//     void fn worker() { HITS += 1; }
+//
+//     void fn main() {
+//         h := own thread::spawn(worker);   // starts `worker` in a new thread
+//         h.join();                          // waits until it ends
+//     }
+//
+// Written in plain Flint over the C runtime's `flint_thread_*` functions
+// (pthreads on Linux/macOS, Win32 threads on Windows). For now a thread runs
+// a function without parameters and result; the interpreter does not run
+// threads yet (`flint run` builds a native program).
+
+use std::sync::Atomic;
+
+extern "C" u64 fn flint_thread_spawn(extern "C" void fn(const* mut void) start, const* mut void arg);
+extern "C" void fn flint_thread_join(u64 handle);
+extern "C" void fn flint_thread_detach(u64 handle);
+extern "C" void fn flint_thread_yield();
+
+/// A running thread. `join()` waits for it; a handle dropped without `join()`
+/// lets the thread run on by itself (like Rust).
+pub struct JoinHandle {
+    u64 handle;
+}
+
+impl JoinHandle {
+    /// Waits until the thread ends.
+    pub void fn join(own this) {
+        mut h := own this;
+        unsafe { flint_thread_join(h.handle); }
+        h.handle = 0;
+    }
+}
+
+impl Drop for JoinHandle {
+    void fn drop(mut this) {
+        if (this.handle != 0) {
+            unsafe { flint_thread_detach(this.handle); }
+        }
+    }
+}
+
+/// What a new thread needs to start: the function, and a flag it sets once it
+/// has taken the function (the value lives in `spawn` only until then).
+struct Start {
+    void fn() f;
+    Atomic<bool> taken;
+}
+
+extern "C" void fn threadStart(const* mut void arg) {
+    mut void fn() f = nothing;
+    unsafe {
+        s := (* mut Start)arg;
+        f = (*s).f;
+        (*s).taken.store(true, Ordering::Release);
+    }
+    f();
+}
+
+void fn nothing() { }
+
+/// Starts `f` in a new thread. Stops the program (panic) when the system
+/// cannot start a thread.
+pub own JoinHandle fn spawn(void fn() f) {
+    mut s := Start { f = f, taken = own Atomic::new(false) };
+    mut u64 h = 0;
+    unsafe { h = flint_thread_spawn(threadStart, (* mut void)&mut s); }
+    if (h == 0) {
+        panic("thread::spawn: the system could not start a thread");
+    }
+    while (!s.taken.load(Ordering::Acquire)) {
+        unsafe { flint_thread_yield(); }
+    }
+    return JoinHandle { handle = h };
+}
+

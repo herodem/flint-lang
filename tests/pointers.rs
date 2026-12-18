@@ -1,0 +1,811 @@
+//! Tests of raw pointers (`&x`, `*p`, `T*`) and `unsafe` blocks.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes `src` to a temporary `.fl` file and runs `flint <cmd>` on it.
+/// Returns (success, stdout, stderr without colors).
+fn flint(cmd: &str, src: &str) -> (bool, String, String) {
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let path: PathBuf = std::env::temp_dir().join(format!("flint_ptr_test_{}_{n}.fl", std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flint"))
+        .arg(cmd).args(if cmd == "run" { &["--interp"][..] } else { &[][..] })
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    let strip = |b: &[u8]| {
+        let s = String::from_utf8_lossy(b).to_string();
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    (out.status.success(), strip(&out.stdout), strip(&out.stderr))
+}
+
+fn run_ok(src: &str) -> String {
+    let (ok, out, err) = flint("run", src);
+    assert!(ok, "program failed:\n{err}");
+    out
+}
+
+/// Checks that the program is rejected and every expected text appears in the errors.
+fn check_err(src: &str, expected: &[&str]) {
+    let (ok, _, err) = flint("check", src);
+    assert!(!ok, "program was accepted, expected errors: {expected:?}");
+    for e in expected {
+        assert!(err.contains(e), "expected `{e}` in:\n{err}");
+    }
+}
+
+fn example(name: &str) -> String {
+    let path = format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn run_err(src: &str, expected: &[&str]) {
+    let (ok, _, err) = flint("run", src);
+    assert!(!ok, "program succeeded, expected a runtime error: {expected:?}");
+    assert!(err.contains("Runtime error"), "expected a runtime error:\n{err}");
+    for e in expected {
+        assert!(err.contains(e), "expected `{e}` in:\n{err}");
+    }
+}
+
+#[test]
+fn pointers_example_runs() {
+    assert_eq!(
+        run_ok(&example("pointers.fl")),
+        "11\n[7, 7, 7, 7]\n15\n9\n42\ntrue\n2\n[0, 0, 9, 0, 0, 0, 0, 0]\ntrue\n"
+    );
+}
+
+// ----- reading and writing --------------------------------------------------------
+
+#[test]
+fn read_and_write_through_pointers() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut x := 5;
+    const* const i32 p = &x;
+    const* mut i32 q = &mut x;
+    unsafe {
+        print(*p);
+        *q = 10;
+        *q += 1;
+        (*q)++;
+        ++(*q);
+    }
+    print(x);
+}
+"#,
+    );
+    assert_eq!(out, "5\n13\n");
+}
+
+#[test]
+fn inferred_pointer_variables() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut x := 1;
+    p := &mut x;
+    unsafe { *p = 2; }
+    q := p;
+    unsafe { print(*q); }
+}
+"#,
+    );
+    assert_eq!(out, "2\n");
+}
+
+#[test]
+fn deref_needs_unsafe() {
+    check_err(
+        "void fn main() { mut x := 1; p := &mut x; print(*p); *p = 2; }",
+        &["only allowed inside `unsafe { ... }`", "outside of `unsafe`"],
+    );
+}
+
+#[test]
+fn deref_of_a_non_pointer_is_explained() {
+    check_err(
+        "void fn main() { x := 1; unsafe { print(*x); } }",
+        &["`*` reads through a pointer, but `x` is `i32`, not a pointer"],
+    );
+}
+
+#[test]
+fn address_of_a_temporary_is_an_error() {
+    check_err(
+        "i32 fn one() { return 1; }\nvoid fn main() { p := &one(); q := &(1 + 2); }",
+        &["`&` needs a variable, a field or an array element", "store the value in a variable first"],
+    );
+}
+
+#[test]
+fn pointers_cannot_be_printed() {
+    check_err("void fn main() { x := 1; print(&x); }", &["cannot print a pointer"]);
+}
+
+// ----- `* mut` (data) and `mut` in front (the variable) ---------------------------
+
+#[test]
+fn read_only_pointer_cannot_write() {
+    check_err(
+        "void fn main() { mut x := 1; p := &x; unsafe { *p = 2; } }",
+        &["cannot write through `p`: it is a read-only pointer `* const i32`", "`const* mut i32 p = &mut x;`"],
+    );
+}
+
+#[test]
+fn writable_address_needs_mut_variable() {
+    check_err(
+        "void fn main() { y := 1; p := &mut y; }",
+        &["cannot take a writable address `&mut y` because `y` is not `mut`"],
+    );
+}
+
+#[test]
+fn the_type_decides() {
+    // `i32*` only reads, even when made with `&mut`.
+    check_err(
+        "void fn main() { mut x := 1; const* const i32 p = &mut x; unsafe { *p = 7; } }",
+        &["cannot write through `p`: it is a read-only pointer `* const i32`"],
+    );
+    check_err(
+        "void fn main() { mut x := 1; const* mut i32 q = &x; }",
+        &["this pointer is read-only, but data must be written through it here", "write `&mut x`"],
+    );
+    let out = run_ok("void fn main() { mut x := 1; const* mut i32 q = &mut x; unsafe { *q = 7; } print(x); }");
+    assert_eq!(out, "7\n");
+}
+
+#[test]
+fn repointing_needs_mut_in_front() {
+    check_err(
+        "void fn main() { mut x := 1; mut y := 2; const* mut i32 p = &mut x; p = &mut y; }",
+        &["cannot assign to `p` because it is not `mut`"],
+    );
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut x := 1;
+    mut y := 2;
+    mut* const i32 r = &x;
+    r = &y;
+    unsafe { print(*r); }
+    mut* mut i32 w = &mut x;
+    w = &mut y;
+    unsafe { *w = 9; }
+    print(x);
+    print(y);
+}
+"#,
+    );
+    assert_eq!(out, "2\n1\n9\n");
+    check_err(
+        "void fn main() { mut x := 1; y := 2; mut* mut i32 r = &mut x; r = &y; }",
+        &["this pointer is read-only, but data must be written through it here", "write `&mut y`"],
+    );
+}
+
+#[test]
+fn old_postfix_syntax_is_explained() {
+    check_err(
+        "struct S { u8* mut data; }\nu8* fn f(u8[] s) { return &s[0]; }\nvoid fn main() { mut x := 1; mut i32* p = &x; u32* mut r = (u32* mut)0x4000; i32** pp = &p; }",
+        &[
+            "pointer types are now written in front of the type, read left to right",
+            "write `* mut u8`",
+            "write `* const u8`",
+            "the first `mut*` says the pointer itself may change, so the `mut` in front goes away: `mut* const i32`",
+            "write `const* mut u32`",
+            "write `* mut u32`",
+            "write `const* const* const i32`",
+        ],
+    );
+}
+
+#[test]
+fn mut_in_front_of_a_pointer_type_is_explained() {
+    check_err(
+        "void fn main() { x := 1; mut const* const i32 p = &x; }",
+        &["not with `mut` in front: write `mut* const i32`"],
+    );
+    check_err(
+        "void fn f(mut const* mut u8 p) { }\nvoid fn main() { }",
+        &["not with `mut` in front: write `mut* mut u8`"],
+    );
+    check_err(
+        "struct S { mut const* const u8 data; }\nmut * const u8 fn f(mut u8[] s) { return &mut s[0]; }\nvoid fn main() { }",
+        &["`mut` in front of a pointer type is not used", "a returned pointer starts with a bare `*`"],
+    );
+}
+
+#[test]
+fn pointee_needs_const_or_mut() {
+    check_err(
+        "void fn main() { x := 1; const* i32 p = &x; }",
+        &["write `const i32` (read only) or `mut i32` (may be written)"],
+    );
+    check_err(
+        "void fn main() { x := 1; mut* i32 p = &x; }",
+        &["write `const i32` (read only) or `mut i32` (may be written)"],
+    );
+}
+
+// ----- parameters, fields, return types ------------------------------------------
+
+#[test]
+fn writable_pointer_parameter() {
+    let out = run_ok(
+        r#"
+void fn fill(const* mut u8 buf, i32 n, u8 v) {
+    mut* mut u8 p = buf;
+    unsafe {
+        for (mut i := 0; i < n; i++) {
+            *p = v;
+            p = p + 1;
+        }
+    }
+}
+void fn main() {
+    mut u8[3] data = [0; 3];
+    fill(&mut data[0], 3, 5);
+    print(data);
+}
+"#,
+    );
+    assert_eq!(out, "[5, 5, 5]\n");
+}
+
+#[test]
+fn read_only_address_to_writable_parameter_is_an_error() {
+    check_err(
+        "void fn set(const* mut i32 p) { unsafe { *p = 1; } }\nvoid fn main() { mut x := 0; set(&x); }",
+        &["this pointer is read-only, but data must be written through it here", "write `&mut x`"],
+    );
+}
+
+#[test]
+fn writable_address_to_read_parameter_is_fine() {
+    let out = run_ok(
+        "i32 fn get(const* const i32 p) { unsafe { return *p; } }\nvoid fn main() { mut x := 4; print(get(&mut x)); }",
+    );
+    assert_eq!(out, "4\n");
+}
+
+#[test]
+fn read_parameter_cannot_write() {
+    check_err(
+        "void fn set(const* const i32 p) { unsafe { *p = 1; } }\nvoid fn main() { }",
+        &["cannot write through `p`", "declare the parameter as `const* mut i32 p`"],
+    );
+}
+
+#[test]
+fn mut_star_parameter_does_not_write_data() {
+    check_err(
+        "void fn fill(mut* const u8 buf) { unsafe { *buf = 1; } }\nvoid fn main() { mut u8 b = 0; fill(&mut b); }",
+        &[
+            "the first `mut*` only lets the function change the caller's pointer",
+            "`mut* mut u8 buf`",
+            "changes the caller's pointer variable",
+        ],
+    );
+}
+
+#[test]
+fn pointer_parameter_cannot_be_repointed() {
+    check_err(
+        "void fn walk(const* mut u8 buf) { buf = buf + 1; buf++; }\nvoid fn main() { }",
+        &["cannot assign to `buf`: `buf` is a read-only parameter", "mut* mut u8 cur = buf;", "declare `mut* mut u8 buf`"],
+    );
+}
+
+#[test]
+fn mut_pointer_parameter_changes_the_callers_pointer() {
+    let out = run_ok(
+        r#"
+static mut i32[3] DATA = [1, 2, 3];
+void fn next(mut* const i32 p) { p++; }
+void fn point(mut* mut i32 out) { unsafe { out = &mut DATA[2]; } }
+void fn main() {
+    mut* const i32 p;
+    unsafe { p = &DATA[0]; }
+    next(mut p);
+    next(mut p);
+    unsafe { print(*p); }
+    mut x := 0;
+    mut* mut i32 w = &mut x;
+    point(mut w);
+    unsafe { *w = 30; }
+    unsafe { print(DATA); }
+}
+"#,
+    );
+    assert_eq!(out, "3\n[1, 2, 30]\n");
+}
+
+#[test]
+fn own_pointer_is_an_error() {
+    check_err("void fn f(own const* const i32 p) { }\nvoid fn main() { }", &["`own` cannot be used on a pointer"]);
+}
+
+#[test]
+fn struct_fields_and_return_types() {
+    let out = run_ok(
+        r#"
+struct Buf {
+    * mut u8 data;
+    * const u8 view;
+}
+* mut u8 fn first(mut u8[] s) { return &mut s[0]; }
+void fn main() {
+    mut u8[3] raw = [1, 2, 3];
+    b := Buf { data = &mut raw[0], view = &raw[1] };
+    unsafe {
+        *(b.data + 2) = 9;
+        print(*b.view);
+    }
+    const* mut u8 g = first(mut raw);
+    unsafe { *g = 4; }
+    print(raw);
+}
+"#,
+    );
+    assert_eq!(out, "2\n[4, 2, 9]\n");
+    check_err(
+        "struct S { const* mut i32 w; }\nvoid fn main() { x := 1; s := S { w = &x }; }",
+        &["this pointer is read-only, but data must be written through it here"],
+    );
+}
+
+#[test]
+fn function_types_with_pointers() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut u8[2] raw = [1, 2];
+    void fn(const* mut u8) zero = void fn(const* mut u8 p) => { unsafe { *p = 0; } };
+    zero(&mut raw[1]);
+    print(raw);
+}
+"#,
+    );
+    assert_eq!(out, "[1, 0]\n");
+}
+
+// ----- structs, arrays, arithmetic --------------------------------------------------
+
+#[test]
+fn pointers_to_struct_fields_and_methods() {
+    let out = run_ok(
+        r#"
+struct P { i32 x; i32 y; }
+impl P {
+    i32 fn sum(this) { return this.x + this.y; }
+    void fn bump(mut this) { this.x++; }
+}
+void fn main() {
+    mut a := P { x = 1, y = 2 };
+    const* mut P pa = &mut a;
+    const* mut i32 py = &mut a.y;
+    unsafe {
+        (*pa).x = 10;
+        *py = 20;
+        (*pa).bump();
+        print((*pa).sum());
+    }
+    print(a.x);
+}
+"#,
+    );
+    assert_eq!(out, "31\n11\n");
+    check_err(
+        "struct P { i32 x; }\nimpl P { void fn bump(mut this) { this.x++; } }\nvoid fn main() { mut a := P { x = 1 }; p := &a; unsafe { (*p).bump(); } }",
+        &["cannot write through `p`"],
+    );
+}
+
+#[test]
+fn pointer_arithmetic_in_arrays() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut i32[5] a = [1, 2, 3, 4, 5];
+    mut* mut i32 p = &mut a[1];
+    unsafe {
+        print(*(p + 2));
+        *(p - 1) = 100;
+        p += 3;
+        print(*p);
+        p--;
+        print(*p);
+    }
+    print(a);
+    print(p == &a[3]);
+    print(p != &a[3]);
+}
+"#,
+    );
+    assert_eq!(out, "4\n5\n4\n[100, 2, 3, 4, 5]\ntrue\nfalse\n");
+}
+
+#[test]
+fn pointers_into_2d_arrays_and_slices() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut i32[2][3] m = [0; 2, 3];
+    const* mut i32 p = &mut m[1][0];
+    unsafe { *(p + 2) = 7; }
+    const* const i32[3] row = &m[1];
+    unsafe {
+        print((*row)[2]);
+        print((*row).length);
+    }
+    mut a := [1, 2, 3];
+    s := mut a[1..2];
+    q := &mut s[0];
+    unsafe { *(q + 1) = 30; }
+    print(a);
+}
+"#,
+    );
+    assert_eq!(out, "7\n3\n[1, 2, 30]\n");
+}
+
+#[test]
+fn pointer_to_pointer_per_level() {
+    let out = run_ok(
+        r#"
+static mut u8[3] POOL = [0; 3];
+void fn setPtr(const* mut* mut u8 pp) {
+    unsafe {
+        *pp = &mut POOL[2];
+        **pp = 7;
+    }
+}
+void fn main() {
+    mut x := 3;
+    mut* const i32 r = &x;
+    const* const* const i32 pp = &r;
+    unsafe { print(**pp); }
+    mut u8 b = 0;
+    mut* mut u8 buf = &mut b;
+    setPtr(&mut buf);
+    unsafe { *buf += 1; }
+    unsafe { print(POOL); }
+}
+"#,
+    );
+    assert_eq!(out, "3\n[0, 0, 8]\n");
+    // The inner level must match: `mut* const u8` cannot be stored where `mut* mut u8` is expected.
+    check_err(
+        "void fn setPtr(const* mut* mut u8 pp) { }\nvoid fn main() { u8 b = 0; mut* const u8 buf = &b; setPtr(&mut buf); }",
+        &["expected `* mut* mut u8`, found `* mut* const u8`"],
+    );
+}
+
+#[test]
+fn wrong_pointer_operators() {
+    check_err(
+        "void fn main() { x := 1; p := &x; a := p + p; b := p < p; c := p - p; d := 1 + p; }",
+        &[
+            "cannot apply `+` to `* const i32` and `* const i32`",
+            "cannot apply `<` to `* const i32` and `* const i32`",
+            "subtracting two pointers is not supported",
+            "write the pointer first: `p + n`",
+        ],
+    );
+}
+
+#[test]
+fn values_behind_pointers_are_not_borrowed() {
+    check_err(
+        "void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { t := own *p; } }",
+        &["a `String` behind a pointer cannot be borrowed or given away", "own (*p).copy()"],
+    );
+    // Inside `unsafe` it can be borrowed: the borrow counts as one of the pointer `p`
+    // (or of the parameter it comes from, which a method may return: see `MutexGuard`).
+    assert_eq!(run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { t := *p; print(t); } }"), "hi\n");
+    check_err(
+        "struct B { String s; } B fn get(const* const B p) { unsafe { return *p; } } void fn main() { }",
+        &["cannot return a borrow of local variable `p`"],
+    );
+    assert_eq!(
+        run_ok(
+            "struct In { String s; } struct W { * const In p; } \
+             impl W { String fn text(this) { unsafe { return (*this.p).s; } } } \
+             void fn main() { i := In { s = own String::from(\"in\") }; w := W { p = &i }; print(w.text()); }"
+        ),
+        "in\n"
+    );
+    let out = run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { print(*p); t := own (*p).copy(); print(t + \"!\"); } }");
+    assert_eq!(out, "hi\nhi!\n");
+}
+
+// ----- addresses and casts -------------------------------------------------------------
+
+#[test]
+fn integer_address_casts() {
+    let out = run_ok(
+        r#"
+const const* const u32 STATUS = (* const u32)0x40021000;
+void fn main() {
+    mut* mut u32 reg = (* mut u32)0x40021000;
+    reg = reg + 2;
+    print(reg == (* const u32)0x40021008);
+    print(STATUS == (* const u32)0x40021000);
+}
+"#,
+    );
+    assert_eq!(out, "true\ntrue\n");
+    check_ok("void fn main() { x := 1; p := &x; i32 n = (i32)p; const* const f64 q = (* const f64)p; }");
+}
+
+// ----- runtime errors (the interpreter has no real memory) -----------------------------
+
+#[test]
+fn fixed_address_cannot_be_used_in_the_interpreter() {
+    run_err(
+        "void fn main() { const* mut u32 reg = (* mut u32)0x40021000; unsafe { *reg = 1; } }",
+        &["cannot use the fixed address 0x40021000 in the interpreter"],
+    );
+}
+
+#[test]
+fn dangling_pointer_is_a_runtime_error() {
+    run_err(
+        "* const i32 fn bad() { x := 5; return &x; }\nvoid fn main() { p := bad(); unsafe { print(*p); } }",
+        &["the pointer points to `x`, which no longer exists"],
+    );
+    run_err(
+        r#"
+void fn main() {
+    i32 zero = 0;
+    mut* const i32 p = &zero;
+    foreach (i in 0..1) {
+        y := i;
+        if (i == 0) { p = &y; } else { unsafe { print(*p); } }
+    }
+}
+"#,
+        &["the pointer points to `y`, which no longer exists"],
+    );
+}
+
+#[test]
+fn leaving_the_array_is_a_runtime_error() {
+    run_err(
+        "void fn main() { i32[3] a = [1, 2, 3]; p := &a[1]; unsafe { print(*(p + 2)); } }",
+        &["the pointer is outside of the array `a`: element 3, but it has 3 elements"],
+    );
+    run_err(
+        "void fn main() { x := 1; p := &x; unsafe { print(*(p + 1)); } }",
+        &["the pointer was moved 1 element away from `x`, which is not an array element"],
+    );
+}
+
+// ----- syntax --------------------------------------------------------------------
+
+#[test]
+fn pointer_without_value_needs_one() {
+    check_err("void fn main() { const* const i32 p; const* mut i32 q; r := p; s := q; }", &["`p` is used before it gets a value", "`q` is used before it gets a value"]);
+}
+
+#[test]
+fn multiplication_still_works() {
+    let out = run_ok("void fn main() { a := 6; b := 7; c := a * b; print(c); print(a*b); }");
+    assert_eq!(out, "42\n42\n");
+}
+
+// ----- the prefix syntax read left to right -------------------------------------------
+
+#[test]
+fn arrays_of_pointers_and_pointers_to_arrays() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut a := 1;
+    mut b := 2;
+    (* mut i32)[2] ptrs = [&mut a, &mut b];
+    unsafe {
+        *ptrs[0] = 10;
+        *ptrs[1] += 5;
+    }
+    print(a);
+    print(b);
+    i32[3] nums = [4, 5, 6];
+    const* const i32[3] whole = &nums;
+    unsafe { print((*whole)[2]); }
+}
+"#,
+    );
+    assert_eq!(out, "10\n7\n6\n");
+    check_err(
+        "void fn main() { x := 1; (* const i32)[1] ps = [&x]; i32 n = ps; }",
+        &["(* const i32)[1]"],
+    );
+}
+
+#[test]
+fn inferred_pointer_types_read_left_to_right() {
+    check_err(
+        "void fn main() { mut x := 1; p := &x; mut q := &mut x; i32 a = p; i32 b = q; pp := &q; i32 c = pp; }",
+        &["found `* const i32`", "found `* mut i32`", "found `* const* mut i32`"],
+    );
+}
+
+#[test]
+fn mut_star_parameter_must_not_get_a_local_address() {
+    check_err(
+        "void fn bad(mut* mut i32 out) { mut x := 5; out = &mut x; }\nvoid fn main() { }",
+        &["`out` gives the caller the address of `x`, which no longer exists when the function returns"],
+    );
+    check_err(
+        "void fn f(mut* mut i32 out) { }\nvoid fn main() { mut a := 1; f(&mut a); const* mut i32 c = &mut a; f(mut c); }",
+        &["changes the caller's pointer variable (`mut* mut i32`)", "cannot lend `c` for changing because `c` is not `mut`", "`mut* mut i32 c = ...;`"],
+    );
+}
+
+#[test]
+fn repointing_a_const_star_variable_is_explained() {
+    check_err(
+        "void fn main() { x := 1; const* const i32 p = &x; p = &x; }",
+        &["cannot assign to `p` because it is not `mut`", "`mut* const i32 p = ...;`"],
+    );
+}
+
+#[test]
+fn first_mut_star_only_on_variables_and_parameters() {
+    check_err(
+        "struct S { mut* mut u8 data; const* const u8 view; }\nconst* mut u8 fn f(mut u8[] s) { return &mut s[0]; }\nvoid fn main() { mut i32 a = 1; (const* mut i32)[1] arr = [&mut a]; x := (mut* mut u32)0x40; o := Option<const* const i32>::None; }",
+        &[
+            "`const*` / `mut*` first is written only on a variable or a parameter; a pointer in a field",
+            "a returned pointer starts with a bare `*`",
+            "write `* mut u8`",
+            "write `* const u8`",
+            "write `* mut i32`",
+            "write `* mut u32`",
+            "write `* const i32`",
+        ],
+    );
+    // A field is pointed elsewhere when the struct variable is `mut`, like in Rust.
+    let out = run_ok(
+        r#"
+struct S { * const i32 p; }
+void fn main() {
+    a := 1;
+    b := 2;
+    mut s := S { p = &a };
+    s.p = &b;
+    unsafe { print(*s.p); }
+    mut (* const i32)[2] ps = [&a, &a];
+    ps[1] = &b;
+    unsafe { print(*ps[1]); }
+}
+"#,
+    );
+    assert_eq!(out, "2\n2\n");
+    check_err(
+        "struct S { * const i32 p; }\nvoid fn main() { a := 1; s := S { p = &a }; s.p = &a; }",
+        &["because `s` is not `mut`"],
+    );
+}
+
+// ----- casts between pointers and to numbers ---------------------------------------
+
+#[test]
+fn pointer_casts_check_rights() {
+    check_err(
+        "void fn main() { x := 1; p := &x; q := (* mut i32)p; }",
+        &["casting `* const i32` to `* mut i32` makes read-only data writable, so it is allowed only inside `unsafe { ... }`"],
+    );
+    check_err(
+        "void fn main() { x := 1; p := &x; pp := &p; q := (* const* mut i32)pp; }",
+        &["makes read-only data writable"],
+    );
+    check_err(
+        "void fn main() { x := 1; p := &x; f64 a = (f64)p; bool b = (bool)p; }",
+        &["a pointer can be cast only to an integer type (its address) or to another pointer type"],
+    );
+    // Safe: another type, fewer rights, the address.
+    check_ok("void fn main() { mut x := 1; p := &mut x; b := (* const u8)p; c := (* const i32)p; usize a = (usize)p; u8 s = (u8)p; }");
+    // Adding `mut` in `unsafe` needs data inside a type with `InnerMut`.
+    check_err(
+        "void fn main() { x := 1; p := &x; unsafe { q := (* mut i32)p; } }",
+        &["makes read-only data writable, but it is not inside a type with `InnerMut`"],
+    );
+    check_err(
+        "struct S { i32 n; } void fn bump(S s) { unsafe { p := (* mut i32)&s.n; *p = 2; } } void fn main() { }",
+        &["not inside a type with `InnerMut`"],
+    );
+    check_ok(
+        "struct Cell { i32 n; } impl InnerMut for Cell { } \
+         void fn bump(Cell c) { unsafe { p := (* mut i32)&c.n; *p = *p + 1; } } \
+         void fn main() { c := Cell { n = 1 }; bump(c); print(c.n); }",
+    );
+}
+
+#[test]
+fn inner_mut_rules() {
+    // A user type with `InnerMut` changes through a read-only `this`, like the std ones.
+    let out = run_ok(
+        r#"
+struct Counter { i32 n; }
+impl InnerMut for Counter { }
+impl Counter {
+    void fn bump(this) { unsafe { p := (* mut i32)&this.n; *p = *p + 1; } }
+}
+struct Holder { Counter c; }
+static Counter TOTAL = Counter { n = 0 };
+void fn main() {
+    TOTAL.bump();
+    TOTAL.bump();
+    print(TOTAL.n);
+    h := Holder { c = Counter { n = 5 } };
+    unsafe { p := (* mut i32)&h.c.n; *p = 9; }
+    print(h.c.n);
+}
+"#,
+    );
+    assert_eq!(out, "2\n9\n");
+    check_err("copy struct C { i32 n; } impl InnerMut for C { } void fn main() { }", &["`C` is a copy type, so it cannot have `InnerMut`"]);
+    check_err(
+        "struct C { i32 n; } impl InnerMut for C { } struct H { C c; } const H X = H { c = C { n = 1 } }; void fn main() { }",
+        &["`X` cannot be a `const`"],
+    );
+    check_err("struct C { i32 n; } impl InnerMut for C { } void fn main() { c := C { n = 1 }; d := own c.copy(); }", &["a `C` cannot be copied"]);
+}
+
+#[test]
+fn pointer_casts_in_the_interpreter() {
+    // Back to the real type works; reading as another type needs real memory.
+    let out = run_ok(
+        r#"
+void fn main() {
+    mut x := 5;
+    p := &mut x;
+    v := (* mut void)p;
+    q := (* mut i32)v;
+    unsafe { *q = 6; }
+    print(x);
+    r := (* mut u32)0x1000;
+    print((usize)(r + 1));
+    print((* const u8)r == (* const u8)0x1000);
+}
+"#,
+    );
+    assert_eq!(out, "6\n4100\ntrue\n");
+    run_err(
+        "void fn main() { x := 5; b := (* const u8)&x; unsafe { print(*b); } }",
+        &["the pointer to `x` was cast to point to `u8`, but `x` holds `i32`"],
+    );
+    run_err(
+        "void fn main() { x := 5; p := &x; print((usize)p); }",
+        &["the interpreter has no real address of `x`"],
+    );
+}
+
+fn check_ok(src: &str) {
+    let (ok, _, err) = flint("check", src);
+    assert!(ok, "program was rejected:\n{err}");
+}

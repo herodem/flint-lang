@@ -1,0 +1,121 @@
+// Generics and traits: code written once for many types.
+// Like in Rust, generic code is checked once where it is written (using the
+// traits in `where`), and every use behaves as if it were compiled for its type.
+
+// A trait lists methods a type must have. `Self` is that type.
+trait Shape {
+    f64 fn area(this);
+    string fn name(this);
+}
+
+copy struct Point { i32 x; i32 y; }
+
+// Built-in traits: `Comparable` (enables < > <= >=), `Equatable` (== !=),
+// `Printable` (print, string::format, toString) and `Copy` (copied automatically).
+impl Comparable for Point {
+    i32 fn compare(this, Point other) {
+        return (this.x + this.y) - (other.x + other.y);
+    }
+}
+
+impl Equatable for Point {
+    bool fn equals(this, Point other) {
+        return this.x == other.x && this.y == other.y;
+    }
+}
+
+impl Printable for Point {
+    void fn write(this, mut Writer out) {
+        out.format("({0}, {1})", this.x, this.y);
+    }
+}
+
+struct Circle { f64 r; }
+
+impl Shape for Circle {
+    f64 fn area(this) { return 3.14159 * this.r * this.r; }
+    string fn name(this) { return "circle"; }
+}
+
+// A generic function: `T` is any type that has `Comparable`.
+// The result is borrowed from `a` or `b` (a copy for copy types).
+T fn max<T>(T a, T b) where T : Comparable {
+    return a > b ? a : b;
+}
+
+// One `where` per type parameter, traits separated by commas.
+void fn report<K, V>(K key, V value)
+    where K : Printable, Equatable
+    where V : Printable
+{
+    print("{0} = {1}", key, value);
+}
+
+void fn describe<S>(S s) where S : Shape {
+    print("{0}: area {1:F2}", s.name(), s.area());
+}
+
+// A generic struct and its methods.
+struct Pair<A, B> { A first; B second; }
+
+impl<A, B> Pair<A, B> {
+    A fn getFirst(this) { return this.first; }
+}
+
+// Pairs can be printed when both parts can.
+impl<A, B> Printable for Pair<A, B> where A : Printable where B : Printable {
+    void fn write(this, mut Writer out) {
+        out.format("<{0}, {1}>", this.first, this.second);
+    }
+}
+
+// A number parameter: a stack with a fixed capacity, without the heap.
+struct Stack<T, i32 N> where T : Copy {
+    T[N] items;
+    i32 count;
+}
+
+impl<T, i32 N> Stack<T, N> where T : Copy {
+    own Stack<T, N> fn filled(T zero) {
+        return Stack<T, N> { items = [zero; N], count = 0 };
+    }
+    i32 fn capacity(this) { return N; }
+    void fn push(mut this, T value) {
+        this.items[this.count] = value;
+        this.count++;
+    }
+    T fn top(this) { return this.items[this.count - 1]; }
+}
+
+// `N` is found from the argument's length.
+i32 fn sum<i32 N>(i32[N] values) {
+    mut total := 0;
+    foreach (v in values) { total += v; }
+    return total;
+}
+
+void fn main() {
+    print(max(3, 7));                  // T = i32 (found from the values)
+    print(max("pear", "apple"));       // T = string
+    print(max<f64>(1.5, 0.5));         // T written out
+
+    p := Point { x = 1, y = 2 };
+    q := Point { x = 5, y = 0 };
+    print(max(p, q));                  // (5, 0) – via `compare`
+    print(p == q);                     // false – via `equals`
+    print(p < q);                      // true
+
+    report("speed", 42);
+    describe(Circle { r = 1.0 });
+
+    pair := Pair { first = "age", second = 30 };   // Pair<string, i32>
+    print(pair.getFirst());
+    print(pair);
+
+    mut s := own Stack<i32, 4>::filled(0);
+    s.push(10);
+    s.push(20);
+    print("top {0}, capacity {1}", s.top(), s.capacity());
+
+    print(sum([1, 2, 3, 4]));          // N = 4
+}

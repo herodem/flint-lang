@@ -1,0 +1,49 @@
+// Text in Flint (like Rust's `str` and `String`):
+//   `string` – text you only look at: a literal ("..."), or text lent to a function.
+//              It never needs the heap, so it works on the smallest chips too.
+//   `String` – your own text on the heap; it can grow. Imported into every file.
+//              Turned off by `--no-heap` (then use `String<N>` of `std::heapless`).
+
+struct Point { i32 x; i32 y; }
+
+// How a value is printed: write it into a `Writer`.
+impl Printable for Point {
+    void fn write(this, mut Writer out) {
+        out.format("({0}, {1})", this.x, this.y);
+    }
+}
+
+// A `string` parameter reads any text: a literal, a `string` or a `String`.
+void fn greet(string name) {
+    print("Hello, {0}!", name);     // print formats like `string::format`
+}
+
+// A function may return a literal as `string`: it lives in the program.
+string fn size(i32 n) {
+    return n > 10 ? "big" : "small";
+}
+
+// New text is a `String`.
+own String fn shout(string text) {
+    return text + "!";
+}
+
+void fn main() {
+    greet("Eva");
+
+    mut name := own String::from("Jan");   // own text on the heap
+    name += "ek";                          // grows
+    greet(name);                           // lent as `string`
+    print(name.length());                  // 5
+
+    p := Point { x = 3, y = 4 };
+    print(p);                              // (3, 4)
+    text := own p.toString();              // a `String`
+    print("{0} has {1} characters", text, text.length());
+
+    print(size(42));
+    print(shout("ahoj"));
+
+    report := own string::format("{0,-6}|{1,6:F2}", "pi", 3.14159);
+    print(report);                         // pi    |  3.14
+}

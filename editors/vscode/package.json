@@ -1,0 +1,116 @@
+{
+  "name": "flint-lang",
+  "displayName": "Flint",
+  "description": "Flint language support: syntax highlighting, snippets, error checking with `flint check`, Go to Definition, hover and Find All References.",
+  "version": "0.28.2",
+  "publisher": "flint-local",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Snippets"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "flint",
+        "aliases": [
+          "Flint",
+          "flint"
+        ],
+        "extensions": [
+          ".fl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "flint",
+        "scopeName": "source.flint",
+        "path": "./syntaxes/flint.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "flint",
+        "path": "./snippets/flint.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "flint.run",
+        "title": "Flint: Run File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "flint.runInterp",
+        "title": "Flint: Run File in the Interpreter"
+      },
+      {
+        "command": "flint.check",
+        "title": "Flint: Check File"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "flint.run",
+          "when": "editorLangId == flint",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Flint",
+      "properties": {
+        "flint.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path to the `flint` compiler. When empty, the extension looks for `target/release/flint` and `target/debug/flint` in the open folder, then for `flint` on the PATH."
+        },
+        "flint.noHeap": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Check and run programs with `--no-heap`: `std::heap` cannot be used (for targets without a heap)."
+        },
+        "flint.run.interpreter": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "`Flint: Run File` runs the program in the interpreter (`flint run --interp`) instead of compiling it to a native program (needs clang)."
+        },
+        "flint.run.release": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "`Flint: Run File` compiles an optimized program (`flint run --release`)."
+        },
+        "flint.check.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check Flint files for errors and show them in the Problems panel."
+        },
+        "flint.check.onType": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check while typing (after a short pause). When off, files are checked only when opened and saved."
+        },
+        "flint.check.delay": {
+          "type": "number",
+          "default": 400,
+          "description": "Pause in milliseconds after the last keystroke before checking."
+        },
+        "flint.hover.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the declaration (and the type of a variable) when the mouse is over a name (runs `flint def`)."
+        }
+      }
+    }
+  },
+  "activationEvents": []
+}

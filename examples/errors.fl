@@ -1,0 +1,68 @@
+// Flint v0.2 – this file intentionally contains errors.
+// Run `flint check examples/errors.fl` to see the messages.
+
+void fn take(own string s) {
+    print(s);
+}
+
+void fn increment(mut i32 x) {
+    x = x + 1;
+}
+
+void fn show(string s) {
+    print(s);
+}
+
+void fn main() {
+    s := "hello";
+    take(own s);
+    print(s);          // `s` was given away
+
+    t := "world";
+    take(t);           // needs `own t` (or `own t.copy()`)
+
+    mut n := 0;
+    increment(n);      // needs `mut n`
+    show(mut t);       // `show` only reads – `mut` is not needed
+
+    x := 5;
+    x = 6;             // `x` is not `mut`
+
+    u8 big = 300;      // does not fit into u8
+    i32 a := 5;        // type together with `:=`
+
+    i32 k = 1;
+    i64 m = k;         // no implicit conversions
+
+    mut v := "one";
+    r := v;
+    v = "two";         // `v` is borrowed by `r`, which is used below
+    print(r);
+
+    w := 5;
+    increment(mut w);  // `w` is not `mut`
+
+    mut count := 1;
+    alias := mut count;  // simple values are always copied, never borrowed
+
+    owner := Named { name = "x" };
+    other := Named { name = owner.name };   // a field cannot be given away
+    add_k := i32 fn(i32 q) => q + k;        // a lambda cannot use `k` (no closures yet)
+}
+
+struct Named {
+    string name;
+}
+
+copy struct Broken {
+    string text;                       // a copy struct cannot contain a string
+}
+
+string fn dangling(string p) {
+    local := "temporary";
+    return local;      // borrow of a local variable
+}
+
+void fn old_style(&string s) {        // the old `&` syntax is explained
+    print(*s);
+}

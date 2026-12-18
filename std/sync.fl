@@ -1,0 +1,340 @@
+// std::sync – values that can be changed safely although they are shared:
+// by a non-`mut` `static`, by an interrupt handler, later by threads.
+//
+//     use std::sync::{Atomic, Mutex, OnceLock, LazyLock};
+//
+//     static Atomic<u32> TICKS = own Atomic::new(0);
+//     TICKS++;                    // no `static mut`, no `unsafe`
+//
+// The methods take a read-only `this` and still change the value
+// ("interior mutability", like Rust's `Atomic*`, `Mutex`, `OnceLock`): the
+// types say so with `impl InnerMut`, and do it in plain Flint inside `unsafe`
+// (the atomic operations are `atomicLoad`, `atomicAdd`... of std::core).
+// That is why these types can sit in a non-`mut` `static`, and why a
+// `const` of them is an error (every use of a `const` is a new copy).
+//
+// The library is the same for every target. The native compiler turns the
+// operations into LLVM atomic instructions; LLVM picks the instruction of the
+// processor (x86 `lock xadd`, ARM `ldrex/strex`, RISC-V `amoadd`) or a call
+// of an `__atomic_*` function where the processor has none. The methods take
+// the memory order (`Ordering`) like Rust; the operators (`c++`, `c = 5`,
+// `x := c`) always use `SeqCst`, the simplest and safest one.
+
+/// The memory order of atomic operations (defined in std::core).
+pub use std::core::Ordering;
+
+/// One value that is always read and changed as a whole, without a lock
+/// (like C++ `std::atomic<T>`). `T` is a copy type: a number, `bool`, a
+/// pointer, an enum without data or a `copy struct`.
+///
+///     static Atomic<i32> COUNT = own Atomic::new(0);
+///     COUNT++;                                // or COUNT.fetchAdd(1, Ordering::Relaxed);
+///     print(COUNT);                           // or COUNT.load(Ordering::SeqCst)
+pub struct Atomic<T> where T : Copy {
+    T value;
+}
+
+impl<T> Atomic<T> where T : Copy {
+    /// A new atomic value: `static Atomic<bool> READY = own Atomic::new(false);`
+    pub const own Atomic<T> fn new(T value) {
+        return Atomic<T> { value = value };
+    }
+
+    /// The value.
+    pub T fn load(this, Ordering order) {
+        unsafe { return atomicLoad(&this.value, order); }
+    }
+
+    /// Puts a new value in.
+    pub void fn store(this, T value, Ordering order) {
+        unsafe { atomicStore((* mut T)&this.value, value, order); }
+    }
+
+    /// Puts a new value in and gives back the old one.
+    pub T fn swap(this, T value, Ordering order) {
+        unsafe { return atomicSwap((* mut T)&this.value, value, order); }
+    }
+
+    /// Puts in `desired` only if the value is `expected` (compared bit by bit).
+    /// `Ok(old)` when it was put in, `Err(current)` when the value was different.
+    ///
+    ///     match (LOCK.compareExchange(false, true, Ordering::Acquire)) { Ok(_) => { ... } Err(_) => { ... } }
+    pub Result<T, T> fn compareExchange(this, T expected, T desired, Ordering order) {
+        unsafe { return atomicCompareExchange((* mut T)&this.value, expected, desired, order); }
+    }
+
+    /// Whether the processor changes this value without a lock. Values of
+    /// 1, 2, 4 or 8 bytes usually are; larger ones use a short internal lock.
+    pub bool fn isLockFree(this) {
+        unsafe { return atomicIsLockFree(&this.value); }
+    }
+}
+
+// Numbers only: `T` must have `+` and `-` (`Atomic<i32>`, `Atomic<f64>`).
+impl<T> Atomic<T> where T : Copy, Add<T>, Sub<T> {
+    /// Adds to the value and gives back the old one. Integers
+    /// wrap around on overflow, like C++ and Rust atomics.
+    pub T fn fetchAdd(this, T value, Ordering order) {
+        unsafe { return atomicAdd((* mut T)&this.value, value, order); }
+    }
+
+    /// Subtracts from the value and gives back the old one.
+    pub T fn fetchSub(this, T value, Ordering order) {
+        unsafe { return atomicSub((* mut T)&this.value, value, order); }
+    }
+}
+
+// Integers and `bool` only: `T` must have `&`, `|` and `^`.
+impl<T> Atomic<T> where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T> {
+    /// Bitwise AND with the value, gives back the old one.
+    pub T fn fetchAnd(this, T value, Ordering order) {
+        unsafe { return atomicAnd((* mut T)&this.value, value, order); }
+    }
+
+    /// Bitwise OR with the value, gives back the old one.
+    pub T fn fetchOr(this, T value, Ordering order) {
+        unsafe { return atomicOr((* mut T)&this.value, value, order); }
+    }
+
+    /// Bitwise XOR with the value, gives back the old one.
+    pub T fn fetchXor(this, T value, Ordering order) {
+        unsafe { return atomicXor((* mut T)&this.value, value, order); }
+    }
+}
+
+// Used like a plain value (C++ style), each use one `SeqCst` operation:
+// `x := c` / `print(c)`, `c = 5`, `c += 2`, `c -= 2`, `c &= m`, `c |= m`,
+// `c ^= m`, `c++;`, `c--;`.
+// The same `Atomic` twice in one statement (`c = c + 1`) is an error: another
+// thread could change it in between.
+
+impl<T> Get<T> for Atomic<T> where T : Copy {
+    T fn get(this) { return this.load(Ordering::SeqCst); }
+}
+
+impl<T> Set<T> for Atomic<T> where T : Copy {
+    void fn set(this, T value) { this.store(value, Ordering::SeqCst); }
+}
+
+impl<T> AddAssign<T> for Atomic<T> where T : Copy, Add<T>, Sub<T> {
+    void fn addAssign(this, T value) { this.fetchAdd(value, Ordering::SeqCst); }
+}
+
+impl<T> SubAssign<T> for Atomic<T> where T : Copy, Add<T>, Sub<T> {
+    void fn subAssign(this, T value) { this.fetchSub(value, Ordering::SeqCst); }
+}
+
+impl<T> BitAndAssign<T> for Atomic<T> where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T> {
+    void fn bitAndAssign(this, T value) { this.fetchAnd(value, Ordering::SeqCst); }
+}
+
+impl<T> BitOrAssign<T> for Atomic<T> where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T> {
+    void fn bitOrAssign(this, T value) { this.fetchOr(value, Ordering::SeqCst); }
+}
+
+impl<T> BitXorAssign<T> for Atomic<T> where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T> {
+    void fn bitXorAssign(this, T value) { this.fetchXor(value, Ordering::SeqCst); }
+}
+
+impl<T> OneAccessPerStatement for Atomic<T> where T : Copy { }
+
+// The value changes through a read-only `this` (see `InnerMut` in std::core).
+impl<T> InnerMut for Atomic<T> where T : Copy { }
+
+/// A value that is set once while the program runs and after that only read,
+/// without a lock (like Rust's `OnceLock`). For configuration loaded at start,
+/// tables computed on first use...
+///
+///     static OnceLock<Config> CONFIG = own OnceLock::new();
+///     c := CONFIG.getOrInit(loadConfig);    // `loadConfig` runs only the first time
+pub struct OnceLock<T> {
+    Atomic<u8> state;   // 0 = empty, 1 = being set, 2 = set
+    Option<T> value;
+}
+
+impl<T> InnerMut for OnceLock<T> { }
+
+impl<T> OnceLock<T> {
+    /// An empty `OnceLock`.
+    pub const own OnceLock<T> fn new() {
+        return OnceLock<T> { state = own Atomic::new(0), value = None };
+    }
+
+    /// Whether the value was already set.
+    pub bool fn isSet(this) {
+        return this.state.load(Ordering::Acquire) == 2;
+    }
+
+    /// The value. Stops the program when it was not set yet (check with
+    /// `isSet()`, or use `getOrInit`).
+    pub T fn get(this) {
+        if (this.state.load(Ordering::Acquire) != 2) {
+            panic("OnceLock::get: the value was not set yet");
+        }
+        match (this.value) {
+            Some(v) => { return v; }
+            None => { panic("OnceLock::get: the value was not set yet"); }
+        }
+    }
+
+    /// Sets the value. When it was already set, the new value comes back in `Err`.
+    pub own Result<void, T> fn set(this, own T value) {
+        match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
+            Ok(_) => {}
+            Err(_) => { return Err(own value); }
+        }
+        unsafe {
+            p := (* mut Option<T>)&this.value;
+            *p = Some(own value);
+        }
+        this.state.store(2, Ordering::Release);
+        return Ok();
+    }
+
+    /// The value; the first call sets it to what `init` returns.
+    pub T fn getOrInit(this, own T fn() init) {
+        if (this.state.load(Ordering::Acquire) != 2) {
+            match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
+                Ok(_) => {
+                    unsafe {
+                        p := (* mut Option<T>)&this.value;
+                        *p = Some(own init());
+                    }
+                    this.state.store(2, Ordering::Release);
+                }
+                Err(_) => {
+                    // Another thread is setting it: wait until it is done.
+                    while (this.state.load(Ordering::Acquire) != 2) {}
+                }
+            }
+        }
+        return this.get();
+    }
+}
+
+/// A value made on first use by a function given at the start (like Rust's
+/// `LazyLock`). It is used directly: `.field`, `.method()` and `*x` reach the
+/// value (the first use calls the function, later uses only read).
+///
+///     static LazyLock<i32[256]> TABLE = own LazyLock::new(makeTable);
+///     print(TABLE[65]);                 // `makeTable` runs here, only once
+pub struct LazyLock<T> {
+    Atomic<u8> state;   // 0 = not made yet, 1 = being made, 2 = made
+    own T fn() init;
+    Option<T> value;
+}
+
+impl<T> InnerMut for LazyLock<T> { }
+
+impl<T> LazyLock<T> {
+    /// A `LazyLock` that makes its value with `init` on first use.
+    pub const own LazyLock<T> fn new(own T fn() init) {
+        return LazyLock<T> { state = own Atomic::new(0), init = init, value = None };
+    }
+
+    /// Whether the value was already made.
+    pub bool fn isInit(this) {
+        return this.state.load(Ordering::Acquire) == 2;
+    }
+
+    /// The value; the first call makes it (what `*x` and `x.field` do too).
+    pub T fn force(this) {
+        if (this.state.load(Ordering::Acquire) != 2) {
+            match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
+                Ok(_) => {
+                    unsafe {
+                        p := (* mut Option<T>)&this.value;
+                        *p = Some(own this.init());
+                    }
+                    this.state.store(2, Ordering::Release);
+                }
+                Err(_) => {
+                    // Flint has no threads yet: the value is being made by
+                    // this very call chain, so it would wait forever.
+                    panic("LazyLock: the function that makes the value uses the same LazyLock");
+                }
+            }
+        }
+        match (this.value) {
+            Some(v) => { return v; }
+            None => { panic("LazyLock: the value was not made"); }
+        }
+    }
+}
+
+impl<T> Deref for LazyLock<T> {
+    type Target = T;
+
+    T fn deref(this) {
+        return this.force();
+    }
+}
+
+/// A value that only one part of the program can use at a time (like Rust's
+/// `Mutex`). `lock()` gives a guard; the value is used through it (`.field`,
+/// `.method()` reach the value inside) and the lock opens again when the
+/// guard ends.
+///
+///     static Mutex<List<i32, 16>> DATA = own Mutex::new(own List::new());
+///     mut g := own DATA.lock();
+///     g.push(5);                  // the lock opens at the end of the block
+pub struct Mutex<T> {
+    Atomic<bool> locked;
+    T value;
+}
+
+impl<T> InnerMut for Mutex<T> { }
+
+impl<T> Mutex<T> {
+    /// A new, unlocked `Mutex`.
+    pub const own Mutex<T> fn new(own T value) {
+        return Mutex<T> { locked = own Atomic::new(false), value = own value };
+    }
+
+    /// Locks it and gives the guard through which the value is used.
+    /// Flint has no threads yet, so a `Mutex` that is already locked means
+    /// the program would wait forever (a deadlock): it stops instead.
+    pub own MutexGuard<T> fn lock(this) {
+        match (this.locked.compareExchange(false, true, Ordering::Acquire)) {
+            Ok(_) => {}
+            Err(_) => { panic("Mutex::lock: the Mutex is already locked (a deadlock: the guard that holds it is still alive)"); }
+        }
+        return MutexGuard<T> { mutex = &this };
+    }
+
+    /// Whether it is locked right now.
+    pub bool fn isLocked(this) {
+        return this.locked.load(Ordering::Relaxed);
+    }
+}
+
+/// The guard of a locked `Mutex`: `.field` and `.method()` reach the value
+/// inside; changes need a `mut` guard (`mut g := own m.lock();`). The lock
+/// opens when the guard ends.
+pub struct MutexGuard<T> {
+    * const Mutex<T> mutex;
+}
+
+impl<T> Deref for MutexGuard<T> {
+    type Target = T;
+
+    T fn deref(this) {
+        unsafe { return (*this.mutex).value; }
+    }
+}
+
+impl<T> DerefMut for MutexGuard<T> {
+    // The value changes through the read-only `this` of the `Mutex`, which is
+    // allowed because `Mutex` has `InnerMut` (and the guard owns the lock).
+    mut T fn derefMut(mut this) {
+        unsafe { return mut (*(* mut Mutex<T>)this.mutex).value; }
+    }
+}
+
+impl<T> Drop for MutexGuard<T> {
+    void fn drop(mut this) {
+        unsafe {
+            (*this.mutex).locked.store(false, Ordering::Release);
+        }
+    }
+}

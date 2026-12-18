@@ -1,0 +1,54 @@
+// std::random – random numbers (not for cryptography).
+//
+//     use std::random;
+//     dice := random::between(1, 6);     // 1, 2, ... or 6
+//     i := random::below(10);            // 0 .. 9
+//     random::seed(42);                  // the same numbers every run
+//
+// Without `seed` the numbers start from the clock, so every run differs.
+// The generator is Park–Miller (MINSTD), written in Flint.
+
+use std::time;
+
+const i64 MODULUS = 2147483647;
+const i64 MULTIPLIER = 48271;
+
+/// 0 = not seeded yet.
+static mut i64 state = 0;
+
+/// Starts the numbers from `value`: the same value gives the same numbers.
+pub void fn seed(i64 value) {
+    mut s := value % (MODULUS - 1);
+    if (s < 0) { s = -s; }
+    unsafe { state = s + 1; }
+}
+
+/// The next raw number, 1 .. 2147483646.
+i64 fn next() {
+    mut i64 s = 0;
+    unsafe { s = state; }
+    if (s == 0) {
+        seed(time::now() * 7919 + 12345);
+        unsafe { s = state; }
+    }
+    s = s * MULTIPLIER % MODULUS;
+    unsafe { state = s; }
+    return s;
+}
+
+/// A random number from 0 to `n - 1` (`n` must be at least 1).
+pub i32 fn below(i32 n) {
+    if (n < 1) { panic("random::below needs n >= 1, got {0}", n); }
+    return (i32)(next() % (i64)n);
+}
+
+/// A random number from `lo` to `hi`, both included.
+pub i32 fn between(i32 lo, i32 hi) {
+    if (hi < lo) { panic("random::between needs lo <= hi, got {0} and {1}", lo, hi); }
+    return lo + below(hi - lo + 1);
+}
+
+/// `true` or `false`, each half of the time.
+pub bool fn chance() {
+    return below(2) == 1;
+}

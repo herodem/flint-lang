@@ -1,0 +1,237 @@
+// std::heap – types that keep their data on the heap and grow as needed.
+//
+//     use std::heap::{Box, List, String};
+//
+// The heap belongs to the program like in Rust: every value here has one
+// owner, and its memory is freed automatically when the owner ends (trait
+// `Drop`). A full heap stops the program; the `try...` variants (`Box::tryNew`,
+// `tryPush`, `tryInsert`, `tryAppend`) give a `Result` instead.
+//
+// `std::heapless` has types with the same names and methods that never use
+// the heap (a fixed capacity `N`). Programs run with `--no-heap` cannot use
+// this module.
+//
+// The interpreter only simulates the heap: it counts allocations and reports
+// memory that is never freed (`flint run --heap-stats`, `--heap-limit BYTES`).
+
+/// One value on the heap. Use it for recursive types:
+/// `enum Expr { Num(i32), Add(Box<Expr>, Box<Expr>) }`.
+pub struct Box<T> {
+    u64 block;
+}
+
+impl<T> Box<T> {
+    /// Moves the value to the heap: `b := own Box::new(own big);`
+    pub extern own Box<T> fn new(own T value);
+
+    /// Like `new`, but a full heap gives the value back in `Err`.
+    pub extern own Result<Box<T>, T> fn tryNew(own T value);
+
+    /// The value (borrowed): `b.get().x`, `print(b.get())`.
+    pub extern T fn get(this);
+
+    /// The value, for changing: `v := mut b.getMut(); v.x = 5;`
+    pub extern mut T fn getMut(mut this);
+
+    /// Puts a new value in; the old one is cleaned up.
+    pub extern void fn set(mut this, own T value);
+
+    /// Takes the value out; the heap memory is freed.
+    pub extern own T fn take(own this);
+}
+
+/// `b.name`, `b.heal(5)`: fields and methods of the value inside can be used
+/// directly on the `Box` (automatic dereference, like Rust).
+impl<T> Deref for Box<T> {
+    type Target = T;
+
+    T fn deref(this) {
+        return this.get();
+    }
+}
+
+impl<T> DerefMut for Box<T> {
+    mut T fn derefMut(mut this) {
+        return mut this.getMut();
+    }
+}
+
+impl<T> Drop for Box<T> {
+    extern void fn drop(mut this);
+}
+
+impl<T> Printable for Box<T> where T : Printable {
+    void fn write(this, mut Writer out) {
+        out.write(this.get());
+    }
+}
+
+impl<T> Equatable for Box<T> where T : Equatable {
+    bool fn equals(this, Box<T> other) {
+        return this.get() == other.get();
+    }
+}
+
+/// A list that grows on the heap (like Rust's `Vec`). Use it like an array:
+/// `list[i]`, `list[$]`, `list.length`, `list[1..3]`, `foreach (x in list)`,
+/// `foreach (mut x in list)`, pass it where `T[]` is expected.
+pub struct List<T> {
+    u64 block;
+}
+
+impl<T> List<T> {
+    /// An empty list (no heap memory until the first value comes).
+    pub const extern own List<T> fn new();
+
+    /// An empty list with room for `capacity` values.
+    pub extern own List<T> fn withCapacity(i32 capacity);
+
+    /// A list with copies of the values: `List<i32>::of([1, 2, 3])`.
+    pub own List<T> fn of(T[] values) {
+        mut list := own List<T>::withCapacity(values.length);
+        foreach (v in values) {
+            list.push(own v.copy());
+        }
+        return list;
+    }
+
+    /// How many values fit in before the list must grow.
+    pub extern i32 fn capacity(this);
+
+    /// Whether the list has no values.
+    pub bool fn isEmpty(this) {
+        return this.slice().length == 0;
+    }
+
+    /// Adds a value at the end (the list grows when needed).
+    pub extern void fn push(mut this, own T value);
+
+    /// Adds a value at the end; a full heap gives the value back in `Err`.
+    pub extern own Result<void, T> fn tryPush(mut this, own T value);
+
+    /// Takes the last value out (`None` when the list is empty).
+    pub extern own Option<T> fn pop(mut this);
+
+    /// Puts a value at `index` (0 to `length`); the values from there move one place on.
+    pub extern void fn insert(mut this, i32 index, own T value);
+
+    /// Like `insert`, but a full heap gives the value back in `Err`.
+    pub extern own Result<void, T> fn tryInsert(mut this, i32 index, own T value);
+
+    /// Takes the value at `index` out; the values after it move one place back.
+    /// An index outside the list stops the program.
+    pub extern own T fn remove(mut this, i32 index);
+
+    /// Removes all values (the capacity stays).
+    pub extern void fn clear(mut this);
+}
+
+impl<T> List<T> where T : Equatable {
+    /// Whether some value of the list equals `value`.
+    pub bool fn contains(this, T value) {
+        return this.indexOf(value).isSome();
+    }
+
+    /// The index of the first value equal to `value`, or `None`.
+    pub Option<i32> fn indexOf(this, T value) {
+        items := this.slice();
+        foreach (i in 0..<items.length) {
+            if (items[i] == value) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+}
+
+impl<T> Sliceable for List<T> {
+    type Item = T;
+    extern T[] fn slice(this);
+}
+
+impl<T> Drop for List<T> {
+    extern void fn drop(mut this);
+}
+
+impl<T> Printable for List<T> where T : Printable {
+    void fn write(this, mut Writer out) {
+        out.write(this.slice());
+    }
+}
+
+impl<T> Equatable for List<T> where T : Equatable {
+    bool fn equals(this, List<T> other) {
+        a := this.slice();
+        b := other.slice();
+        if (a.length != b.length) {
+            return false;
+        }
+        foreach (i in 0..<a.length) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/// Text that grows on the heap (like Rust's `String`). It can be passed where
+/// a `string` is read: `print(name)`, `greet(name)`.
+pub struct String {
+    u64 block;
+}
+
+impl String {
+    /// An empty string (no heap memory until text comes).
+    pub const extern own String fn new();
+
+    /// An empty string with room for `capacity` bytes.
+    pub extern own String fn withCapacity(i32 capacity);
+
+    /// A string with a copy of the text: `String::from("Hello")`.
+    pub extern own String fn from(string text);
+
+    /// Adds text at the end (the string grows when needed).
+    pub extern void fn append(mut this, string text);
+
+    /// Like `append`, but a full heap gives `Err` (and changes nothing).
+    pub extern own Result<void, string> fn tryAppend(mut this, string text);
+
+    /// The length in bytes.
+    pub extern i32 fn length(this);
+
+    /// How many bytes fit in before the string must grow.
+    pub extern i32 fn capacity(this);
+
+    /// Whether the string has no text.
+    pub bool fn isEmpty(this) {
+        return this.length() == 0;
+    }
+
+    /// Removes all text (the capacity stays).
+    pub extern void fn clear(mut this);
+
+    /// The text for a C function: a pointer to the bytes followed by a 0 byte.
+    /// It points into the string, so it is valid only until the string changes
+    /// or is dropped. (Native programs only.)
+    pub extern * const u8 fn cText(mut this);
+
+    /// A new string with a copy of C text: the bytes at `text` up to the first
+    /// 0 byte. Only inside `unsafe` (the pointer must point to such text).
+    /// (Native programs only.)
+    pub extern own String fn fromC(const* const u8 text);
+}
+
+impl Drop for String {
+    extern void fn drop(mut this);
+}
+
+impl Printable for String {
+    void fn write(this, mut Writer out) {
+        out.write(this);
+    }
+}
+
+impl Equatable for String {
+    extern bool fn equals(this, String other);
+}

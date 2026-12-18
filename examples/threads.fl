@@ -1,0 +1,19 @@
+// std::thread: `flint run examples/threads.fl` prints 200000.
+use std::thread;
+use std::sync::Atomic;
+
+static Atomic<i32> HITS = own Atomic::new(0);
+
+void fn worker() {
+    for (mut i := 0; i < 100000; i++) {
+        HITS += 1;
+    }
+}
+
+void fn main() {
+    a := own thread::spawn(worker);
+    b := own thread::spawn(worker);
+    a.join();
+    b.join();
+    print(HITS.load(Ordering::SeqCst));
+}

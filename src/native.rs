@@ -1,0 +1,6442 @@
+//! Native compiler (`flint build`): turns a checked program into LLVM IR as
+//! text (one `.ll` file per module), lets the installed `clang` compile every
+//! module to an object file and links them into an executable.
+//!
+//! Builds are incremental. For every module `build/cache.txt` stores a hash of
+//! its source, a hash of its public interface and the interface hashes of the
+//! modules it `use`s at the time it was compiled. A module is compiled again
+//! only when its source changed, its object file is missing, or a module it
+//! uses changed its public interface.
+//!
+//! Only a small part of Flint is supported so far: functions without
+//! parameters (`void fn`, and `i32 fn main()`), `print("text")`, calls of such
+//! functions (also from other modules) and `return`. Everything else is
+//! reported as "not yet supported by the native compiler".
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::ast::*;
+use crate::error::{Diag, Span};
+use crate::checker::Info;
+use crate::modules::Project;
+use crate::types::{parse_float_literal, parse_int_literal, Type};
+
+/// Changes whenever the generated code changes, so old caches are not reused.
+#[path = "sync_native.rs"]
+mod sync_native;
+#[path = "deref_native.rs"]
+mod deref_native;
+
+const CODEGEN_VERSION: &str = "flint-native-38";
+
+pub struct Options {
+    /// Where the executable goes.
+    pub output: PathBuf,
+    /// Folder for `.ll`, `.o` and the cache.
+    pub build_dir: PathBuf,
+    /// The `clang` program to call.
+    pub clang: String,
+    /// `--release`: optimized code (`-O3`); otherwise a debug build (`-O0 -g`), quicker to compile.
+    pub release: bool,
+    /// `--target=...`: the target triple for clang (`x86_64-pc-windows-msvc`, `aarch64-linux-gnu`...).
+    pub target: Option<String>,
+    /// Extra linker inputs after the objects: `-L<dir>`, library files, `-l<name>`.
+    pub link: Vec<String>,
+    /// `#![noStd]` program: no C runtime and no C `main`; a small freestanding
+    /// runtime (panics, `memcpy`...) and the linker script of the chip.
+    pub no_std: bool,
+    /// `linkerScript` of `[target]` in flint.toml (`-T`).
+    pub linker_script: Option<PathBuf>,
+    /// `flags` of `[target]` in flint.toml: clang options for the CPU (`-march=rv32imc`).
+    pub target_flags: Vec<String>,
+}
+
+impl Options {
+    /// The clang options for compiling one file.
+    fn cflags(&self) -> Vec<String> {
+        let mut v: Vec<String> = if self.release { vec!["-O3".into()] } else { vec!["-O0".into(), "-g".into()] };
+        if let Some(t) = &self.target {
+            v.push(format!("--target={t}"));
+        }
+        v.extend(self.target_flags.iter().cloned());
+        v
+    }
+}
+
+/// What a build did (for messages and tests).
+pub struct Report {
+    pub compiled: Vec<String>,
+    pub up_to_date: Vec<String>,
+}
+
+pub enum Failure {
+    /// Errors in the program (shown like checker errors).
+    Program(Vec<Diag>),
+    /// clang missing or failing, files not writable.
+    Tool(String),
+}
+
+/// FNV-1a, 64 bit: stable between runs and Rust versions (unlike `DefaultHasher`).
+fn hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in CODEGEN_VERSION.bytes().chain([0]).chain(text.bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// File name of a module in `build/`: `main`, `physics`, `game.physics`, `std.math`.
+fn file_stem(module: &str) -> String {
+    if module.is_empty() { "main".to_string() } else { module.replace("::", ".") }
+}
+
+/// Symbol of a Flint function in the object files. All get a `fl.` prefix so
+/// they never clash with C functions (`puts`, `main`).
+fn symbol(full: &str) -> String {
+    format!("@\"fl.{full}\"")
+}
+
+fn unsupported(span: Span, what: &str) -> Diag {
+    let mut d = Diag::new(span, format!("{what} is not yet supported by the native compiler"));
+    d.label("not supported by `flint build` yet");
+    d.help("so far `flint build` compiles numbers, `bool`, variables, operators, `if`, loops, `print`, functions, structs, tuples, arrays, slices, enums, Option, Result, generics and traits; use `flint run` for the rest");
+    d
+}
+
+/// The module (index into `project.files`) of a byte offset.
+fn module_of(project: &Project, offset: usize) -> usize {
+    project.file_at(offset)
+}
+
+/// Checks the items that are not functions or structs: not supported yet.
+fn check_items(program: &Program, project: &Project, mods: &HashSet<usize>) -> Vec<Diag> {
+    let mut errs = Vec::new();
+    // Only the main file and the modules it `use`s (directly or not) are
+    // compiled; the built-in `Option` (no span) and the implicit `std::heap`
+    // are left out while nothing uses them.
+    let ours = |s: &Span| s.start < s.end && mods.contains(&module_of(project, s.start));
+    for g in program.globals.iter().filter(|g| ours(&g.name.1)) {
+        if g.ty.is_none() || g.value.is_none() {
+            errs.push(unsupported(g.name.1.clone(), "this global"));
+        }
+    }
+    errs
+}
+
+/// A type the native compiler can handle so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ty {
+    /// Integer: bits and whether it is signed.
+    Int(u32, bool),
+    F32,
+    F64,
+    Bool,
+    Void,
+    /// A (non-generic) struct, by full name.
+    Struct(String),
+    Tuple(Vec<Ty>),
+    /// `T[N]`
+    Array(Box<Ty>, u64),
+    /// `T[]`: a pointer to the first element and the length (`{ ptr, i64 }`).
+    Slice(Box<Ty>),
+    /// An enum (with the type arguments of a generic enum such as `Option<T>`):
+    /// the tag, then the data of every variant one after another.
+    Enum(String, Vec<Ty>),
+    /// `Result<T, E>`: `{ i1 ok, T, E }`.
+    Result(Box<Ty>, Box<Ty>),
+    /// The value of a number parameter (`N` in `Stack<T, i32 N>`); only in type arguments.
+    Num(i128),
+    /// A raw pointer `T*` (writable or not: the checker made sure it is used rightly).
+    Ptr(Box<Ty>),
+    /// `string`: read-only text, `{ ptr, i64 }` (bytes and length), never owns memory.
+    Str,
+    /// `mut Writer out` of `Printable::write`: the text being built (laid out like `String`).
+    Writer,
+    /// A function as a value (`i32 fn(i32)`): its address. Parameters, result, how the result
+    /// comes back, whether it is a C function (`extern "C" i32 fn(i32)`, called the C way).
+    Func(Vec<(Mode, Ty)>, Box<Ty>, Ret, bool),
+}
+
+/// The heap types of `std::heap`, built into the native compiler.
+const H_STRING: &str = "std::heap::String";
+const H_LIST: &str = "std::heap::List";
+const H_BOX: &str = "std::heap::Box";
+
+/// A type as text, for the names of generic instances (`Pair<i32,f64>`).
+fn mangle(t: &Ty) -> String {
+    match t {
+        Ty::Int(b, s) => format!("{}{b}", if *s { "i" } else { "u" }),
+        Ty::F32 => "f32".into(),
+        Ty::F64 => "f64".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Void => "void".into(),
+        Ty::Struct(n) => n.clone(),
+        Ty::Tuple(ts) => format!("({})", ts.iter().map(mangle).collect::<Vec<_>>().join(",")),
+        Ty::Array(e, n) => format!("{}[{n}]", mangle(e)),
+        Ty::Slice(e) => format!("{}[]", mangle(e)),
+        Ty::Enum(n, a) if a.is_empty() => n.clone(),
+        Ty::Enum(n, a) => format!("{n}<{}>", a.iter().map(mangle).collect::<Vec<_>>().join(",")),
+        Ty::Result(a, b) => format!("Result<{},{}>", mangle(a), mangle(b)),
+        Ty::Num(v) => v.to_string(),
+        Ty::Ptr(e) => format!("{}*", mangle(e)),
+        Ty::Str => "string".into(),
+        Ty::Writer => "Writer".into(),
+        Ty::Func(ps, r, _, c) => format!("{}{} fn({})", if *c { "C " } else { "" }, mangle(r), ps.iter().map(|(m, t)| format!("{m:?} {}", mangle(t))).collect::<Vec<_>>().join(",")),
+    }
+}
+
+/// Generic code (a function, a method of a generic `impl`, a default method
+/// of a trait): compiled for every combination of types it is used with.
+struct GenFn {
+    func: Func,
+    /// Type and number parameters (of the `impl`, then of the function).
+    params: Vec<String>,
+    /// The type of `this`/`Self` as written (`Pair<A, B>`, `Self`).
+    owner: Option<TypeExpr>,
+    receiver: Option<Mode>,
+}
+
+const I32: Ty = Ty::Int(32, true);
+const I64: Ty = Ty::Int(64, true);
+
+impl Ty {
+    fn prim(name: &str) -> Option<Ty> {
+        Some(match name {
+            "i8" => Ty::Int(8, true),
+            "i16" => Ty::Int(16, true),
+            "i32" => Ty::Int(32, true),
+            "i64" | "isize" => Ty::Int(64, true),
+            "u8" => Ty::Int(8, false),
+            "u16" => Ty::Int(16, false),
+            "u32" => Ty::Int(32, false),
+            "u64" | "usize" => Ty::Int(64, false),
+            "f32" => Ty::F32,
+            "f64" => Ty::F64,
+            "bool" => Ty::Bool,
+            "void" => Ty::Void,
+            "string" => Ty::Str,
+            _ => return None,
+        })
+    }
+    fn from_type(t: Type) -> Option<Ty> {
+        Ty::prim(&t.to_string())
+    }
+    fn is_float(&self) -> bool {
+        matches!(self, Ty::F32 | Ty::F64)
+    }
+    /// Kept in memory: an expression of this type gives the address of the value.
+    fn is_mem(&self) -> bool {
+        matches!(self, Ty::Struct(_) | Ty::Tuple(_) | Ty::Array(..) | Ty::Enum(..) | Ty::Result(..) | Ty::Writer)
+    }
+}
+
+/// What all modules share: the structs and the signatures of all functions.
+struct Ctx {
+    /// Struct name (or instance name `Pair<i32,f64>`) → (`copy struct`, fields in order).
+    structs: RefCell<HashMap<String, (bool, Vec<(String, Ty)>)>>,
+    /// Generic structs by name.
+    gstructs: HashMap<String, StructDecl>,
+    /// Instance name → (generic struct, type arguments).
+    insts: RefCell<HashMap<String, (String, Vec<Ty>)>>,
+    /// Generic code by name (`max`, `Pair::getFirst`, `Shape::describe`).
+    gfns: HashMap<String, GenFn>,
+    /// `Circle::describe` → `Named::describe`: methods that use a trait's default body.
+    defaults: HashMap<String, String>,
+    /// The type parameters of generic traits (`Convert` → `[T]`).
+    trait_params: HashMap<String, Vec<String>>,
+    /// (type, trait) → the impl's parameters, its target and the trait's arguments
+    /// (`impl<T> Convert<T> for Wrap<T>`).
+    trait_args: HashMap<(String, String), (Vec<String>, TypeExpr, Vec<Spanned<TypeExpr>>)>,
+    /// `type Output;`: the associated types of each trait.
+    trait_assoc: HashMap<String, Vec<String>>,
+    /// `trait DerefMut : Deref`: the supertraits of each trait.
+    trait_supers: HashMap<String, Vec<String>>,
+    /// (type, trait, name) → the impl's parameters, its target and the type (`type Output = Vec2;`).
+    /// (type, trait, name) → for each impl: its type parameters, its target,
+    /// the associated type and the trait's arguments (`Mul<f64>`: `[f64]`).
+    impl_assoc: HashMap<(String, String, String), Vec<(Vec<String>, TypeExpr, TypeExpr, Vec<TypeExpr>)>>,
+    /// Enum name → its declaration, its tag type and the tag of every variant.
+    enums: HashMap<String, (EnumDecl, Ty, Vec<i128>)>,
+    fns: HashMap<String, Sig>,
+    /// `extern "C"` functions: full Flint name → C name.
+    c_fns: HashMap<String, String>,
+    /// `extern "C"` functions with `...` (`printf`).
+    c_variadic: HashSet<String>,
+    /// Structs (or generic structs) with `impl Drop`.
+    drop_types: HashSet<String>,
+    /// `const`/`static` by full name: type and the file it is in.
+    globals: HashMap<String, (Ty, usize)>,
+    /// Values of whole-number constants (for array lengths `i32[MAX]`).
+    consts: HashMap<String, i128>,
+    /// `type Name = Target;`
+    aliases: HashMap<String, TypeExpr>,
+}
+
+/// The value of a whole-number constant expression (`64`, `MAX * 2`), if it is one.
+fn const_int(e: &Expr, consts: &HashMap<String, i128>) -> Option<i128> {
+    match e {
+        Expr::Int(t) => parse_int_literal(t).map(|v| v as i128),
+        Expr::Var(n) => consts.get(n).copied(),
+        Expr::Unary(UnOp::Neg, x) => Some(-const_int(&x.0, consts)?),
+        // the bits are cut to the type's width where the value is used
+        Expr::Unary(UnOp::Not, x) => Some(!const_int(&x.0, consts)?),
+        Expr::Cast { inner, .. } => const_int(&inner.0, consts),
+        Expr::Binary(a, op, b) => {
+            let (x, y) = (const_int(&a.0, consts)?, const_int(&b.0, consts)?);
+            match op {
+                BinOp::Add => x.checked_add(y),
+                BinOp::Sub => x.checked_sub(y),
+                BinOp::Mul => x.checked_mul(y),
+                BinOp::Div => x.checked_div(y),
+                BinOp::Rem => x.checked_rem(y),
+                BinOp::BitAnd => Some(x & y),
+                BinOp::BitOr => Some(x | y),
+                BinOp::BitXor => Some(x ^ y),
+                BinOp::Shl if (0..64).contains(&y) => x.checked_shl(y as u32),
+                BinOp::Shr if x >= 0 && (0..64).contains(&y) => Some(x >> y),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// One variant of an enum as laid out in memory.
+struct VariantLayout {
+    name: String,
+    tag: i128,
+    /// Index of its first data field in the LLVM struct.
+    first: usize,
+    /// Its data: field name (`None` for `Circle(f64)`) and type.
+    fields: Vec<(Option<String>, Ty)>,
+}
+
+impl Ctx {
+    /// The LLVM type of a value kept in a variable or field.
+    fn ll(&self, t: &Ty) -> String {
+        match t {
+            Ty::Int(b, _) => format!("i{b}"),
+            Ty::F32 => "float".into(),
+            Ty::F64 => "double".into(),
+            Ty::Bool => "i1".into(),
+            Ty::Void => "void".into(),
+            Ty::Struct(_) if self.heap_kind(t).is_some() => {
+                if self.heap_kind(t).unwrap().0 == H_BOX { "{ ptr }".into() } else { "{ ptr, i64, i64 }".into() }
+            }
+            Ty::Str => "{ ptr, i64 }".into(),
+            Ty::Writer => "{ ptr, i64, i64 }".into(),
+            Ty::Func(..) => "ptr".into(),
+            Ty::Struct(n) => {
+                let fields: Vec<String> = self.sfields(n).iter().map(|(_, t)| self.ll(t)).collect();
+                format!("{{ {} }}", fields.join(", "))
+            }
+            Ty::Tuple(items) => {
+                let items: Vec<String> = items.iter().map(|t| self.ll(t)).collect();
+                format!("{{ {} }}", items.join(", "))
+            }
+            Ty::Array(e, n) => format!("[{n} x {}]", self.ll(e)),
+            Ty::Slice(_) => "{ ptr, i64 }".into(),
+            Ty::Enum(..) => {
+                let (tag, vs) = self.layout(t);
+                let mut parts = vec![self.ll(&tag)];
+                for v in &vs {
+                    parts.extend(v.fields.iter().map(|(_, t)| self.ll(t)));
+                }
+                format!("{{ {} }}", parts.join(", "))
+            }
+            Ty::Result(ok, err) => format!("{{ i1, {}, {} }}", self.ll_field(ok), self.ll_field(err)),
+            Ty::Num(_) => "i64".into(),
+            Ty::Ptr(_) => "ptr".into(),
+        }
+    }
+
+    /// `String`, `List<T>`, `Box<T>`: which one, and the type of the values.
+    fn heap_kind(&self, t: &Ty) -> Option<(&'static str, Option<Ty>)> {
+        let Ty::Struct(n) = t else { return None };
+        if n == H_STRING {
+            return Some((H_STRING, None));
+        }
+        let insts = self.insts.borrow();
+        let (g, args) = insts.get(n)?;
+        let k = match g.as_str() {
+            H_LIST => H_LIST,
+            H_BOX => H_BOX,
+            _ => return None,
+        };
+        Some((k, args.first().cloned()))
+    }
+
+    /// `std::heapless::String<N>`: its capacity `N`.
+    fn fixed_string(&self, t: &Ty) -> Option<u64> {
+        let Ty::Struct(n) = t else { return None };
+        let insts = self.insts.borrow();
+        let (g, args) = insts.get(n)?;
+        match (g.as_str(), args.first()) {
+            ("std::heapless::String", Some(Ty::Num(v))) => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    /// The template of a struct instance (`Pair` for `Pair<i32,f64>`), or the struct itself.
+    fn template(&self, n: &str) -> String {
+        self.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or_else(|| n.to_string())
+    }
+
+    /// Whether a value of this type owns something to clean up (heap memory or `impl Drop`).
+    fn needs_drop(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Struct(n) => {
+                if self.heap_kind(t).is_some() || self.drop_types.contains(&self.template(n)) {
+                    return true;
+                }
+                self.sfields(n).iter().any(|(_, t)| self.needs_drop(t))
+            }
+            Ty::Tuple(items) => items.iter().any(|t| self.needs_drop(t)),
+            Ty::Array(e, _) => self.needs_drop(e),
+            Ty::Result(a, b) => self.needs_drop(a) || self.needs_drop(b),
+            Ty::Enum(..) => self.layout(t).1.iter().any(|v| v.fields.iter().any(|(_, t)| self.needs_drop(t))),
+            Ty::Writer => true,
+            _ => false,
+        }
+    }
+
+    /// How a function with this result type gives it back.
+    fn ret_how(&self, ret: &Ty, mark: Mode) -> Ret {
+        if !ret.is_mem() && mark == Mode::Mut && *ret != Ty::Void {
+            // `mut i32 fn`: the address of the number.
+            Ret::Borrow
+        } else if !ret.is_mem() {
+            Ret::Value
+        } else if mark == Mode::Own || (self.is_copy(ret) && mark != Mode::Mut) {
+            Ret::Sret
+        } else {
+            Ret::Borrow
+        }
+    }
+
+    /// A part of a `Result` (`void` takes no room).
+    fn ll_field(&self, t: &Ty) -> String {
+        if *t == Ty::Void { "{}".into() } else { self.ll(t) }
+    }
+
+    /// The fields of a struct (or struct instance).
+    fn sfields(&self, n: &str) -> Vec<(String, Ty)> {
+        self.structs.borrow().get(n).map(|s| s.1.clone()).unwrap_or_default()
+    }
+
+    fn has_struct(&self, n: &str) -> bool {
+        self.structs.borrow().contains_key(n)
+    }
+
+    /// The struct type `name<args>` of a generic struct (made when first used).
+    fn instance(&self, name: &str, args: Vec<Ty>) -> Option<Ty> {
+        let decl = self.gstructs.get(name)?;
+        if decl.generics.len() != args.len() {
+            return None;
+        }
+        let inst = format!("{name}<{}>", args.iter().map(mangle).collect::<Vec<_>>().join(","));
+        if !self.has_struct(&inst) {
+            let env: Vec<(String, Ty)> = decl.generics.iter().map(|g| g.name.0.clone()).zip(args.iter().cloned()).collect();
+            let fields: Vec<(String, Ty)> = decl.fields.iter().map(|f| self.ty_in(&f.ty.0, &env).map(|t| (f.name.0.clone(), t))).collect::<Option<_>>()?;
+            self.structs.borrow_mut().insert(inst.clone(), (decl.copy, fields));
+            self.insts.borrow_mut().insert(inst.clone(), (name.to_string(), args));
+        }
+        Some(Ty::Struct(inst))
+    }
+
+    /// The tag type and the variants of an enum type.
+    fn layout(&self, t: &Ty) -> (Ty, Vec<VariantLayout>) {
+        let Ty::Enum(name, args) = t else { unreachable!("an enum") };
+        let (decl, tag, values) = &self.enums[name];
+        let env: Vec<(String, Ty)> = decl.generics.iter().map(|g| g.name.0.clone()).zip(args.iter().cloned()).collect();
+        let mut first = 1;
+        let mut out = Vec::new();
+        for (i, v) in decl.variants.iter().enumerate() {
+            let fields: Vec<(Option<String>, Ty)> = match &v.data {
+                VariantData::None => Vec::new(),
+                VariantData::Tuple(ts) => ts.iter().map(|t| (None, self.ty_in(&t.0, &env).unwrap_or(Ty::Void))).collect(),
+                VariantData::Named(fs) => fs.iter().map(|f| (Some(f.name.0.clone()), self.ty_in(&f.ty.0, &env).unwrap_or(Ty::Void))).collect(),
+            };
+            let n = fields.len();
+            out.push(VariantLayout { name: v.name.0.clone(), tag: values.get(i).copied().unwrap_or(i as i128), first, fields });
+            first += n;
+        }
+        (tag.clone(), out)
+    }
+
+    fn has_data(&self, name: &str) -> bool {
+        self.enums[name].0.variants.iter().any(|v| !matches!(v.data, VariantData::None))
+    }
+    /// The LLVM type of an expression's result (memory values are addresses).
+    fn val_ll(&self, t: &Ty) -> String {
+        if t.is_mem() { "ptr".into() } else { self.ll(t) }
+    }
+    fn is_copy(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Struct(n) => self.structs.borrow().get(n).is_some_and(|s| s.0),
+            Ty::Tuple(items) => items.iter().all(|t| self.is_copy(t)),
+            Ty::Array(e, _) => self.is_copy(e),
+            Ty::Result(ok, err) => self.is_copy(ok) && self.is_copy(err),
+            Ty::Enum(name, args) => {
+                let decl = &self.enums[name].0;
+                if !self.has_data(name) || decl.copy.is_some() {
+                    true
+                } else if decl.generics.is_empty() {
+                    false
+                } else {
+                    self.layout(t).1.iter().all(|v| v.fields.iter().all(|(_, t)| self.is_copy(t))) && !args.is_empty()
+                }
+            }
+            _ => true,
+        }
+    }
+    /// The Flint type written in the source, if the native compiler supports it.
+    fn ty_of(&self, t: &TypeExpr) -> Option<Ty> {
+        self.ty_in(t, &[])
+    }
+
+    /// A type written in the source, with the type parameters in `env` (of a generic enum).
+    /// The associated type `name` of trait `tr` for a type (`type Output = Vec2;` of its impl).
+    /// `want`: of the impl for these trait arguments (a type may have several
+    /// impls of a generic trait).
+    fn assoc_ty(&self, t: &Ty, tr: &str, name: &str, want: Option<&[Ty]>) -> Option<Ty> {
+        let base = match t {
+            Ty::Struct(n) => self.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or(n.clone()),
+            Ty::Enum(n, _) => n.clone(),
+            _ => return None,
+        };
+        let all = self.impl_assoc.get(&(base, tr.to_string(), name.to_string()))?;
+        for (ips, target, at, targs) in all {
+            let mut ienv = Vec::new();
+            unify(self, target, t, ips, &mut ienv);
+            if let Some(w) = want.filter(|_| all.len() > 1) {
+                let have: Option<Vec<Ty>> = targs.iter().map(|a| self.ty_in(a, &ienv)).collect();
+                if have.as_deref() != Some(w) {
+                    continue;
+                }
+            }
+            return self.ty_in(at, &ienv);
+        }
+        None
+    }
+
+    fn ty_in(&self, t: &TypeExpr, env: &[(String, Ty)]) -> Option<Ty> {
+        match t {
+            TypeExpr::Named { name, legacy: None, .. } => {
+                if let Some((_, t)) = env.iter().find(|(n, _)| n == name) {
+                    return Some(t.clone());
+                }
+                if name == "Writer" {
+                    return Some(Ty::Writer);
+                }
+                if let Some(target) = self.aliases.get(name) {
+                    return self.ty_in(target, env);
+                }
+                if let Some(v) = parse_int_literal(name) {
+                    return Some(Ty::Num(v as i128));
+                }
+                Ty::prim(name)
+                    .or_else(|| self.has_struct(name).then(|| Ty::Struct(name.clone())))
+                    .or_else(|| self.enums.get(name).filter(|e| e.0.generics.is_empty()).map(|_| Ty::Enum(name.clone(), Vec::new())))
+            }
+            TypeExpr::Generic { name, args, .. } => {
+                let args: Vec<Ty> = args.iter().map(|a| self.ty_in(&a.0, env)).collect::<Option<_>>()?;
+                if name == "Result" && args.len() == 2 {
+                    return Some(Ty::Result(Box::new(args[0].clone()), Box::new(args[1].clone())));
+                }
+                if self.gstructs.contains_key(name) {
+                    return self.instance(name, args);
+                }
+                let (decl, ..) = self.enums.get(name)?;
+                (decl.generics.len() == args.len()).then(|| Ty::Enum(name.clone(), args))
+            }
+            TypeExpr::Tuple { elems, .. } => Some(Ty::Tuple(elems.iter().map(|e| self.ty_in(&e.0, env)).collect::<Option<_>>()?)),
+            TypeExpr::Array { elem, len: Some(n), .. } => {
+                let e = self.ty_in(&elem.0, env)?;
+                let len = match env.iter().find(|(p, _)| *p == n.0) {
+                    Some((_, Ty::Num(v))) => *v as u64,
+                    _ => match parse_int_literal(&n.0) {
+                        Some(v) => v as u64,
+                        None => *self.consts.get(&n.0)? as u64,
+                    },
+                };
+                Some(Ty::Array(Box::new(e), len))
+            }
+            TypeExpr::Array { elem, len: None, .. } => Some(Ty::Slice(Box::new(self.ty_in(&elem.0, env)?))),
+            TypeExpr::Ptr { elem, .. } => Some(Ty::Ptr(Box::new(self.ty_in(&elem.0, env)?))),
+            TypeExpr::Func { ret, params, c_abi } => {
+                let r = self.ty_in(&ret.0, env)?;
+                let how = self.ret_how(&r, mark_of(&ret.0));
+                let ps = params.iter().map(|(m, t)| Some((*m, self.ty_in(&t.0, env)?))).collect::<Option<Vec<_>>>()?;
+                Some(Ty::Func(ps, Box::new(r), how, *c_abi))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn mark_of(t: &TypeExpr) -> Mode {
+    match t {
+        TypeExpr::Named { mark, .. } | TypeExpr::Tuple { mark, .. } | TypeExpr::Generic { mark, .. } | TypeExpr::Array { mark, .. } | TypeExpr::Ptr { mark, .. } => *mark,
+        TypeExpr::Func { .. } => Mode::Read,
+    }
+}
+
+/// `"a\nb"` as an LLVM constant (`c"a\0Ab\00"`) and its length with the final 0.
+fn llvm_string(text: &str) -> (String, usize) {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "\\{b:02X}");
+        }
+    }
+    out.push_str("\\00");
+    (out, text.len() + 1)
+}
+
+/// What one module needs besides its functions.
+#[derive(Default)]
+struct ModState {
+    strings: String,
+    n_str: usize,
+    decls: BTreeSet<String>,
+    /// Instances of generic code used by this module: name → (generic code, type arguments).
+    instances: BTreeMap<String, (String, Vec<(String, Ty)>)>,
+    /// Functions made for types (`#drop.T`, `#copy.T`, `#write.T`): name → (kind, type).
+    helpers: BTreeMap<String, (String, Ty)>,
+    /// Lambdas of this module: name → (the function, type arguments of the code around).
+    lambdas: BTreeMap<String, (Func, Vec<(String, Ty)>)>,
+}
+
+impl ModState {
+    fn string(&mut self, text: &str) -> String {
+        let (lit, len) = llvm_string(text);
+        let name = format!("@.str.{}", self.n_str);
+        self.n_str += 1;
+        let _ = writeln!(self.strings, "{name} = private unnamed_addr constant [{len} x i8] c\"{lit}\"");
+        name
+    }
+}
+
+type R<T> = Result<T, ()>;
+
+/// A Flint name as part of an LLVM local name.
+fn ll_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+/// How a function gives back its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ret {
+    /// A number, `bool`, slice or nothing: as an LLVM value.
+    Value,
+    /// A new value kept in memory: the caller passes where to put it (`sret`).
+    Sret,
+    /// A borrow (of a parameter): its address.
+    Borrow,
+}
+
+/// What a call needs to know about a function.
+#[derive(Clone)]
+struct Sig {
+    ret: Ty,
+    how: Ret,
+    /// How every parameter takes its argument (a method's receiver is the first).
+    params: Vec<(Mode, Ty)>,
+    /// Called the C way (`extern "C" i32 fn f(...) { ... }` or a value of such a type):
+    /// small integers and `bool` are widened as C does.
+    c: bool,
+}
+
+/// How C passes a small integer or `bool` (LLVM attribute, with a leading space).
+fn c_attr(t: &Ty) -> &'static str {
+    match t {
+        Ty::Bool | Ty::Int(8 | 16, false) => " zeroext",
+        Ty::Int(8 | 16, true) => " signext",
+        _ => "",
+    }
+}
+
+impl Sig {
+    fn param_ll(ctx: &Ctx, m: Mode, t: &Ty) -> String {
+        if t.is_mem() || (m == Mode::Mut && !matches!(t, Ty::Slice(_))) { "ptr".into() } else { ctx.ll(t) }
+    }
+    fn ret_ll(&self, ctx: &Ctx) -> String {
+        match self.how {
+            Ret::Value if self.c && !c_attr(&self.ret).is_empty() => format!("{} {}", c_attr(&self.ret).trim_start(), ctx.ll(&self.ret)),
+            Ret::Value => ctx.ll(&self.ret),
+            Ret::Sret => "void".into(),
+            Ret::Borrow => "ptr".into(),
+        }
+    }
+    fn decl(&self, ctx: &Ctx, name: &str) -> String {
+        let mut ps: Vec<String> = Vec::new();
+        if self.how == Ret::Sret {
+            ps.push("ptr".into());
+        }
+        ps.extend(self.params.iter().map(|(m, t)| format!("{}{}", Self::param_ll(ctx, *m, t), if self.c { c_attr(t) } else { "" })));
+        format!("{} {}({})", self.ret_ll(ctx), symbol(name), ps.join(", "))
+    }
+}
+
+/// Every `linkonce_odr` function gets its own COMDAT group: on Windows (COFF)
+/// the linker keeps one copy only of functions in such a group and reports
+/// the others as duplicate symbols (ELF and Mach-O work either way).
+fn with_comdats(ir: &str) -> String {
+    let mut groups = String::new();
+    let mut out = String::with_capacity(ir.len() + 256);
+    for line in ir.split_inclusive('\n') {
+        let sym = line.strip_prefix("define linkonce_odr ").and_then(|rest| {
+            let at = rest.find("@\"")?;
+            let end = rest[at + 2..].find('"')? + at + 3;
+            Some(rest[at..end].to_string())
+        });
+        match (sym, line.trim_end().strip_suffix(" {")) {
+            (Some(sym), Some(head)) => {
+                let _ = writeln!(groups, "${} = comdat any", &sym[1..]);
+                out.push_str(head);
+                out.push_str(" comdat {\n");
+            }
+            _ => out.push_str(line),
+        }
+    }
+    if groups.is_empty() {
+        return out;
+    }
+    groups.push('\n');
+    groups + &out
+}
+
+/// The signature of a function (with `receiver` for a method), or why it is not supported.
+fn signature(ctx: &Ctx, f: &Func, receiver: Option<(Mode, Ty)>, env: &[(String, Ty)]) -> Result<Sig, Diag> {
+    let ret = ctx.ty_in(&f.ret.0, env).ok_or_else(|| unsupported(f.ret.1.clone(), "this return type"))?;
+    let how = ctx.ret_how(&ret, mark_of(&f.ret.0));
+    let mut params: Vec<(Mode, Ty)> = receiver.into_iter().collect();
+    for p in &f.params {
+        match ctx.ty_in(&p.ty.0, env).filter(|t| *t != Ty::Void) {
+            Some(t) => params.push((p.mode, t)),
+            None => return Err(unsupported(p.ty.1.clone(), "a parameter of this type")),
+        }
+    }
+    Ok(Sig { ret, how, params, c: f.c_export })
+}
+
+/// A local variable.
+#[derive(Clone)]
+struct Var {
+    /// The address of the value, or (with `by_ref`) of a pointer to it.
+    slot: String,
+    t: Ty,
+    by_ref: bool,
+    /// Memory for an owned value of a `by_ref` variable.
+    backing: Option<String>,
+    /// For values that need cleaning up: an `i1` that says whether the
+    /// variable owns a value right now (it is cleared when the value is given away).
+    flag: Option<String>,
+}
+
+/// Generates the body of one function.
+struct Gen<'a> {
+    /// The widened arguments of `...` for the C call being made.
+    c_extra: Option<Vec<String>>,
+    project: &'a Project,
+    info: &'a Info,
+    ctx: &'a Ctx,
+    module: usize,
+    st: &'a mut ModState,
+    externs: &'a mut BTreeMap<String, String>,
+    errs: Vec<Diag>,
+    allocas: String,
+    body: String,
+    n: usize,
+    /// Label of the block being written.
+    cur: String,
+    terminated: bool,
+    scopes: Vec<HashMap<String, Var>>,
+    /// (break target, continue target, number of scopes, number of temporaries) of the loops around.
+    loops: Vec<(String, String, usize, usize)>,
+    /// Per scope: the variables that may own a value to clean up, in the order they were made.
+    owned: Vec<Vec<Var>>,
+    /// New values of the statement being compiled that nobody took yet:
+    /// address, type and the `i1` that says whether it still must be cleaned up.
+    temps: Vec<(String, Ty, String)>,
+    /// The index of the last element (`$`) of the arrays being indexed, as i64.
+    dollars: Vec<String>,
+    sig: Sig,
+    /// The type the next expression must have, when the place it goes to
+    /// knows it (`Option<i32> x = None;`, `return Ok(1);`).
+    hint: Option<Ty>,
+    /// The address of a method's receiver, already found (through `deref`).
+    recv_override: Option<String>,
+    /// The next call of a `mut i32 fn` gives the address of the number, not its value.
+    want_addr: bool,
+    /// The type arguments of the generic code being compiled (`T` = `i32`, `N` = 4).
+    env: Vec<(String, Ty)>,
+}
+
+impl<'a> Gen<'a> {
+    fn fail<T>(&mut self, span: &Span, what: &str) -> R<T> {
+        self.errs.push(unsupported(span.clone(), what));
+        Err(())
+    }
+
+    fn tmp(&mut self) -> String {
+        self.n += 1;
+        format!("%t{}", self.n)
+    }
+
+    fn new_label(&mut self, base: &str) -> String {
+        self.n += 1;
+        format!("{base}{}", self.n)
+    }
+
+    fn ll(&self, t: &Ty) -> String {
+        self.ctx.ll(t)
+    }
+
+    fn ty_of(&self, t: &TypeExpr) -> Option<Ty> {
+        self.ctx.ty_in(t, &self.env)
+    }
+
+    /// The value of a number parameter (`N`) of the generic code being compiled.
+    fn num_param(&self, name: &str) -> Option<i128> {
+        match self.env.iter().find(|(n, _)| n == name) {
+            Some((_, Ty::Num(v))) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// What `recv.method(...)` / `Type::method(...)` calls for a value of type `t`:
+    /// a plain function, or generic code with its type arguments.
+    fn method_target(&self, t: &Ty, method: &str) -> Option<(String, Vec<(String, Ty)>)> {
+        let (name, template) = match t {
+            Ty::Struct(n) => (n.clone(), self.ctx.insts.borrow().get(n).map(|i| i.0.clone())),
+            Ty::Enum(n, a) => (n.clone(), (!a.is_empty()).then(|| n.clone())),
+            _ => return None,
+        };
+        let plain = format!("{name}::{method}");
+        if template.is_none() && self.ctx.fns.contains_key(&plain) {
+            return Some((plain, Vec::new()));
+        }
+        let base = template.clone().unwrap_or(name.clone());
+        let key = format!("{base}::{method}");
+        if let Some(g) = self.ctx.gfns.get(&key) {
+            let mut env = Vec::new();
+            if let Some(o) = &g.owner {
+                unify(self.ctx, o, t, &g.params, &mut env);
+            }
+            return Some((key, env));
+        }
+        // The default body of a trait method, with `Self` = this type.
+        let d = self.ctx.defaults.get(&plain).or_else(|| self.ctx.defaults.get(&key))?.clone();
+        if !self.ctx.gfns.contains_key(&d) {
+            return None;
+        }
+        let mut env = vec![("Self".to_string(), t.clone())];
+        // A generic trait: its parameters are the arguments of this type's impl.
+        let tr = d.split("::").next().unwrap_or_default().to_string();
+        if let (Some(names), Some((ips, target, args))) = (self.ctx.trait_params.get(&tr), self.ctx.trait_args.get(&(base, tr.clone()))) {
+            let mut ienv = Vec::new();
+            unify(self.ctx, target, t, ips, &mut ienv);
+            for (n, a) in names.iter().zip(args) {
+                env.push((n.clone(), self.ctx.ty_in(&a.0, &ienv)?));
+            }
+        }
+        let mut all = vec![tr.clone()];
+        let mut i = 0;
+        while i < all.len() {
+            for s in self.ctx.trait_supers.get(&all[i]).cloned().unwrap_or_default() {
+                if !all.contains(&s) {
+                    all.push(s);
+                }
+            }
+            i += 1;
+        }
+        for tr in all {
+            for a in self.ctx.trait_assoc.get(&tr).cloned().unwrap_or_default() {
+                if let Some(at) = self.ctx.assoc_ty(t, &tr, &a, None) {
+                    env.push((format!("Self::{a}"), at.clone()));
+                    env.push((a, at));
+                }
+            }
+        }
+        Some((d, env))
+    }
+
+    /// `T::Output` for the `where` clauses of generic code: added to its parameters.
+    fn with_assoc(&self, key: &str, mut env: Vec<(String, Ty)>) -> Vec<(String, Ty)> {
+        let Some(g) = self.ctx.gfns.get(key) else { return env };
+        for w in &g.func.wheres {
+            let Some((_, t)) = env.iter().find(|(n, _)| *n == w.param.0).cloned() else { continue };
+            let mut trs: Vec<String> = w.traits.iter().map(|t| t.0.clone()).collect();
+            // `where T : Mul<f64>`: the trait's arguments, to pick the impl.
+            let wants: Vec<Option<Vec<Ty>>> = w.trait_args.iter().map(|args| args.iter().map(|a| self.ctx.ty_in(&a.0, &env)).collect()).collect();
+            let mut i = 0;
+            while i < trs.len() {
+                for s in self.ctx.trait_supers.get(&trs[i]).cloned().unwrap_or_default() {
+                    if !trs.contains(&s) {
+                        trs.push(s);
+                    }
+                }
+                i += 1;
+            }
+            for tr in &trs {
+                for a in self.ctx.trait_assoc.get(tr).cloned().unwrap_or_default() {
+                    let name = format!("{}::{a}", w.param.0);
+                    if env.iter().any(|(n, _)| *n == name) {
+                        continue;
+                    }
+                    let want = w.traits.iter().position(|x| x.0 == *tr).and_then(|i| wants.get(i).cloned().flatten()).filter(|v| !v.is_empty());
+                    if let Some(at) = self.ctx.assoc_ty(&t, tr, &a, want.as_deref()) {
+                        env.push((name, at));
+                    }
+                }
+            }
+        }
+        env
+    }
+
+    /// The signature of a function to call, without making an instance yet.
+    fn peek_sig(&self, key: &str, env: &[(String, Ty)]) -> Option<Sig> {
+        if let Some(s) = self.ctx.fns.get(key) {
+            return Some(s.clone());
+        }
+        let env = &self.with_assoc(key, env.to_vec())[..];
+        let g = self.ctx.gfns.get(key)?;
+        let receiver = match (&g.receiver, &g.owner) {
+            (Some(m), Some(o)) => Some((*m, self.ctx.ty_in(o, env)?)),
+            _ => None,
+        };
+        signature(self.ctx, &g.func, receiver, env).ok()
+    }
+
+    /// The name and signature of the function to call; generic code gets an
+    /// instance in this module.
+    fn resolve(&mut self, key: &str, env: Vec<(String, Ty)>) -> Option<(String, Sig)> {
+        let env = self.with_assoc(key, env);
+        let sig = self.peek_sig(key, &env)?;
+        if self.ctx.fns.contains_key(key) {
+            return Some((key.to_string(), sig));
+        }
+        let inst = format!("{key}<{}>", env.iter().map(|(_, t)| mangle(t)).collect::<Vec<_>>().join(","));
+        self.st.instances.entry(inst.clone()).or_insert((key.to_string(), env));
+        Some((inst, sig))
+    }
+
+    fn emit(&mut self, line: &str) {
+        if self.terminated {
+            // Code after `return`/`break`: a block nothing jumps to.
+            let l = self.new_label("dead");
+            self.start(&l);
+        }
+        self.body.push_str("  ");
+        self.body.push_str(line);
+        self.body.push('\n');
+    }
+
+    /// Ends the block with a jump / `ret` / `unreachable`.
+    fn term(&mut self, line: &str) {
+        if !self.terminated {
+            self.emit(line);
+            self.terminated = true;
+        }
+    }
+
+    fn br(&mut self, label: &str) {
+        self.term(&format!("br label %{label}"));
+    }
+
+    fn start(&mut self, label: &str) {
+        if !self.terminated {
+            self.body.push_str(&format!("  br label %{label}\n"));
+        }
+        self.body.push_str(&format!("{label}:\n"));
+        self.cur = label.to_string();
+        self.terminated = false;
+    }
+
+    /// Memory in the function's frame for a value of type `t`.
+    fn alloca(&mut self, t: &Ty, name: &str) -> String {
+        self.n += 1;
+        let slot = format!("%{name}.{}", self.n);
+        // `void` (e.g. the value in `Ok(v)` of `Result<void, E>`) takes no memory
+        let ll = if *t == Ty::Void { "{}".to_string() } else { self.ll(t) };
+        let _ = writeln!(self.allocas, "  {slot} = alloca {ll}");
+        slot
+    }
+
+    fn alloca_ptr(&mut self, name: &str) -> String {
+        self.n += 1;
+        let slot = format!("%{name}.{}", self.n);
+        let _ = writeln!(self.allocas, "  {slot} = alloca ptr");
+        slot
+    }
+
+    /// Copies a value kept in memory.
+    fn copy_mem(&mut self, dst: &str, src: &str, t: &Ty) {
+        self.st.decls.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
+        let size = format!("ptrtoint (ptr getelementptr ({}, ptr null, i32 1) to i64)", self.ll(t));
+        self.emit(&format!("call void @llvm.memmove.p0.p0.i64(ptr {dst}, ptr {src}, i64 {size}, i1 false)"));
+    }
+
+    /// Writes a value (an LLVM value, or the address of a memory value) to `addr`.
+    fn store(&mut self, addr: &str, v: &str, t: &Ty) {
+        if *t == Ty::Void {
+            return;
+        }
+        if t.is_mem() {
+            self.claim(v, t);
+            self.copy_mem(addr, v, t);
+        } else {
+            let ll = self.ll(t);
+            self.emit(&format!("store {ll} {v}, ptr {addr}"));
+        }
+    }
+
+    /// Reads the value at `addr` (memory values stay where they are).
+    fn load(&mut self, addr: &str, t: &Ty) -> String {
+        if *t == Ty::Void {
+            return "0".into();
+        }
+        if t.is_mem() {
+            return addr.to_string();
+        }
+        let r = self.tmp();
+        let ll = self.ll(t);
+        self.emit(&format!("{r} = load {ll}, ptr {addr}"));
+        r
+    }
+
+    /// `file:line:col` of a span.
+    fn loc(&self, span: &Span) -> String {
+        let i = self.project.file_at(span.start);
+        let f = &self.project.files[i];
+        let off = span.start.saturating_sub(f.base).min(f.src.len());
+        let before = &f.src[..off];
+        let line = before.matches('\n').count() + 1;
+        let col = before.rfind('\n').map(|p| before[p + 1..].chars().count()).unwrap_or(before.chars().count()) + 1;
+        format!("{}:{line}:{col}", f.name)
+    }
+
+    /// Stops the program with `msg` when `cond` (an `i1`) is true.
+    fn panic_if(&mut self, cond: &str, msg: &str, span: &Span) {
+        let text = format!("runtime error: {msg} (at {})", self.loc(span));
+        let s = self.st.string(&text);
+        self.st.decls.insert("declare void @flint_panic(ptr)".into());
+        let bad = self.new_label("panic");
+        let ok = self.new_label("ok");
+        self.term(&format!("br i1 {cond}, label %{bad}, label %{ok}"));
+        self.start(&bad);
+        self.emit(&format!("call void @flint_panic(ptr {s})"));
+        self.term("unreachable");
+        self.start(&ok);
+    }
+
+    /// Calls a runtime function that reports a bad index or slice and stops.
+    fn panic_call_if(&mut self, cond: &str, call: &str) {
+        let bad = self.new_label("panic");
+        let ok = self.new_label("ok");
+        self.term(&format!("br i1 {cond}, label %{bad}, label %{ok}"));
+        self.start(&bad);
+        self.emit(call);
+        self.term("unreachable");
+        self.start(&ok);
+    }
+
+    fn var(&self, name: &str) -> Option<Var> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned()).or_else(|| {
+            // A `const`/`static`: its memory is a global of the program.
+            let (t, _) = self.ctx.globals.get(name)?;
+            Some(Var { slot: symbol(name), t: t.clone(), by_ref: false, backing: None, flag: None })
+        })
+    }
+
+    /// A new variable holding a number, `bool` or slice.
+    fn declare(&mut self, name: &str, ty: &Ty) -> String {
+        let slot = self.alloca(ty, &format!("v.{}", ll_name(name)));
+        self.scopes.last_mut().unwrap().insert(name.to_string(), Var { slot: slot.clone(), t: ty.clone(), by_ref: false, backing: None, flag: None });
+        slot
+    }
+
+    /// A new variable holding a memory value: a pointer to it, and memory for
+    /// a value it owns.
+    fn declare_mem(&mut self, name: &str, ty: &Ty) -> Var {
+        let slot = self.alloca_ptr(&format!("v.{}", ll_name(name)));
+        let backing = self.alloca(ty, &format!("own.{}", ll_name(name)));
+        let flag = self.ctx.needs_drop(ty).then(|| self.flag_alloca());
+        let v = Var { slot, t: ty.clone(), by_ref: true, backing: Some(backing), flag };
+        self.scopes.last_mut().unwrap().insert(name.to_string(), v.clone());
+        if v.flag.is_some() {
+            self.owned.last_mut().unwrap().push(v.clone());
+        }
+        v
+    }
+
+    /// The address of a variable's value.
+    fn var_addr(&mut self, v: &Var) -> String {
+        if v.by_ref {
+            let r = self.tmp();
+            self.emit(&format!("{r} = load ptr, ptr {}", v.slot));
+            r
+        } else {
+            v.slot.clone()
+        }
+    }
+
+    fn lit_ty(&self, span: &Span) -> Option<Ty> {
+        self.info.lits.get(&(span.start, span.end)).copied().and_then(Ty::from_type)
+    }
+
+    /// The LLVM constant for the value of a `const`/`static` (`decls`: all globals by
+    /// name), if it can be data in the program image.
+    fn const_value(&self, e: &Spanned<Expr>, t: &Ty, decls: &HashMap<&str, &GlobalDecl>, depth: u32) -> Option<String> {
+        if depth > 64 {
+            return None;
+        }
+        if let Expr::Var(n) = &e.0 {
+            let d = decls.get(n.as_str())?;
+            return self.const_value(d.value.as_ref()?, t, decls, depth + 1);
+        }
+        let float = |e: &Expr| -> Option<f64> {
+            match e {
+                Expr::Float(x) => Some(parse_float_literal(x)),
+                Expr::Int(x) => parse_int_literal(x).map(|v| v as f64),
+                _ => None,
+            }
+        };
+        let is_zero = |v: &str| matches!(v, "0" | "false" | "null" | "zeroinitializer" | "0x0000000000000000");
+        match (t, &e.0) {
+            (Ty::Bool, Expr::Bool(b)) => Some(b.to_string()),
+            (Ty::F32 | Ty::F64, Expr::Unary(UnOp::Neg, x)) => Some(Self::float_const(-float(&x.0)?, t)),
+            (Ty::F32 | Ty::F64, x) => Some(Self::float_const(float(x)?, t)),
+            (Ty::Int(bits, _), x) => const_int(x, &self.ctx.consts).map(|v| Self::int_const(v as u128, *bits)),
+            (Ty::Ptr(_), Expr::PtrCast { inner, .. }) => {
+                let v = const_int(&inner.0, &self.ctx.consts)?;
+                Some(if v == 0 { "null".into() } else { format!("inttoptr (i64 {} to ptr)", Self::int_const(v as u128, 64)) })
+            }
+            (Ty::Struct(n), Expr::StructLit { targs, fields, .. }) if targs.is_empty() && self.ctx.heap_kind(t).is_none() => {
+                let mut parts = Vec::new();
+                for (fname, ft) in self.ctx.sfields(n) {
+                    let (_, fe) = fields.iter().find(|(f, _)| f.0 == fname)?;
+                    parts.push(format!("{} {}", self.ll(&ft), self.const_value(fe, &ft, decls, depth + 1)?));
+                }
+                Some(format!("{{ {} }}", parts.join(", ")))
+            }
+            (Ty::Tuple(ts), Expr::Tuple(items)) if ts.len() == items.len() => {
+                let parts: Option<Vec<String>> = ts.iter().zip(items).map(|(t, i)| Some(format!("{} {}", self.ll(t), self.const_value(i, t, decls, depth + 1)?))).collect();
+                Some(format!("{{ {} }}", parts?.join(", ")))
+            }
+            (Ty::Array(et, n), Expr::Array(items)) if *n as usize == items.len() => {
+                let parts: Option<Vec<String>> = items.iter().map(|i| Some(format!("{} {}", self.ll(et), self.const_value(i, et, decls, depth + 1)?))).collect();
+                Some(format!("[{}]", parts?.join(", ")))
+            }
+            (Ty::Array(et, n), Expr::ArrayRepeat { value, counts }) if counts.len() == 1 => {
+                let v = if matches!(value.0, Expr::Undefined) { "zeroinitializer".to_string() } else { self.const_value(value, et, decls, depth + 1)? };
+                if is_zero(&v) {
+                    Some("zeroinitializer".into())
+                } else if *n <= 65536 {
+                    Some(format!("[{}]", vec![format!("{} {v}", self.ll(et)); *n as usize].join(", ")))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn int_const(v: u128, bits: u32) -> String {
+        let shift = 128 - bits;
+        (((v << shift) as i128) >> shift).to_string()
+    }
+
+    fn float_const(v: f64, ty: &Ty) -> String {
+        let v = if *ty == Ty::F32 { v as f32 as f64 } else { v };
+        format!("0x{:016X}", v.to_bits())
+    }
+
+    /// Whether the value of `e` is a borrow (kept by address) and not a new or copied value.
+    fn is_borrow(&self, e: &Spanned<Expr>) -> bool {
+        match &e.0 {
+            Expr::MutRef(_) | Expr::MutOf(_) => true,
+            Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_) => self.info.borrows.contains(&(e.1.start, e.1.end)),
+            Expr::MethodCall { recv, method, path: false, .. } if self.call_sig(e).is_none() => {
+                // `b.get()`, `b.getMut()` of a `Box` lend its value.
+                self.static_ty(recv).and_then(|t| self.ctx.heap_kind(&t)).is_some_and(|k| k.0 == H_BOX && (method.0 == "get" || method.0 == "getMut"))
+            }
+            Expr::Call(..) | Expr::MethodCall { .. } => self.call_sig(e).is_some_and(|s| s.how == Ret::Borrow),
+            _ => false,
+        }
+    }
+
+    /// Gives a memory variable a value: a borrow keeps the address, a new value is copied into its own memory.
+    fn bind_mem(&mut self, var: &Var, v: &str, borrow: bool) {
+        if borrow {
+            self.emit(&format!("store ptr {v}, ptr {}", var.slot));
+        } else {
+            let backing = var.backing.clone().expect("memory variable");
+            self.claim(v, &var.t);
+            self.copy_mem(&backing, v, &var.t);
+            self.emit(&format!("store ptr {backing}, ptr {}", var.slot));
+        }
+        if let Some(f) = &var.flag {
+            self.emit(&format!("store i1 {}, ptr {f}", !borrow));
+        }
+    }
+
+    // ----- cleaning up --------------------------------------------------
+
+    /// A new `i1` (false at the start of the function).
+    fn flag_alloca(&mut self) -> String {
+        self.n += 1;
+        let f = format!("%flag.{}", self.n);
+        let _ = writeln!(self.allocas, "  {f} = alloca i1\n  store i1 false, ptr {f}");
+        f
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.owned.push(Vec::new());
+    }
+
+    /// Leaves a scope: its variables' values are cleaned up (newest first).
+    fn pop_scope(&mut self) {
+        let vars = self.owned.pop().unwrap_or_default();
+        self.scopes.pop();
+        if !self.terminated {
+            for v in vars.iter().rev() {
+                self.drop_var(v);
+            }
+        }
+    }
+
+    /// Cleans up what the variables of the scopes from `depth` on own (before `return`/`break`).
+    fn drop_scopes_from(&mut self, depth: usize) {
+        if self.terminated {
+            return;
+        }
+        for i in (depth..self.owned.len()).rev() {
+            for v in self.owned[i].clone().iter().rev() {
+                self.drop_var(v);
+            }
+        }
+    }
+
+    /// Runs `body` only when the flag is set, then clears the flag.
+    fn if_flag(&mut self, flag: &str, body: impl FnOnce(&mut Self)) {
+        let c = self.tmp();
+        self.emit(&format!("{c} = load i1, ptr {flag}"));
+        let (yes, no) = (self.new_label("drop"), self.new_label("dropped"));
+        self.term(&format!("br i1 {c}, label %{yes}, label %{no}"));
+        self.start(&yes);
+        body(self);
+        self.emit(&format!("store i1 false, ptr {flag}"));
+        self.br(&no);
+        self.start(&no);
+    }
+
+    fn drop_var(&mut self, v: &Var) {
+        let Some(flag) = v.flag.clone() else { return };
+        self.if_flag(&flag, |g| {
+            let a = g.var_addr(v);
+            g.drop_at(&a, &v.t);
+        });
+    }
+
+    /// Cleans up the temporaries from `mark` on that nobody took.
+    fn drop_temps_from(&mut self, mark: usize) {
+        if self.terminated {
+            return;
+        }
+        for (a, t, flag) in self.temps[mark.min(self.temps.len())..].to_vec().into_iter().rev() {
+            self.if_flag(&flag, |g| g.drop_at(&a, &t));
+        }
+    }
+
+    fn end_temps(&mut self, mark: usize) {
+        self.drop_temps_from(mark);
+        self.temps.truncate(mark);
+    }
+
+    /// A new value (at `addr`) that must be cleaned up at the end of the statement unless something takes it.
+    fn temp(&mut self, addr: &str, t: &Ty) {
+        if !self.ctx.needs_drop(t) {
+            return;
+        }
+        let flag = self.flag_alloca();
+        self.emit(&format!("store i1 true, ptr {flag}"));
+        self.temps.push((addr.to_string(), t.clone(), flag));
+    }
+
+    fn is_temp(&self, addr: &str) -> bool {
+        self.temps.iter().any(|(a, ..)| a == addr)
+    }
+
+    /// The value at `v` is taken by a variable, field, call...: if it is a temporary, it is no longer cleaned up here.
+    fn claim(&mut self, v: &str, t: &Ty) {
+        if !self.ctx.needs_drop(t) {
+            return;
+        }
+        for (a, _, flag) in self.temps.clone() {
+            if a == v {
+                self.emit(&format!("store i1 false, ptr {flag}"));
+            }
+        }
+    }
+
+    /// `unwrap`, `or`, `try`, `match` take a `Result`/`Option`: whether its data now belongs to the code here
+    /// (a new value, or a variable given away) and not to a variable that still has it.
+    fn consume(&mut self, e: &Spanned<Expr>, addr: &str, t: &Ty) -> bool {
+        if self.is_temp(addr) {
+            self.claim(addr, t);
+            return true;
+        }
+        let e = match &e.0 {
+            Expr::Own(inner) => inner,
+            _ => e,
+        };
+        self.info.moves.contains(&(e.1.start, e.1.end))
+    }
+
+    /// The value of a variable is given away here (`own x`, `return x`): the variable no longer cleans it up.
+    fn moved(&mut self, var: &Var, span: &Span) {
+        if let Some(f) = &var.flag {
+            if self.info.moves.contains(&(span.start, span.end)) {
+                self.emit(&format!("store i1 false, ptr {f}"));
+            }
+        }
+    }
+
+    /// Cleans up the value at `addr`.
+    fn drop_at(&mut self, addr: &str, t: &Ty) {
+        if !self.ctx.needs_drop(t) {
+            return;
+        }
+        let name = self.helper("drop", t);
+        self.emit(&format!("call void {name}(ptr {addr})"));
+    }
+
+    /// A function the native compiler makes for a type (`drop`, `copy`, `write`), made in this module.
+    fn helper(&mut self, kind: &str, t: &Ty) -> String {
+        let name = format!("#{kind}.{}", mangle(t));
+        self.st.helpers.entry(name.clone()).or_insert((kind.to_string(), t.clone()));
+        symbol(&name)
+    }
+
+    /// A copy of the value at `src` in `dst` with its own heap memory (`x.copy()`).
+    fn deep_copy(&mut self, dst: &str, src: &str, t: &Ty) {
+        if !self.ctx.needs_drop(t) {
+            self.copy_mem(dst, src, t);
+            return;
+        }
+        let name = self.helper("copy", t);
+        self.emit(&format!("call void {name}(ptr {dst}, ptr {src})"));
+    }
+
+    /// `x := value` / `T x = value`.
+    fn bind_new(&mut self, name: &str, value: &Spanned<Expr>, declared: Option<&Spanned<TypeExpr>>) -> R<()> {
+        let hint = declared.and_then(|d| self.ty_of(&d.0));
+        let (v, t) = self.expr_with(value, hint)?;
+        if let Some(d) = declared {
+            if self.ty_of(&d.0).as_ref() != Some(&t) {
+                return self.fail(&d.1, "a variable of this type");
+            }
+        }
+        if t == Ty::Void {
+            return self.fail(&value.1, "this value");
+        }
+        if t.is_mem() {
+            let var = self.declare_mem(name, &t);
+            let borrow = self.is_borrow(value);
+            self.bind_mem(&var, &v, borrow);
+        } else {
+            let slot = self.declare(name, &t);
+            self.store(&slot, &v, &t);
+        }
+        Ok(())
+    }
+
+    // ----- statements ---------------------------------------------------
+
+    fn block(&mut self, block: &Block) -> R<()> {
+        self.push_scope();
+        let mut ok = Ok(());
+        for s in block {
+            if self.stmt(s).is_err() {
+                ok = Err(());
+            }
+        }
+        self.pop_scope();
+        ok
+    }
+
+    /// One statement; the new values it made and nobody took are cleaned up at its end.
+    fn stmt(&mut self, s: &Spanned<Stmt>) -> R<()> {
+        let mark = self.temps.len();
+        let r = self.stmt_inner(s);
+        self.end_temps(mark);
+        r
+    }
+
+    fn stmt_inner(&mut self, (stmt, span): &Spanned<Stmt>) -> R<()> {
+        match stmt {
+            Stmt::Let { name, value, ty, .. } => self.bind_new(&name.0, value, ty.as_ref())?,
+            Stmt::Const { name, value, ty } => {
+                if let Some(n) = const_int(&value.0, &self.ctx.consts) {
+                    // Usable as an array length (`i32[N]`).
+                    self.env.push((name.0.clone(), Ty::Num(n)));
+                }
+                self.bind_new(&name.0, value, Some(ty))?
+            }
+            Stmt::Uninit { ty, name, .. } => {
+                let Some(t) = self.ty_of(&ty.0).filter(|t| *t != Ty::Void) else {
+                    return self.fail(&ty.1, "a variable of this type");
+                };
+                if t.is_mem() {
+                    self.declare_mem(&name.0, &t);
+                } else {
+                    self.declare(&name.0, &t);
+                }
+            }
+            Stmt::LetTuple { names, value } => {
+                let (addr, t) = self.expr(value)?;
+                let Ty::Tuple(items) = t else { return self.fail(&value.1, "this value") };
+                let tl = self.ll(&Ty::Tuple(items.clone()));
+                for (i, ((_, name), it)) in names.iter().zip(&items).enumerate() {
+                    if name.0 == "_" {
+                        continue;
+                    }
+                    let a = self.tmp();
+                    self.emit(&format!("{a} = getelementptr {tl}, ptr {addr}, i32 0, i32 {i}"));
+                    if it.is_mem() {
+                        let var = self.declare_mem(&name.0, it);
+                        self.bind_mem(&var, &a, false);
+                    } else {
+                        let v = self.load(&a, it);
+                        let slot = self.declare(&name.0, it);
+                        self.store(&slot, &v, it);
+                    }
+                }
+            }
+            Stmt::Asm { template, operands } => self.inline_asm(template, operands)?,
+            Stmt::Assign { target, value } => {
+                if target.is_plain_var() {
+                    let Some(var) = self.var(&target.root.0) else { return self.fail(&target.root.1, "this variable") };
+                    let through = self.info.write_through.contains(&(target.root.1.start, target.root.1.end));
+                    let (v, _) = self.expr_with(value, Some(var.t.clone()))?;
+                    if var.t.is_mem() && var.by_ref && !through && var.backing.is_some() {
+                        let borrow = self.is_borrow(value);
+                        // The old value (if the variable owns one) is cleaned up first.
+                        self.drop_var(&var);
+                        self.bind_mem(&var, &v, borrow);
+                    } else {
+                        let addr = self.var_addr(&var);
+                        self.drop_at(&addr, &var.t);
+                        self.store(&addr, &v, &var.t);
+                    }
+                } else {
+                    let hint = self.static_ty(&target.to_expr());
+                    let (v, _) = self.expr_with(value, hint)?;
+                    let (addr, t) = self.place_addr(target)?;
+                    self.drop_at(&addr, &t);
+                    self.store(&addr, &v, &t);
+                }
+            }
+            Stmt::If { cond, then_block, else_block } => {
+                let c = self.cond(cond)?;
+                let then_l = self.new_label("then");
+                let else_l = self.new_label("else");
+                let end = self.new_label("endif");
+                self.term(&format!("br i1 {c}, label %{then_l}, label %{}", if else_block.is_some() { &else_l } else { &end }));
+                self.start(&then_l);
+                let a = self.block(then_block);
+                self.br(&end);
+                let b = match else_block {
+                    Some(e) => {
+                        self.start(&else_l);
+                        let b = self.block(e);
+                        self.br(&end);
+                        b
+                    }
+                    None => Ok(()),
+                };
+                self.start(&end);
+                a.and(b)?;
+            }
+            Stmt::While { cond, body } => {
+                let head = self.new_label("while");
+                let body_l = self.new_label("body");
+                let end = self.new_label("endwhile");
+                self.start(&head);
+                let c = self.cond(cond)?;
+                self.term(&format!("br i1 {c}, label %{body_l}, label %{end}"));
+                self.start(&body_l);
+                self.loops.push((end.clone(), head.clone(), self.scopes.len(), self.temps.len()));
+                let r = self.block(body);
+                self.loops.pop();
+                self.br(&head);
+                self.start(&end);
+                r?;
+            }
+            Stmt::DoWhile { body, cond } => {
+                let body_l = self.new_label("do");
+                let test = self.new_label("dotest");
+                let end = self.new_label("enddo");
+                self.start(&body_l);
+                self.loops.push((end.clone(), test.clone(), self.scopes.len(), self.temps.len()));
+                let r = self.block(body);
+                self.loops.pop();
+                self.start(&test);
+                let c = self.cond(cond)?;
+                self.term(&format!("br i1 {c}, label %{body_l}, label %{end}"));
+                self.start(&end);
+                r?;
+            }
+            Stmt::For { init, cond, step, body } => {
+                self.push_scope();
+                let r = self.for_loop(init, cond, step, body);
+                self.pop_scope();
+                r?;
+            }
+            Stmt::Foreach { var, iter: ForeachIter::Range { lo, hi, inclusive }, body, .. } => {
+                self.push_scope();
+                let r = self.range_loop(var, lo, hi, *inclusive, body);
+                self.pop_scope();
+                r?;
+            }
+            Stmt::Foreach { var, iter: ForeachIter::Items(items), body, mutable } => {
+                self.push_scope();
+                let r = self.items_loop(var, items, *mutable, body);
+                self.pop_scope();
+                r?;
+            }
+            Stmt::Break | Stmt::Continue => {
+                let Some((brk, cont, depth, mark)) = self.loops.last().cloned() else { return Ok(()) };
+                self.drop_temps_from(mark);
+                self.drop_scopes_from(depth);
+                self.br(if matches!(stmt, Stmt::Break) { &brk } else { &cont });
+            }
+            Stmt::Return(v) => match v {
+                Some(e) => {
+                    let (x, t) = if self.sig.how == Ret::Borrow && !self.sig.ret.is_mem() {
+                        // `return mut this.values[i];` in a `mut i32 fn`: its address.
+                        self.ret_addr(e)?
+                    } else {
+                        self.expr_with(e, Some(self.sig.ret.clone()))?
+                    };
+                    if self.sig.how == Ret::Sret {
+                        self.store("%ret", &x, &t);
+                    }
+                    self.drop_temps_from(0);
+                    self.drop_scopes_from(0);
+                    match self.sig.how {
+                        Ret::Sret => self.term("ret void"),
+                        Ret::Borrow => self.term(&format!("ret ptr {x}")),
+                        Ret::Value => {
+                            let ll = self.ll(&t);
+                            self.term(&format!("ret {ll} {x}"));
+                        }
+                    }
+                }
+                None => {
+                    self.drop_temps_from(0);
+                    self.drop_scopes_from(0);
+                    let line = if self.sig.ret == Ty::Void { "ret void".to_string() } else { format!("ret {} 0", self.ll(&self.sig.ret)) };
+                    self.term(&line);
+                }
+            },
+            Stmt::Expr(e) => {
+                self.expr(e)?;
+            }
+            Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b)?,
+            Stmt::Match { value, arms } => self.match_stmt(value, arms, span)?,
+            Stmt::DerefAssign { target, value } => {
+                // `*p = v`, `(*p).x = v`: writes where the pointer points.
+                let hint = self.static_ty(target);
+                let (v, _) = self.expr_with(value, hint)?;
+                let (addr, t) = self.addr_of(target)?;
+                self.drop_at(&addr, &t);
+                self.store(&addr, &v, &t);
+            }
+        }
+        Ok(())
+    }
+
+    fn for_loop(&mut self, init: &[Spanned<Stmt>], cond: &Option<Spanned<Expr>>, step: &[Spanned<Stmt>], body: &Block) -> R<()> {
+        for s in init {
+            self.stmt(s)?;
+        }
+        let head = self.new_label("for");
+        let body_l = self.new_label("forbody");
+        let step_l = self.new_label("forstep");
+        let end = self.new_label("endfor");
+        self.start(&head);
+        match cond {
+            Some(c) => {
+                let c = self.cond(c)?;
+                self.term(&format!("br i1 {c}, label %{body_l}, label %{end}"));
+            }
+            None => self.br(&body_l),
+        }
+        self.start(&body_l);
+        self.loops.push((end.clone(), step_l.clone(), self.scopes.len(), self.temps.len()));
+        let r = self.block(body);
+        self.loops.pop();
+        self.start(&step_l);
+        for s in step {
+            self.stmt(s)?;
+        }
+        self.br(&head);
+        self.start(&end);
+        r
+    }
+
+    fn range_loop(&mut self, var: &Spanned<String>, lo: &Spanned<Expr>, hi: &Spanned<Expr>, inclusive: bool, body: &Block) -> R<()> {
+        let (lo_v, t) = self.expr(lo)?;
+        let (hi_v, _) = self.expr(hi)?;
+        let Ty::Int(_, signed) = t else { return self.fail(&lo.1, "this range") };
+        let ll = self.ll(&t);
+        let counter = self.alloca(&t, "i");
+        self.emit(&format!("store {ll} {lo_v}, ptr {counter}"));
+        let cmp = match (inclusive, signed) {
+            (true, true) => "sle",
+            (true, false) => "ule",
+            (false, true) => "slt",
+            (false, false) => "ult",
+        };
+        let first = self.tmp();
+        self.emit(&format!("{first} = icmp {cmp} {ll} {lo_v}, {hi_v}"));
+        let body_l = self.new_label("each");
+        let next = self.new_label("eachnext");
+        let end = self.new_label("endeach");
+        self.term(&format!("br i1 {first}, label %{body_l}, label %{end}"));
+        self.start(&body_l);
+        let i = self.tmp();
+        self.emit(&format!("{i} = load {ll}, ptr {counter}"));
+        self.push_scope();
+        let slot = self.declare(&var.0, &t);
+        self.emit(&format!("store {ll} {i}, ptr {slot}"));
+        self.loops.push((end.clone(), next.clone(), self.scopes.len(), self.temps.len()));
+        let r = self.block(body);
+        self.loops.pop();
+        self.pop_scope();
+        self.start(&next);
+        // `i` is compared before it grows, so the counter never overflows.
+        let cur = self.tmp();
+        self.emit(&format!("{cur} = load {ll}, ptr {counter}"));
+        let limit = if inclusive {
+            hi_v.clone()
+        } else {
+            let l = self.tmp();
+            self.emit(&format!("{l} = sub {ll} {hi_v}, 1"));
+            l
+        };
+        let last = self.tmp();
+        self.emit(&format!("{last} = icmp eq {ll} {cur}, {limit}"));
+        let grow = self.new_label("eachgrow");
+        self.term(&format!("br i1 {last}, label %{end}, label %{grow}"));
+        self.start(&grow);
+        let nx = self.tmp();
+        self.emit(&format!("{nx} = add {ll} {cur}, 1"));
+        self.emit(&format!("store {ll} {nx}, ptr {counter}"));
+        self.br(&body_l);
+        self.start(&end);
+        r
+    }
+
+    /// `foreach (x in a)`, `foreach (mut x in a)` over an array or a slice.
+    fn items_loop(&mut self, var: &Spanned<String>, items: &Spanned<Expr>, mutable: bool, body: &Block) -> R<()> {
+        let (p, len, el) = if self.info.iter_calls.contains(&(items.1.start, items.1.end)) {
+            // `impl Iterable`: the loop goes through `x.iter()`.
+            let (a, t) = self.addr_of(items)?;
+            let Some((key, env)) = self.method_target(&t, "iter") else { return self.fail(&items.1, "a loop over this value") };
+            let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(&items.1, "a loop over this value") };
+            let (v, vt) = self.emit_call(&name, &sig, vec![format!("ptr {a}")])?;
+            self.view_of(v, vt, &items.1)?
+        } else {
+            self.view(items)?
+        };
+        let el_ll = self.ll(&el);
+        let counter = self.alloca(&I64, "i");
+        self.emit(&format!("store i64 0, ptr {counter}"));
+        let head = self.new_label("items");
+        let body_l = self.new_label("item");
+        let next = self.new_label("itemnext");
+        let end = self.new_label("enditems");
+        self.start(&head);
+        let i = self.tmp();
+        self.emit(&format!("{i} = load i64, ptr {counter}"));
+        let c = self.tmp();
+        self.emit(&format!("{c} = icmp slt i64 {i}, {len}"));
+        self.term(&format!("br i1 {c}, label %{body_l}, label %{end}"));
+        self.start(&body_l);
+        let a = self.tmp();
+        self.emit(&format!("{a} = getelementptr {el_ll}, ptr {p}, i64 {i}"));
+        self.push_scope();
+        if el.is_mem() {
+            let v = self.declare_mem(&var.0, &el);
+            self.bind_mem(&v, &a, true);
+        } else if mutable {
+            // Changes go to the element itself.
+            self.scopes.last_mut().unwrap().insert(var.0.clone(), Var { slot: a.clone(), t: el.clone(), by_ref: false, backing: None, flag: None });
+        } else {
+            let v = self.load(&a, &el);
+            let slot = self.declare(&var.0, &el);
+            self.store(&slot, &v, &el);
+        }
+        self.loops.push((end.clone(), next.clone(), self.scopes.len(), self.temps.len()));
+        let r = self.block(body);
+        self.loops.pop();
+        self.pop_scope();
+        self.start(&next);
+        let i2 = self.tmp();
+        self.emit(&format!("{i2} = load i64, ptr {counter}"));
+        let i3 = self.tmp();
+        self.emit(&format!("{i3} = add i64 {i2}, 1"));
+        self.emit(&format!("store i64 {i3}, ptr {counter}"));
+        self.br(&head);
+        self.start(&end);
+        r
+    }
+
+    fn cond(&mut self, e: &Spanned<Expr>) -> R<String> {
+        let mark = self.temps.len();
+        let r = self.expr(e);
+        self.end_temps(mark);
+        let (v, t) = r?;
+        if t != Ty::Bool {
+            return self.fail(&e.1, "this condition");
+        }
+        Ok(v)
+    }
+
+    // ----- enums, Option, Result ----------------------------------------
+
+    /// The variants of an enum or `Result` type: (tag type, variants).
+    fn variants_of(&self, t: &Ty) -> Option<(Ty, Vec<VariantLayout>)> {
+        match t {
+            Ty::Enum(..) => Some(self.ctx.layout(t)),
+            Ty::Result(ok, err) => Some((
+                Ty::Bool,
+                vec![
+                    VariantLayout { name: "Ok".into(), tag: 1, first: 1, fields: vec![(None, (**ok).clone())] },
+                    VariantLayout { name: "Err".into(), tag: 0, first: 2, fields: vec![(None, (**err).clone())] },
+                ],
+            )),
+            _ => None,
+        }
+    }
+
+    fn tag_const(tag: &Ty, v: i128) -> String {
+        match tag {
+            Ty::Bool => (if v != 0 { "true" } else { "false" }).into(),
+            Ty::Int(bits, _) => Self::int_const(v as u128, *bits),
+            _ => v.to_string(),
+        }
+    }
+
+    /// Loads the tag of the enum / `Result` at `addr`.
+    fn load_tag(&mut self, addr: &str, t: &Ty) -> (String, Ty) {
+        let (tag, _) = self.variants_of(t).expect("an enum");
+        let (tl, gl) = (self.ll(t), self.ll(&tag));
+        let (a, v) = (self.tmp(), self.tmp());
+        self.emit(&format!("{a} = getelementptr {tl}, ptr {addr}, i32 0, i32 0"));
+        self.emit(&format!("{v} = load {gl}, ptr {a}"));
+        (v, tag)
+    }
+
+    /// Whether the value at `addr` is the variant `name` (an `i1`).
+    fn is_variant(&mut self, addr: &str, t: &Ty, name: &str) -> String {
+        let (_, vs) = self.variants_of(t).expect("an enum");
+        let v = vs.iter().find(|v| v.name == name).expect("variant");
+        let (tag, tt) = self.load_tag(addr, t);
+        let c = self.tmp();
+        let ll = self.ll(&tt);
+        self.emit(&format!("{c} = icmp eq {ll} {tag}, {}", Self::tag_const(&tt, v.tag)));
+        c
+    }
+
+    /// Address and type of data field `i` of variant `name`.
+    fn variant_field(&mut self, addr: &str, t: &Ty, name: &str, i: usize) -> (String, Ty) {
+        let (_, vs) = self.variants_of(t).expect("an enum");
+        let v = vs.into_iter().find(|v| v.name == name).expect("variant");
+        let tl = self.ll(t);
+        let a = self.tmp();
+        self.emit(&format!("{a} = getelementptr {tl}, ptr {addr}, i32 0, i32 {}", v.first + i));
+        (a, v.fields[i].1.clone())
+    }
+
+    /// Writes variant `name` with data `vals` into `addr`.
+    fn write_variant(&mut self, addr: &str, t: &Ty, name: &str, vals: &[(String, Ty)]) {
+        let (tag, vs) = self.variants_of(t).expect("an enum");
+        let v = vs.iter().find(|v| v.name == name).expect("variant");
+        let (tl, gl) = (self.ll(t), self.ll(&tag));
+        let a = self.tmp();
+        self.emit(&format!("{a} = getelementptr {tl}, ptr {addr}, i32 0, i32 0"));
+        self.emit(&format!("store {gl} {}, ptr {a}", Self::tag_const(&tag, v.tag)));
+        for (i, (val, vt)) in vals.iter().enumerate() {
+            let f = self.tmp();
+            self.emit(&format!("{f} = getelementptr {tl}, ptr {addr}, i32 0, i32 {}", v.first + i));
+            self.store(&f, val, vt);
+        }
+    }
+
+    /// `Color::Red`, `Shape::Circle(2.0)`, `Shape::Rect { w = 1.0, h = 2.0 }`, `Some(x)`, `None`.
+    fn variant_expr(&mut self, ty: &Spanned<String>, targs: &[Spanned<TypeExpr>], variant: &Spanned<String>, args: &VariantArgs, hint: Option<Ty>, span: &Span) -> R<(String, Ty)> {
+        if self.info.enum_statics.contains_key(&(span.start, span.end)) {
+            let VariantArgs::Tuple(a, _) = args else { return self.fail(span, "this function of an enum") };
+            return self.enum_static(a, span);
+        }
+        if variant.0 == "from" {
+            // `Status::from(n)`: the variant with that number, or an error.
+            let VariantArgs::Tuple(a, _) = args else { return self.fail(span, "this function of an enum") };
+            let Some(et) = self.named_ty(&ty.0).filter(|t| matches!(t, Ty::Enum(..))) else { return self.fail(span, "this function of an enum") };
+            let (v, vt) = self.expr(&a[0])?;
+            let n = self.cast(&v, &vt, &I64);
+            let (tag_ty, vs) = self.ctx.layout(&et);
+            let (mut found, mut tag) = ("false".to_string(), "0".to_string());
+            for var in &vs {
+                let (c, f, s) = (self.tmp(), self.tmp(), self.tmp());
+                self.emit(&format!("{c} = icmp eq i64 {n}, {}", var.tag));
+                self.emit(&format!("{f} = or i1 {found}, {c}"));
+                self.emit(&format!("{s} = select i1 {c}, i64 {}, i64 {tag}", var.tag));
+                (found, tag) = (f, s);
+            }
+            let rt = Ty::Result(Box::new(et.clone()), Box::new(Ty::Str));
+            let res = self.alloca(&rt, "from");
+            let tl = self.ll(&rt);
+            let tag = self.cast(&tag, &I64, &tag_ty);
+            let msg = self.str_const(&format!("the number is not a value of {}", ty.0));
+            let (f0, f1, f2) = (self.tmp(), self.tmp(), self.tmp());
+            self.emit(&format!("{f0} = getelementptr {tl}, ptr {res}, i32 0, i32 0"));
+            self.emit(&format!("store i1 {found}, ptr {f0}"));
+            self.emit(&format!("{f1} = getelementptr {tl}, ptr {res}, i32 0, i32 1, i32 0"));
+            let gl = self.ll(&tag_ty);
+            self.emit(&format!("store {gl} {tag}, ptr {f1}"));
+            self.emit(&format!("{f2} = getelementptr {tl}, ptr {res}, i32 0, i32 2"));
+            self.emit(&format!("store {{ ptr, i64 }} {msg}, ptr {f2}"));
+            return Ok((res, rt));
+        }
+        let Some((decl, ..)) = self.ctx.enums.get(&ty.0).cloned() else { return self.fail(span, "this enum") };
+        let Some(vdecl) = decl.variants.iter().find(|v| v.name.0 == variant.0).cloned() else {
+            // `Shape::unit()` – a function of the enum.
+            let VariantArgs::Tuple(a, _) = args else { return self.fail(span, "this function of an enum") };
+            let name = format!("{}::{}", ty.0, variant.0);
+            let Some(sig) = self.ctx.fns.get(&name).cloned() else { return self.fail(span, "this call") };
+            let mut vals = Vec::new();
+            for (a, (m, t)) in a.iter().zip(&sig.params) {
+                vals.push(self.arg(a, *m, t)?);
+            }
+            return self.emit_call(&name, &sig, vals);
+        };
+        // The type: written, not generic, or known from the context.
+        let mut t = if decl.generics.is_empty() {
+            Some(Ty::Enum(ty.0.clone(), Vec::new()))
+        } else if !targs.is_empty() {
+            match targs.iter().map(|a| self.ty_of(&a.0)).collect::<Option<Vec<_>>>() {
+                Some(a) => Some(Ty::Enum(ty.0.clone(), a)),
+                None => return self.fail(span, "this type argument"),
+            }
+        } else {
+            hint.filter(|h| matches!(h, Ty::Enum(n, _) if *n == ty.0))
+        };
+        // The data in the order of the declaration.
+        let data: Vec<&Spanned<Expr>> = match (args, &vdecl.data) {
+            (VariantArgs::None, _) => Vec::new(),
+            (VariantArgs::Tuple(a, _), _) => a.iter().collect(),
+            (VariantArgs::Named(a), VariantData::Named(fs)) => {
+                let mut out = Vec::new();
+                for f in fs {
+                    match a.iter().find(|(n, _)| n.0 == f.name.0) {
+                        Some((_, e)) => out.push(e),
+                        None => return self.fail(span, "this value"),
+                    }
+                }
+                out
+            }
+            _ => return self.fail(span, "this value"),
+        };
+        let hints: Vec<Option<Ty>> = match &t {
+            Some(t) => {
+                let (_, vs) = self.ctx.layout(t);
+                let v = vs.into_iter().find(|v| v.name == variant.0).unwrap();
+                v.fields.into_iter().map(|(_, t)| Some(t)).collect()
+            }
+            None => vec![None; data.len()],
+        };
+        let mut vals = Vec::new();
+        for (e, h) in data.iter().zip(hints) {
+            vals.push(self.expr_with(e, h)?);
+        }
+        if t.is_none() {
+            // `Some(5)`: the type parameters from the data.
+            let mut env: Vec<Option<Ty>> = vec![None; decl.generics.len()];
+            if let VariantData::Tuple(ts) = &vdecl.data {
+                for (te, (_, vt)) in ts.iter().zip(&vals) {
+                    if let TypeExpr::Named { name, .. } = &te.0 {
+                        if let Some(i) = decl.generics.iter().position(|g| g.name.0 == *name) {
+                            env[i] = Some(vt.clone());
+                        }
+                    }
+                }
+            }
+            match env.into_iter().collect::<Option<Vec<_>>>() {
+                Some(a) => t = Some(Ty::Enum(ty.0.clone(), a)),
+                None => return self.fail(span, "a value whose type is not written (write it: `Option<i32> x = None;`)"),
+            }
+        }
+        let t = t.unwrap();
+        let a = self.alloca(&t, "enum");
+        self.write_variant(&a, &t, &variant.0, &vals);
+        Ok((a, t))
+    }
+
+    /// `Ok(v)` / `Err(e)`: the `Result` type comes from the context.
+    fn result_expr(&mut self, ok: bool, args: &[Spanned<Expr>], hint: Option<Ty>, span: &Span) -> R<(String, Ty)> {
+        let Some(t @ Ty::Result(..)) = hint else {
+            return self.fail(span, "a `Result` whose type is not known here");
+        };
+        let name = if ok { "Ok" } else { "Err" };
+        let (_, vs) = self.variants_of(&t).unwrap();
+        let ft = vs.iter().find(|v| v.name == name).unwrap().fields[0].1.clone();
+        let a = self.alloca(&t, "result");
+        let Some(arg) = args.first() else {
+            // `Ok()` of a `Result<void, E>`.
+            if ft != Ty::Void {
+                return self.fail(span, "this value");
+            }
+            self.write_variant(&a, &t, name, &[]);
+            return Ok((a, t));
+        };
+        let v = self.expr_with(arg, Some(ft))?;
+        self.write_variant(&a, &t, name, &[v]);
+        Ok((a, t))
+    }
+
+    /// `try x`: the value of `Ok` / `Some`; an `Err` / `None` is returned at once.
+    fn try_expr(&mut self, inner: &Spanned<Expr>, span: &Span) -> R<(String, Ty)> {
+        let (addr, t) = self.expr(inner)?;
+        let owned = self.consume(inner, &addr, &t);
+        let (good, bad) = match &t {
+            Ty::Result(..) => ("Ok", "Err"),
+            Ty::Enum(n, _) if n == "Option" => ("Some", "None"),
+            _ => return self.fail(span, "`try` on this value"),
+        };
+        let ret = self.sig.ret.clone();
+        let fits = match (&t, &ret) {
+            (Ty::Result(_, e1), Ty::Result(_, e2)) => e1 == e2,
+            (Ty::Enum(..), Ty::Enum(n, _)) => n == "Option",
+            _ => false,
+        };
+        if !fits || self.sig.how != Ret::Sret {
+            return self.fail(span, "`try` in this function");
+        }
+        let c = self.is_variant(&addr, &t, good);
+        let (cont, fail) = (self.new_label("tryok"), self.new_label("tryfail"));
+        self.term(&format!("br i1 {c}, label %{cont}, label %{fail}"));
+        self.start(&fail);
+        let vals = if bad == "Err" {
+            let (a, et) = self.variant_field(&addr, &t, "Err", 0);
+            let v = self.load(&a, &et);
+            vec![(v, et)]
+        } else {
+            Vec::new()
+        };
+        self.write_variant("%ret", &ret, bad, &vals);
+        self.drop_temps_from(0);
+        self.drop_scopes_from(0);
+        self.term("ret void");
+        self.start(&cont);
+        let (a, vt) = self.variant_field(&addr, &t, good, 0);
+        if vt == Ty::Void {
+            return Ok(("0".into(), Ty::Void));
+        }
+        if owned && vt.is_mem() {
+            self.temp(&a, &vt);
+        }
+        Ok((self.load(&a, &vt), vt))
+    }
+
+    /// `match (value) { ... }`: the arms borrow the data of the value (of a
+    /// `Result`, they take it: it is cleaned up where the arm ends).
+    fn match_stmt(&mut self, value: &Spanned<Expr>, arms: &[MatchArm], span: &Span) -> R<()> {
+        let (addr, t) = self.addr_of(value)?;
+        let owned = matches!(t, Ty::Result(..)) && self.consume(value, &addr, &t);
+        let Some((tag_ty, vs)) = self.variants_of(&t) else { return self.fail(span, "`match` on this value") };
+        let (tag, _) = self.load_tag(&addr, &t);
+        let end = self.new_label("endmatch");
+        let labels: Vec<String> = arms.iter().map(|_| self.new_label("arm")).collect();
+        let default = arms.iter().position(|a| a.pattern.0 == "_").map(|i| labels[i].clone()).unwrap_or_else(|| self.new_label("nomatch"));
+        let mut cases: Vec<(i128, String)> = Vec::new();
+        for (arm, l) in arms.iter().zip(&labels) {
+            if let Some(v) = vs.iter().find(|v| v.name == arm.pattern.0) {
+                if !cases.iter().any(|(t, _)| *t == v.tag) {
+                    cases.push((v.tag, l.clone()));
+                }
+            }
+        }
+        let gl = self.ll(&tag_ty);
+        let list: Vec<String> = cases.iter().map(|(v, l)| format!("{gl} {}, label %{l}", Self::tag_const(&tag_ty, *v))).collect();
+        self.term(&format!("switch {gl} {tag}, label %{default} [ {} ]", list.join(" ")));
+        let mut ok = Ok(());
+        for (arm, l) in arms.iter().zip(&labels) {
+            self.start(l);
+            self.push_scope();
+            if let Some(v) = vs.iter().find(|v| v.name == arm.pattern.0) {
+                let binds: Vec<(usize, &Spanned<String>)> = match &arm.bindings {
+                    PatBinds::None => Vec::new(),
+                    PatBinds::Tuple(names) => names.iter().enumerate().collect(),
+                    PatBinds::Named(names) => names.iter().filter_map(|n| v.fields.iter().position(|(f, _)| f.as_deref() == Some(n.0.as_str())).map(|i| (i, n))).collect(),
+                };
+                for (i, name) in binds {
+                    if name.0 == "_" {
+                        continue;
+                    }
+                    let (a, ft) = self.variant_field(&addr, &t, &v.name, i);
+                    if ft.is_mem() {
+                        let var = self.declare_mem(&name.0, &ft);
+                        self.bind_mem(&var, &a, true);
+                        if let (true, Some(f)) = (owned, &var.flag) {
+                            self.emit(&format!("store i1 true, ptr {f}"));
+                        }
+                    } else {
+                        let x = self.load(&a, &ft);
+                        let slot = self.declare(&name.0, &ft);
+                        self.store(&slot, &x, &ft);
+                    }
+                }
+            }
+            if self.block(&arm.body).is_err() {
+                ok = Err(());
+            }
+            self.pop_scope();
+            self.br(&end);
+        }
+        if !arms.iter().any(|a| a.pattern.0 == "_") {
+            self.start(&default);
+            self.term("unreachable");
+        }
+        self.start(&end);
+        ok
+    }
+
+    /// `Day::count()`, `E::fromIndex(i)` (`E` a type parameter: the enum it is here).
+    fn enum_static(&mut self, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        let (method, src, is_param) = self.info.enum_statics[&(span.start, span.end)].clone();
+        let t = if is_param {
+            match self.env.iter().find(|(n, _)| *n == src) {
+                Some((_, t @ Ty::Enum(..))) => t.clone(),
+                _ => return self.fail(span, "this function of an enum"),
+            }
+        } else {
+            match self.named_ty(&src) {
+                Some(t @ Ty::Enum(..)) => t,
+                _ => return self.fail(span, "this function of an enum"),
+            }
+        };
+        let (tag_ty, vs) = self.ctx.layout(&t);
+        if method == "count" {
+            return Ok((vs.len().to_string(), I32));
+        }
+        let (v, vt) = self.expr(&args[0])?;
+        let i = self.to_i64(&v, &vt);
+        let bad = self.tmp();
+        self.emit(&format!("{bad} = icmp uge i64 {i}, {}", vs.len()));
+        let (no, ok) = (self.new_label("badindex"), self.new_label("goodindex"));
+        self.term(&format!("br i1 {bad}, label %{no}, label %{ok}"));
+        self.start(&no);
+        let Ty::Enum(ename, _) = &t else { unreachable!() };
+        let buf = self.new_text();
+        self.push_lit(&buf, &format!("{ename} has no variant at index "));
+        self.write_value(&buf, &i, &I64, span)?;
+        let (p, l) = (self.load_field(&buf, 0), self.load_field(&buf, 1));
+        let loc = self.loc(span);
+        let at = self.st.string(&loc);
+        self.rt("declare void @flint_runtime_error(ptr, i64, ptr)");
+        self.emit(&format!("call void @flint_runtime_error(ptr {p}, i64 {l}, ptr {at})"));
+        self.term("unreachable");
+        self.start(&ok);
+        let mut tag = "0".to_string();
+        for (k, var) in vs.iter().enumerate() {
+            let (c, x) = (self.tmp(), self.tmp());
+            self.emit(&format!("{c} = icmp eq i64 {i}, {k}"));
+            self.emit(&format!("{x} = select i1 {c}, i64 {}, i64 {tag}", var.tag));
+            tag = x;
+        }
+        let tag = self.cast(&tag, &I64, &tag_ty);
+        let a = self.alloca(&t, "enum");
+        let (tl, gl) = (self.ll(&t), self.ll(&tag_ty));
+        let f = self.tmp();
+        self.emit(&format!("{f} = getelementptr {tl}, ptr {a}, i32 0, i32 0"));
+        self.emit(&format!("store {gl} {tag}, ptr {f}"));
+        Ok((a, t))
+    }
+
+    /// `(Status)n`: the variant with that number, or the default variant.
+    fn int_to_enum(&mut self, v: &str, from: &Ty, t: &Ty) -> String {
+        let (tag_ty, vs) = self.ctx.layout(t);
+        let n = self.cast(v, from, &I64);
+        let default = self.ctx.enums[match t {
+            Ty::Enum(n, _) => n,
+            _ => unreachable!(),
+        }]
+        .0
+        .default
+        .clone();
+        let start = default.and_then(|d| vs.iter().find(|v| v.name == d.0)).map(|v| v.tag).unwrap_or(vs[0].tag);
+        let mut r = start.to_string();
+        for v in &vs {
+            let (c, s) = (self.tmp(), self.tmp());
+            self.emit(&format!("{c} = icmp eq i64 {n}, {}", v.tag));
+            self.emit(&format!("{s} = select i1 {c}, i64 {}, i64 {r}", v.tag));
+            r = s;
+        }
+        let tag = self.cast(&r, &I64, &tag_ty);
+        let a = self.alloca(t, "enum");
+        let (tl, gl) = (self.ll(t), self.ll(&tag_ty));
+        let f = self.tmp();
+        self.emit(&format!("{f} = getelementptr {tl}, ptr {a}, i32 0, i32 0"));
+        self.emit(&format!("store {gl} {tag}, ptr {f}"));
+        a
+    }
+
+    /// Built-in methods of `Option` and `Result`: `isSome`, `isNone`, `isOk`, `isErr`, `or`, `unwrap`.
+    fn builtin_method(&mut self, recv: &Spanned<Expr>, method: &str, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        let (addr, t) = self.addr_of(recv)?;
+        let (good, is_option) = match &t {
+            Ty::Result(..) => ("Ok", false),
+            Ty::Enum(n, _) if n == "Option" => ("Some", true),
+            _ => return self.fail(span, "this built-in method"),
+        };
+        match method {
+            "isSome" | "isNone" | "isOk" | "isErr" => {
+                let c = self.is_variant(&addr, &t, good);
+                if method == "isNone" || method == "isErr" {
+                    let r = self.tmp();
+                    self.emit(&format!("{r} = xor i1 {c}, true"));
+                    return Ok((r, Ty::Bool));
+                }
+                Ok((c, Ty::Bool))
+            }
+            "unwrap" if args.is_empty() => {
+                let owned = self.consume(recv, &addr, &t);
+                let c = self.is_variant(&addr, &t, good);
+                let bad = self.tmp();
+                self.emit(&format!("{bad} = xor i1 {c}, true"));
+                let problem = if is_option { "the value is `None`" } else { "the result is an error" };
+                self.panic_if(&bad, &format!("panic: `unwrap()` failed: {problem}"), span);
+                let (a, vt) = self.variant_field(&addr, &t, good, 0);
+                if owned && vt.is_mem() {
+                    self.temp(&a, &vt);
+                }
+                Ok((self.load(&a, &vt), vt))
+            }
+            "or" if args.len() == 1 => {
+                let owned = self.consume(recv, &addr, &t);
+                let c = self.is_variant(&addr, &t, good);
+                let (yes, no, end) = (self.new_label("oryes"), self.new_label("orno"), self.new_label("orend"));
+                self.term(&format!("br i1 {c}, label %{yes}, label %{no}"));
+                self.start(&yes);
+                let (a, vt) = self.variant_field(&addr, &t, good, 0);
+                let va = self.load(&a, &vt);
+                let from_a = self.cur.clone();
+                self.br(&end);
+                self.start(&no);
+                let (vb, _) = self.expr_with(&args[0], Some(vt.clone()))?;
+                if self.ctx.needs_drop(&vt) {
+                    if !owned {
+                        return self.fail(span, "`or` on a borrowed value");
+                    }
+                    self.claim(&vb, &vt);
+                }
+                let from_b = self.cur.clone();
+                self.br(&end);
+                self.start(&end);
+                let r = self.tmp();
+                let ll = self.ctx.val_ll(&vt);
+                self.emit(&format!("{r} = phi {ll} [ {va}, %{from_a} ], [ {vb}, %{from_b} ]"));
+                if vt.is_mem() {
+                    // The result lives in one place, whichever value it is.
+                    let a = self.alloca(&vt, "or");
+                    self.copy_mem(&a, &r, &vt);
+                    self.temp(&a, &vt);
+                    return Ok((a, vt));
+                }
+                Ok((r, vt))
+            }
+            _ => self.fail(span, "this built-in method"),
+        }
+    }
+
+    /// The name of the variant of a data-less enum, for `print`.
+    fn enum_name_ptr(&mut self, addr: &str, t: &Ty) -> String {
+        let (tag, tt) = self.load_tag(addr, t);
+        let (_, vs) = self.ctx.layout(t);
+        let ll = self.ll(&tt);
+        let mut r = "null".to_string();
+        for v in &vs {
+            let s = self.st.string(&v.name);
+            let (c, x) = (self.tmp(), self.tmp());
+            self.emit(&format!("{c} = icmp eq {ll} {tag}, {}", Self::tag_const(&tt, v.tag)));
+            self.emit(&format!("{x} = select i1 {c}, ptr {s}, ptr {r}"));
+            r = x;
+        }
+        r
+    }
+
+    // ----- text and the heap ------------------------------------------
+
+    fn rt(&mut self, decl: &str) {
+        self.st.decls.insert(decl.to_string());
+    }
+
+    fn string_ty(&self) -> Ty {
+        Ty::Struct(H_STRING.to_string())
+    }
+
+    fn is_text(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Str | Ty::Writer) || self.ctx.heap_kind(t).is_some_and(|k| k.0 == H_STRING) || self.ctx.fixed_string(t).is_some()
+    }
+
+    /// `String<N>` of `std::heapless`: `from`, `append`, `tryAppend`.
+    fn fixed_string_call(&mut self, owner: &Ty, recv: Option<&Spanned<Expr>>, method: &str, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        let n = self.ctx.fixed_string(owner).unwrap();
+        let tl = self.ll(owner);
+        let (a, fresh) = match recv {
+            Some(r) => (self.recv_addr(r)?, false),
+            None => (self.alloca(owner, "text"), true),
+        };
+        if fresh {
+            self.emit(&format!("store {tl} zeroinitializer, ptr {a}"));
+        }
+        let (v, t) = self.expr(&args[0])?;
+        let Some((p, l)) = self.text_parts(&v, &t) else { return self.fail(&args[0].1, "this text") };
+        let (bytes, countp) = (self.tmp(), self.tmp());
+        self.emit(&format!("{bytes} = getelementptr {tl}, ptr {a}, i32 0, i32 0"));
+        self.emit(&format!("{countp} = getelementptr {tl}, ptr {a}, i32 0, i32 1"));
+        let c32 = self.tmp();
+        self.emit(&format!("{c32} = load i32, ptr {countp}"));
+        let count = self.cast(&c32, &I32, &I64);
+        let (total, bad) = (self.tmp(), self.tmp());
+        self.emit(&format!("{total} = add i64 {count}, {l}"));
+        self.emit(&format!("{bad} = icmp ugt i64 {total}, {n}"));
+        let res_t = Ty::Result(Box::new(Ty::Void), Box::new(Ty::Str));
+        let res = if method == "tryAppend" { Some(self.alloca(&res_t, "result")) } else { None };
+        let (no, ok, end) = (self.new_label("toolong"), self.new_label("fits"), self.new_label("appended"));
+        self.term(&format!("br i1 {bad}, label %{no}, label %{ok}"));
+        self.start(&no);
+        if let Some(r) = &res {
+            let msg = self.str_const("the string is full");
+            self.write_variant(r, &res_t, "Err", &[(msg, Ty::Str)]);
+            self.br(&end);
+        } else {
+            let loc = self.loc(span);
+            let at = self.st.string(&loc);
+            self.rt("declare void @flint_fixed_full(i32, i64, i64, i64, ptr)");
+            self.emit(&format!("call void @flint_fixed_full(i32 {}, i64 {l}, i64 {count}, i64 {n}, ptr {at})", (method == "from") as i32));
+            self.term("unreachable");
+        }
+        self.start(&ok);
+        let dst = self.tmp();
+        self.emit(&format!("{dst} = getelementptr i8, ptr {bytes}, i64 {count}"));
+        self.memmove(&dst, &p, &l);
+        let t32 = self.cast(&total, &I64, &I32);
+        self.emit(&format!("store i32 {t32}, ptr {countp}"));
+        if let Some(r) = &res {
+            self.write_variant(r, &res_t, "Ok", &[]);
+        }
+        self.br(&end);
+        self.start(&end);
+        match (method, res) {
+            ("from", _) => Ok((a, owner.clone())),
+            (_, Some(r)) => Ok((r, res_t)),
+            _ => Ok(("0".into(), Ty::Void)),
+        }
+    }
+
+    /// A text literal as a `string` value.
+    fn str_const(&mut self, text: &str) -> String {
+        let g = self.st.string(text);
+        format!("{{ ptr {g}, i64 {} }}", text.len())
+    }
+
+    /// The bytes and length of a text (`string`, `String`, `Writer`).
+    fn text_parts(&mut self, v: &str, t: &Ty) -> Option<(String, String)> {
+        let (p, l) = (self.tmp(), self.tmp());
+        if *t == Ty::Str {
+            self.emit(&format!("{p} = extractvalue {{ ptr, i64 }} {v}, 0"));
+            self.emit(&format!("{l} = extractvalue {{ ptr, i64 }} {v}, 1"));
+            return Some((p, l));
+        }
+        if !self.is_text(t) {
+            return None;
+        }
+        if self.ctx.fixed_string(t).is_some() {
+            let tl = self.ll(t);
+            let (c, c32) = (self.tmp(), self.tmp());
+            self.emit(&format!("{p} = getelementptr {tl}, ptr {v}, i32 0, i32 0"));
+            self.emit(&format!("{c} = getelementptr {tl}, ptr {v}, i32 0, i32 1"));
+            self.emit(&format!("{c32} = load i32, ptr {c}"));
+            self.emit(&format!("{l} = sext i32 {c32} to i64"));
+            return Some((p, l));
+        }
+        let (pa, la) = (self.tmp(), self.tmp());
+        self.emit(&format!("{pa} = getelementptr {{ ptr, i64, i64 }}, ptr {v}, i32 0, i32 0"));
+        self.emit(&format!("{p} = load ptr, ptr {pa}"));
+        self.emit(&format!("{la} = getelementptr {{ ptr, i64, i64 }}, ptr {v}, i32 0, i32 1"));
+        self.emit(&format!("{l} = load i64, ptr {la}"));
+        Some((p, l))
+    }
+
+    /// A text as a `string` value (`{ ptr, i64 }`).
+    fn as_str(&mut self, v: &str, t: &Ty) -> Option<String> {
+        if *t == Ty::Str {
+            return Some(v.to_string());
+        }
+        let (p, l) = self.text_parts(v, t)?;
+        let (s1, s2) = (self.tmp(), self.tmp());
+        self.emit(&format!("{s1} = insertvalue {{ ptr, i64 }} poison, ptr {p}, 0"));
+        self.emit(&format!("{s2} = insertvalue {{ ptr, i64 }} {s1}, i64 {l}, 1"));
+        Some(s2)
+    }
+
+    /// Field `i` (0 data, 1 length, 2 capacity) of a `String`/`List`.
+    fn heap_field(&mut self, addr: &str, i: usize) -> String {
+        let a = self.tmp();
+        self.emit(&format!("{a} = getelementptr {{ ptr, i64, i64 }}, ptr {addr}, i32 0, i32 {i}"));
+        a
+    }
+
+    fn load_field(&mut self, addr: &str, i: usize) -> String {
+        let a = self.heap_field(addr, i);
+        let r = self.tmp();
+        self.emit(&format!("{r} = load {}, ptr {a}", if i == 0 { "ptr" } else { "i64" }));
+        r
+    }
+
+    /// An empty `String` (in this function's frame).
+    fn new_text(&mut self) -> String {
+        let t = self.string_ty();
+        let a = self.alloca(&t, "text");
+        self.emit(&format!("store {{ ptr, i64, i64 }} zeroinitializer, ptr {a}"));
+        a
+    }
+
+    /// A text that was built is a new `String` (capacity = length, like the interpreter).
+    fn finish_text(&mut self, a: &str) -> (String, Ty) {
+        let l = self.load_field(a, 1);
+        let c = self.heap_field(a, 2);
+        self.emit(&format!("store i64 {l}, ptr {c}"));
+        let t = self.string_ty();
+        self.temp(a, &t);
+        (a.to_string(), t)
+    }
+
+    fn push_bytes(&mut self, out: &str, p: &str, l: &str) {
+        self.rt("declare void @flint_str_push(ptr, ptr, i64)");
+        self.emit(&format!("call void @flint_str_push(ptr {out}, ptr {p}, i64 {l})"));
+    }
+
+    fn push_lit(&mut self, out: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let g = self.st.string(text);
+        self.push_bytes(out, &g, &text.len().to_string());
+    }
+
+    fn free(&mut self, p: &str) {
+        self.rt("declare void @free(ptr)");
+        self.emit(&format!("call void @free(ptr {p})"));
+    }
+
+    fn alloc_bytes(&mut self, n: &str) -> String {
+        self.rt("declare ptr @flint_alloc(i64)");
+        let r = self.tmp();
+        self.emit(&format!("{r} = call ptr @flint_alloc(i64 {n})"));
+        r
+    }
+
+    /// The size of a value of type `t` in bytes (a constant).
+    fn size_of(&self, t: &Ty) -> String {
+        format!("ptrtoint (ptr getelementptr ({}, ptr null, i32 1) to i64)", self.ll(t))
+    }
+
+    /// Calls `f` with the address of every element of `data[0..len]`.
+    fn each_elem(&mut self, data: &str, len: &str, el: &Ty, mut f: impl FnMut(&mut Self, &str) -> R<()>) -> R<()> {
+        let counter = self.alloca(&I64, "k");
+        self.emit(&format!("store i64 0, ptr {counter}"));
+        let (head, body, end) = (self.new_label("elems"), self.new_label("elem"), self.new_label("endelems"));
+        self.start(&head);
+        let k = self.tmp();
+        self.emit(&format!("{k} = load i64, ptr {counter}"));
+        let c = self.tmp();
+        self.emit(&format!("{c} = icmp slt i64 {k}, {len}"));
+        self.term(&format!("br i1 {c}, label %{body}, label %{end}"));
+        self.start(&body);
+        let a = self.tmp();
+        let ell = self.ll(el);
+        self.emit(&format!("{a} = getelementptr {ell}, ptr {data}, i64 {k}"));
+        let r = f(self, &a);
+        let k2 = self.tmp();
+        self.emit(&format!("{k2} = add i64 {k}, 1"));
+        self.emit(&format!("store i64 {k2}, ptr {counter}"));
+        self.br(&head);
+        self.start(&end);
+        r
+    }
+
+    /// Adds the text of a value (like `print` shows it) to the `String` at `out`.
+    fn write_value(&mut self, out: &str, v: &str, t: &Ty, span: &Span) -> R<()> {
+        match t {
+            Ty::Int(_, true) => {
+                let x = self.cast(v, t, &I64);
+                self.rt("declare void @flint_str_i64(ptr, i64)");
+                self.emit(&format!("call void @flint_str_i64(ptr {out}, i64 {x})"));
+            }
+            Ty::Int(_, false) => {
+                let x = self.cast(v, t, &Ty::Int(64, false));
+                self.rt("declare void @flint_str_u64(ptr, i64)");
+                self.emit(&format!("call void @flint_str_u64(ptr {out}, i64 {x})"));
+            }
+            Ty::F32 | Ty::F64 => {
+                let x = self.cast(v, t, &Ty::F64);
+                self.rt("declare void @flint_str_f64(ptr, double, i32)");
+                self.emit(&format!("call void @flint_str_f64(ptr {out}, double {x}, i32 {})", (*t == Ty::F32) as i32));
+            }
+            Ty::Bool => {
+                self.rt("declare void @flint_str_bool(ptr, i1)");
+                self.emit(&format!("call void @flint_str_bool(ptr {out}, i1 {v})"));
+            }
+            _ if self.is_text(t) => {
+                let (p, l) = self.text_parts(v, t).unwrap();
+                self.push_bytes(out, &p, &l);
+            }
+            Ty::Struct(_) | Ty::Enum(..) if self.method_target(t, "write").is_some() => {
+                // `impl Printable`: its `write` adds the text.
+                let (key, env) = self.method_target(t, "write").unwrap();
+                let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "printing this") };
+                self.emit_call(&name, &sig, vec![format!("ptr {v}"), format!("ptr {out}")])?;
+            }
+            Ty::Enum(n, _) if !self.ctx.has_data(n) => {
+                let p = self.enum_name_ptr(v, t);
+                self.rt("declare void @flint_str_pushz(ptr, ptr)");
+                self.emit(&format!("call void @flint_str_pushz(ptr {out}, ptr {p})"));
+            }
+            Ty::Slice(_) => {
+                let a = self.alloca(t, "slice");
+                self.emit(&format!("store {{ ptr, i64 }} {v}, ptr {a}"));
+                let name = self.helper("write", t);
+                self.emit(&format!("call void {name}(ptr {out}, ptr {a})"));
+            }
+            Ty::Tuple(_) | Ty::Array(..) | Ty::Enum(..) | Ty::Result(..) => {
+                let name = self.helper("write", t);
+                self.emit(&format!("call void {name}(ptr {out}, ptr {v})"));
+            }
+            Ty::Void => {}
+            _ => return self.fail(span, "printing this"),
+        }
+        Ok(())
+    }
+
+    /// The body of `#write.T`: `(1, 2)`, `[1, 2]`, `Some(3)`, `Rect { w = 2, h = 3 }`, `Ok(1)`.
+    fn write_body(&mut self, out: &str, v: &str, t: &Ty, span: &Span) -> R<()> {
+        match t {
+            Ty::Tuple(items) => {
+                self.push_lit(out, "(");
+                let tl = self.ll(t);
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.push_lit(out, ", ");
+                    }
+                    let a = self.tmp();
+                    self.emit(&format!("{a} = getelementptr {tl}, ptr {v}, i32 0, i32 {i}"));
+                    let x = self.load(&a, it);
+                    self.write_value(out, &x, it, span)?;
+                }
+                self.push_lit(out, ")");
+            }
+            Ty::Array(..) | Ty::Slice(_) => {
+                let val = if let Ty::Slice(_) = t { self.load(v, t) } else { v.to_string() };
+                let (p, len, el) = self.view_of(val, t.clone(), span)?;
+                self.push_lit(out, "[");
+                let first = self.alloca(&Ty::Bool, "first");
+                self.emit(&format!("store i1 true, ptr {first}"));
+                self.each_elem(&p, &len, &el, |g, a| {
+                    let f = g.load(&first, &Ty::Bool);
+                    let (sep, go) = (g.new_label("sep"), g.new_label("nosep"));
+                    g.term(&format!("br i1 {f}, label %{go}, label %{sep}"));
+                    g.start(&sep);
+                    g.push_lit(out, ", ");
+                    g.br(&go);
+                    g.start(&go);
+                    g.emit(&format!("store i1 false, ptr {first}"));
+                    let x = g.load(a, &el);
+                    g.write_value(out, &x, &el, span)
+                })?;
+                self.push_lit(out, "]");
+            }
+            Ty::Enum(..) | Ty::Result(..) => {
+                let (tag_ty, vs) = self.variants_of(t).unwrap();
+                let named: Vec<bool> = match t {
+                    Ty::Enum(n, _) => self.ctx.enums[n].0.variants.iter().map(|v| matches!(v.data, VariantData::Named(_))).collect(),
+                    _ => vec![false, false],
+                };
+                let (tag, _) = self.load_tag(v, t);
+                let end = self.new_label("endwrite");
+                let gl = self.ll(&tag_ty);
+                for (vi, var) in vs.iter().enumerate() {
+                    let (yes, no) = (self.new_label("variant"), self.new_label("next"));
+                    let c = self.tmp();
+                    self.emit(&format!("{c} = icmp eq {gl} {tag}, {}", Self::tag_const(&tag_ty, var.tag)));
+                    self.term(&format!("br i1 {c}, label %{yes}, label %{no}"));
+                    self.start(&yes);
+                    self.push_lit(out, &var.name);
+                    let tuple = !named[vi] && !var.fields.is_empty();
+                    if tuple || (matches!(t, Ty::Result(..))) {
+                        self.push_lit(out, "(");
+                    } else if named[vi] {
+                        self.push_lit(out, " { ");
+                    }
+                    for (i, (fname, ft)) in var.fields.iter().enumerate() {
+                        if i > 0 {
+                            self.push_lit(out, ", ");
+                        }
+                        if let (true, Some(n)) = (named[vi], fname) {
+                            self.push_lit(out, &format!("{n} = "));
+                        }
+                        if *ft != Ty::Void {
+                            let (a, _) = self.variant_field(v, t, &var.name, i);
+                            let x = self.load(&a, ft);
+                            self.write_value(out, &x, ft, span)?;
+                        }
+                    }
+                    if tuple || (matches!(t, Ty::Result(..))) {
+                        self.push_lit(out, ")");
+                    } else if named[vi] {
+                        self.push_lit(out, " }");
+                    }
+                    self.br(&end);
+                    self.start(&no);
+                }
+                self.br(&end);
+                self.start(&end);
+            }
+            _ => return self.fail(span, "printing this"),
+        }
+        Ok(())
+    }
+
+    /// The body of `#drop.T`: cleans up the value at `p`.
+    fn drop_body(&mut self, p: &str, t: &Ty, span: &Span) -> R<()> {
+        if let Some((kind, el)) = self.ctx.heap_kind(t) {
+            match kind {
+                H_BOX => {
+                    let el = el.unwrap();
+                    let b = self.tmp();
+                    self.emit(&format!("{b} = load ptr, ptr {p}"));
+                    self.drop_at(&b, &el);
+                    self.free(&b);
+                }
+                H_LIST => {
+                    let el = el.unwrap();
+                    let data = self.load_field(p, 0);
+                    if self.ctx.needs_drop(&el) {
+                        let len = self.load_field(p, 1);
+                        self.each_elem(&data, &len, &el, |g, a| {
+                            g.drop_at(a, &el);
+                            Ok(())
+                        })?;
+                    }
+                    self.free(&data);
+                }
+                _ => {
+                    let data = self.load_field(p, 0);
+                    self.free(&data);
+                }
+            }
+            return Ok(());
+        }
+        match t {
+            Ty::Struct(n) => {
+                if self.ctx.drop_types.contains(&self.ctx.template(n)) {
+                    // `impl Drop`: its `drop` runs first, then the fields are cleaned up.
+                    let Some((key, env)) = self.method_target(t, "drop") else { return self.fail(span, "this `drop`") };
+                    let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this `drop`") };
+                    self.emit_call(&name, &sig, vec![format!("ptr {p}")])?;
+                }
+                let tl = self.ll(t);
+                for (i, (_, ft)) in self.ctx.sfields(n).iter().enumerate() {
+                    if self.ctx.needs_drop(ft) {
+                        let a = self.tmp();
+                        self.emit(&format!("{a} = getelementptr {tl}, ptr {p}, i32 0, i32 {i}"));
+                        self.drop_at(&a, ft);
+                    }
+                }
+            }
+            Ty::Tuple(items) => {
+                let tl = self.ll(t);
+                for (i, it) in items.iter().enumerate() {
+                    if self.ctx.needs_drop(it) {
+                        let a = self.tmp();
+                        self.emit(&format!("{a} = getelementptr {tl}, ptr {p}, i32 0, i32 {i}"));
+                        self.drop_at(&a, it);
+                    }
+                }
+            }
+            Ty::Array(el, n) => {
+                let el = (**el).clone();
+                self.each_elem(p, &n.to_string(), &el, |g, a| {
+                    g.drop_at(a, &el);
+                    Ok(())
+                })?;
+            }
+            Ty::Enum(..) | Ty::Result(..) => self.each_variant_field(p, t, |g, a, ft| {
+                g.drop_at(a, ft);
+                Ok(())
+            })?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Calls `f` for every field (that needs cleaning up) of the variant the value at `p` is.
+    fn each_variant_field(&mut self, p: &str, t: &Ty, mut f: impl FnMut(&mut Self, &str, &Ty) -> R<()>) -> R<()> {
+        let (tag_ty, vs) = self.variants_of(t).unwrap();
+        let (tag, _) = self.load_tag(p, t);
+        let end = self.new_label("endvariants");
+        let gl = self.ll(&tag_ty);
+        let mut r = Ok(());
+        for var in &vs {
+            if !var.fields.iter().any(|(_, ft)| self.ctx.needs_drop(ft)) {
+                continue;
+            }
+            let (yes, no) = (self.new_label("variant"), self.new_label("next"));
+            let c = self.tmp();
+            self.emit(&format!("{c} = icmp eq {gl} {tag}, {}", Self::tag_const(&tag_ty, var.tag)));
+            self.term(&format!("br i1 {c}, label %{yes}, label %{no}"));
+            self.start(&yes);
+            for (i, (_, ft)) in var.fields.iter().enumerate() {
+                if self.ctx.needs_drop(ft) {
+                    let (a, _) = self.variant_field(p, t, &var.name, i);
+                    if f(self, &a, ft).is_err() {
+                        r = Err(());
+                    }
+                }
+            }
+            self.br(&end);
+            self.start(&no);
+        }
+        self.br(&end);
+        self.start(&end);
+        r
+    }
+
+    /// The body of `#copy.T`: a copy of the value at `src` in `dst` with its own heap memory.
+    fn copy_body(&mut self, dst: &str, src: &str, t: &Ty, span: &Span) -> R<()> {
+        self.copy_mem(dst, src, t);
+        if let Some((kind, el)) = self.ctx.heap_kind(t) {
+            if kind == H_BOX {
+                let el = el.unwrap();
+                let b = self.tmp();
+                self.emit(&format!("{b} = load ptr, ptr {src}"));
+                let size = self.size_of(&el);
+                let nb = self.alloc_bytes(&size);
+                self.deep_copy(&nb, &b, &el);
+                self.emit(&format!("store ptr {nb}, ptr {dst}"));
+                return Ok(());
+            }
+            // `String`, `List`: new memory for exactly the values there are.
+            let el = el.unwrap_or(Ty::Int(8, false));
+            let (data, len) = (self.load_field(src, 0), self.load_field(src, 1));
+            let size = self.size_of(&el);
+            let bytes = self.tmp();
+            self.emit(&format!("{bytes} = mul i64 {len}, {size}"));
+            let nd = self.alloc_bytes(&bytes);
+            if self.ctx.needs_drop(&el) {
+                let ell = self.ll(&el);
+                self.each_elem(&data, &len, &el, |g, a| {
+                    let off = g.tmp();
+                    g.emit(&format!("{off} = ptrtoint ptr {a} to i64"));
+                    let base = g.tmp();
+                    g.emit(&format!("{base} = ptrtoint ptr {data} to i64"));
+                    let k = g.tmp();
+                    g.emit(&format!("{k} = sub i64 {off}, {base}"));
+                    let d = g.tmp();
+                    g.emit(&format!("{d} = getelementptr i8, ptr {nd}, i64 {k}"));
+                    let _ = &ell;
+                    g.deep_copy(&d, a, &el);
+                    Ok(())
+                })?;
+            } else {
+                self.st.decls.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
+                self.emit(&format!("call void @llvm.memmove.p0.p0.i64(ptr {nd}, ptr {data}, i64 {bytes}, i1 false)"));
+            }
+            let (f0, f2) = (self.heap_field(dst, 0), self.heap_field(dst, 2));
+            self.emit(&format!("store ptr {nd}, ptr {f0}"));
+            self.emit(&format!("store i64 {len}, ptr {f2}"));
+            return Ok(());
+        }
+        let tl = self.ll(t);
+        match t {
+            Ty::Struct(n) => {
+                for (i, (_, ft)) in self.ctx.sfields(n).iter().enumerate() {
+                    if self.ctx.needs_drop(ft) {
+                        let (d, s) = (self.tmp(), self.tmp());
+                        self.emit(&format!("{d} = getelementptr {tl}, ptr {dst}, i32 0, i32 {i}"));
+                        self.emit(&format!("{s} = getelementptr {tl}, ptr {src}, i32 0, i32 {i}"));
+                        self.deep_copy(&d, &s, ft);
+                    }
+                }
+            }
+            Ty::Tuple(items) => {
+                for (i, ft) in items.iter().enumerate() {
+                    if self.ctx.needs_drop(ft) {
+                        let (d, s) = (self.tmp(), self.tmp());
+                        self.emit(&format!("{d} = getelementptr {tl}, ptr {dst}, i32 0, i32 {i}"));
+                        self.emit(&format!("{s} = getelementptr {tl}, ptr {src}, i32 0, i32 {i}"));
+                        self.deep_copy(&d, &s, ft);
+                    }
+                }
+            }
+            Ty::Array(el, n) => {
+                let el = (**el).clone();
+                let ell = self.ll(&el);
+                self.each_elem(src, &n.to_string(), &el, |g, a| {
+                    let (x, y, k, d) = (g.tmp(), g.tmp(), g.tmp(), g.tmp());
+                    g.emit(&format!("{x} = ptrtoint ptr {a} to i64"));
+                    g.emit(&format!("{y} = ptrtoint ptr {src} to i64"));
+                    g.emit(&format!("{k} = sub i64 {x}, {y}"));
+                    g.emit(&format!("{d} = getelementptr i8, ptr {dst}, i64 {k}"));
+                    let _ = &ell;
+                    g.deep_copy(&d, a, &el);
+                    Ok(())
+                })?;
+            }
+            Ty::Enum(..) | Ty::Result(..) => self.each_variant_field(src, t, |g, a, ft| {
+                let (x, y, k, d) = (g.tmp(), g.tmp(), g.tmp(), g.tmp());
+                g.emit(&format!("{x} = ptrtoint ptr {a} to i64"));
+                g.emit(&format!("{y} = ptrtoint ptr {src} to i64"));
+                g.emit(&format!("{k} = sub i64 {x}, {y}"));
+                g.emit(&format!("{d} = getelementptr i8, ptr {dst}, i64 {k}"));
+                g.deep_copy(&d, a, ft);
+                Ok(())
+            })?,
+            _ => return self.fail(span, "copying this"),
+        }
+        Ok(())
+    }
+
+    /// Adds `text` (a format text written out) with `args` to the `String` at `out`.
+    fn format_into(&mut self, out: &str, args: &[Spanned<Expr>], span: &Span) -> R<()> {
+        let Some((first, rest)) = args.split_first() else { return self.fail(span, "this format") };
+        let Expr::Str(text) = &first.0 else { return self.fail(&first.1, "a format text that is not written out") };
+        let Ok(pieces) = crate::format::parse(text) else { return self.fail(&first.1, "this format text") };
+        let mut vals = Vec::new();
+        for a in rest {
+            vals.push(self.expr(a)?);
+        }
+        for p in pieces {
+            match p {
+                crate::format::Piece::Text(t) => self.push_lit(out, &t),
+                crate::format::Piece::Hole { index, align, spec } => {
+                    let Some((v, t)) = vals.get(index).cloned() else { return self.fail(&first.1, "this format text") };
+                    let start = if align != 0 { Some(self.load_field(out, 1)) } else { None };
+                    match (spec, &t) {
+                        (None, _) => self.write_value(out, &v, &t, span)?,
+                        (Some(sp), Ty::Int(bits, signed)) => {
+                            let x = self.cast(&v, &t, &if *signed { I64 } else { Ty::Int(64, false) });
+                            self.rt("declare void @flint_str_fmt_int(ptr, i64, i32, i32, i32, i32)");
+                            let digits = sp.digits.map(|d| d as i64).unwrap_or(-1);
+                            self.emit(&format!("call void @flint_str_fmt_int(ptr {out}, i64 {x}, i32 {}, i32 {bits}, i32 {}, i32 {digits})", *signed as i32, sp.letter as u32));
+                        }
+                        (Some(sp), Ty::F32 | Ty::F64) => {
+                            let x = self.cast(&v, &t, &Ty::F64);
+                            self.rt("declare void @flint_str_fmt_float(ptr, double, i32, i32)");
+                            let digits = sp.digits.map(|d| d as i64).unwrap_or(-1);
+                            self.emit(&format!("call void @flint_str_fmt_float(ptr {out}, double {x}, i32 {}, i32 {digits})", sp.letter as u32));
+                        }
+                        _ => return self.fail(span, "this format"),
+                    }
+                    if let Some(s) = start {
+                        self.rt("declare void @flint_str_align(ptr, i64, i64)");
+                        self.emit(&format!("call void @flint_str_align(ptr {out}, i64 {s}, i64 {align})"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the text at `buf` to the screen and frees it.
+    fn print_text(&mut self, buf: &str) {
+        let (p, l) = (self.load_field(buf, 0), self.load_field(buf, 1));
+        self.rt("declare void @flint_print_text(ptr, i64)");
+        self.emit(&format!("call void @flint_print_text(ptr {p}, i64 {l})"));
+        self.free(&p);
+    }
+
+    fn print(&mut self, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        if let [(Expr::Str(text), _)] = args {
+            let s = self.st.string(text);
+            self.rt("declare void @flint_print_str(ptr)");
+            self.emit(&format!("call void @flint_print_str(ptr {s})"));
+            return Ok(("0".into(), Ty::Void));
+        }
+        let buf = self.new_text();
+        if args.len() == 1 {
+            let (v, t) = self.expr(&args[0])?;
+            self.write_value(&buf, &v, &t, &args[0].1)?;
+        } else {
+            self.format_into(&buf, args, span)?;
+        }
+        self.print_text(&buf);
+        Ok(("0".into(), Ty::Void))
+    }
+
+    /// `panic(text)`, `panic(format, args...)`: stops the program.
+    fn panic_call(&mut self, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        let buf = self.new_text();
+        if args.len() == 1 {
+            let (v, t) = self.expr(&args[0])?;
+            self.write_value(&buf, &v, &t, &args[0].1)?;
+        } else {
+            self.format_into(&buf, args, span)?;
+        }
+        let (p, l) = (self.load_field(&buf, 0), self.load_field(&buf, 1));
+        let loc = self.loc(span);
+        let at = self.st.string(&loc);
+        self.rt("declare void @flint_panic_text(ptr, i64, ptr)");
+        self.emit(&format!("call void @flint_panic_text(ptr {p}, i64 {l}, ptr {at})"));
+        self.term("unreachable");
+        Ok(("0".into(), Ty::Void))
+    }
+
+    /// `a + b` on texts: a new `String`.
+    fn concat(&mut self, a: (String, Ty), b: (String, Ty)) -> (String, Ty) {
+        let buf = self.new_text();
+        for (v, t) in [a, b] {
+            let (p, l) = self.text_parts(&v, &t).unwrap();
+            self.push_bytes(&buf, &p, &l);
+        }
+        self.finish_text(&buf)
+    }
+
+    /// Compares two texts: -1, 0 or 1 (`i32`).
+    fn text_cmp(&mut self, a: &(String, Ty), b: &(String, Ty)) -> String {
+        let (p, l) = self.text_parts(&a.0, &a.1).unwrap();
+        let (q, m) = self.text_parts(&b.0, &b.1).unwrap();
+        self.rt("declare i32 @flint_str_cmp(ptr, i64, ptr, i64)");
+        let r = self.tmp();
+        self.emit(&format!("{r} = call i32 @flint_str_cmp(ptr {p}, i64 {l}, ptr {q}, i64 {m})"));
+        r
+    }
+
+    /// `i32::parse(text)`, `f64::parse(text)`, `bool::parse(text)`: a `Result<T, string>`.
+    fn parse_call(&mut self, tname: &str, arg: &Spanned<Expr>, span: &Span) -> R<(String, Ty)> {
+        let Some(t) = Ty::prim(tname) else { return self.fail(span, "this function") };
+        let (v, at) = self.expr(arg)?;
+        let Some((p, l)) = self.text_parts(&v, &at) else { return self.fail(&arg.1, "this text") };
+        let rt = Ty::Result(Box::new(t.clone()), Box::new(Ty::Str));
+        let res = self.alloca(&rt, "parsed");
+        let (code, val) = match &t {
+            Ty::Int(bits, signed) => {
+                let out = self.alloca(&I64, "n");
+                self.rt("declare i32 @flint_parse_int(ptr, i64, i32, i1, ptr)");
+                let c = self.tmp();
+                self.emit(&format!("{c} = call i32 @flint_parse_int(ptr {p}, i64 {l}, i32 {bits}, i1 {signed}, ptr {out})"));
+                let x = self.load(&out, &I64);
+                (c, self.cast(&x, &I64, &t))
+            }
+            Ty::F32 | Ty::F64 => {
+                let out = self.alloca(&Ty::F64, "x");
+                self.rt("declare i32 @flint_parse_float(ptr, i64, i1, ptr)");
+                let c = self.tmp();
+                self.emit(&format!("{c} = call i32 @flint_parse_float(ptr {p}, i64 {l}, i1 {}, ptr {out})", t == Ty::F32));
+                let x = self.load(&out, &Ty::F64);
+                (c, self.cast(&x, &Ty::F64, &t))
+            }
+            Ty::Bool => {
+                let out = self.alloca(&Ty::Bool, "b");
+                self.rt("declare i32 @flint_parse_bool(ptr, i64, ptr)");
+                let c = self.tmp();
+                self.emit(&format!("{c} = call i32 @flint_parse_bool(ptr {p}, i64 {l}, ptr {out})"));
+                (c, self.load(&out, &Ty::Bool))
+            }
+            _ => return self.fail(span, "this function"),
+        };
+        let m1 = self.str_const(&format!("the text is not a valid {tname}"));
+        let m2 = self.str_const(&format!("the number does not fit into {tname}"));
+        let m3 = self.str_const(&format!("a negative number does not fit into {tname}"));
+        let (c1, c2, s1, s2) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
+        self.emit(&format!("{c1} = icmp eq i32 {code}, 2"));
+        self.emit(&format!("{s1} = select i1 {c1}, {{ ptr, i64 }} {m2}, {{ ptr, i64 }} {m3}"));
+        self.emit(&format!("{c2} = icmp eq i32 {code}, 1"));
+        self.emit(&format!("{s2} = select i1 {c2}, {{ ptr, i64 }} {m1}, {{ ptr, i64 }} {s1}"));
+        let ok = self.tmp();
+        self.emit(&format!("{ok} = icmp eq i32 {code}, 0"));
+        let tl = self.ll(&rt);
+        let (f0, f1, f2) = (self.tmp(), self.tmp(), self.tmp());
+        self.emit(&format!("{f0} = getelementptr {tl}, ptr {res}, i32 0, i32 0"));
+        self.emit(&format!("store i1 {ok}, ptr {f0}"));
+        self.emit(&format!("{f1} = getelementptr {tl}, ptr {res}, i32 0, i32 1"));
+        self.store(&f1, &val, &t);
+        self.emit(&format!("{f2} = getelementptr {tl}, ptr {res}, i32 0, i32 2"));
+        self.emit(&format!("store {{ ptr, i64 }} {s2}, ptr {f2}"));
+        Ok((res, rt))
+    }
+
+    /// `x.compare(y)`, `x.equals(y)` on numbers, `bool` and texts.
+    fn compare_call(&mut self, recv: &Spanned<Expr>, method: &str, arg: &Spanned<Expr>, span: &Span) -> R<(String, Ty)> {
+        let a = self.expr(recv)?;
+        let hint = if self.is_text(&a.1) { None } else { Some(a.1.clone()) };
+        let b = self.expr_with(arg, hint)?;
+        if self.is_text(&a.1) {
+            let c = self.text_cmp(&a, &b);
+            if method == "compare" {
+                return Ok((c, I32));
+            }
+            let r = self.tmp();
+            self.emit(&format!("{r} = icmp eq i32 {c}, 0"));
+            return Ok((r, Ty::Bool));
+        }
+        let t = a.1.clone();
+        let ll = self.ll(&t);
+        let (lt, gt, eq) = match &t {
+            Ty::Int(_, true) => ("icmp slt", "icmp sgt", "icmp eq"),
+            Ty::Int(_, false) | Ty::Bool => ("icmp ult", "icmp ugt", "icmp eq"),
+            Ty::F32 | Ty::F64 => ("fcmp olt", "fcmp ogt", "fcmp oeq"),
+            _ => return self.fail(span, "this method"),
+        };
+        if method == "equals" {
+            let r = self.tmp();
+            self.emit(&format!("{r} = {eq} {ll} {}, {}", a.0, b.0));
+            return Ok((r, Ty::Bool));
+        }
+        let (x, y, s1, s2) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
+        self.emit(&format!("{x} = {lt} {ll} {}, {}", a.0, b.0));
+        self.emit(&format!("{y} = {gt} {ll} {}, {}", a.0, b.0));
+        self.emit(&format!("{s1} = select i1 {y}, i32 1, i32 0"));
+        self.emit(&format!("{s2} = select i1 {x}, i32 -1, i32 {s1}"));
+        Ok((s2, I32))
+    }
+
+    /// The type of `Type::f(...)` in a call: written, the struct itself, or (for a
+    /// generic struct written without type arguments) the type the result goes to.
+    fn path_owner(&self, ty: &str, targs: &[Spanned<TypeExpr>], name: &str, args: &[Spanned<Expr>], hint: Option<&Ty>) -> Option<Ty> {
+        if !targs.is_empty() {
+            return self.ty_of(&TypeExpr::Generic { name: ty.to_string(), args: targs.to_vec(), mark: Mode::Read });
+        }
+        if let Some(t) = self.named_ty(ty) {
+            return Some(t);
+        }
+        if !self.ctx.gstructs.contains_key(ty) {
+            return None;
+        }
+        if let Some(h @ Ty::Struct(n)) = hint {
+            if self.ctx.template(n) == ty {
+                return Some(h.clone());
+            }
+        }
+        if ty == H_BOX && name == "new" {
+            let t = self.static_ty(args.first()?)?;
+            return self.ctx.instance(H_BOX, vec![t]);
+        }
+        // From the arguments: `Set::of([Day::Sat])`, `List::of([1, 2])`.
+        let g = self.ctx.gfns.get(&format!("{ty}::{name}"))?;
+        let decl = self.ctx.gstructs.get(ty)?;
+        let params: Vec<String> = decl.generics.iter().map(|p| p.name.0.clone()).collect();
+        let mut env = Vec::new();
+        for (a, p) in args.iter().zip(&g.func.params) {
+            if let Some(t) = self.static_ty(a) {
+                unify(self.ctx, &p.ty.0, &t, &params, &mut env);
+            }
+        }
+        let targs: Option<Vec<Ty>> = params.iter().map(|p| env.iter().find(|(n, _)| n == p).map(|(_, t)| t.clone())).collect();
+        self.ctx.instance(ty, targs?)
+    }
+
+    /// `String::from(..)`, `List<T>::new()`, `Box::new(..)`...: the built-in functions of the heap types.
+    fn heap_static(&mut self, owner: &Ty, name: &str, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        let (kind, el) = self.ctx.heap_kind(owner).unwrap();
+        let a = self.alloca(owner, "heap");
+        match (kind, name) {
+            (H_STRING, "new") | (H_LIST, "new") => {
+                self.emit(&format!("store {{ ptr, i64, i64 }} zeroinitializer, ptr {a}"));
+            }
+            (H_STRING, "withCapacity") | (H_LIST, "withCapacity") => {
+                let (n, nt) = self.expr(&args[0])?;
+                let n = self.to_i64(&n, &nt);
+                let (neg, cap) = (self.tmp(), self.tmp());
+                self.emit(&format!("{neg} = icmp slt i64 {n}, 0"));
+                self.emit(&format!("{cap} = select i1 {neg}, i64 0, i64 {n}"));
+                let size = self.size_of(&el.clone().unwrap_or(Ty::Int(8, false)));
+                let bytes = self.tmp();
+                self.emit(&format!("{bytes} = mul i64 {cap}, {size}"));
+                let p = self.alloc_bytes(&bytes);
+                let (f0, f1, f2) = (self.heap_field(&a, 0), self.heap_field(&a, 1), self.heap_field(&a, 2));
+                self.emit(&format!("store ptr {p}, ptr {f0}"));
+                self.emit(&format!("store i64 0, ptr {f1}"));
+                self.emit(&format!("store i64 {cap}, ptr {f2}"));
+            }
+            (H_STRING, "from") => {
+                let (v, t) = self.expr(&args[0])?;
+                let Some((p, l)) = self.text_parts(&v, &t) else { return self.fail(&args[0].1, "this text") };
+                let d = self.alloc_bytes(&l);
+                self.st.decls.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
+                self.emit(&format!("call void @llvm.memmove.p0.p0.i64(ptr {d}, ptr {p}, i64 {l}, i1 false)"));
+                let (f0, f1, f2) = (self.heap_field(&a, 0), self.heap_field(&a, 1), self.heap_field(&a, 2));
+                self.emit(&format!("store ptr {d}, ptr {f0}"));
+                self.emit(&format!("store i64 {l}, ptr {f1}"));
+                self.emit(&format!("store i64 {l}, ptr {f2}"));
+            }
+            (H_STRING, "fromC") => {
+                let (v, _) = self.expr(&args[0])?;
+                self.rt("declare void @flint_str_fromc(ptr, ptr)");
+                self.emit(&format!("call void @flint_str_fromc(ptr {a}, ptr {v})"));
+            }
+            (H_BOX, "new") => {
+                let el = el.unwrap();
+                let (v, _) = self.expr_with(&args[0], Some(el.clone()))?;
+                let size = self.size_of(&el);
+                let p = self.alloc_bytes(&size);
+                self.store(&p, &v, &el);
+                self.emit(&format!("store ptr {p}, ptr {a}"));
+            }
+            _ => return self.fail(span, "this function"),
+        }
+        self.temp(&a, owner);
+        Ok((a, owner.clone()))
+    }
+
+    /// Stops the program when `i` is not in `0..=last` (`List::insert`/`remove`).
+    fn list_check(&mut self, method: &str, i: &str, len: &str, inclusive: bool, span: &Span) {
+        let bad = self.tmp();
+        self.emit(&format!("{bad} = icmp {} i64 {i}, {len}", if inclusive { "ugt" } else { "uge" }));
+        let loc = self.loc(span);
+        let at = self.st.string(&loc);
+        let m = self.st.string(method);
+        self.rt("declare void @flint_panic_list(ptr, i64, i64, ptr)");
+        self.panic_call_if(&bad, &format!("call void @flint_panic_list(ptr {m}, i64 {i}, i64 {len}, ptr {at})"));
+    }
+
+    fn memmove(&mut self, dst: &str, src: &str, bytes: &str) {
+        self.st.decls.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
+        self.emit(&format!("call void @llvm.memmove.p0.p0.i64(ptr {dst}, ptr {src}, i64 {bytes}, i1 false)"));
+    }
+
+    /// The built-in methods of `String`, `List<T>`, `Box<T>` (`push`, `append`, `get`...).
+    fn heap_method(&mut self, owner: &Ty, recv: &Spanned<Expr>, method: &str, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        let (kind, el) = self.ctx.heap_kind(owner).unwrap();
+        let a = self.recv_addr(recv)?;
+        let void = Ok(("0".to_string(), Ty::Void));
+        match (kind, method) {
+            (H_STRING, "append") => {
+                let (v, t) = self.expr(&args[0])?;
+                let Some((p, l)) = self.text_parts(&v, &t) else { return self.fail(&args[0].1, "this text") };
+                self.push_bytes(&a, &p, &l);
+                void
+            }
+            (H_STRING, "length") | (H_STRING, "capacity") | (H_LIST, "capacity") => {
+                let x = self.load_field(&a, if method == "length" { 1 } else { 2 });
+                Ok((self.cast(&x, &I64, &I32), I32))
+            }
+            (H_STRING, "cText") => {
+                self.rt("declare ptr @flint_str_ctext(ptr)");
+                let r = self.tmp();
+                self.emit(&format!("{r} = call ptr @flint_str_ctext(ptr {a})"));
+                Ok((r, Ty::Ptr(Box::new(Ty::Int(8, false)))))
+            }
+            (H_STRING, "clear") => {
+                let f = self.heap_field(&a, 1);
+                self.emit(&format!("store i64 0, ptr {f}"));
+                void
+            }
+            (H_STRING, "equals") => {
+                let b = self.expr(&args[0])?;
+                let c = self.text_cmp(&(a.clone(), owner.clone()), &b);
+                let r = self.tmp();
+                self.emit(&format!("{r} = icmp eq i32 {c}, 0"));
+                Ok((r, Ty::Bool))
+            }
+            (H_LIST, "slice") => {
+                let (p, l) = (self.load_field(&a, 0), self.load_field(&a, 1));
+                let (s1, s2) = (self.tmp(), self.tmp());
+                self.emit(&format!("{s1} = insertvalue {{ ptr, i64 }} poison, ptr {p}, 0"));
+                self.emit(&format!("{s2} = insertvalue {{ ptr, i64 }} {s1}, i64 {l}, 1"));
+                Ok((s2, Ty::Slice(Box::new(el.unwrap()))))
+            }
+            (H_LIST, "push") | (H_LIST, "insert") => {
+                let el = el.unwrap();
+                let index = if method == "insert" {
+                    let (i, it) = self.expr(&args[0])?;
+                    Some(self.to_i64(&i, &it))
+                } else {
+                    None
+                };
+                let (v, _) = self.expr_with(args.last().unwrap(), Some(el.clone()))?;
+                let len = self.load_field(&a, 1);
+                if let Some(i) = &index {
+                    self.list_check("insert", i, &len, true, span);
+                }
+                let size = self.size_of(&el);
+                self.rt("declare void @flint_list_grow(ptr, i64)");
+                self.emit(&format!("call void @flint_list_grow(ptr {a}, i64 {size})"));
+                let data = self.load_field(&a, 0);
+                let ell = self.ll(&el);
+                let at = index.clone().unwrap_or(len.clone());
+                let slot = self.tmp();
+                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {at}"));
+                if index.is_some() {
+                    // The values from `at` on move one place on.
+                    let (rest, bytes) = (self.tmp(), self.tmp());
+                    self.emit(&format!("{rest} = sub i64 {len}, {at}"));
+                    self.emit(&format!("{bytes} = mul i64 {rest}, {size}"));
+                    let dst = self.tmp();
+                    self.emit(&format!("{dst} = getelementptr {ell}, ptr {slot}, i64 1"));
+                    self.memmove(&dst, &slot, &bytes);
+                }
+                self.store(&slot, &v, &el);
+                let (n, f) = (self.tmp(), self.heap_field(&a, 1));
+                self.emit(&format!("{n} = add i64 {len}, 1"));
+                self.emit(&format!("store i64 {n}, ptr {f}"));
+                void
+            }
+            (H_LIST, "pop") => {
+                let el = el.unwrap();
+                let ot = Ty::Enum("Option".into(), vec![el.clone()]);
+                let res = self.alloca(&ot, "popped");
+                let len = self.load_field(&a, 1);
+                let empty = self.tmp();
+                self.emit(&format!("{empty} = icmp eq i64 {len}, 0"));
+                let (none, some, end) = (self.new_label("none"), self.new_label("some"), self.new_label("popped"));
+                self.term(&format!("br i1 {empty}, label %{none}, label %{some}"));
+                self.start(&none);
+                self.write_variant(&res, &ot, "None", &[]);
+                self.br(&end);
+                self.start(&some);
+                let (n, f) = (self.tmp(), self.heap_field(&a, 1));
+                self.emit(&format!("{n} = sub i64 {len}, 1"));
+                self.emit(&format!("store i64 {n}, ptr {f}"));
+                let data = self.load_field(&a, 0);
+                let slot = self.tmp();
+                let ell = self.ll(&el);
+                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {n}"));
+                let x = self.load(&slot, &el);
+                self.write_variant(&res, &ot, "Some", &[(x, el.clone())]);
+                self.br(&end);
+                self.start(&end);
+                self.temp(&res, &ot);
+                Ok((res, ot))
+            }
+            (H_LIST, "remove") => {
+                let el = el.unwrap();
+                let (i, it) = self.expr(&args[0])?;
+                let i = self.to_i64(&i, &it);
+                let len = self.load_field(&a, 1);
+                self.list_check("remove", &i, &len, false, span);
+                let data = self.load_field(&a, 0);
+                let ell = self.ll(&el);
+                let slot = self.tmp();
+                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {i}"));
+                let res = self.alloca(&el, "removed");
+                self.copy_mem(&res, &slot, &el);
+                let (next, rest, bytes, n) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
+                self.emit(&format!("{next} = getelementptr {ell}, ptr {slot}, i64 1"));
+                self.emit(&format!("{n} = sub i64 {len}, 1"));
+                self.emit(&format!("{rest} = sub i64 {n}, {i}"));
+                let size = self.size_of(&el);
+                self.emit(&format!("{bytes} = mul i64 {rest}, {size}"));
+                self.memmove(&slot, &next, &bytes);
+                let f = self.heap_field(&a, 1);
+                self.emit(&format!("store i64 {n}, ptr {f}"));
+                if el.is_mem() {
+                    self.temp(&res, &el);
+                }
+                Ok((self.load(&res, &el), el))
+            }
+            (H_LIST, "clear") => {
+                let el = el.unwrap();
+                if self.ctx.needs_drop(&el) {
+                    let (data, len) = (self.load_field(&a, 0), self.load_field(&a, 1));
+                    self.each_elem(&data, &len, &el, |g, x| {
+                        g.drop_at(x, &el);
+                        Ok(())
+                    })?;
+                }
+                let f = self.heap_field(&a, 1);
+                self.emit(&format!("store i64 0, ptr {f}"));
+                void
+            }
+            (H_BOX, "get") | (H_BOX, "getMut") => {
+                let el = el.unwrap();
+                let p = self.tmp();
+                self.emit(&format!("{p} = load ptr, ptr {a}"));
+                Ok((self.load(&p, &el), el))
+            }
+            (H_BOX, "set") => {
+                let el = el.unwrap();
+                let (v, _) = self.expr_with(&args[0], Some(el.clone()))?;
+                let p = self.tmp();
+                self.emit(&format!("{p} = load ptr, ptr {a}"));
+                self.drop_at(&p, &el);
+                self.store(&p, &v, &el);
+                void
+            }
+            (H_BOX, "take") => {
+                let el = el.unwrap();
+                self.claim(&a, owner);
+                let p = self.tmp();
+                self.emit(&format!("{p} = load ptr, ptr {a}"));
+                let res = self.alloca(&el, "taken");
+                self.copy_mem(&res, &p, &el);
+                self.free(&p);
+                if el.is_mem() {
+                    self.temp(&res, &el);
+                }
+                Ok((self.load(&res, &el), el))
+            }
+            _ => self.fail(span, "this method"),
+        }
+    }
+
+    /// The type of a call of a built-in heap function or method, without generating code.
+    fn heap_ret(&self, owner: &Ty, method: &str) -> Option<Ty> {
+        let (kind, el) = self.ctx.heap_kind(owner)?;
+        Some(match (kind, method) {
+            (_, "new") | (_, "withCapacity") | (H_STRING, "from") | (H_STRING, "fromC") => owner.clone(),
+            (H_STRING, "cText") => Ty::Ptr(Box::new(Ty::Int(8, false))),
+            (_, "length") | (_, "capacity") => I32,
+            (_, "equals") => Ty::Bool,
+            (H_LIST, "slice") => Ty::Slice(Box::new(el?)),
+            (H_LIST, "pop") => Ty::Enum("Option".into(), vec![el?]),
+            (H_LIST, "remove") | (H_BOX, "get") | (H_BOX, "getMut") | (H_BOX, "take") => el?,
+            _ => Ty::Void,
+        })
+    }
+
+    /// `x == y` for any type (an `i1`).
+    fn eq_value(&mut self, x: &str, y: &str, t: &Ty, span: &Span) -> R<String> {
+        let r = self.tmp();
+        match t {
+            Ty::Int(..) | Ty::Bool => {
+                let ll = self.ll(t);
+                self.emit(&format!("{r} = icmp eq {ll} {x}, {y}"));
+            }
+            Ty::F32 | Ty::F64 => {
+                let ll = self.ll(t);
+                self.emit(&format!("{r} = fcmp oeq {ll} {x}, {y}"));
+            }
+            Ty::Ptr(_) => self.emit(&format!("{r} = icmp eq ptr {x}, {y}")),
+            Ty::Void => return Ok("true".into()),
+            _ if self.is_text(t) => {
+                let c = self.text_cmp(&(x.to_string(), t.clone()), &(y.to_string(), t.clone()));
+                self.emit(&format!("{r} = icmp eq i32 {c}, 0"));
+            }
+            Ty::Struct(_) | Ty::Enum(..) if self.method_target(t, "equals").is_some() => {
+                let (key, env) = self.method_target(t, "equals").unwrap();
+                let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "`==` on these values") };
+                return Ok(self.emit_call(&name, &sig, vec![format!("ptr {x}"), format!("ptr {y}")])?.0);
+            }
+            Ty::Enum(n, _) if !self.ctx.has_data(n) => {
+                let (tx, tt) = self.load_tag(x, t);
+                let (ty_, _) = self.load_tag(y, t);
+                let ll = self.ll(&tt);
+                self.emit(&format!("{r} = icmp eq {ll} {tx}, {ty_}"));
+            }
+            Ty::Slice(_) => {
+                let (a, b) = (self.alloca(t, "lhs"), self.alloca(t, "rhs"));
+                self.emit(&format!("store {{ ptr, i64 }} {x}, ptr {a}"));
+                self.emit(&format!("store {{ ptr, i64 }} {y}, ptr {b}"));
+                let name = self.helper("eq", t);
+                self.emit(&format!("{r} = call i1 {name}(ptr {a}, ptr {b})"));
+            }
+            Ty::Tuple(_) | Ty::Array(..) | Ty::Enum(..) | Ty::Result(..) => {
+                let name = self.helper("eq", t);
+                self.emit(&format!("{r} = call i1 {name}(ptr {x}, ptr {y})"));
+            }
+            _ => return self.fail(span, "`==` on these values"),
+        }
+        Ok(r)
+    }
+
+    /// Jumps to `end` with the result `false` when `c` is false.
+    fn eq_step(&mut self, c: &str, res: &str, end: &str) {
+        let (no, go) = (self.new_label("ne"), self.new_label("eqnext"));
+        self.term(&format!("br i1 {c}, label %{go}, label %{no}"));
+        self.start(&no);
+        self.emit(&format!("store i1 false, ptr {res}"));
+        self.br(end);
+        self.start(&go);
+    }
+
+    /// The body of `#eq.T`: whether the values at `a` and `b` are equal (an `i1`).
+    fn eq_body(&mut self, a: &str, b: &str, t: &Ty, span: &Span) -> R<String> {
+        let res = self.alloca(&Ty::Bool, "same");
+        self.emit(&format!("store i1 true, ptr {res}"));
+        let end = self.new_label("endeq");
+        let tl = self.ll(t);
+        match t {
+            Ty::Tuple(items) => {
+                for (i, it) in items.iter().enumerate() {
+                    let (pa, pb) = (self.tmp(), self.tmp());
+                    self.emit(&format!("{pa} = getelementptr {tl}, ptr {a}, i32 0, i32 {i}"));
+                    self.emit(&format!("{pb} = getelementptr {tl}, ptr {b}, i32 0, i32 {i}"));
+                    let (xa, xb) = (self.load(&pa, it), self.load(&pb, it));
+                    let c = self.eq_value(&xa, &xb, it, span)?;
+                    self.eq_step(&c, &res, &end);
+                }
+            }
+            Ty::Array(..) | Ty::Slice(_) => {
+                let (va, vb) = if let Ty::Slice(_) = t { (self.load(a, t), self.load(b, t)) } else { (a.to_string(), b.to_string()) };
+                let (pa, la, el) = self.view_of(va, t.clone(), span)?;
+                let (pb, lb, _) = self.view_of(vb, t.clone(), span)?;
+                let c = self.tmp();
+                self.emit(&format!("{c} = icmp eq i64 {la}, {lb}"));
+                self.eq_step(&c, &res, &end);
+                let ell = self.ll(&el);
+                let mut r = Ok(());
+                self.each_elem(&pa, &la, &el, |g, x| {
+                    let (i1, i2, k, y) = (g.tmp(), g.tmp(), g.tmp(), g.tmp());
+                    g.emit(&format!("{i1} = ptrtoint ptr {x} to i64"));
+                    g.emit(&format!("{i2} = ptrtoint ptr {pa} to i64"));
+                    g.emit(&format!("{k} = sub i64 {i1}, {i2}"));
+                    g.emit(&format!("{y} = getelementptr i8, ptr {pb}, i64 {k}"));
+                    let _ = &ell;
+                    let (xa, xb) = (g.load(x, &el), g.load(&y, &el));
+                    match g.eq_value(&xa, &xb, &el, span) {
+                        Ok(c) => g.eq_step(&c, &res, &end),
+                        Err(()) => r = Err(()),
+                    }
+                    Ok(())
+                })?;
+                r?;
+            }
+            Ty::Enum(..) | Ty::Result(..) => {
+                let (tag_ty, vs) = self.variants_of(t).unwrap();
+                let (ta, _) = self.load_tag(a, t);
+                let (tb, _) = self.load_tag(b, t);
+                let gl = self.ll(&tag_ty);
+                let c = self.tmp();
+                self.emit(&format!("{c} = icmp eq {gl} {ta}, {tb}"));
+                self.eq_step(&c, &res, &end);
+                for var in &vs {
+                    if var.fields.iter().all(|(_, ft)| *ft == Ty::Void) {
+                        continue;
+                    }
+                    let (yes, no) = (self.new_label("variant"), self.new_label("next"));
+                    let c = self.tmp();
+                    self.emit(&format!("{c} = icmp eq {gl} {ta}, {}", Self::tag_const(&tag_ty, var.tag)));
+                    self.term(&format!("br i1 {c}, label %{yes}, label %{no}"));
+                    self.start(&yes);
+                    for (i, (_, ft)) in var.fields.iter().enumerate() {
+                        let (pa, _) = self.variant_field(a, t, &var.name, i);
+                        let (pb, _) = self.variant_field(b, t, &var.name, i);
+                        let (xa, xb) = (self.load(&pa, ft), self.load(&pb, ft));
+                        let c = self.eq_value(&xa, &xb, ft, span)?;
+                        self.eq_step(&c, &res, &end);
+                    }
+                    self.br(&end);
+                    self.start(&no);
+                }
+            }
+            _ => return self.fail(span, "`==` on these values"),
+        }
+        self.br(&end);
+        self.start(&end);
+        Ok(self.load(&res, &Ty::Bool))
+    }
+
+    // ----- places -------------------------------------------------------
+
+    /// An array or slice: pointer to the first element, length (i64), element type.
+    fn view(&mut self, e: &Spanned<Expr>) -> R<(String, String, Ty)> {
+        let (v, t) = self.expr(e)?;
+        self.view_of(v, t, &e.1)
+    }
+
+    fn view_of(&mut self, v: String, t: Ty, span: &Span) -> R<(String, String, Ty)> {
+        match t {
+            Ty::Array(el, n) => Ok((v, n.to_string(), *el)),
+            Ty::Struct(_) if self.ctx.heap_kind(&t).is_some_and(|k| k.0 == H_LIST) => {
+                let el = self.ctx.heap_kind(&t).unwrap().1.unwrap();
+                let (p, l) = (self.load_field(&v, 0), self.load_field(&v, 1));
+                Ok((p, l, el))
+            }
+            Ty::Struct(_) if self.method_target(&t, "slice").is_some() => {
+                // `impl Sliceable`: indexed through its `slice()`.
+                let (key, env) = self.method_target(&t, "slice").unwrap();
+                let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "indexing this value") };
+                let (s, st) = self.emit_call(&name, &sig, vec![format!("ptr {v}")])?;
+                self.view_of(s, st, span)
+            }
+            Ty::Struct(_) if self.derefs_to_view(&t) => {
+                // A wrapper with `Deref`: the elements of the value inside.
+                let (a, inner) = self.deref_step(v, t, true, span)?;
+                self.view_of(a, inner, span)
+            }
+            Ty::Slice(el) => {
+                let (p, l) = (self.tmp(), self.tmp());
+                self.emit(&format!("{p} = extractvalue {{ ptr, i64 }} {v}, 0"));
+                self.emit(&format!("{l} = extractvalue {{ ptr, i64 }} {v}, 1"));
+                Ok((p, l, *el))
+            }
+            _ => self.fail(span, "indexing this value"),
+        }
+    }
+
+    /// An integer as i64 (for indexes).
+    fn to_i64(&mut self, v: &str, t: &Ty) -> String {
+        self.cast(v, t, &I64)
+    }
+
+    /// The address of element `index` of the array/slice `base`, checked against its length.
+    fn elem_addr(&mut self, (p, len, el): (String, String, Ty), index: &Spanned<Expr>) -> R<(String, Ty)> {
+        let last = self.tmp();
+        self.emit(&format!("{last} = sub i64 {len}, 1"));
+        self.dollars.push(last);
+        let r = self.expr(index);
+        self.dollars.pop();
+        let (iv, it) = r?;
+        let i = self.to_i64(&iv, &it);
+        let bad = self.tmp();
+        // Negative indexes are huge when compared without sign.
+        self.emit(&format!("{bad} = icmp uge i64 {i}, {len}"));
+        let loc = self.loc(&index.1);
+        let s = self.st.string(&loc);
+        self.st.decls.insert("declare void @flint_panic_index(i64, i64, ptr)".into());
+        self.panic_call_if(&bad, &format!("call void @flint_panic_index(i64 {i}, i64 {len}, ptr {s})"));
+        let a = self.tmp();
+        let ell = self.ll(&el);
+        self.emit(&format!("{a} = getelementptr {ell}, ptr {p}, i64 {i}"));
+        Ok((a, el))
+    }
+
+    /// The address of field `name` of the struct or tuple at `base`.
+    fn field_addr(&mut self, base: &str, t: &Ty, name: &Spanned<String>) -> R<(String, Ty)> {
+        let (base, t) = self.open_derefs(base.to_string(), t.clone(), &name.1)?;
+        let (base, t) = (base.as_str(), &t);
+        let (i, ft) = match t {
+            Ty::Struct(s) => {
+                let fs = self.ctx.sfields(s);
+                match fs.iter().position(|(n, _)| *n == name.0) {
+                    Some(i) => (i, fs[i].1.clone()),
+                    None => return self.fail(&name.1, "this field"),
+                }
+            }
+            Ty::Tuple(items) => match name.0.parse::<usize>().ok().filter(|i| *i < items.len()) {
+                Some(i) => (i, items[i].clone()),
+                None => return self.fail(&name.1, "this field"),
+            },
+            _ => return self.fail(&name.1, "this field"),
+        };
+        let a = self.tmp();
+        let tl = self.ll(t);
+        self.emit(&format!("{a} = getelementptr {tl}, ptr {base}, i32 0, i32 {i}"));
+        Ok((a, ft))
+    }
+
+    /// The address of a place (`x`, `p.x`, `a[i].y`) and its type.
+    /// `asm("...", in(reg) x, out(reg) y, const N)` as LLVM inline assembler.
+    /// LLVM numbers the outputs first, then the inputs; `{i}` becomes `$n`.
+    fn inline_asm(&mut self, template: &Spanned<String>, operands: &[AsmOperand]) -> R<()> {
+        let reg = |o: &AsmOperand| o.reg.as_ref().map(|r| format!("{{{r}}}")).unwrap_or_else(|| "r".into());
+        let mut index: Vec<Option<usize>> = vec![None; operands.len()];
+        let mut consts: Vec<Option<i128>> = vec![None; operands.len()];
+        let mut constraints: Vec<String> = Vec::new();
+        let mut outs: Vec<(usize, Ty)> = Vec::new();
+        for (i, o) in operands.iter().enumerate() {
+            let c = match o.dir {
+                AsmDir::Out => format!("=&{}", reg(o)),
+                AsmDir::LateOut | AsmDir::InOut => format!("={}", reg(o)),
+                _ => continue,
+            };
+            let Some(t) = self.static_ty(&o.value) else { return self.fail(&o.value.1, "this `asm` result") };
+            index[i] = Some(constraints.len());
+            constraints.push(c);
+            outs.push((i, t));
+        }
+        let mut args: Vec<String> = Vec::new();
+        for (i, o) in operands.iter().enumerate() {
+            match o.dir {
+                AsmDir::Const => match const_int(&o.value.0, &self.ctx.consts) {
+                    Some(v) => consts[i] = Some(v),
+                    None => return self.fail(&o.value.1, "this `const` value of `asm` (write a number or a `const`)"),
+                },
+                AsmDir::In | AsmDir::InOut => {
+                    let (v, t) = self.expr(&o.value)?;
+                    let ll = self.ll(&t);
+                    if o.dir == AsmDir::In {
+                        index[i] = Some(constraints.len());
+                        constraints.push(reg(o));
+                    } else {
+                        constraints.push(index[i].unwrap().to_string());
+                    }
+                    args.push(format!("{ll} {v}"));
+                }
+                _ => {}
+            }
+        }
+        constraints.push("~{memory}".into());
+        // The text: `{i}` -> `$n` (or the number of a `const`), `{{` -> `{`, `$` -> `$$`.
+        let mut text = String::new();
+        let mut next = 0usize;
+        let mut chars = template.0.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    text.push('{');
+                }
+                '}' if chars.peek() == Some(&'}') => {
+                    chars.next();
+                    text.push('}');
+                }
+                '{' => {
+                    let inner: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                    let i = if inner.is_empty() {
+                        next += 1;
+                        next - 1
+                    } else {
+                        inner.parse().unwrap_or(0)
+                    };
+                    match (consts.get(i).copied().flatten(), index.get(i).copied().flatten()) {
+                        (Some(v), _) => text.push_str(&v.to_string()),
+                        (_, Some(n)) => text.push_str(&format!("${{{n}}}")),
+                        _ => {}
+                    }
+                }
+                '$' => text.push_str("$$"),
+                c => text.push(c),
+            }
+        }
+        let esc = |t: &str| -> String {
+            let mut out = String::new();
+            for b in t.bytes() {
+                if b == b'"' || b == b'\\' || !(0x20..0x7f).contains(&b) {
+                    out.push_str(&format!("\\{b:02X}"));
+                } else {
+                    out.push(b as char);
+                }
+            }
+            out
+        };
+        let ret = match outs.len() {
+            0 => "void".to_string(),
+            1 => self.ll(&outs[0].1),
+            _ => format!("{{ {} }}", outs.iter().map(|(_, t)| self.ll(t)).collect::<Vec<_>>().join(", ")),
+        };
+        let call = format!("call {ret} asm sideeffect \"{}\", \"{}\"({})", esc(&text), constraints.join(","), args.join(", "));
+        if outs.is_empty() {
+            self.emit(&call);
+            return Ok(());
+        }
+        let r = self.tmp();
+        self.emit(&format!("{r} = {call}"));
+        for (k, (i, t)) in outs.iter().enumerate() {
+            let v = if outs.len() == 1 {
+                r.clone()
+            } else {
+                let x = self.tmp();
+                self.emit(&format!("{x} = extractvalue {ret} {r}, {k}"));
+                x
+            };
+            let (addr, _) = self.place_addr(operands[*i].place.as_ref().unwrap())?;
+            self.store(&addr, &v, t);
+        }
+        Ok(())
+    }
+
+    fn place_addr(&mut self, place: &Place) -> R<(String, Ty)> {
+        let Some(var) = self.var(&place.root.0) else { return self.fail(&place.root.1, "this variable") };
+        let mut addr = self.var_addr(&var);
+        let mut t = var.t.clone();
+        for seg in &place.path {
+            (addr, t) = match seg {
+                Seg::Field(f) => self.field_addr(&addr, &t, f)?,
+                Seg::Index(i, _) if self.info.index_calls.contains_key(&(i.1.start, i.1.end)) => self.call_indexer(addr.clone(), t.clone(), i)?,
+                Seg::Index(i, span) => {
+                    let v = if t.is_mem() { addr.clone() } else { self.load(&addr, &t) };
+                    let view = self.view_of(v, t.clone(), span)?;
+                    self.elem_addr(view, i)?
+                }
+            };
+        }
+        Ok((addr, t))
+    }
+
+    /// `x[key]` with `impl Index<K>` / `IndexMut<K>` (`this` at `addr`): calls the
+    /// recorded `index` / `indexMut`; the address of the element it gives.
+    fn call_indexer(&mut self, addr: String, t: Ty, index: &Spanned<Expr>) -> R<(String, Ty)> {
+        let m = self.info.index_calls[&(index.1.start, index.1.end)].clone();
+        let (mut addr, mut t) = (addr, t);
+        if let Some(steps) = self.info.index_derefs.get(&(index.1.start, index.1.end)).cloned() {
+            // `g["a"]`: the indexer of the value inside the wrapper.
+            for d in steps {
+                (addr, t) = self.deref_step(addr, t, d, &index.1)?;
+            }
+        }
+        let Some((k, env)) = self.method_target(&t, &m) else { return self.fail(&index.1, "this indexer") };
+        let Some((fname, sig)) = self.resolve(&k, env) else { return self.fail(&index.1, "this indexer") };
+        let Some((km, kt)) = sig.params.get(1).cloned() else { return self.fail(&index.1, "this indexer") };
+        let key = self.arg(index, km, &kt)?;
+        self.want_addr = true;
+        let r = self.emit_call(&fname, &sig, vec![format!("ptr {addr}"), key]);
+        self.want_addr = false;
+        let (v, vt) = r?;
+        if vt.is_mem() || sig.how == Ret::Borrow {
+            return Ok((v, vt));
+        }
+        // A copy (a number): kept in a temporary.
+        let a = self.alloca(&vt, "idx");
+        self.store(&a, &v, &vt);
+        Ok((a, vt))
+    }
+
+    /// The address of a method's receiver (found earlier through `deref`, or of `recv`).
+    fn recv_addr(&mut self, recv: &Spanned<Expr>) -> R<String> {
+        if let Some(a) = self.recv_override.take() {
+            return Ok(a);
+        }
+        Ok(self.addr_of(recv)?.0)
+    }
+
+    /// The address of the value of `e`; values not in memory are put into a temporary.
+    fn addr_of(&mut self, e: &Spanned<Expr>) -> R<(String, Ty)> {
+        match &e.0 {
+            Expr::Var(name) if self.var(name).is_some() => {
+                let var = self.var(name).unwrap();
+                let a = self.var_addr(&var);
+                self.moved(&var, &e.1);
+                Ok((a, var.t))
+            }
+            Expr::Field { base, field } if !self.info.builtins.contains(&(e.1.start, e.1.end)) => {
+                let (b, t) = self.addr_of(base)?;
+                self.field_addr(&b, &t, field)
+            }
+            Expr::Index { base, index } if self.info.index_calls.contains_key(&(index.1.start, index.1.end)) => {
+                let (b, t) = self.addr_of(base)?;
+                self.call_indexer(b, t, index)
+            }
+            Expr::Index { base, index } => {
+                let view = self.view(base)?;
+                self.elem_addr(view, index)
+            }
+            Expr::Own(inner) => self.addr_of(inner),
+            Expr::MutRef(place) => self.place_addr(place),
+            Expr::Deref(inner) if self.deref_steps(&e.1).is_some() => {
+                // `*b` on a wrapper with `Deref`: the value inside.
+                let (a, t) = self.addr_of(inner)?;
+                self.open_derefs(a, t, &e.1)
+            }
+            Expr::Deref(inner) => {
+                // `*p`: the place the pointer points to.
+                let (p, t) = self.expr(inner)?;
+                match t {
+                    Ty::Ptr(el) => Ok((p, *el)),
+                    _ => self.fail(&e.1, "`*` on this value"),
+                }
+            }
+            _ => {
+                let (v, t) = self.expr(e)?;
+                if t.is_mem() {
+                    return Ok((v, t));
+                }
+                let a = self.alloca(&t, "tmp");
+                self.store(&a, &v, &t);
+                Ok((a, t))
+            }
+        }
+    }
+
+    // ----- expressions --------------------------------------------------
+
+    /// An expression whose type the context knows (`Option<i32> x = None;`).
+    fn expr_with(&mut self, e: &Spanned<Expr>, hint: Option<Ty>) -> R<(String, Ty)> {
+        self.hint = hint;
+        self.expr(e)
+    }
+
+    fn expr(&mut self, e: &Spanned<Expr>) -> R<(String, Ty)> {
+        let hint = self.hint.take();
+        let span = &e.1;
+        match &e.0 {
+            Expr::Int(text) => {
+                let Some(t) = self.lit_ty(span) else { return self.fail(span, "a number of this type") };
+                let v = parse_int_literal(text).unwrap_or(0);
+                Ok(match t {
+                    Ty::Int(bits, _) => (Self::int_const(v, bits), t),
+                    Ty::F32 | Ty::F64 => (Self::float_const(v as f64, &t), t),
+                    _ => return self.fail(span, "this literal"),
+                })
+            }
+            Expr::Float(text) => {
+                let t = self.lit_ty(span).unwrap_or(Ty::F64);
+                Ok((Self::float_const(parse_float_literal(text), &t), t))
+            }
+            Expr::Bool(b) => Ok((if *b { "true" } else { "false" }.into(), Ty::Bool)),
+            Expr::Var(name) => {
+                if let Some((n, t)) = self.info.const_uses.get(&(span.start, span.end)) {
+                    // A number parameter `N` of generic code.
+                    let (Some(v), Some(t)) = (self.num_param(n), Ty::from_type(*t)) else { return self.fail(span, "this number parameter") };
+                    return Ok((match t {
+                        Ty::Int(bits, _) => Self::int_const(v as u128, bits),
+                        _ => v.to_string(),
+                    }, t));
+                }
+                let Some(var) = self.var(name) else {
+                    // A function as a value.
+                    let Some(sig) = self.ctx.fns.get(name).cloned() else { return self.fail(span, "this name as a value") };
+                    self.declare_fn(name, &sig);
+                    return Ok((symbol(name), Self::fn_ty(&sig)));
+                };
+                let a = self.var_addr(&var);
+                self.moved(&var, span);
+                Ok((self.load(&a, &var.t), var.t))
+            }
+            Expr::Field { base, field } if self.info.builtins.contains(&(span.start, span.end)) => {
+                // `a.length`
+                let (_, len, _) = if self.deref_steps(&field.1).is_some() {
+                    // `g.length` on a wrapper of a list.
+                    let (a, t) = self.addr_of(base)?;
+                    let (a, t) = self.open_derefs(a, t, &field.1)?;
+                    let v = if t.is_mem() { a } else { self.load(&a, &t) };
+                    self.view_of(v, t, &field.1)?
+                } else {
+                    self.view(base)?
+                };
+                Ok((self.cast(&len, &I64, &I32), I32))
+            }
+            Expr::Field { .. } | Expr::Index { .. } => {
+                let (a, t) = self.addr_of(e)?;
+                Ok((self.load(&a, &t), t))
+            }
+            Expr::Own(inner) | Expr::MutOf(inner) => self.expr_with(inner, hint),
+            Expr::MutRef(place) => {
+                let (a, t) = self.place_addr(place)?;
+                Ok((self.load(&a, &t), t))
+            }
+            Expr::Dollar => {
+                let Some(last) = self.dollars.last().cloned() else { return self.fail(span, "`$` here") };
+                let t = self.lit_ty(span).unwrap_or(I32);
+                Ok((self.cast(&last, &I64, &t), t))
+            }
+            Expr::Unary(UnOp::Not, inner) => {
+                let (v, t) = self.expr_with(inner, hint)?;
+                let r = self.tmp();
+                let ll = self.ll(&t);
+                // `-1` is all ones, also `true` for i1.
+                self.emit(&format!("{r} = xor {ll} {v}, -1"));
+                Ok((r, t))
+            }
+            Expr::Unary(UnOp::Tilde, _) => self.fail(span, "`~`"),
+            Expr::Unary(UnOp::Neg, inner) => {
+                if let Expr::Int(text) = &inner.0 {
+                    // `-128` must work for i8 even though `128` alone does not fit.
+                    if let Some(t @ Ty::Int(bits, _)) = self.lit_ty(&inner.1) {
+                        let v = parse_int_literal(text).unwrap_or(0).wrapping_neg();
+                        return Ok((Self::int_const(v, bits), t));
+                    }
+                }
+                let (v, t) = self.expr(inner)?;
+                if t.is_float() {
+                    let r = self.tmp();
+                    let ll = self.ll(&t);
+                    self.emit(&format!("{r} = fneg {ll} {v}"));
+                    return Ok((r, t));
+                }
+                let r = self.checked(BinOp::Sub, "0", &v, &t, span);
+                Ok((r, t))
+            }
+            Expr::Cast { ty, inner } => {
+                let (v, from) = self.expr(inner)?;
+                if let Some(e) = self.ctx.enums.get(&ty.0).filter(|e| e.0.generics.is_empty()).map(|_| Ty::Enum(ty.0.clone(), Vec::new())) {
+                    // `(Status)n`
+                    if !matches!(from, Ty::Int(..)) {
+                        return self.fail(span, "this cast");
+                    }
+                    return Ok((self.int_to_enum(&v, &from, &e), e));
+                }
+                let Some(to) = Ty::prim(&ty.0) else { return self.fail(&ty.1, "a cast to this type") };
+                if let Ty::Enum(..) = from {
+                    // `(u8)status`: the number of the variant.
+                    let (tag, tt) = self.load_tag(&v, &from);
+                    return Ok((self.cast(&tag, &tt, &to), to));
+                }
+                Ok((self.cast(&v, &from, &to), to))
+            }
+            Expr::Binary(a, op, b) => self.binary(a, *op, b, span),
+            Expr::Ternary(c, a, b) => {
+                if self.static_ty(a).is_some_and(|t| self.ctx.needs_drop(&t)) {
+                    return self.fail(span, "`? :` with values that own heap memory");
+                }
+                let c = self.cond(c)?;
+                let (yes, no, end) = (self.new_label("tyes"), self.new_label("tno"), self.new_label("tend"));
+                self.term(&format!("br i1 {c}, label %{yes}, label %{no}"));
+                self.start(&yes);
+                let (va, t) = self.expr_with(a, hint.clone())?;
+                let from_a = self.cur.clone();
+                self.br(&end);
+                self.start(&no);
+                let (vb, _) = self.expr_with(b, hint)?;
+                let from_b = self.cur.clone();
+                self.br(&end);
+                self.start(&end);
+                let r = self.tmp();
+                let ll = self.ctx.val_ll(&t);
+                self.emit(&format!("{r} = phi {ll} [ {va}, %{from_a} ], [ {vb}, %{from_b} ]"));
+                Ok((r, t))
+            }
+            Expr::IncDec { place, increment, prefix } => {
+                let (slot, t) = self.place_addr(place)?;
+                let old = self.load(&slot, &t);
+                let new = self.step(&old, &t, *increment, span);
+                self.store(&slot, &new, &t);
+                Ok((if *prefix { new } else { old }, t))
+            }
+            Expr::Tuple(items) => {
+                let mut vals = Vec::new();
+                for (i, it) in items.iter().enumerate() {
+                    let h = match &hint {
+                        Some(Ty::Tuple(ts)) => ts.get(i).cloned(),
+                        _ => None,
+                    };
+                    vals.push(self.expr_with(it, h)?);
+                }
+                let t = Ty::Tuple(vals.iter().map(|(_, t)| t.clone()).collect());
+                let a = self.alloca(&t, "tuple");
+                let tl = self.ll(&t);
+                for (i, (v, vt)) in vals.iter().enumerate() {
+                    let f = self.tmp();
+                    self.emit(&format!("{f} = getelementptr {tl}, ptr {a}, i32 0, i32 {i}"));
+                    self.store(&f, v, vt);
+                }
+                self.temp(&a, &t);
+                Ok((a, t))
+            }
+            Expr::Array(items) => {
+                let mut vals = Vec::new();
+                let h = match &hint {
+                    Some(Ty::Array(el, _)) => Some((**el).clone()),
+                    _ => None,
+                };
+                for it in items {
+                    vals.push(self.expr_with(it, h.clone())?);
+                }
+                let Some(el) = vals.first().map(|(_, t)| t.clone()) else { return self.fail(span, "an empty array") };
+                let t = Ty::Array(Box::new(el.clone()), vals.len() as u64);
+                let a = self.alloca(&t, "array");
+                let ell = self.ll(&el);
+                for (i, (v, _)) in vals.iter().enumerate() {
+                    let f = self.tmp();
+                    self.emit(&format!("{f} = getelementptr {ell}, ptr {a}, i64 {i}"));
+                    self.store(&f, v, &el);
+                }
+                self.temp(&a, &t);
+                Ok((a, t))
+            }
+            Expr::ArrayRepeat { value, counts } => {
+                let mut ns = Vec::new();
+                for c in counts {
+                    let n = self.info.counts.get(&(c.1.start, c.1.end)).map(|n| *n as i128).or_else(|| {
+                        let p = self.info.param_counts.get(&(c.1.start, c.1.end))?;
+                        self.num_param(p)
+                    });
+                    match n {
+                        Some(n) => ns.push(n as u64),
+                        None => return self.fail(&c.1, "this count"),
+                    }
+                }
+                if let Expr::Undefined = value.0 {
+                    // `[undefined; N]`: the memory is not filled.
+                    let mut el = hint.clone();
+                    for _ in &ns {
+                        el = match el {
+                            Some(Ty::Array(e, _)) => Some(*e),
+                            _ => None,
+                        };
+                    }
+                    let Some(el) = el else { return self.fail(span, "`undefined` here") };
+                    let t = ns.iter().rev().fold(el, |t, n| Ty::Array(Box::new(t), *n));
+                    let a = self.alloca(&t, "array");
+                    return Ok((a, t));
+                }
+                let (v, el) = self.expr(value)?;
+                let t = ns.iter().rev().fold(el.clone(), |t, n| Ty::Array(Box::new(t), *n));
+                let total: u64 = ns.iter().product();
+                let a = self.alloca(&t, "array");
+                // Nested arrays lie one after another: fill them as one long row.
+                let counter = self.alloca(&I64, "k");
+                self.emit(&format!("store i64 0, ptr {counter}"));
+                let (head, body_l, end) = (self.new_label("fill"), self.new_label("fillbody"), self.new_label("endfill"));
+                self.start(&head);
+                let k = self.tmp();
+                self.emit(&format!("{k} = load i64, ptr {counter}"));
+                let c = self.tmp();
+                self.emit(&format!("{c} = icmp ult i64 {k}, {total}"));
+                self.term(&format!("br i1 {c}, label %{body_l}, label %{end}"));
+                self.start(&body_l);
+                let f = self.tmp();
+                let ell = self.ll(&el);
+                self.emit(&format!("{f} = getelementptr {ell}, ptr {a}, i64 {k}"));
+                self.store(&f, &v, &el);
+                let k2 = self.tmp();
+                self.emit(&format!("{k2} = add i64 {k}, 1"));
+                self.emit(&format!("store i64 {k2}, ptr {counter}"));
+                self.br(&head);
+                self.start(&end);
+                Ok((a, t))
+            }
+            Expr::Slice { base, lo, hi, inclusive, .. } => {
+                let (p, len, el) = self.view(base)?;
+                let last = self.tmp();
+                self.emit(&format!("{last} = sub i64 {len}, 1"));
+                self.dollars.push(last);
+                let r = self.expr(lo).and_then(|l| Ok((l, self.expr(hi)?)));
+                self.dollars.pop();
+                let ((lv, lt), (hv, ht)) = r?;
+                let l = self.to_i64(&lv, &lt);
+                let h = self.to_i64(&hv, &ht);
+                let end = if *inclusive {
+                    let x = self.tmp();
+                    self.emit(&format!("{x} = add i64 {h}, 1"));
+                    x
+                } else {
+                    h.clone()
+                };
+                let (b1, b2, b3, b4) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
+                self.emit(&format!("{b1} = icmp slt i64 {l}, 0"));
+                self.emit(&format!("{b2} = icmp sgt i64 {end}, {len}"));
+                self.emit(&format!("{b3} = icmp sgt i64 {l}, {end}"));
+                self.emit(&format!("{b4} = or i1 {b1}, {b2}"));
+                let b5 = self.tmp();
+                self.emit(&format!("{b5} = or i1 {b4}, {b3}"));
+                let loc = self.loc(span);
+                let s = self.st.string(&loc);
+                self.st.decls.insert("declare void @flint_panic_slice(i64, i64, i1, i64, ptr)".into());
+                self.panic_call_if(&b5, &format!("call void @flint_panic_slice(i64 {l}, i64 {h}, i1 {inclusive}, i64 {len}, ptr {s})"));
+                let (q, n) = (self.tmp(), self.tmp());
+                let ell = self.ll(&el);
+                self.emit(&format!("{q} = getelementptr {ell}, ptr {p}, i64 {l}"));
+                self.emit(&format!("{n} = sub i64 {end}, {l}"));
+                let (s1, s2) = (self.tmp(), self.tmp());
+                self.emit(&format!("{s1} = insertvalue {{ ptr, i64 }} poison, ptr {q}, 0"));
+                self.emit(&format!("{s2} = insertvalue {{ ptr, i64 }} {s1}, i64 {n}, 1"));
+                Ok((s2, Ty::Slice(Box::new(el))))
+            }
+            Expr::StructLit { name, targs, fields } => {
+                // The struct type: plain, with written type arguments, from the context or from the values.
+                let known = if self.ctx.gstructs.contains_key(&name.0) {
+                    if !targs.is_empty() {
+                        let te = TypeExpr::Generic { name: name.0.clone(), args: targs.clone(), mark: Mode::Read };
+                        match self.ty_of(&te) {
+                            Some(t) => Some(t),
+                            None => return self.fail(span, "this struct"),
+                        }
+                    } else {
+                        hint.clone().filter(|h| matches!(h, Ty::Struct(n) if self.ctx.insts.borrow().get(n).is_some_and(|i| i.0 == name.0)))
+                    }
+                } else if self.ctx.has_struct(&name.0) {
+                    Some(Ty::Struct(name.0.clone()))
+                } else {
+                    return self.fail(span, "this struct");
+                };
+                // Values are computed in the order they are written.
+                let mut vals = Vec::new();
+                let decl0 = known.as_ref().map(|t| match t {
+                    Ty::Struct(n) => self.ctx.sfields(n),
+                    _ => Vec::new(),
+                });
+                for (f, v) in fields {
+                    let ft = decl0.as_ref().and_then(|d| d.iter().find(|(n, _)| *n == f.0).map(|(_, t)| t.clone()));
+                    vals.push((f.0.clone(), self.expr_with(v, ft)?));
+                }
+                let t = match known {
+                    Some(t) => t,
+                    None => {
+                        let g = self.ctx.gstructs[&name.0].clone();
+                        let params: Vec<String> = g.generics.iter().map(|p| p.name.0.clone()).collect();
+                        let mut env = Vec::new();
+                        for (fname, (_, vt)) in &vals {
+                            if let Some(fd) = g.fields.iter().find(|f| f.name.0 == *fname) {
+                                unify(self.ctx, &fd.ty.0, vt, &params, &mut env);
+                            }
+                        }
+                        let args: Option<Vec<Ty>> = params.iter().map(|p| env.iter().find(|(n, _)| n == p).map(|(_, t)| t.clone())).collect();
+                        match args.and_then(|a| self.ctx.instance(&name.0, a)) {
+                            Some(t) => t,
+                            None => return self.fail(span, "a generic struct whose type arguments cannot be found (write them: `Pair<i32, i32> { ... }`)"),
+                        }
+                    }
+                };
+                let Ty::Struct(sn) = &t else { return self.fail(span, "this struct") };
+                let decl = self.ctx.sfields(sn);
+                let a = self.alloca(&t, "struct");
+                let tl = self.ll(&t);
+                for (fname, (v, vt)) in vals {
+                    let Some(i) = decl.iter().position(|(n, _)| *n == fname) else { return self.fail(span, "this field") };
+                    let f = self.tmp();
+                    self.emit(&format!("{f} = getelementptr {tl}, ptr {a}, i32 0, i32 {i}"));
+                    self.store(&f, &v, &vt);
+                }
+                self.temp(&a, &t);
+                Ok((a, t))
+            }
+            Expr::Variant { ty, targs, variant, args } => {
+                let (a, t) = self.variant_expr(ty, targs, variant, args, hint, span)?;
+                if t.is_mem() {
+                    self.temp(&a, &t);
+                }
+                Ok((a, t))
+            }
+            Expr::AddrOf { inner, .. } => {
+                let (a, t) = self.addr_of(inner)?;
+                Ok((a, Ty::Ptr(Box::new(t))))
+            }
+            Expr::Deref(_) => {
+                let (a, t) = self.addr_of(e)?;
+                Ok((self.load(&a, &t), t))
+            }
+            Expr::PtrCast { ty, inner } => {
+                // `(* mut u32)0x40021000`: a fixed address.
+                let Some(t @ Ty::Ptr(_)) = self.ty_of(&ty.0) else { return self.fail(&ty.1, "a pointer of this type") };
+                let (v, from) = self.expr(inner)?;
+                // `(* const u8)p` – another pointer type: the same address.
+                if let Ty::Ptr(_) = from {
+                    return Ok((v, t));
+                }
+                let n = self.cast(&v, &from, &I64);
+                let r = self.tmp();
+                self.emit(&format!("{r} = inttoptr i64 {n} to ptr"));
+                Ok((r, t))
+            }
+            Expr::DerefIncDec { target, increment, prefix } => {
+                let (slot, t) = self.addr_of(target)?;
+                let old = self.load(&slot, &t);
+                let new = self.step(&old, &t, *increment, span);
+                self.store(&slot, &new, &t);
+                Ok((if *prefix { new } else { old }, t))
+            }
+            Expr::Try(inner) => self.try_expr(inner, span),
+            Expr::Call(callee, args) if matches!(&callee.0, Expr::Var(n) if (n == "Ok" || n == "Err") && self.var(n).is_none()) => {
+                let ok = matches!(&callee.0, Expr::Var(n) if n == "Ok");
+                let (a, t) = self.result_expr(ok, args, hint, span)?;
+                self.temp(&a, &t);
+                Ok((a, t))
+            }
+            Expr::Call(callee, args) => self.call(callee, args, span, hint),
+            Expr::Str(text) => Ok((self.str_const(text), Ty::Str)),
+            Expr::Lambda(f) => {
+                let name = format!("#lambda.{}.{}", file_stem(&self.project.files[self.module].module), span.start);
+                let sig = match signature(self.ctx, f, None, &self.env) {
+                    Ok(s) => s,
+                    Err(d) => {
+                        self.errs.push(d);
+                        return Err(());
+                    }
+                };
+                self.st.lambdas.entry(name.clone()).or_insert(((**f).clone(), self.env.clone()));
+                Ok((symbol(&name), Self::fn_ty(&sig)))
+            }
+            Expr::MethodCall { recv, method, args, path } => self.method_call(recv, method, args, *path, span),
+            _ => self.fail(span, "this expression"),
+        }
+    }
+
+    /// The type named in `Type::f()` (a struct or enum that is not generic).
+    fn named_ty(&self, name: &str) -> Option<Ty> {
+        if self.ctx.has_struct(name) {
+            return Some(Ty::Struct(name.to_string()));
+        }
+        self.ctx.enums.get(name).filter(|e| e.0.generics.is_empty()).map(|_| Ty::Enum(name.to_string(), Vec::new()))
+    }
+
+    /// The function a call `callee(args)` calls: its name (or generic code) and type arguments.
+    fn call_target(&self, callee: &Spanned<Expr>, args: &[Spanned<Expr>]) -> Option<(String, Vec<(String, Ty)>)> {
+        let (key, mut env) = match &callee.0 {
+            Expr::Var(n) if self.var(n).is_none() => (n.clone(), Vec::new()),
+            Expr::GenericFn { name, targs } => {
+                let g = self.ctx.gfns.get(&name.0)?;
+                let env = g.params.iter().zip(targs).map(|(p, t)| Some((p.clone(), self.ty_of(&t.0)?))).collect::<Option<Vec<_>>>()?;
+                (name.0.clone(), env)
+            }
+            Expr::Path { ty, targs, name } => {
+                let owner = if targs.is_empty() {
+                    self.named_ty(&ty.0)?
+                } else {
+                    self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read })?
+                };
+                return self.method_target(&owner, &name.0);
+            }
+            _ => return None,
+        };
+        if self.ctx.fns.contains_key(&key) {
+            return Some((key, Vec::new()));
+        }
+        let g = self.ctx.gfns.get(&key)?;
+        for (a, p) in args.iter().zip(&g.func.params) {
+            if let Some(t) = self.static_ty(a) {
+                unify(self.ctx, &p.ty.0, &t, &g.params, &mut env);
+            }
+        }
+        g.params.iter().all(|p| env.iter().any(|(n, _)| n == p)).then_some((key, env))
+    }
+
+    /// The method `recv.method(...)` calls (or `Type::method(...)` with `path`).
+    fn method_target_of(&self, recv: &Spanned<Expr>, method: &Spanned<String>, path: bool) -> Option<(String, Vec<(String, Ty)>)> {
+        let t = if path {
+            match &recv.0 {
+                Expr::Var(t) => self.named_ty(t)?,
+                _ => return None,
+            }
+        } else {
+            self.derefed_ty(self.static_ty(recv)?, &method.1)?
+        };
+        self.method_target(&t, &method.0).or_else(|| {
+            // Several impls of a generic trait (`scale[f64]`, `scale[V]`).
+            let v = self.method_variant(&t, &method.0, &method.1)?;
+            self.method_target(&t, &v)
+        })
+    }
+
+    /// `m[args]` of type `t` for a call of `m` from generic code: the only one,
+    /// or the one for the trait arguments the checker knew there.
+    fn method_variant(&self, t: &Ty, method: &str, key: &Span) -> Option<String> {
+        let name = match t {
+            Ty::Struct(n) => self.ctx.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or(n.clone()),
+            Ty::Enum(n, _) => n.clone(),
+            _ => return None,
+        };
+        let prefix = format!("{name}::{method}[");
+        let mut found: Vec<String> = self.ctx.fns.keys().chain(self.ctx.gfns.keys()).filter(|k| k.starts_with(&prefix)).map(|k| k[name.len() + 2..].to_string()).collect();
+        found.sort();
+        found.dedup();
+        if let Some(hint) = self.info.variant_hints.get(&(key.start, key.end)) {
+            let last = |s: &str| s.split(',').map(|p| p.trim().rsplit("::").next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(",");
+            if let Some(k) = found.iter().find(|k| last(&k[method.len() + 1..k.len() - 1]) == last(hint)) {
+                return Some(k.clone());
+            }
+        }
+        found.into_iter().next()
+    }
+
+    /// The signature of the function a call expression calls.
+    fn call_sig(&self, e: &Spanned<Expr>) -> Option<Sig> {
+        let (key, env) = match &e.0 {
+            Expr::Call(callee, args) if self.call_target(callee, args).is_none() => return self.static_ty(callee).and_then(|t| Self::sig_of(&t)),
+            Expr::Call(callee, args) => self.call_target(callee, args)?,
+            Expr::MethodCall { recv, method, path, .. } => self.method_target_of(recv, method, *path)?,
+            _ => return None,
+        };
+        self.peek_sig(&key, &env)
+    }
+
+    /// The type of a place expression without generating code (for method names).
+    fn static_ty(&self, e: &Spanned<Expr>) -> Option<Ty> {
+        match &e.0 {
+            Expr::Var(n) => self.var(n).map(|v| v.t).or_else(|| self.ctx.fns.get(n).map(Self::fn_ty)),
+            Expr::Lambda(f) => signature(self.ctx, f, None, &self.env).ok().map(|s| Self::fn_ty(&s)),
+            Expr::Int(_) | Expr::Float(_) => self.lit_ty(&e.1),
+            Expr::Bool(_) => Some(Ty::Bool),
+            Expr::Unary(UnOp::Not, i) => self.static_ty(i),
+            Expr::Unary(UnOp::Neg, i) => self.static_ty(i),
+            Expr::Cast { ty, .. } => Ty::prim(&ty.0).or_else(|| self.named_ty(&ty.0)),
+            Expr::Str(_) => Some(Ty::Str),
+            Expr::Binary(a, op, _) => match op {
+                BinOp::Add if self.static_ty(a).is_some_and(|t| self.is_text(&t)) => Some(self.string_ty()),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => self.static_ty(a),
+                _ => Some(Ty::Bool),
+            },
+            Expr::Ternary(_, a, _) => self.static_ty(a),
+            Expr::AddrOf { inner, .. } => Some(Ty::Ptr(Box::new(self.static_ty(inner)?))),
+            Expr::Deref(inner) => match self.static_ty(inner)? {
+                Ty::Ptr(e) => Some(*e),
+                t => self.derefed_ty(t, &e.1).filter(|_| self.deref_steps(&e.1).is_some()),
+            },
+            Expr::PtrCast { ty, .. } => self.ty_of(&ty.0),
+            Expr::Tuple(items) => Some(Ty::Tuple(items.iter().map(|i| self.static_ty(i)).collect::<Option<_>>()?)),
+            Expr::Array(items) => Some(Ty::Array(Box::new(self.static_ty(items.first()?)?), items.len() as u64)),
+            Expr::Slice { base, .. } => match self.static_ty(base)? {
+                Ty::Array(e, _) | Ty::Slice(e) => Some(Ty::Slice(e)),
+                t => Some(Ty::Slice(Box::new(self.view_elem_ty(&t)?))),
+            },
+            Expr::Field { base, field } => match self.derefed_ty(self.static_ty(base)?, &field.1)? {
+                Ty::Struct(s) => self.ctx.sfields(&s).into_iter().find(|(n, _)| *n == field.0).map(|(_, t)| t),
+                Ty::Tuple(items) => items.get(field.0.parse::<usize>().ok()?).cloned(),
+                _ => None,
+            },
+            Expr::Index { base, index } => match self.info.index_calls.get(&(index.1.start, index.1.end)) {
+                Some(m) => {
+                    let mut bt = self.static_ty(base)?;
+                    for _ in self.info.index_derefs.get(&(index.1.start, index.1.end)).cloned().unwrap_or_default() {
+                        bt = self.deref_ty(&bt)?;
+                    }
+                    let (key, env) = self.method_target(&bt, m)?;
+                    self.peek_sig(&key, &env).map(|s| s.ret)
+                }
+                None => self.view_elem_ty(&self.static_ty(base)?),
+            },
+            Expr::StructLit { name, .. } => Some(Ty::Struct(name.0.clone())),
+            Expr::Variant { ty, targs, .. } if targs.is_empty() => self.named_ty(&ty.0),
+            Expr::Variant { ty, targs, .. } => self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read }),
+            Expr::MethodCall { recv, method, path, .. } if self.info.builtins.contains(&(e.1.start, e.1.end)) => match method.0.as_str() {
+                "toString" | "format" if !path || matches!(&recv.0, Expr::Var(n) if n == "string") => Some(self.string_ty()),
+                "parse" => match &recv.0 {
+                    Expr::Var(n) => Some(Ty::Result(Box::new(Ty::prim(n)?), Box::new(Ty::Str))),
+                    _ => None,
+                },
+                "compare" => Some(I32),
+                "equals" | "isSome" | "isNone" | "isOk" | "isErr" => Some(Ty::Bool),
+                "unwrap" | "or" => match self.static_ty(recv)? {
+                    Ty::Result(a, _) => Some(*a),
+                    Ty::Enum(n, a) if n == "Option" => a.first().cloned(),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Expr::Call(callee, args) if self.call_sig(e).is_none() => match &callee.0 {
+                Expr::Path { ty, targs, name } => {
+                    let owner = self.path_owner(&ty.0, targs, &name.0, args, None)?;
+                    match self.method_target(&owner, &name.0) {
+                        Some((key, env)) => self.peek_sig(&key, &env).map(|s| s.ret),
+                        None => self.heap_ret(&owner, &name.0),
+                    }
+                }
+                _ => None,
+            },
+            Expr::MethodCall { recv, method, path: false, .. } if self.call_sig(e).is_none() => {
+                let owner = self.static_ty(recv)?;
+                self.heap_ret(&owner, &method.0)
+            }
+            Expr::Call(..) | Expr::MethodCall { .. } => self.call_sig(e).map(|s| s.ret),
+            Expr::Own(i) | Expr::MutOf(i) => self.static_ty(i),
+            Expr::MutRef(p) => self.static_ty(&p.to_expr()),
+            _ => None,
+        }
+    }
+
+    fn call(&mut self, callee: &Spanned<Expr>, args: &[Spanned<Expr>], span: &Span, hint: Option<Ty>) -> R<(String, Ty)> {
+        if matches!(&callee.0, Expr::Var(n) if n == "print") && self.var("print").is_none() {
+            return self.print(args, span);
+        }
+        if matches!(&callee.0, Expr::Var(n) if n == "panic") && self.var("panic").is_none() {
+            return self.panic_call(args, span);
+        }
+        if let Expr::Path { ty, targs, name } = &callee.0 {
+            if let Some(owner) = self.path_owner(&ty.0, targs, &name.0, args, hint.as_ref()) {
+                match self.method_target(&owner, &name.0) {
+                    None if self.ctx.fixed_string(&owner).is_some() && name.0 == "from" => return self.fixed_string_call(&owner, None, "from", args, span),
+                    None if self.ctx.heap_kind(&owner).is_some() => return self.heap_static(&owner, &name.0, args, span),
+                    Some((key, env)) if targs.is_empty() && self.named_ty(&ty.0).is_none() => {
+                        // A function of a generic struct; its type arguments come from the place the result goes to.
+                        let Some((fname, sig)) = self.resolve(&key, env) else { return self.fail(span, "this call") };
+                        let mut vals = Vec::new();
+                        for (a, (m, t)) in args.iter().zip(&sig.params) {
+                            vals.push(self.arg(a, *m, t)?);
+                        }
+                        return self.emit_call(&fname, &sig, vals);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let target = self.call_target(callee, args).or_else(|| {
+            // A generic function whose type arguments come only from the place
+            // the result goes to: `u8* mut p = ptr::nullMut();`.
+            let (Expr::Var(n), Some(h)) = (&callee.0, hint.as_ref()) else { return None };
+            let g = self.ctx.gfns.get(n)?;
+            let mut env = Vec::new();
+            for (a, p) in args.iter().zip(&g.func.params) {
+                if let Some(t) = self.static_ty(a) {
+                    unify(self.ctx, &p.ty.0, &t, &g.params, &mut env);
+                }
+            }
+            unify(self.ctx, &g.func.ret.0, h, &g.params, &mut env);
+            g.params.iter().all(|p| env.iter().any(|(n, _)| n == p)).then(|| (n.clone(), env))
+        });
+        if let Some((key, _)) = &target {
+            if let Some(name) = key.strip_prefix("std::core::atomic") {
+                if self.ctx.gfns.get(key.as_str()).is_some_and(|g| g.func.intrinsic) {
+                    return self.atomic_intrinsic(&format!("atomic{name}"), args, span);
+                }
+            }
+        }
+        let Some((key, env)) = target else {
+            // A function value: a variable, a field, the result of a call.
+            let (f, ft) = self.expr(callee)?;
+            let Some(sig) = Self::sig_of(&ft) else { return self.fail(span, "this call") };
+            let mut vals = Vec::new();
+            for (a, (m, t)) in args.iter().zip(&sig.params) {
+                vals.push(self.arg(a, *m, t)?);
+            }
+            return self.emit_call_to(&f, &sig, vals);
+        };
+        let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this call") };
+        let mut vals = Vec::new();
+        for (a, (m, t)) in args.iter().zip(&sig.params) {
+            vals.push(self.arg(a, *m, t)?);
+        }
+        if self.ctx.c_variadic.contains(&name) {
+            // The arguments of `...`, widened as C does: small integers and
+            // `bool` to `int`, `f32` to `double`.
+            let mut extra = Vec::new();
+            for a in &args[sig.params.len().min(args.len())..] {
+                let (v, t) = self.expr(a)?;
+                let (v, t) = match &t {
+                    Ty::Int(b, _) if *b < 32 => (self.cast(&v, &t, &I32), I32),
+                    Ty::Bool => {
+                        let r = self.tmp();
+                        self.emit(&format!("{r} = zext i1 {v} to i32"));
+                        (r, I32)
+                    }
+                    Ty::F32 => (self.cast(&v, &t, &Ty::F64), Ty::F64),
+                    _ => (v, t),
+                };
+                extra.push(format!("{} {v}", self.ll(&t)));
+            }
+            self.c_extra = Some(extra);
+        }
+        self.emit_call(&name, &sig, vals)
+    }
+
+    fn method_call(&mut self, recv: &Spanned<Expr>, method: &Spanned<String>, args: &[Spanned<Expr>], path: bool, span: &Span) -> R<(String, Ty)> {
+        if method.0 == "copy" && !path && args.is_empty() && !self.info.builtins.contains(&(span.start, span.end)) {
+            // `x.copy()`: a new value.
+            let (v, t) = self.expr(recv)?;
+            if !t.is_mem() {
+                return Ok((v, t));
+            }
+            let a = self.alloca(&t, "copy");
+            self.deep_copy(&a, &v, &t);
+            self.temp(&a, &t);
+            return Ok((a, t));
+        }
+        if self.info.enum_statics.contains_key(&(span.start, span.end)) {
+            return self.enum_static(args, span);
+        }
+        if let Some(param) = self.info.trait_statics.get(&(span.start, span.end)) {
+            // `T::make()`: the function of the type `T` is here.
+            let name = match self.env.iter().find(|(n, _)| n == param) {
+                Some((_, Ty::Struct(n))) => n.clone(),
+                Some((_, Ty::Enum(n, ..))) => n.clone(),
+                _ => return self.fail(span, "this function of a type parameter"),
+            };
+            if name.contains('<') {
+                return self.fail(span, "this function of a generic type");
+            }
+            let callee = (Expr::Path { ty: (name, recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
+            return self.expr(&(Expr::Call(Box::new(callee), args.to_vec()), span.clone()));
+        }
+        if (method.0 == "readVolatile" || method.0 == "writeVolatile") && !path && self.info.builtins.contains(&(span.start, span.end)) {
+            let (p, pt) = self.expr(recv)?;
+            let Ty::Ptr(elem) = pt else { return self.fail(span, "this pointer") };
+            let ll = self.ll(&elem);
+            if method.0 == "readVolatile" {
+                let r = self.tmp();
+                self.emit(&format!("{r} = load volatile {ll}, ptr {p}"));
+                return Ok((r, *elem));
+            }
+            let (v, _) = self.expr_with(&args[0], Some((*elem).clone()))?;
+            self.emit(&format!("store volatile {ll} {v}, ptr {p}"));
+            return Ok((String::new(), Ty::Void));
+        }
+        if method.0 == "isNull" && !path && self.info.builtins.contains(&(span.start, span.end)) {
+            let (v, _) = self.expr(recv)?;
+            let r = self.tmp();
+            self.emit(&format!("{r} = icmp eq ptr {v}, null"));
+            return Ok((r, Ty::Bool));
+        }
+        if method.0 == "index" && !path && args.is_empty() && matches!(self.static_ty(recv), Some(ref t @ Ty::Enum(..)) if self.method_target(t, "index").is_none()) {
+            // `day.index()`: the place of the variant in the enum.
+            let (a, t) = self.addr_of(recv)?;
+            let (tag, tt) = self.load_tag(&a, &t);
+            let (_, vs) = self.ctx.layout(&t);
+            let gl = self.ll(&tt);
+            let mut r = "0".to_string();
+            for (i, v) in vs.iter().enumerate() {
+                let (c, x) = (self.tmp(), self.tmp());
+                self.emit(&format!("{c} = icmp eq {gl} {tag}, {}", Self::tag_const(&tt, v.tag)));
+                self.emit(&format!("{x} = select i1 {c}, i32 {i}, i32 {r}"));
+                r = x;
+            }
+            return Ok((r, I32));
+        }
+        if self.info.builtins.contains(&(span.start, span.end)) {
+            if let (true, Expr::Var(tname)) = (path, &recv.0) {
+                if tname == "string" && method.0 == "format" {
+                    let buf = self.new_text();
+                    self.format_into(&buf, args, span)?;
+                    return Ok(self.finish_text(&buf));
+                }
+                if method.0 == "parse" && args.len() == 1 {
+                    return self.parse_call(tname, &args[0], span);
+                }
+                return self.fail(span, "this function");
+            }
+            if self.static_ty(recv) == Some(Ty::Writer) {
+                let (out, _) = self.addr_of(recv)?;
+                if method.0 == "format" {
+                    self.format_into(&out, args, span)?;
+                } else {
+                    let (v, t) = self.expr(&args[0])?;
+                    self.write_value(&out, &v, &t, &args[0].1)?;
+                }
+                return Ok(("0".into(), Ty::Void));
+            }
+            match method.0.as_str() {
+                "toString" => {
+                    let (v, t) = self.expr(recv)?;
+                    let buf = self.new_text();
+                    self.write_value(&buf, &v, &t, span)?;
+                    return Ok(self.finish_text(&buf));
+                }
+                "compare" | "equals" if args.len() == 1 => return self.compare_call(recv, &method.0, &args[0], span),
+                _ => {}
+            }
+            return self.builtin_method(recv, &method.0, args, span);
+        }
+        if !path && self.deref_steps(&method.1).is_some() {
+            // `g.push(5)` on a guard of a `List`: a built-in method of the value inside.
+            let Some(inner) = self.static_ty(recv).and_then(|t| self.derefed_ty(t, &method.1)) else { return self.fail(span, "this method call") };
+            if self.method_target(&inner, &method.0).is_none() {
+                let (a, t) = self.addr_of(recv)?;
+                let (a, _) = self.open_derefs(a, t, &method.1)?;
+                self.recv_override = Some(a);
+                if self.ctx.fixed_string(&inner).is_some() && (method.0 == "append" || method.0 == "tryAppend") {
+                    return self.fixed_string_call(&inner, Some(recv), &method.0, args, span);
+                }
+                if self.ctx.heap_kind(&inner).is_some() {
+                    return self.heap_method(&inner, recv, &method.0, args, span);
+                }
+                self.recv_override = None;
+            }
+        }
+        if !path && self.deref_steps(&method.1).is_none() {
+            if let Some(Ty::Struct(n)) = self.static_ty(recv) {
+                if let Some((_, ft @ Ty::Func(..))) = self.ctx.sfields(&n).into_iter().find(|(f, _)| *f == method.0) {
+                    // `button.onClick()`: a field holding a function.
+                    let (a, t) = self.addr_of(recv)?;
+                    let (fa, _) = self.field_addr(&a, &t, method)?;
+                    let f = self.load(&fa, &ft);
+                    let sig = Self::sig_of(&ft).unwrap();
+                    let mut vals = Vec::new();
+                    for (a, (m, t)) in args.iter().zip(&sig.params) {
+                        vals.push(self.arg(a, *m, t)?);
+                    }
+                    return self.emit_call_to(&f, &sig, vals);
+                }
+            }
+            if let Some(owner) = self.static_ty(recv).filter(|t| self.ctx.fixed_string(t).is_some()) {
+                if self.method_target(&owner, &method.0).is_none() && (method.0 == "append" || method.0 == "tryAppend") {
+                    return self.fixed_string_call(&owner, Some(recv), &method.0, args, span);
+                }
+            }
+            if let Some(owner) = self.static_ty(recv).filter(|t| self.ctx.heap_kind(t).is_some()) {
+                if self.method_target(&owner, &method.0).is_none() {
+                    return self.heap_method(&owner, recv, &method.0, args, span);
+                }
+            }
+        }
+        let Some((key, env)) = self.method_target_of(recv, method, path) else { return self.fail(span, "this method call") };
+        let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this method call") };
+        let mut vals = Vec::new();
+        let mut params = sig.params.iter();
+        if !path {
+            let (m, t) = params.next().cloned().ok_or(())?;
+            // The receiver is lent (or given) without `mut`/`own` written at the call.
+            let (a, rt) = self.addr_of(recv)?;
+            let (a, _) = self.open_derefs(a, rt, &method.1)?;
+            if m == Mode::Own {
+                let c = self.alloca(&t, "arg");
+                self.store(&c, &a, &t);
+                vals.push(format!("ptr {c}"));
+            } else {
+                vals.push(format!("ptr {a}"));
+            }
+        }
+        for (a, (m, t)) in args.iter().zip(params) {
+            vals.push(self.arg(a, *m, t)?);
+        }
+        self.emit_call(&name, &sig, vals)
+    }
+
+    /// One argument of a call, as `type value`.
+    fn arg(&mut self, a: &Spanned<Expr>, m: Mode, t: &Ty) -> R<String> {
+        if let Ty::Slice(_) = t {
+            // An array is lent as a slice of all its elements.
+            let (v, vt) = match &a.0 {
+                Expr::MutRef(p) => {
+                    let (addr, pt) = self.place_addr(p)?;
+                    let v = self.load(&addr, &pt);
+                    (v, pt)
+                }
+                _ => self.expr(a)?,
+            };
+            return match vt {
+                Ty::Array(_, n) => {
+                    let (s1, s2) = (self.tmp(), self.tmp());
+                    self.emit(&format!("{s1} = insertvalue {{ ptr, i64 }} poison, ptr {v}, 0"));
+                    self.emit(&format!("{s2} = insertvalue {{ ptr, i64 }} {s1}, i64 {n}, 1"));
+                    Ok(format!("{{ ptr, i64 }} {s2}"))
+                }
+                Ty::Slice(_) => Ok(format!("{{ ptr, i64 }} {v}")),
+                Ty::Struct(_) => {
+                    // A `List` or another `impl Sliceable` is lent as a slice.
+                    let (p, l, _) = self.view_of(v, vt, &a.1)?;
+                    let (s1, s2) = (self.tmp(), self.tmp());
+                    self.emit(&format!("{s1} = insertvalue {{ ptr, i64 }} poison, ptr {p}, 0"));
+                    self.emit(&format!("{s2} = insertvalue {{ ptr, i64 }} {s1}, i64 {l}, 1"));
+                    Ok(format!("{{ ptr, i64 }} {s2}"))
+                }
+                _ => self.fail(&a.1, "this argument"),
+            };
+        }
+        if *t == Ty::Str {
+            // A `String` is lent where a `string` is read.
+            let (v, vt) = self.expr(a)?;
+            let Some(s) = self.as_str(&v, &vt) else { return self.fail(&a.1, "this argument") };
+            return Ok(format!("{{ ptr, i64 }} {s}"));
+        }
+        if m == Mode::Mut {
+            // `f(mut x)`: the address of the caller's value.
+            // `f(mut c.at(0))`, `f(mut *b)`: where the borrow points.
+            let (addr, _) = match &a.0 {
+                Expr::MutRef(p) => self.place_addr(p)?,
+                Expr::MutOf(_) => self.ret_addr(a)?,
+                _ => return self.fail(&a.1, "this argument"),
+            };
+            return Ok(format!("ptr {addr}"));
+        }
+        let (v, _) = self.expr_with(a, Some(t.clone()))?;
+        if t.is_mem() {
+            if m == Mode::Own {
+                // The function gets its own copy.
+                let c = self.alloca(t, "arg");
+                self.store(&c, &v, t);
+                return Ok(format!("ptr {c}"));
+            }
+            return Ok(format!("ptr {v}"));
+        }
+        Ok(format!("{} {v}", self.ll(t)))
+    }
+
+    fn emit_call(&mut self, name: &str, sig: &Sig, vals: Vec<String>) -> R<(String, Ty)> {
+        if let Some(c) = self.ctx.c_fns.get(name).cloned() {
+            // A C function: its own name, and small integers / `bool` widened as C does.
+            let attr = |t: &Ty| match t {
+                Ty::Bool | Ty::Int(8 | 16, false) => " zeroext",
+                Ty::Int(8 | 16, true) => " signext",
+                _ => "",
+            };
+            // `string` (only in the standard library's runtime functions) is passed as two
+            // C arguments: `const char *p, int64_t n`.
+            let ps: Vec<String> = sig
+                .params
+                .iter()
+                .map(|(_, t)| if *t == Ty::Str { "ptr, i64".to_string() } else { format!("{}{}", self.ll(t), attr(t)) })
+                .collect();
+            let ret = match &sig.ret {
+                Ty::Void => "void".to_string(),
+                t => format!("{}{}", attr(t).trim_start(), if attr(t).is_empty() { self.ll(t) } else { format!(" {}", self.ll(t)) }),
+            };
+            let dots = if self.ctx.c_variadic.contains(name) { if ps.is_empty() { "..." } else { ", ..." } } else { "" };
+            self.externs.insert(format!("C:{c}"), format!("declare {ret} @\"{c}\"({}{dots})", ps.join(", ")));
+            let mut split = Vec::new();
+            for (v, (_, t)) in vals.into_iter().zip(&sig.params) {
+                if *t == Ty::Str {
+                    let val = v.strip_prefix("{ ptr, i64 } ").unwrap_or(&v).to_string();
+                    let (p, n) = (self.tmp(), self.tmp());
+                    self.emit(&format!("{p} = extractvalue {{ ptr, i64 }} {val}, 0"));
+                    self.emit(&format!("{n} = extractvalue {{ ptr, i64 }} {val}, 1"));
+                    split.push(format!("ptr {p}, i64 {n}"));
+                } else if attr(t).is_empty() {
+                    split.push(v);
+                } else {
+                    split.push(v.replacen(' ', &format!("{} ", attr(t)), 1));
+                }
+            }
+            let mut vals = split;
+            let callee = match self.c_extra.take() {
+                // `printf(...)`: the call names the function's type with `...`.
+                Some(extra) => {
+                    vals.extend(extra);
+                    let fixed: Vec<String> = ps.iter().map(|p| p.replace(" zeroext", "").replace(" signext", "")).collect();
+                    let ret_ty = match &sig.ret {
+                        Ty::Void => "void".to_string(),
+                        t => self.ll(t),
+                    };
+                    let attrs = ret.strip_suffix(&ret_ty).unwrap_or("");
+                    let dots = if fixed.is_empty() { "...".to_string() } else { format!("{}, ...", fixed.join(", ")) };
+                    format!("{attrs}{ret_ty} ({dots})")
+                }
+                None => ret.clone(),
+            };
+            let call = format!("call {callee} @\"{c}\"({})", vals.join(", "));
+            if sig.ret == Ty::Void {
+                self.emit(&call);
+                return Ok(("0".into(), Ty::Void));
+            }
+            let r = self.tmp();
+            self.emit(&format!("{r} = {call}"));
+            return Ok((r, sig.ret.clone()));
+        }
+        self.declare_fn(name, sig);
+        self.emit_call_to(&symbol(name), sig, vals)
+    }
+
+    /// Declares a function of another module (or an instance made elsewhere) before it is used.
+    fn declare_fn(&mut self, name: &str, sig: &Sig) {
+        if !self.local_fn(name) {
+            self.externs.insert(name.to_string(), format!("declare {}", sig.decl(self.ctx, name)));
+        }
+    }
+
+    /// The type of a function as a value.
+    fn fn_ty(sig: &Sig) -> Ty {
+        Ty::Func(sig.params.clone(), Box::new(sig.ret.clone()), sig.how, sig.c)
+    }
+
+    fn sig_of(t: &Ty) -> Option<Sig> {
+        match t {
+            Ty::Func(ps, r, how, c) => Some(Sig { ret: (**r).clone(), how: *how, params: ps.clone(), c: *c }),
+            _ => None,
+        }
+    }
+
+    /// Calls `target` (`@"fl.f"` or a function value).
+    fn emit_call_to(&mut self, target: &str, sig: &Sig, mut vals: Vec<String>) -> R<(String, Ty)> {
+        if sig.c {
+            // `i1 %x` -> `i1 zeroext %x`, as the C function expects.
+            for (v, (_, t)) in vals.iter_mut().zip(&sig.params) {
+                if !c_attr(t).is_empty() {
+                    *v = v.replacen(' ', &format!("{} ", c_attr(t)), 1);
+                }
+            }
+        }
+        let mut out = None;
+        if sig.how == Ret::Sret {
+            let a = self.alloca(&sig.ret, "res");
+            vals.insert(0, format!("ptr {a}"));
+            out = Some(a);
+        }
+        let call = format!("call {} {target}({})", sig.ret_ll(self.ctx), vals.join(", "));
+        match sig.how {
+            Ret::Sret => {
+                self.emit(&call);
+                let a = out.unwrap();
+                self.temp(&a, &sig.ret);
+                Ok((a, sig.ret.clone()))
+            }
+            _ if sig.ret == Ty::Void => {
+                self.emit(&call);
+                Ok(("0".into(), Ty::Void))
+            }
+            _ => {
+                let r = self.tmp();
+                self.emit(&format!("{r} = {call}"));
+                if sig.how == Ret::Borrow && !sig.ret.is_mem() && !std::mem::take(&mut self.want_addr) {
+                    // `mut i32 fn` used as a value: the number is read.
+                    return Ok((self.load(&r, &sig.ret), sig.ret.clone()));
+                }
+                Ok((r, sig.ret.clone()))
+            }
+        }
+    }
+
+    /// The address a `mut i32 fn` returns: of the place after `return mut`.
+    fn ret_addr(&mut self, e: &Spanned<Expr>) -> R<(String, Ty)> {
+        match &e.0 {
+            Expr::MutRef(p) => self.place_addr(p),
+            Expr::MutOf(inner) | Expr::Own(inner) => self.ret_addr(inner),
+            Expr::MethodCall { recv, method, path: false, .. }
+                if (method.0 == "getMut" || method.0 == "get") && self.static_ty(recv).and_then(|t| self.ctx.heap_kind(&t)).is_some_and(|k| k.0 == H_BOX) =>
+            {
+                // `this.getMut()` of a `Box`: where it keeps the value.
+                let t = self.static_ty(recv).unwrap();
+                let el = self.ctx.heap_kind(&t).unwrap().1.unwrap();
+                let (a, _) = self.addr_of(recv)?;
+                let p = self.tmp();
+                self.emit(&format!("{p} = load ptr, ptr {a}"));
+                Ok((p, el))
+            }
+            Expr::Call(..) | Expr::MethodCall { .. } => {
+                self.want_addr = true;
+                let r = self.expr(e);
+                self.want_addr = false;
+                r
+            }
+            _ => self.addr_of(e),
+        }
+    }
+
+    fn local_fn(&self, name: &str) -> bool {
+        if name.ends_with('>') {
+            // Instances of generic code are made in every module that uses them.
+            return true;
+        }
+        // Functions of the main file have plain names (methods `Type::name`),
+        // others `module::name` / `module::Type::name`.
+        let module = &self.project.files[self.module].module;
+        let item = match name.rsplit_once("::") {
+            Some((owner, _)) if self.ctx.has_struct(owner) || self.ctx.enums.contains_key(owner) => owner,
+            _ => name,
+        };
+        match item.rsplit_once("::") {
+            Some((m, _)) => m == module,
+            None => module.is_empty(),
+        }
+    }
+
+    fn binary(&mut self, a: &Spanned<Expr>, op: BinOp, b: &Spanned<Expr>, span: &Span) -> R<(String, Ty)> {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let x = self.cond(a)?;
+            let from_a = self.cur.clone();
+            let (rhs, end) = (self.new_label("rhs"), self.new_label("logic"));
+            if op == BinOp::And {
+                self.term(&format!("br i1 {x}, label %{rhs}, label %{end}"));
+            } else {
+                self.term(&format!("br i1 {x}, label %{end}, label %{rhs}"));
+            }
+            self.start(&rhs);
+            let y = self.cond(b)?;
+            let from_b = self.cur.clone();
+            self.br(&end);
+            self.start(&end);
+            let r = self.tmp();
+            let short = if op == BinOp::And { "false" } else { "true" };
+            self.emit(&format!("{r} = phi i1 [ {short}, %{from_a} ], [ {y}, %{from_b} ]"));
+            return Ok((r, Ty::Bool));
+        }
+        let (x, t) = self.expr(a)?;
+        let (y, yt) = self.expr_with(b, Some(t.clone()))?;
+        if let (BinOp::Shl | BinOp::Shr, Ty::Int(bits, signed)) = (op, &t) {
+            // `x << n`: `n` from 0 to bits - 1 (any integer type), else the program stops.
+            let (bits, signed) = (*bits, *signed);
+            let wide = Ty::Int(128, false);
+            let n = self.cast(&y, &yt, &wide);
+            let bad = self.tmp();
+            self.emit(&format!("{bad} = icmp uge i128 {n}, {bits}"));
+            self.panic_if(&bad, &format!("shift by too many bits: `{}{bits}` has only {bits} bits", if signed { "i" } else { "u" }), span);
+            let n = self.cast(&n, &wide, &t);
+            let ll = self.ll(&t);
+            let r = self.tmp();
+            let i = if op == BinOp::Shl { "shl" } else if signed { "ashr" } else { "lshr" };
+            self.emit(&format!("{r} = {i} {ll} {x}, {n}"));
+            return Ok((r, t));
+        }
+        if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) && matches!(t, Ty::Int(..) | Ty::Bool) {
+            let ll = self.ll(&t);
+            let r = self.tmp();
+            let i = match op {
+                BinOp::BitAnd => "and",
+                BinOp::BitOr => "or",
+                _ => "xor",
+            };
+            self.emit(&format!("{r} = {i} {ll} {x}, {y}"));
+            return Ok((r, t));
+        }
+        if self.is_text(&t) && self.is_text(&yt) {
+            let (a, b) = ((x, t), (y, yt));
+            if op == BinOp::Add {
+                return Ok(self.concat(a, b));
+            }
+            let c = self.text_cmp(&a, &b);
+            let cmp = match op {
+                BinOp::Eq => "eq",
+                BinOp::Ne => "ne",
+                BinOp::Lt => "slt",
+                BinOp::Gt => "sgt",
+                BinOp::Le => "sle",
+                BinOp::Ge => "sge",
+                _ => return self.fail(span, "this operator on texts"),
+            };
+            let r = self.tmp();
+            self.emit(&format!("{r} = icmp {cmp} i32 {c}, 0"));
+            return Ok((r, Ty::Bool));
+        }
+        if let Ty::Ptr(el) = &t {
+            let r = self.tmp();
+            match op {
+                BinOp::Add | BinOp::Sub => {
+                    // `p + n`: `n` elements further.
+                    let mut n = self.cast(&y, &yt, &I64);
+                    if op == BinOp::Sub {
+                        let m = self.tmp();
+                        self.emit(&format!("{m} = sub i64 0, {n}"));
+                        n = m;
+                    }
+                    let ell = self.ll(el);
+                    self.emit(&format!("{r} = getelementptr {ell}, ptr {x}, i64 {n}"));
+                    return Ok((r, t));
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    self.emit(&format!("{r} = icmp {} ptr {x}, {y}", if op == BinOp::Eq { "eq" } else { "ne" }));
+                    return Ok((r, Ty::Bool));
+                }
+                _ => return self.fail(span, "this operator on pointers"),
+            }
+        }
+        if matches!(op, BinOp::Eq | BinOp::Ne) && (t.is_mem() || matches!(t, Ty::Slice(_))) {
+            let r = self.eq_value(&x, &y, &t, span)?;
+            if op == BinOp::Eq {
+                return Ok((r, Ty::Bool));
+            }
+            let out = self.tmp();
+            self.emit(&format!("{out} = xor i1 {r}, true"));
+            return Ok((out, Ty::Bool));
+        }
+        if matches!(t, Ty::Struct(_)) || matches!(&t, Ty::Enum(..) if self.method_target(&t, "compare").is_some()) {
+            // `Equatable` / `Comparable` written for the type.
+            let method = if matches!(op, BinOp::Eq | BinOp::Ne) { "equals" } else { "compare" };
+            let Some((key, env)) = self.method_target(&t, method) else { return self.fail(span, "this operator on these values") };
+            let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this operator on these values") };
+            let (r, _) = self.emit_call(&name, &sig, vec![format!("ptr {x}"), format!("ptr {y}")])?;
+            let out = self.tmp();
+            let line = match op {
+                BinOp::Eq => return Ok((r, Ty::Bool)),
+                BinOp::Ne => format!("{out} = xor i1 {r}, true"),
+                _ => {
+                    let c = match op {
+                        BinOp::Lt => "slt",
+                        BinOp::Gt => "sgt",
+                        BinOp::Le => "sle",
+                        _ => "sge",
+                    };
+                    format!("{out} = icmp {c} i32 {r}, 0")
+                }
+            };
+            self.emit(&line);
+            return Ok((out, Ty::Bool));
+        }
+        if let Ty::Enum(n, _) = &t {
+            if self.ctx.has_data(n) || !matches!(op, BinOp::Eq | BinOp::Ne) {
+                return self.fail(span, "this operator on these values");
+            }
+            let (tx, tt) = self.load_tag(&x, &t);
+            let (ty_, _) = self.load_tag(&y, &t);
+            let r = self.tmp();
+            let ll = self.ll(&tt);
+            self.emit(&format!("{r} = icmp {} {ll} {tx}, {ty_}", if op == BinOp::Eq { "eq" } else { "ne" }));
+            return Ok((r, Ty::Bool));
+        }
+        let ll = self.ll(&t);
+        let r = self.tmp();
+        let cmp = |signed: bool| match op {
+            BinOp::Eq => "eq",
+            BinOp::Ne => "ne",
+            BinOp::Lt => if signed { "slt" } else { "ult" },
+            BinOp::Gt => if signed { "sgt" } else { "ugt" },
+            BinOp::Le => if signed { "sle" } else { "ule" },
+            _ => if signed { "sge" } else { "uge" },
+        };
+        let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge);
+        match t {
+            Ty::Int(_, signed) if is_cmp => {
+                self.emit(&format!("{r} = icmp {} {ll} {x}, {y}", cmp(signed)));
+                Ok((r, Ty::Bool))
+            }
+            Ty::Bool if is_cmp => {
+                self.emit(&format!("{r} = icmp {} i1 {x}, {y}", cmp(false)));
+                Ok((r, Ty::Bool))
+            }
+            Ty::Int(..) => Ok((self.checked(op, &x, &y, &t, span), t)),
+            Ty::F32 | Ty::F64 => {
+                if is_cmp {
+                    let c = match op {
+                        BinOp::Eq => "oeq",
+                        BinOp::Ne => "une",
+                        BinOp::Lt => "olt",
+                        BinOp::Gt => "ogt",
+                        BinOp::Le => "ole",
+                        _ => "oge",
+                    };
+                    self.emit(&format!("{r} = fcmp {c} {ll} {x}, {y}"));
+                    return Ok((r, Ty::Bool));
+                }
+                let i = match op {
+                    BinOp::Add => "fadd",
+                    BinOp::Sub => "fsub",
+                    BinOp::Mul => "fmul",
+                    BinOp::Div => "fdiv",
+                    _ => "frem",
+                };
+                self.emit(&format!("{r} = {i} {ll} {x}, {y}"));
+                Ok((r, t))
+            }
+            _ => self.fail(span, "this operator on these values"),
+        }
+    }
+
+    /// `x + 1` / `x - 1` for `++`/`--` (integers are checked, pointers move by one element).
+    fn step(&mut self, v: &str, t: &Ty, increment: bool, span: &Span) -> String {
+        if let Ty::Ptr(el) = t {
+            let r = self.tmp();
+            let ell = self.ll(el);
+            self.emit(&format!("{r} = getelementptr {ell}, ptr {v}, i64 {}", if increment { 1 } else { -1 }));
+            return r;
+        }
+        self.checked(if increment { BinOp::Add } else { BinOp::Sub }, v, "1", t, span)
+    }
+
+    /// Integer `+ - * / %` that stops the program on overflow and division by zero.
+    fn checked(&mut self, op: BinOp, x: &str, y: &str, t: &Ty, span: &Span) -> String {
+        let Ty::Int(bits, signed) = *t else { unreachable!() };
+        let ll = self.ll(t);
+        let sg = if signed { "s" } else { "u" };
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                let name = match op {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    _ => "mul",
+                };
+                let f = format!("@llvm.{sg}{name}.with.overflow.{ll}");
+                self.st.decls.insert(format!("declare {{{ll}, i1}} {f}({ll}, {ll})"));
+                let pair = self.tmp();
+                self.emit(&format!("{pair} = call {{{ll}, i1}} {f}({ll} {x}, {ll} {y})"));
+                let v = self.tmp();
+                let o = self.tmp();
+                self.emit(&format!("{v} = extractvalue {{{ll}, i1}} {pair}, 0"));
+                self.emit(&format!("{o} = extractvalue {{{ll}, i1}} {pair}, 1"));
+                self.panic_if(&o, &format!("integer overflow: the result does not fit into {}{bits}", if signed { "i" } else { "u" }), span);
+                v
+            }
+            _ => {
+                let z = self.tmp();
+                self.emit(&format!("{z} = icmp eq {ll} {y}, 0"));
+                self.panic_if(&z, "division by zero", span);
+                if signed {
+                    // MIN / -1 does not fit.
+                    let min = Self::int_const(1u128 << (bits - 1), bits);
+                    let (a, b, c) = (self.tmp(), self.tmp(), self.tmp());
+                    self.emit(&format!("{a} = icmp eq {ll} {x}, {min}"));
+                    self.emit(&format!("{b} = icmp eq {ll} {y}, -1"));
+                    self.emit(&format!("{c} = and i1 {a}, {b}"));
+                    self.panic_if(&c, &format!("integer overflow: the result does not fit into i{bits}"), span);
+                }
+                let r = self.tmp();
+                let i = if op == BinOp::Div { "div" } else { "rem" };
+                self.emit(&format!("{r} = {sg}{i} {ll} {x}, {y}"));
+                r
+            }
+        }
+    }
+
+    /// C#-style casts with Rust semantics: ints wrap, floats saturate (NaN → 0).
+    fn cast(&mut self, v: &str, from: &Ty, to: &Ty) -> String {
+        if from == to {
+            return v.to_string();
+        }
+        let r = self.tmp();
+        let (fl, tl) = (self.ll(from), self.ll(to));
+        let line = match (from, to) {
+            (Ty::Int(a, s), Ty::Int(b, _)) => {
+                if a == b {
+                    return v.to_string();
+                } else if a > b {
+                    format!("{r} = trunc {fl} {v} to {tl}")
+                } else if *s {
+                    format!("{r} = sext {fl} {v} to {tl}")
+                } else {
+                    format!("{r} = zext {fl} {v} to {tl}")
+                }
+            }
+            (Ty::Bool, Ty::Int(..)) => format!("{r} = zext i1 {v} to {tl}"),
+            // `(usize)p` – the address of a pointer.
+            (Ty::Ptr(_), Ty::Int(..)) => format!("{r} = ptrtoint ptr {v} to {tl}"),
+            (Ty::Int(_, s), Ty::F32 | Ty::F64) => format!("{r} = {}itofp {fl} {v} to {tl}", if *s { "s" } else { "u" }),
+            (Ty::F32, Ty::F64) => format!("{r} = fpext float {v} to double"),
+            (Ty::F64, Ty::F32) => format!("{r} = fptrunc double {v} to float"),
+            (Ty::F32 | Ty::F64, Ty::Int(_, s)) => {
+                let suf = if *from == Ty::F32 { "f32" } else { "f64" };
+                let f = format!("@llvm.fpto{}i.sat.{tl}.{suf}", if *s { "s" } else { "u" });
+                self.st.decls.insert(format!("declare {tl} {f}({fl})"));
+                format!("{r} = call {tl} {f}({fl} {v})")
+            }
+            _ => return v.to_string(),
+        };
+        self.emit(&line);
+        r
+    }
+}
+
+/// Matches a written type with a real one and records what the type
+/// parameters `params` stand for (`T[N]` with `i32[4]` gives `T` = `i32`, `N` = 4).
+fn unify(ctx: &Ctx, te: &TypeExpr, t: &Ty, params: &[String], env: &mut Vec<(String, Ty)>) {
+    let bind = |name: &str, t: Ty, env: &mut Vec<(String, Ty)>| {
+        if params.iter().any(|p| p == name) && !env.iter().any(|(n, _)| n == name) {
+            env.push((name.to_string(), t));
+        }
+    };
+    match (te, t) {
+        (TypeExpr::Named { name, .. }, _) => bind(name, t.clone(), env),
+        (TypeExpr::Array { elem, len: Some(n), .. }, Ty::Array(e, k)) => {
+            bind(&n.0, Ty::Num(*k as i128), env);
+            unify(ctx, &elem.0, e, params, env);
+        }
+        (TypeExpr::Array { elem, len: None, .. }, Ty::Array(e, _) | Ty::Slice(e)) => unify(ctx, &elem.0, e, params, env),
+        (TypeExpr::Ptr { elem, .. }, Ty::Ptr(e)) => unify(ctx, &elem.0, e, params, env),
+        (TypeExpr::Tuple { elems, .. }, Ty::Tuple(ts)) => {
+            for (a, b) in elems.iter().zip(ts) {
+                unify(ctx, &a.0, b, params, env);
+            }
+        }
+        (TypeExpr::Generic { name, args, .. }, _) => {
+            let targs: Vec<Ty> = match t {
+                Ty::Struct(n) => match ctx.insts.borrow().get(n) {
+                    Some((tpl, a)) if tpl == name => a.clone(),
+                    _ => return,
+                },
+                Ty::Enum(n, a) if n == name => a.clone(),
+                Ty::Result(a, b) if name == "Result" => vec![(**a).clone(), (**b).clone()],
+                _ => return,
+            };
+            for (a, b) in args.iter().zip(&targs) {
+                unify(ctx, &a.0, b, params, env);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every non-generic function of a module: plain functions and methods (`Type::name`).
+fn module_fns<'p>(program: &'p Program, project: &Project, file: usize) -> Vec<(String, &'p Func, Option<Spanned<Mode>>, Option<String>)> {
+    let mut out = Vec::new();
+    for f in program.funcs.iter().filter(|f| f.name.1.start < f.name.1.end && module_of(project, f.name.1.start) == file && f.generics.is_empty()) {
+        out.push((f.name.0.clone(), f, None, None));
+    }
+    for imp in program.impls.iter().filter(|i| i.generics.is_empty()) {
+        if imp.target.1.start >= imp.target.1.end || module_of(project, imp.target.1.start) != file {
+            continue;
+        }
+        for m in imp.methods.iter().filter(|m| m.has_body && !m.is_extern && m.func.generics.is_empty()) {
+            out.push((format!("{}::{}", imp.target.0, m.func.name.0), &m.func, m.receiver.clone(), Some(imp.target.0.clone())));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_gen<'a>(
+    project: &'a Project,
+    info: &'a Info,
+    ctx: &'a Ctx,
+    file: usize,
+    st: &'a mut ModState,
+    externs: &'a mut BTreeMap<String, String>,
+    sig: &Sig,
+    env: Vec<(String, Ty)>,
+) -> Gen<'a> {
+    Gen {
+        c_extra: None,
+        project,
+        info,
+        ctx,
+        module: file,
+        st,
+        externs,
+        errs: Vec::new(),
+        allocas: String::new(),
+        body: String::new(),
+        n: 0,
+        cur: "entry".into(),
+        terminated: false,
+        scopes: vec![HashMap::new()],
+        loops: Vec::new(),
+        owned: vec![Vec::new()],
+        temps: Vec::new(),
+        dollars: Vec::new(),
+        sig: sig.clone(),
+        hint: None,
+        recv_override: None,
+        want_addr: false,
+        env,
+    }
+}
+
+/// A function made for a type: `#drop.T`, `#copy.T`, `#write.T`.
+#[allow(clippy::too_many_arguments)]
+fn emit_helper(
+    project: &Project,
+    info: &Info,
+    ctx: &Ctx,
+    file: usize,
+    st: &mut ModState,
+    externs: &mut BTreeMap<String, String>,
+    name: &str,
+    kind: &str,
+    t: &Ty,
+) -> (String, Vec<Diag>) {
+    let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false };
+    let mut g = new_gen(project, info, ctx, file, st, externs, &sig, Vec::new());
+    let span: Span = 0..0;
+    let params = match kind {
+        "drop" => {
+            let _ = g.drop_body("%p", t, &span);
+            "ptr %p"
+        }
+        "copy" => {
+            let _ = g.copy_body("%d", "%s", t, &span);
+            "ptr %d, ptr %s"
+        }
+        "eq" => {
+            if let Ok(r) = g.eq_body("%a", "%b", t, &span) {
+                g.term(&format!("ret i1 {r}"));
+            }
+            g.term("ret i1 false");
+            let text = format!("define linkonce_odr i1 {}(ptr %a, ptr %b) {{\nentry:\n{}{}}}\n", symbol(name), g.allocas, g.body);
+            return (text, g.errs);
+        }
+        _ => {
+            let _ = g.write_body("%o", "%v", t, &span);
+            "ptr %o, ptr %v"
+        }
+    };
+    g.term("ret void");
+    let text = format!("define linkonce_odr void {}({params}) {{\nentry:\n{}{}}}\n", symbol(name), g.allocas, g.body);
+    (text, g.errs)
+}
+
+/// LLVM IR of one function (`linkage` is `linkonce_odr ` for instances of generic code).
+#[allow(clippy::too_many_arguments)]
+fn emit_fn(
+    project: &Project,
+    info: &Info,
+    ctx: &Ctx,
+    file: usize,
+    st: &mut ModState,
+    externs: &mut BTreeMap<String, String>,
+    name: &str,
+    f: &Func,
+    has_this: bool,
+    sig: &Sig,
+    env: Vec<(String, Ty)>,
+    linkage: &str,
+) -> (String, Vec<Diag>) {
+    let mut g = new_gen(project, info, ctx, file, st, externs, sig, env);
+    let mut params = Vec::new();
+    if sig.how == Ret::Sret {
+        params.push("ptr %ret".to_string());
+    }
+    let mut names: Vec<String> = Vec::new();
+    if has_this {
+        names.push("this".into());
+    }
+    names.extend(f.params.iter().map(|p| p.name.0.clone()));
+    for (pname, (m, t)) in names.iter().zip(&sig.params) {
+        let arg = format!("%a.{}", ll_name(pname));
+        params.push(format!("{}{} {arg}", Sig::param_ll(ctx, *m, t), if sig.c { c_attr(t) } else { "" }));
+        if t.is_mem() {
+            // A memory value arrives as its address.
+            let v = g.declare_mem(pname, t);
+            let _ = writeln!(g.allocas, "  store ptr {arg}, ptr {}", v.slot);
+            if let (Some(f), Mode::Own) = (&v.flag, m) {
+                // The function owns this value: it is cleaned up when the function ends.
+                let _ = writeln!(g.allocas, "  store i1 true, ptr {f}");
+            }
+        } else if *m == Mode::Mut && !matches!(t, Ty::Slice(_)) {
+            // A `mut` parameter is the caller's variable itself.
+            g.scopes[0].insert(pname.clone(), Var { slot: arg, t: t.clone(), by_ref: false, backing: None, flag: None });
+        } else {
+            let slot = g.declare(pname, t);
+            let ll = ctx.ll(t);
+            let _ = writeln!(g.allocas, "  store {ll} {arg}, ptr {slot}");
+        }
+    }
+    let _ = g.block(&f.body);
+    g.drop_scopes_from(0);
+    if !g.terminated {
+        g.body.push_str(if sig.ret == Ty::Void {
+            "  ret void\n"
+        } else if name == "main" {
+            "  ret i32 0\n"
+        } else {
+            "  unreachable\n"
+        });
+    }
+    let text = format!("define {linkage}{} {}({}) {{\nentry:\n{}{}}}\n", sig.ret_ll(ctx), symbol(name), params.join(", "), g.allocas, g.body);
+    (text, g.errs)
+}
+
+/// LLVM IR of one module: its functions, the instances of generic code it
+/// uses, and declarations of the functions of other modules it calls.
+fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, file: usize) -> Result<String, Vec<Diag>> {
+    let mut st = ModState::default();
+    let mut externs: BTreeMap<String, String> = BTreeMap::new();
+    let mut body = String::new();
+    let mut errs = Vec::new();
+    // The globals of this module, and a function that gives them their values (run before `main`).
+    let mut globals = String::new();
+    let mine: Vec<usize> = info.global_order.iter().copied().filter(|&i| ctx.globals.get(&program.globals[i].name.0).is_some_and(|g| g.1 == file)).collect();
+    // Values known as data (numbers, structs, arrays, ...) go straight into the program
+    // image; the rest is set by the module's init function. A program without the C
+    // `main` of `flint build` (e.g. on a microcontroller) has only the data.
+    let decls: HashMap<&str, &GlobalDecl> = program.globals.iter().map(|d| (d.name.0.as_str(), d)).collect();
+    let mut data: HashMap<String, String> = HashMap::new();
+    {
+        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false };
+        let g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
+        for &i in &mine {
+            let decl = &program.globals[i];
+            let (t, _) = &ctx.globals[&decl.name.0];
+            if let Some(v) = decl.value.as_ref().and_then(|v| g.const_value(v, t, &decls, 0)) {
+                data.insert(decl.name.0.clone(), v);
+            } else if crate::modules::NO_STD.load(std::sync::atomic::Ordering::Relaxed) {
+                errs.push(unsupported(decl.value.as_ref().map(|v| v.1.clone()).unwrap_or(decl.name.1.clone()), "in a `#![noStd]` program (no code runs before the entry point), this value of a static (it must be stored as data)"));
+            } else if decl.section.is_some() {
+                errs.push(unsupported(decl.value.as_ref().map(|v| v.1.clone()).unwrap_or(decl.name.1.clone()), "this value of a static in a section (it must be stored as data)"));
+            }
+        }
+    }
+    for (name, (t, f)) in ctx.globals.iter().collect::<BTreeMap<_, _>>() {
+        // a `const` stored as data never changes: LLVM may put its value into the code
+        let fixed = *f == file && data.contains_key(name.as_str()) && decls.get(name.as_str()).is_some_and(|d| d.kind == GlobalKind::Const);
+        let _ = writeln!(globals, "{} = {} {}", symbol(name), if fixed { "constant" } else if *f == file { "global" } else { "external global" }, ctx.ll(t));
+        if *f == file {
+            globals.pop();
+            let _ = write!(globals, " {}", data.get(name.as_str()).map(String::as_str).unwrap_or("zeroinitializer"));
+            if let Some(sec) = decls.get(name.as_str()).and_then(|d| d.section.as_ref()) {
+                let _ = write!(globals, ", section \"{sec}\"");
+            }
+            globals.push('\n');
+            if decls.get(name.as_str()).is_some_and(|d| d.export) {
+                let c = name.rsplit("::").next().unwrap_or(name);
+                let _ = writeln!(globals, "@\"{c}\" = alias {}, ptr {}", ctx.ll(t), symbol(name));
+            }
+        }
+    }
+    if !mine.is_empty() {
+        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false };
+        let mut g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
+        for &i in &mine {
+            let decl = &program.globals[i];
+            if data.contains_key(&decl.name.0) {
+                continue;
+            }
+            let (t, _) = ctx.globals[&decl.name.0].clone();
+            let mark = g.temps.len();
+            if let Ok((v, _)) = g.expr_with(decl.value.as_ref().unwrap(), Some(t.clone())) {
+                g.store(&symbol(&decl.name.0), &v, &t);
+            }
+            g.end_temps(mark);
+        }
+        g.term("ret void");
+        let _ = writeln!(body, "define void {}() {{\nentry:\n{}{}}}\n", symbol(&format!("#init.{}", file_stem(&project.files[file].module))), g.allocas, g.body);
+        errs.append(&mut g.errs);
+    }
+    // `asm("...");` outside functions (Rust's `global_asm!`).
+    for (text, span) in program.global_asm.iter().filter(|(_, sp)| module_of(project, sp.start) == file) {
+        let _ = span;
+        for line in text.split('\n') {
+            let mut l = String::new();
+            for b in line.replace("{{", "{").replace("}}", "}").bytes() {
+                if b == b'"' || b == b'\\' || !(0x20..0x7f).contains(&b) {
+                    l.push_str(&format!("\\{b:02X}"));
+                } else {
+                    l.push(b as char);
+                }
+            }
+            let _ = writeln!(body, "module asm \"{l}\"");
+        }
+    }
+    for (name, f, receiver, owner) in module_fns(program, project, file) {
+        if f.c_abi {
+            continue;
+        }
+        let Some(sig) = ctx.fns.get(&name).cloned() else { continue };
+        let has_this = receiver.is_some() && owner.is_some();
+        let (mut text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, &sig, Vec::new(), "");
+        if let Some(sec) = &f.section {
+            text = text.replacen(" {\nentry:\n", &format!(" section \"{sec}\" {{\nentry:\n"), 1);
+        }
+        body.push_str(&text);
+        body.push('\n');
+        errs.append(&mut e);
+        if f.export {
+            // `#[unsafe(export)] extern "C" ... fn app_main()`: C finds it under its plain name.
+            let c = name.rsplit("::").next().unwrap_or(&name);
+            let mut ps: Vec<String> = Vec::new();
+            if sig.how == Ret::Sret {
+                ps.push("ptr".into());
+            }
+            ps.extend(sig.params.iter().map(|(m, t)| Sig::param_ll(ctx, *m, t)));
+            let ret = match sig.how {
+                Ret::Value => ctx.ll(&sig.ret),
+                Ret::Sret => "void".into(),
+                Ret::Borrow => "ptr".into(),
+            };
+            let _ = writeln!(body, "@\"{c}\" = alias {ret} ({}), ptr {}\n", ps.join(", "), symbol(&name));
+        }
+    }
+    // Instances of generic code (they may ask for more instances).
+    let mut done: HashSet<String> = HashSet::new();
+    loop {
+        let helper = st.helpers.iter().find(|(k, _)| !done.contains(*k)).map(|(k, v)| (k.clone(), v.clone()));
+        if let Some((name, (kind, t))) = helper {
+            done.insert(name.clone());
+            let (text, mut e) = emit_helper(project, info, ctx, file, &mut st, &mut externs, &name, &kind, &t);
+            body.push_str(&text);
+            body.push('\n');
+            errs.append(&mut e);
+            continue;
+        }
+        let lambda = st.lambdas.iter().find(|(k, _)| !done.contains(*k)).map(|(k, v)| (k.clone(), v.clone()));
+        if let Some((name, (f, env))) = lambda {
+            done.insert(name.clone());
+            match signature(ctx, &f, None, &env) {
+                Ok(sig) => {
+                    let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, &f, false, &sig, env, "internal ");
+                    body.push_str(&text);
+                    body.push('\n');
+                    errs.append(&mut e);
+                }
+                Err(d) => errs.push(d),
+            }
+            continue;
+        }
+        let next = st.instances.iter().find(|(k, _)| !done.contains(*k)).map(|(k, v)| (k.clone(), v.clone()));
+        let Some((inst, (key, env))) = next else { break };
+        done.insert(inst.clone());
+        let g = &ctx.gfns[&key];
+        let receiver = match (&g.receiver, &g.owner) {
+            (Some(m), Some(o)) => ctx.ty_in(o, &env).map(|t| (*m, t)),
+            _ => None,
+        };
+        match signature(ctx, &g.func, receiver.clone(), &env) {
+            Ok(sig) => {
+                let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &inst, &g.func, receiver.is_some(), &sig, env, "linkonce_odr ");
+                body.push_str(&text);
+                body.push('\n');
+                errs.append(&mut e);
+            }
+            Err(d) => errs.push(d),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    let mut out = format!("; Flint module `{}` ({})\n\n", file_stem(&project.files[file].module), CODEGEN_VERSION);
+    out.push_str(&st.strings);
+    out.push('\n');
+    for d in st.decls.iter().chain(externs.values()) {
+        out.push_str(d);
+        out.push('\n');
+    }
+    out.push_str(&globals);
+    out.push('\n');
+    out.push_str(&body);
+    Ok(with_comdats(&out))
+}
+
+/// The C entry point: gives the globals their values (module by module, in
+/// the order they need each other), then calls Flint's `main`; an `i32 main`
+/// gives the exit code.
+/// `#![noStd]`: `flint_nostd_panic` (called by the freestanding runtime) fills a
+/// `std::core::PanicInfo` and calls the program's `#[panicHandler]`.
+fn nostd_bridge(program: &Program, ctx: &Ctx) -> String {
+    let mut out = format!("; Flint panic bridge ({CODEGEN_VERSION})\n\n");
+    let Some(h) = program.funcs.iter().find(|f| f.panic_handler) else { return out };
+    let info = Ty::Struct("std::core::PanicInfo".into());
+    let ll = ctx.ll(&info);
+    let fields = ctx.sfields("std::core::PanicInfo");
+    let handler = symbol(&h.name.0);
+    let _ = writeln!(out, "declare void {handler}(ptr)\n");
+    let _ = writeln!(out, "define void @flint_nostd_panic(ptr %m, i64 %ml, ptr %f, i64 %fl, i32 %line, i32 %col) noreturn {{\nentry:\n  %info = alloca {ll}");
+    for (i, (name, _)) in fields.iter().enumerate() {
+        let _ = writeln!(out, "  %p{i} = getelementptr {ll}, ptr %info, i32 0, i32 {i}");
+        match name.as_str() {
+            "message" | "file" => {
+                let (p, n) = if name == "message" { ("%m", "%ml") } else { ("%f", "%fl") };
+                let _ = writeln!(out, "  %s{i}a = insertvalue {{ ptr, i64 }} undef, ptr {p}, 0\n  %s{i} = insertvalue {{ ptr, i64 }} %s{i}a, i64 {n}, 1\n  store {{ ptr, i64 }} %s{i}, ptr %p{i}");
+            }
+            "line" => {
+                let _ = writeln!(out, "  store i32 %line, ptr %p{i}");
+            }
+            _ => {
+                let _ = writeln!(out, "  store i32 %col, ptr %p{i}");
+            }
+        }
+    }
+    let _ = writeln!(out, "  call void {handler}(ptr %info)\n  unreachable\n}}");
+    out
+}
+
+/// The runtime of a `#![noStd]` program: no C library, only what compiled Flint
+/// code calls (panics, a lock for wide atomics, text compare) and the memory
+/// functions LLVM may call.
+const NOSTD_C: &str = r#"typedef __INT64_TYPE__ int64_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __SIZE_TYPE__ size_t;
+
+void flint_nostd_panic(const char *m, int64_t ml, const char *f, int64_t fl, int32_t line, int32_t col) __attribute__((noreturn));
+
+static int64_t text_len(const char *s) { int64_t n = 0; while (s[n]) n++; return n; }
+
+/* `file:line:col` */
+static __attribute__((noreturn)) void panic_at(const char *m, int64_t ml, const char *at) {
+    int64_t n = text_len(at), c2 = n, c1;
+    while (c2 > 0 && at[c2 - 1] != ':') c2--;
+    c1 = c2 > 0 ? c2 - 1 : 0;
+    while (c1 > 0 && at[c1 - 1] != ':') c1--;
+    int32_t line = 0, col = 0;
+    for (int64_t i = c1; i < c2 - 1; i++) line = line * 10 + (at[i] - '0');
+    for (int64_t i = c2; i < n; i++) col = col * 10 + (at[i] - '0');
+    int64_t fl = c1 > 0 ? c1 - 1 : n;
+    flint_nostd_panic(m, ml, at, fl, line, col);
+}
+
+/* "runtime error: <message> (at file:line:col)" */
+void flint_panic(const char *msg) {
+    const char *p = "runtime error: ";
+    int64_t i = 0;
+    while (p[i] && msg[i] == p[i]) i++;
+    if (p[i]) i = 0;
+    int64_t n = text_len(msg), k = n;
+    while (k > i + 4 && !(msg[k - 5] == '(' && msg[k - 4] == 'a' && msg[k - 3] == 't' && msg[k - 2] == ' ' )) k--;
+    if (k > i + 4 && msg[n - 1] == ')') {
+        static char at[256];
+        int64_t m = 0;
+        for (int64_t j = k - 1; j < n - 1 && m < 255; j++) at[m++] = msg[j];
+        at[m] = 0;
+        panic_at(msg + i, k - 6 - i, at);
+    }
+    flint_nostd_panic(msg + i, n - i, "", 0, 0, 0);
+}
+
+void flint_panic_index(int64_t i, int64_t len, const char *at) { (void)i; (void)len; panic_at("index out of bounds", 19, at); }
+void flint_panic_slice(int64_t lo, int64_t hi, _Bool inclusive, int64_t len, const char *at) { (void)lo; (void)hi; (void)inclusive; (void)len; panic_at("slice out of bounds", 19, at); }
+void flint_panic_list(const char *method, int64_t i, int64_t len, const char *at) { (void)method; (void)i; (void)len; panic_at("list index out of bounds", 24, at); }
+void flint_panic_text(const char *p, int64_t n, const char *at) { panic_at(p, n, at); }
+void flint_runtime_error(const char *p, int64_t n, const char *at) { panic_at(p, n, at); }
+void flint_fixed_full(int32_t from, int64_t add, int64_t count, int64_t n, const char *at) { (void)from; (void)add; (void)count; (void)n; panic_at("string is full", 14, at); }
+
+int32_t flint_str_cmp(const char *a, int64_t an, const char *b, int64_t bn) {
+    int64_t n = an < bn ? an : bn;
+    for (int64_t i = 0; i < n; i++)
+        if (a[i] != b[i]) return (unsigned char)a[i] < (unsigned char)b[i] ? -1 : 1;
+    return an < bn ? -1 : an > bn ? 1 : 0;
+}
+
+/* Wide atomics without atomic instructions: a spin lock (one core, no interrupts sharing it). */
+static volatile int flint_atomic_guard;
+void flint_atomic_lock(void) { while (flint_atomic_guard) { } flint_atomic_guard = 1; }
+void flint_atomic_unlock(void) { flint_atomic_guard = 0; }
+
+void *memcpy(void *d, const void *s, size_t n) { char *a = d; const char *b = s; while (n--) *a++ = *b++; return d; }
+void *memmove(void *d, const void *s, size_t n) {
+    char *a = d; const char *b = s;
+    if (a < b) { while (n--) *a++ = *b++; } else { a += n; b += n; while (n--) *--a = *--b; }
+    return d;
+}
+void *memset(void *d, int c, size_t n) { char *a = d; while (n--) *a++ = (char)c; return d; }
+int memcmp(const void *x, const void *y, size_t n) {
+    const unsigned char *a = x, *b = y;
+    for (; n; n--, a++, b++) if (*a != *b) return *a < *b ? -1 : 1;
+    return 0;
+}
+"#;
+
+fn start_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx) -> String {
+    let mut order: Vec<usize> = Vec::new();
+    for &i in &info.global_order {
+        if let Some((_, f)) = ctx.globals.get(&program.globals[i].name.0) {
+            if !order.contains(f) {
+                order.push(*f);
+            }
+        }
+    }
+    let mut out = format!("; Flint start ({CODEGEN_VERSION})\n\n");
+    let mut calls = String::new();
+    for f in order {
+        let name = symbol(&format!("#init.{}", file_stem(&project.files[f].module)));
+        let _ = writeln!(out, "declare void {name}()");
+        let _ = writeln!(calls, "  call void {name}()");
+    }
+    let int_main = ctx.fns.get("main").map(|s| s.ret.clone()) == Some(I32);
+    let m = symbol("main");
+    if int_main {
+        let _ = writeln!(out, "declare i32 {m}()\n\ndefine i32 @main() {{\nentry:\n{calls}  %r = call i32 {m}()\n  ret i32 %r\n}}");
+    } else {
+        let _ = writeln!(out, "declare void {m}()\n\ndefine i32 @main() {{\nentry:\n{calls}  call void {m}()\n  ret i32 0\n}}");
+    }
+    out
+}
+
+/// Public interface of a module: what other modules may see and call.
+fn interface(program: &Program, project: &Project, file: usize) -> String {
+    let mut lines: Vec<String> = module_fns(program, project, file)
+        .into_iter()
+        .map(|(name, f, recv, _)| {
+            let params: Vec<String> = f.params.iter().map(|p| format!("{:?} {}", p.mode, p.ty.0)).collect();
+            format!("{} {name}({:?}; {})", f.ret.0, recv.map(|r| r.0), params.join(","))
+        })
+        .collect();
+    for s in program.structs.iter().filter(|s| s.name.1.start < s.name.1.end && module_of(project, s.name.1.start) == file) {
+        let fields: Vec<String> = s.fields.iter().map(|f| format!("{} {}", f.ty.0, f.name.0)).collect();
+        lines.push(format!("struct {} {} {{{}}}", s.copy, s.name.0, fields.join(";")));
+    }
+    for e in program.enums.iter().filter(|e| e.name.1.start < e.name.1.end && module_of(project, e.name.1.start) == file) {
+        let vs: Vec<String> = e.variants.iter().map(|v| format!("{} {:?} {:?}", v.name.0, v.value.as_ref().map(|x| (&x.0, x.1)), match &v.data {
+            VariantData::None => String::new(),
+            VariantData::Tuple(ts) => ts.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(","),
+            VariantData::Named(fs) => fs.iter().map(|f| format!("{} {}", f.ty.0, f.name.0)).collect::<Vec<_>>().join(","),
+        })).collect();
+        lines.push(format!("enum {} {:?} {:?} {:?} {{{}}}", e.name.0, e.copy.is_some(), e.repr.as_ref().map(|r| &r.0), e.default.as_ref().map(|d| &d.0), vs.join(";")));
+    }
+    for g in program.globals.iter().filter(|g| g.name.1.start < g.name.1.end && module_of(project, g.name.1.start) == file) {
+        let value = g.value.as_ref().and_then(|v| const_int(&v.0, &HashMap::new()));
+        lines.push(format!("global {:?} {:?} {} {value:?}", g.kind, g.ty.as_ref().map(|t| t.0.to_string()), g.name.0));
+    }
+    for a in program.aliases.iter().filter(|a| a.name.1.start < a.name.1.end && module_of(project, a.name.1.start) == file) {
+        lines.push(format!("type {} = {}", a.name.0, a.target.0));
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+/// The structs and function signatures of the compiled modules.
+fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet<usize>, errs: &mut Vec<Diag>) -> Ctx {
+    let mut ctx = Ctx {
+        structs: RefCell::new(HashMap::new()),
+        gstructs: HashMap::new(),
+        insts: RefCell::new(HashMap::new()),
+        gfns: HashMap::new(),
+        defaults: info.default_methods.iter().cloned().collect(),
+        trait_params: program.traits.iter().filter(|t| !t.generics.is_empty()).map(|t| (t.name.0.clone(), t.generics.iter().map(|g| g.name.0.clone()).collect())).collect(),
+        trait_args: program
+            .impls
+            .iter()
+            .filter(|i| !i.trait_args.is_empty())
+            .filter_map(|i| {
+                let tr = i.trait_name.as_ref()?.0.clone();
+                let target = if i.target_args.is_empty() {
+                    TypeExpr::Named { name: i.target.0.clone(), mark: Mode::Read, legacy: None }
+                } else {
+                    TypeExpr::Generic { name: i.target.0.clone(), args: i.target_args.clone(), mark: Mode::Read }
+                };
+                Some(((i.target.0.clone(), tr), (i.generics.iter().map(|g| g.name.0.clone()).collect(), target, i.trait_args.clone())))
+            })
+            .collect(),
+        trait_supers: program.traits.iter().filter(|t| !t.supers.is_empty()).map(|t| (t.name.0.clone(), t.supers.iter().map(|s| s.0.clone()).collect())).collect(),
+        trait_assoc: program.traits.iter().filter(|t| !t.assoc.is_empty()).map(|t| (t.name.0.clone(), t.assoc.iter().map(|a| a.0.clone()).collect())).collect(),
+        impl_assoc: program
+            .impls
+            .iter()
+            .flat_map(|i| {
+                let tr = i.trait_name.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+                let target = if i.target_args.is_empty() {
+                    TypeExpr::Named { name: i.target.0.clone(), mark: Mode::Read, legacy: None }
+                } else {
+                    TypeExpr::Generic { name: i.target.0.clone(), args: i.target_args.clone(), mark: Mode::Read }
+                };
+                let gs: Vec<String> = i.generics.iter().map(|g| g.name.0.clone()).collect();
+                let targs: Vec<TypeExpr> = i.trait_args.iter().map(|a| a.0.clone()).collect();
+                i.assoc.iter().map(move |(a, te)| ((i.target.0.clone(), tr.clone(), a.0.clone()), (gs.clone(), target.clone(), te.0.clone(), targs.clone())))
+            })
+            .fold(HashMap::new(), |mut m: HashMap<_, Vec<_>>, (k, v)| {
+                m.entry(k).or_default().push(v);
+                m
+            }),
+        enums: HashMap::new(),
+        fns: HashMap::new(),
+        c_fns: HashMap::new(),
+        c_variadic: HashSet::new(),
+        drop_types: program.impls.iter().filter(|i| i.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::Drop")).map(|i| i.target.0.clone()).collect(),
+        globals: HashMap::new(),
+        consts: HashMap::new(),
+        aliases: program.aliases.iter().map(|a| (a.name.0.clone(), a.target.0.clone())).collect(),
+    };
+    for &i in &info.global_order {
+        let g = &program.globals[i];
+        if let (GlobalKind::Const, Some(v)) = (g.kind, &g.value) {
+            if let Some(n) = const_int(&v.0, &ctx.consts) {
+                ctx.consts.insert(g.name.0.clone(), n);
+            }
+        }
+    }
+    let ours = |s: &Span| s.start < s.end && mods.contains(&module_of(project, s.start));
+    // Enums (the built-in `Option` has no span).
+    for e in program.enums.iter().filter(|e| ours(&e.name.1) || e.name.0 == "Option") {
+        if ctx.enums.contains_key(&e.name.0) {
+            continue;
+        }
+        let rt = info.enums.get(&e.name.0);
+        let tag = rt.and_then(|r| Ty::from_type(r.repr)).unwrap_or(I32);
+        let values: Vec<i128> = match rt {
+            Some(r) => e.variants.iter().enumerate().map(|(i, v)| r.variants.iter().find(|x| x.name == v.name.0).map(|x| x.value).unwrap_or(i as i128)).collect(),
+            None => (0..e.variants.len() as i128).collect(),
+        };
+        ctx.enums.insert(e.name.0.clone(), (e.clone(), tag, values));
+    }
+    for s in program.structs.iter().filter(|s| ours(&s.name.1) && !s.generics.is_empty()) {
+        ctx.gstructs.insert(s.name.0.clone(), s.clone());
+    }
+    let structs: Vec<&StructDecl> = program.structs.iter().filter(|s| ours(&s.name.1) && s.generics.is_empty()).collect();
+    for s in &structs {
+        ctx.structs.borrow_mut().insert(s.name.0.clone(), (s.copy, Vec::new()));
+    }
+    // Fields may hold other structs: resolve until nothing changes (no
+    // recursion is possible without the heap).
+    let mut ok: HashSet<String> = HashSet::new();
+    for _ in 0..=structs.len() {
+        for s in &structs {
+            if ok.contains(&s.name.0) {
+                continue;
+            }
+            let fields: Option<Vec<(String, Ty)>> = s.fields.iter().map(|f| ctx.ty_of(&f.ty.0).map(|t| (f.name.0.clone(), t))).collect();
+            let ready = fields.as_ref().is_some_and(|fs| fs.iter().all(|(_, t)| struct_names(t).iter().all(|n| ok.contains(n) || ctx.insts.borrow().contains_key(n))));
+            if ready {
+                ctx.structs.borrow_mut().get_mut(&s.name.0).unwrap().1 = fields.unwrap();
+                ok.insert(s.name.0.clone());
+            }
+        }
+    }
+    for s in &structs {
+        if !ok.contains(&s.name.0) {
+            let bad = s.fields.iter().find(|f| ctx.ty_of(&f.ty.0).is_none()).map(|f| f.ty.1.clone()).unwrap_or(s.name.1.clone());
+            errs.push(unsupported(bad, "a field of this type"));
+            ctx.structs.borrow_mut().remove(&s.name.0);
+        }
+    }
+    for g in program.globals.iter().filter(|g| ours(&g.name.1)) {
+        match g.ty.as_ref().and_then(|t| ctx.ty_of(&t.0)) {
+            Some(t) => {
+                ctx.globals.insert(g.name.0.clone(), (t, module_of(project, g.name.1.start)));
+            }
+            None => errs.push(unsupported(g.ty.as_ref().map(|t| t.1.clone()).unwrap_or(g.name.1.clone()), "a global of this type")),
+        }
+    }
+    for i in (0..project.files.len()).filter(|i| mods.contains(i)) {
+        for (name, f, recv, owner) in module_fns(program, project, i) {
+            let receiver = match (recv, owner) {
+                (Some(m), Some(o)) => match (ctx.has_struct(&o), ctx.enums.get(&o).is_some_and(|e| e.0.generics.is_empty())) {
+                    (true, _) => Some((m.0, Ty::Struct(o))),
+                    (_, true) => Some((m.0, Ty::Enum(o, Vec::new()))),
+                    _ => {
+                        errs.push(unsupported(f.name.1.clone(), "a method of this type"));
+                        continue;
+                    }
+                },
+                _ => None,
+            };
+            if f.c_abi {
+                let c = name.rsplit("::").next().unwrap_or(&name).to_string();
+                ctx.c_fns.insert(name.clone(), c);
+                if f.variadic {
+                    ctx.c_variadic.insert(name.clone());
+                }
+            }
+            match signature(&ctx, f, receiver, &[]) {
+                Ok(s) => {
+                    ctx.fns.insert(name, s);
+                }
+                // A method with types not supported yet (e.g. `Printable::write`)
+                // is reported only where it is called.
+                Err(_) if owner_is_method(&name) => {}
+                Err(d) => errs.push(d),
+            }
+        }
+    }
+    // Generic code: compiled for each use.
+    for f in program.funcs.iter().filter(|f| ours(&f.name.1) && !f.generics.is_empty()) {
+        let params = f.generics.iter().map(|g| g.name.0.clone()).collect();
+        ctx.gfns.insert(f.name.0.clone(), GenFn { func: f.clone(), params, owner: None, receiver: None });
+    }
+    for imp in program.impls.iter().filter(|i| ours(&i.target.1)) {
+        let generic = !imp.generics.is_empty();
+        let owner = if imp.target_args.is_empty() {
+            TypeExpr::Named { name: imp.target.0.clone(), mark: Mode::Read, legacy: None }
+        } else {
+            TypeExpr::Generic { name: imp.target.0.clone(), args: imp.target_args.clone(), mark: Mode::Read }
+        };
+        for m in imp.methods.iter().filter(|m| m.has_body && !m.is_extern && (generic || !m.func.generics.is_empty())) {
+            let params = imp.generics.iter().chain(&m.func.generics).map(|g| g.name.0.clone()).collect();
+            let key = format!("{}::{}", imp.target.0, m.func.name.0);
+            ctx.gfns.insert(key, GenFn { func: m.func.clone(), params, owner: Some(owner.clone()), receiver: m.receiver.as_ref().map(|r| r.0) });
+        }
+    }
+    // Default bodies of trait methods, compiled with `Self` = the type that uses them.
+    for t in program.traits.iter().filter(|t| ours(&t.name.1)) {
+        for m in t.methods.iter().filter(|m| m.has_body) {
+            let owner = TypeExpr::Named { name: "Self".into(), mark: Mode::Read, legacy: None };
+            let key = format!("{}::{}", t.name.0, m.func.name.0);
+            ctx.gfns.insert(key, GenFn { func: m.func.clone(), params: Vec::new(), owner: Some(owner), receiver: m.receiver.as_ref().map(|r| r.0) });
+        }
+    }
+    ctx
+}
+
+/// `Type::name`: a method (its errors are reported where it is called).
+fn owner_is_method(name: &str) -> bool {
+    name.contains("::") && name.rsplit_once("::").is_some_and(|(o, _)| o.chars().last().is_some_and(|c| c.is_alphanumeric()))
+}
+
+fn struct_names(t: &Ty) -> Vec<String> {
+    match t {
+        Ty::Struct(n) => vec![n.clone()],
+        Ty::Tuple(items) => items.iter().flat_map(struct_names).collect(),
+        Ty::Array(e, _) | Ty::Slice(e) => struct_names(e),
+        _ => Vec::new(),
+    }
+}
+
+/// One line of `cache.txt`: `module src_hash iface_hash dep=iface ...`
+struct Entry {
+    src: String,
+    deps: BTreeMap<String, String>,
+}
+
+fn read_cache(path: &Path) -> HashMap<String, Entry> {
+    let mut map = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return map };
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(m), Some(src), Some(_iface)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let deps = parts.filter_map(|p| p.split_once('=')).map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        map.insert(m.to_string(), Entry { src: src.to_string(), deps });
+    }
+    map
+}
+
+fn run_clang(clang: &str, args: &[&str]) -> Result<(), Failure> {
+    let out = Command::new(clang).args(args).output().map_err(|e| {
+        Failure::Tool(format!(
+            "cannot start `{clang}`: {e}\nhelp: install LLVM/clang (on Windows it is looked for also in `C:\\Program Files\\LLVM\\bin`), put it on PATH, or set FLINT_CLANG to the clang program"
+        ))
+    })?;
+    if !out.status.success() {
+        return Err(Failure::Tool(format!(
+            "`{clang} {}` failed:\n{}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(())
+}
+
+/// Small C runtime: printing and stopping on errors. Compiled once into `build/`.
+const RUNTIME_C: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+
+void flint_print_str(const char *s) { fputs(s, stdout); fputc('\n', stdout); }
+void flint_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
+void flint_print_u64(uint64_t v) { printf("%llu\n", (unsigned long long)v); }
+void flint_print_bool(_Bool b) { fputs(b ? "true\n" : "false\n", stdout); }
+
+/* Like Rust's `{}` for floats: the shortest digits that read back the same
+   number, written without an exponent (3.0 -> "3", 0.1 -> "0.1"). */
+static int float_text(char *out, double v, int is_f32) {
+    if (isnan(v)) return sprintf(out, "NaN");
+    if (isinf(v)) return sprintf(out, v < 0 ? "-inf" : "inf");
+    char buf[64];
+    for (int p = 1; p <= 17; p++) {
+        snprintf(buf, sizeof buf, "%.*e", p - 1, v);
+        double back = strtod(buf, NULL);
+        if (is_f32 ? (float)back == (float)v : back == v) break;
+    }
+    char digits[32];
+    int nd = 0, neg = 0, n = 0;
+    char *c = buf;
+    if (*c == '-') { neg = 1; c++; }
+    for (; *c && *c != 'e'; c++) if (*c >= '0' && *c <= '9') digits[nd++] = *c;
+    int exp = atoi(c + 1);
+    while (nd > 1 && digits[nd - 1] == '0') nd--;
+    if (nd == 1 && digits[0] == '0') exp = 0;
+    int point = exp + 1;
+    if (neg) out[n++] = '-';
+    if (point <= 0) {
+        out[n++] = '0'; out[n++] = '.';
+        for (int i = 0; i < -point; i++) out[n++] = '0';
+        for (int i = 0; i < nd; i++) out[n++] = digits[i];
+    } else if (point >= nd) {
+        for (int i = 0; i < nd; i++) out[n++] = digits[i];
+        for (int i = nd; i < point; i++) out[n++] = '0';
+    } else {
+        for (int i = 0; i < point; i++) out[n++] = digits[i];
+        out[n++] = '.';
+        for (int i = point; i < nd; i++) out[n++] = digits[i];
+    }
+    out[n] = 0;
+    return n;
+}
+static void print_float(double v, int is_f32) {
+    char buf[400];
+    float_text(buf, v, is_f32);
+    puts(buf);
+}
+void flint_print_f64(double v) { print_float(v, 0); }
+void flint_print_f32(float v) { print_float(v, 1); }
+
+void flint_panic_index(int64_t i, int64_t len, const char *at) {
+    fflush(stdout);
+    fprintf(stderr, "runtime error: index %lld is out of bounds: the array has %lld element%s (at %s)\n",
+            (long long)i, (long long)len, len == 1 ? "" : "s", at);
+    exit(1);
+}
+
+void flint_panic_slice(int64_t lo, int64_t hi, _Bool inclusive, int64_t len, const char *at) {
+    fflush(stdout);
+    int64_t end = inclusive ? hi + 1 : hi;
+    if (lo < 0 || end > len)
+        fprintf(stderr, "runtime error: slice %lld%s%lld is out of bounds: the array has %lld element%s (at %s)\n",
+                (long long)lo, inclusive ? ".." : "..<", (long long)hi, (long long)len, len == 1 ? "" : "s", at);
+    else
+        fprintf(stderr, "runtime error: slice %lld%s%lld starts after its end (at %s)\n",
+                (long long)lo, inclusive ? ".." : "..<", (long long)hi, at);
+    exit(1);
+}
+
+void flint_panic(const char *msg) {
+    fflush(stdout);
+    fprintf(stderr, "%s\n", msg);
+    exit(1);
+}
+
+/* ----- the heap and text ----- */
+
+typedef struct { char *data; int64_t len, cap; } FlStr;
+typedef struct { char *data; int64_t len, cap; } FlList;
+
+void *flint_alloc(int64_t n) {
+    void *p = malloc(n > 0 ? (size_t)n : 1);
+    if (!p) { fflush(stdout); fprintf(stderr, "runtime error: panic: out of memory (could not allocate %lld more bytes)\n", (long long)n); exit(1); }
+    return p;
+}
+static void *grow(void *p, int64_t n) {
+    void *q = realloc(p, n > 0 ? (size_t)n : 1);
+    if (!q) { fflush(stdout); fprintf(stderr, "runtime error: panic: out of memory (could not allocate %lld more bytes)\n", (long long)n); exit(1); }
+    return q;
+}
+
+/* Room for `add` more bytes (like the interpreter: at least double, at least 8). */
+void flint_str_reserve(FlStr *s, int64_t add) {
+    int64_t need = s->len + add;
+    if (need <= s->cap) return;
+    int64_t cap = s->cap * 2 > need ? s->cap * 2 : need;
+    if (cap < 8) cap = 8;
+    s->data = grow(s->data, cap);
+    s->cap = cap;
+}
+void flint_str_push(FlStr *s, const char *p, int64_t n) {
+    if (n <= 0) return;
+    flint_str_reserve(s, n);
+    memcpy(s->data + s->len, p, (size_t)n);
+    s->len += n;
+}
+/* `s.cText()`: the text followed by a 0 byte (not counted in the length). */
+char *flint_str_ctext(FlStr *s) {
+    flint_str_reserve(s, 1);
+    s->data[s->len] = 0;
+    return s->data;
+}
+/* `String::fromC(p)`: a copy of the C text at `p`. */
+void flint_str_fromc(FlStr *s, const char *p) {
+    int64_t n = (int64_t)strlen(p);
+    s->data = n > 0 ? flint_alloc(n) : NULL;
+    if (n > 0) memcpy(s->data, p, (size_t)n);
+    s->len = n;
+    s->cap = n;
+}
+static void push_c(FlStr *s, const char *p) { flint_str_push(s, p, (int64_t)strlen(p)); }
+static void push_rep(FlStr *s, char c, int64_t n) { for (int64_t i = 0; i < n; i++) flint_str_push(s, &c, 1); }
+void flint_str_i64(FlStr *s, int64_t v) { char b[32]; snprintf(b, sizeof b, "%lld", (long long)v); push_c(s, b); }
+void flint_str_u64(FlStr *s, uint64_t v) { char b[32]; snprintf(b, sizeof b, "%llu", (unsigned long long)v); push_c(s, b); }
+void flint_str_bool(FlStr *s, _Bool v) { push_c(s, v ? "true" : "false"); }
+void flint_str_pushz(FlStr *s, const char *p) { push_c(s, p); }
+void flint_str_f64(FlStr *s, double v, int is_f32) { char b[400]; float_text(b, v, is_f32); push_c(s, b); }
+
+/* Pads the text written since `start` to `width` characters (negative: on the right). */
+void flint_str_align(FlStr *s, int64_t start, int64_t width) {
+    int64_t chars = 0;
+    for (int64_t i = start; i < s->len; i++) if (((unsigned char)s->data[i] & 0xC0) != 0x80) chars++;
+    int64_t w = width < 0 ? -width : width;
+    if (chars >= w) return;
+    int64_t pad = w - chars;
+    if (width < 0) { push_rep(s, ' ', pad); return; }
+    flint_str_reserve(s, pad);
+    memmove(s->data + start + pad, s->data + start, (size_t)(s->len - start));
+    memset(s->data + start, ' ', (size_t)pad);
+    s->len += pad;
+}
+
+/* F / N / P: sign, whole digits (grouped for N and P), fraction, " %" for P. */
+static void fixed_text(FlStr *s, int neg, const char *whole, const char *frac, int letter) {
+    int group = letter == 'N' || letter == 'n' || letter == 'P' || letter == 'p';
+    if (neg) push_c(s, "-");
+    int64_t n = (int64_t)strlen(whole);
+    for (int64_t i = 0; i < n; i++) {
+        if (group && i > 0 && (n - i) % 3 == 0) push_c(s, ",");
+        flint_str_push(s, whole + i, 1);
+    }
+    if (*frac) { push_c(s, "."); push_c(s, frac); }
+    if (letter == 'P' || letter == 'p') push_c(s, " %");
+}
+
+/* Rounds the exact decimal value of |x| to `prec` fraction digits, half away from zero. */
+static void round_fixed(double x, int prec, char *whole, char *frac) {
+    static _Thread_local char exact[1700];
+    snprintf(exact, sizeof exact, "%.1100f", fabs(x));
+    char *dot = strchr(exact, '.');
+    int wn = (int)(dot - exact);
+    static _Thread_local char d[1800];
+    int n = 0;
+    for (int i = 0; i < wn; i++) d[n++] = exact[i];
+    for (int i = 0; i < prec; i++) d[n++] = dot[1 + i];
+    if (dot[1 + prec] >= '5') {
+        int i = n;
+        for (;;) {
+            if (i == 0) { memmove(d + 1, d, (size_t)n); d[0] = '1'; n++; wn++; break; }
+            i--;
+            if (d[i] == '9') d[i] = '0'; else { d[i]++; break; }
+        }
+    }
+    int k = 0;
+    while (k < wn - 1 && d[k] == '0') k++;
+    memcpy(whole, d + k, (size_t)(wn - k)); whole[wn - k] = 0;
+    memcpy(frac, d + wn, (size_t)prec); frac[prec] = 0;
+}
+
+void flint_str_fmt_float(FlStr *s, double x, int letter, int digits) {
+    if (isnan(x)) { push_c(s, "NaN"); return; }
+    if (isinf(x)) { push_c(s, x > 0 ? "Infinity" : "-Infinity"); return; }
+    switch (letter) {
+    case 'F': case 'f': case 'N': case 'n': case 'P': case 'p': {
+        int prec = digits < 0 ? 2 : digits;
+        double v = (letter == 'P' || letter == 'p') ? x * 100.0 : x;
+        static _Thread_local char whole[400], frac[128];
+        round_fixed(v, prec, whole, frac);
+        int zero = strcmp(whole, "0") == 0;
+        for (char *c = frac; *c; c++) if (*c != '0') zero = 0;
+        fixed_text(s, v < 0 && !zero, whole, frac, letter);
+        return;
+    }
+    case 'E': case 'e': {
+        int prec = digits < 0 ? 6 : digits;
+        char b[200];
+        snprintf(b, sizeof b, "%.*e", prec, x);
+        char *e = strchr(b, 'e');
+        int ex = atoi(e + 1);
+        *e = 0;
+        push_c(s, b);
+        char t[16];
+        snprintf(t, sizeof t, "%c%c%03d", letter, ex < 0 ? '-' : '+', ex < 0 ? -ex : ex);
+        push_c(s, t);
+        return;
+    }
+    default:
+        flint_str_f64(s, x, 0);
+    }
+}
+
+void flint_str_fmt_int(FlStr *s, int64_t raw, int is_signed, int bits, int letter, int digits) {
+    int neg = is_signed && raw < 0;
+    uint64_t mag = neg ? (uint64_t)0 - (uint64_t)raw : (uint64_t)raw;
+    char d[40];
+    snprintf(d, sizeof d, "%llu", (unsigned long long)mag);
+    int w = digits < 0 ? 0 : digits;
+    switch (letter) {
+    case 'D': case 'd':
+        if (neg) push_c(s, "-");
+        push_rep(s, '0', w - (int)strlen(d));
+        push_c(s, d);
+        return;
+    case 'X': case 'x': {
+        uint64_t m = bits >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << bits) - 1);
+        uint64_t r = neg ? ((uint64_t)0 - mag) & m : mag;
+        char h[40];
+        snprintf(h, sizeof h, letter == 'X' ? "%llX" : "%llx", (unsigned long long)r);
+        push_rep(s, '0', w - (int)strlen(h));
+        push_c(s, h);
+        return;
+    }
+    case 'G': case 'g':
+        if (neg) push_c(s, "-");
+        push_c(s, d);
+        return;
+    case 'F': case 'f': case 'N': case 'n': case 'P': case 'p': {
+        char whole[48], frac[128];
+        snprintf(whole, sizeof whole, "%s%s", d, ((letter == 'P' || letter == 'p') && mag != 0) ? "00" : "");
+        int prec = digits < 0 ? 2 : digits;
+        memset(frac, '0', (size_t)prec); frac[prec] = 0;
+        fixed_text(s, neg && mag != 0, whole, frac, letter);
+        return;
+    }
+    default:
+        flint_str_fmt_float(s, neg ? -(double)mag : (double)mag, letter, digits);
+    }
+}
+
+void flint_print_text(const char *p, int64_t n) { fwrite(p, 1, (size_t)n, stdout); fputc('\n', stdout); }
+
+void flint_fixed_full(int32_t from, int64_t add, int64_t count, int64_t n, const char *at) {
+    fflush(stdout);
+    if (from)
+        fprintf(stderr, "runtime error: panic: String::from: the text has %lld bytes, but the string has room for only %lld (at %s)\n", (long long)add, (long long)n, at);
+    else
+        fprintf(stderr, "runtime error: panic: String::append: %lld more bytes do not fit (length %lld, capacity %lld) (at %s)\n", (long long)add, (long long)count, (long long)n, at);
+    exit(1);
+}
+
+void flint_runtime_error(const char *p, int64_t n, const char *at) {
+    fflush(stdout);
+    fprintf(stderr, "runtime error: %.*s (at %s)\n", (int)n, p, at);
+    exit(1);
+}
+
+void flint_panic_text(const char *p, int64_t n, const char *at) {
+    fflush(stdout);
+    fprintf(stderr, "runtime error: panic: %.*s (at %s)\n", (int)n, p, at);
+    exit(1);
+}
+
+int32_t flint_str_cmp(const char *a, int64_t an, const char *b, int64_t bn) {
+    int64_t n = an < bn ? an : bn;
+    int c = n > 0 ? memcmp(a, b, (size_t)n) : 0;
+    if (c != 0) return c < 0 ? -1 : 1;
+    return an < bn ? -1 : an > bn ? 1 : 0;
+}
+
+/* Room for one more value in a list (like the interpreter: double, at least 4). */
+void flint_list_grow(FlList *l, int64_t elem) {
+    if (l->len < l->cap) return;
+    int64_t cap = l->cap * 2 > 4 ? l->cap * 2 : 4;
+    l->data = grow(l->data, cap * elem);
+    l->cap = cap;
+}
+
+/* ----- std::sync: the lock of `Atomic<T>` values without atomic instructions ----- */
+
+static volatile int flint_atomic_guard;
+
+void flint_atomic_lock(void) {
+    while (__atomic_exchange_n(&flint_atomic_guard, 1, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+void flint_atomic_unlock(void) {
+    __atomic_store_n(&flint_atomic_guard, 0, __ATOMIC_RELEASE);
+}
+
+void flint_panic_list(const char *method, int64_t i, int64_t len, const char *at) {
+    fflush(stdout);
+    fprintf(stderr, "runtime error: panic: List::%s: index %lld is out of bounds (length %lld) (at %s)\n",
+            method, (long long)i, (long long)len, at);
+    exit(1);
+}
+
+/* ----- parse ----- */
+
+static void trim(const char **p, int64_t *n) {
+    while (*n > 0 && (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r' || **p == '\f' || **p == '\v')) { (*p)++; (*n)--; }
+    while (*n > 0) {
+        char c = (*p)[*n - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') (*n)--; else break;
+    }
+}
+
+/* 0 = ok, 1 = not a valid number, 2 = does not fit, 3 = negative for an unsigned type. */
+int32_t flint_parse_int(const char *p, int64_t n, int32_t bits, _Bool is_signed, int64_t *out) {
+    trim(&p, &n);
+    int neg = n > 0 && p[0] == '-';
+    const char *d = p; int64_t dn = n;
+    if (dn > 0 && (d[0] == '+' || d[0] == '-')) { d++; dn--; }
+    if (dn == 0) return 1;
+    for (int64_t i = 0; i < dn; i++) if (d[i] < '0' || d[i] > '9') return 1;
+    if (!is_signed && neg) return 3;
+    uint64_t limit = is_signed ? ((uint64_t)1 << (bits - 1)) - (neg ? 0 : 1) : (bits >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << bits) - 1);
+    uint64_t v = 0;
+    for (int64_t i = 0; i < dn; i++) {
+        unsigned digit = (unsigned)(d[i] - '0');
+        if (v > (limit - digit) / 10) return 2;
+        v = v * 10 + digit;
+    }
+    *out = neg ? (int64_t)((uint64_t)0 - v) : (int64_t)v;
+    return 0;
+}
+
+int32_t flint_parse_bool(const char *p, int64_t n, _Bool *out) {
+    trim(&p, &n);
+    if (n == 4 && memcmp(p, "true", 4) == 0) { *out = 1; return 0; }
+    if (n == 5 && memcmp(p, "false", 5) == 0) { *out = 0; return 0; }
+    return 1;
+}
+
+static int same_word(const char *p, int64_t n, const char *w) {
+    if ((int64_t)strlen(w) != n) return 0;
+    for (int64_t i = 0; i < n; i++) if ((p[i] | 0x20) != w[i]) return 0;
+    return 1;
+}
+
+/* Like Rust's `parse::<f64>()`: digits with `.` and an exponent, `inf`, `infinity`, `nan`. */
+int32_t flint_parse_float(const char *p, int64_t n, _Bool is_f32, double *out) {
+    trim(&p, &n);
+    const char *d = p; int64_t dn = n;
+    if (dn > 0 && (d[0] == '+' || d[0] == '-')) { d++; dn--; }
+    int word = same_word(d, dn, "inf") || same_word(d, dn, "infinity") || same_word(d, dn, "nan");
+    if (!word) {
+        int64_t i = 0, digits = 0;
+        while (i < dn && d[i] >= '0' && d[i] <= '9') { i++; digits++; }
+        if (i < dn && d[i] == '.') { i++; while (i < dn && d[i] >= '0' && d[i] <= '9') { i++; digits++; } }
+        if (digits == 0) return 1;
+        if (i < dn && (d[i] == 'e' || d[i] == 'E')) {
+            i++;
+            if (i < dn && (d[i] == '+' || d[i] == '-')) i++;
+            int64_t e = 0;
+            while (i < dn && d[i] >= '0' && d[i] <= '9') { i++; e++; }
+            if (e == 0) return 1;
+        }
+        if (i != dn) return 1;
+    }
+    char *buf = flint_alloc(n + 1);
+    memcpy(buf, p, (size_t)n); buf[n] = 0;
+    double v = is_f32 ? (double)strtof(buf, NULL) : strtod(buf, NULL);
+    free(buf);
+    int alpha = 0;
+    for (int64_t i = 0; i < n; i++) if ((p[i] | 0x20) >= 'a' && (p[i] | 0x20) <= 'z') alpha = 1;
+    if (isinf(v) && !alpha) return 2;
+    *out = v;
+    return 0;
+}
+
+/* ---- std::term, std::time: the terminal and the clock ---- */
+#ifdef _WIN32
+#include <windows.h>
+#include <conio.h>
+static DWORD term_out_mode, term_in_mode;
+static UINT term_cp;
+static int term_on;
+static void term_native_start(void) {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE), in = GetStdHandle(STD_INPUT_HANDLE);
+    GetConsoleMode(out, &term_out_mode);
+    GetConsoleMode(in, &term_in_mode);
+    term_cp = GetConsoleOutputCP();
+    SetConsoleMode(out, term_out_mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+    SetConsoleOutputCP(65001);
+}
+static void term_native_stop(void) {
+    SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), term_out_mode);
+    SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), term_in_mode);
+    SetConsoleOutputCP(term_cp);
+}
+/* -1: no key; arrows 1001-1004 (up, down, left, right). */
+int32_t flint_term_key(void) {
+    if (!_kbhit()) return -1;
+    int c = _getch();
+    if (c == 0 || c == 224) {
+        switch (_getch()) {
+            case 72: return 1001;
+            case 80: return 1002;
+            case 75: return 1003;
+            case 77: return 1004;
+            default: return -1;
+        }
+    }
+    return c;
+}
+void flint_time_sleep(int32_t ms) { if (ms > 0) Sleep((DWORD)ms); }
+int64_t flint_time_now(void) { return (int64_t)GetTickCount64(); }
+/* Threads (Win32): the start function and its argument travel in a small block. */
+typedef struct { void (*f)(void *); void *arg; } FlThreadStart;
+static DWORD WINAPI thread_start(LPVOID p) {
+    FlThreadStart s = *(FlThreadStart *)p;
+    free(p);
+    s.f(s.arg);
+    return 0;
+}
+uint64_t flint_thread_spawn(void (*f)(void *), void *arg) {
+    FlThreadStart *s = malloc(sizeof *s);
+    if (!s) return 0;
+    s->f = f;
+    s->arg = arg;
+    HANDLE h = CreateThread(NULL, 0, thread_start, s, 0, NULL);
+    if (!h) { free(s); return 0; }
+    return (uint64_t)(uintptr_t)h;
+}
+void flint_thread_join(uint64_t h) {
+    WaitForSingleObject((HANDLE)(uintptr_t)h, INFINITE);
+    CloseHandle((HANDLE)(uintptr_t)h);
+}
+void flint_thread_detach(uint64_t h) { CloseHandle((HANDLE)(uintptr_t)h); }
+void flint_thread_yield(void) { SwitchToThread(); }
+#else
+#include <termios.h>
+#include <unistd.h>
+#include <signal.h>
+#include <time.h>
+static struct termios term_saved;
+static int term_on, term_has_saved;
+static void term_native_start(void) {
+    if (tcgetattr(0, &term_saved) == 0) {
+        struct termios t = term_saved;
+        term_has_saved = 1;
+        t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        t.c_cc[VMIN] = 0;
+        t.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &t);
+    }
+}
+static void term_native_stop(void) {
+    if (term_has_saved) tcsetattr(0, TCSANOW, &term_saved);
+}
+static int term_byte(void) {
+    unsigned char c;
+    return read(0, &c, 1) == 1 ? c : -1;
+}
+int32_t flint_term_key(void) {
+    int c = term_byte();
+    if (c != 27) return c;
+    int b = term_byte();
+    if (b != '[' && b != 'O') return 27;
+    switch (term_byte()) {
+        case 'A': return 1001;
+        case 'B': return 1002;
+        case 'D': return 1003;
+        case 'C': return 1004;
+        default: return -1;
+    }
+}
+void flint_time_sleep(int32_t ms) {
+    if (ms <= 0) return;
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0) {}
+}
+int64_t flint_time_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+/* Threads (POSIX): the start function and its argument travel in a small block. */
+#include <pthread.h>
+#include <sched.h>
+typedef struct { void (*f)(void *); void *arg; } FlThreadStart;
+static void *thread_start(void *p) {
+    FlThreadStart s = *(FlThreadStart *)p;
+    free(p);
+    s.f(s.arg);
+    return NULL;
+}
+uint64_t flint_thread_spawn(void (*f)(void *), void *arg) {
+    FlThreadStart *s = malloc(sizeof *s);
+    if (!s) return 0;
+    s->f = f;
+    s->arg = arg;
+    pthread_t t;
+    if (pthread_create(&t, NULL, thread_start, s) != 0) { free(s); return 0; }
+    /* A handle is never 0 (0 means the thread did not start). */
+    pthread_t *h = malloc(sizeof *h);
+    if (!h) { pthread_join(t, NULL); return 0; }
+    *h = t;
+    return (uint64_t)(uintptr_t)h;
+}
+void flint_thread_join(uint64_t h) {
+    pthread_t *t = (pthread_t *)(uintptr_t)h;
+    pthread_join(*t, NULL);
+    free(t);
+}
+void flint_thread_detach(uint64_t h) {
+    pthread_t *t = (pthread_t *)(uintptr_t)h;
+    pthread_detach(*t);
+    free(t);
+}
+void flint_thread_yield(void) { sched_yield(); }
+#endif
+void flint_term_stop(void) {
+    if (!term_on) return;
+    term_on = 0;
+    fputs("\x1b[0m\x1b[?25h", stdout);
+    fflush(stdout);
+    term_native_stop();
+}
+#ifndef _WIN32
+static void term_signal(int sig) { flint_term_stop(); signal(sig, SIG_DFL); raise(sig); }
+#endif
+void flint_term_start(void) {
+    if (term_on) return;
+    term_on = 1;
+    term_native_start();
+    atexit(flint_term_stop);
+#ifndef _WIN32
+    signal(SIGINT, term_signal);
+    signal(SIGTERM, term_signal);
+#endif
+    fputs("\x1b[?25l", stdout);
+}
+void flint_term_write(const char *p, int64_t n) { fwrite(p, 1, (size_t)n, stdout); }
+void flint_term_flush(void) { fflush(stdout); }
+void flint_term_clear(void) { fputs("\x1b[2J\x1b[H", stdout); }
+void flint_term_move(int32_t col, int32_t row) { printf("\x1b[%d;%dH", row + 1, col + 1); }
+void flint_term_cursor(_Bool visible) { fputs(visible ? "\x1b[?25h" : "\x1b[?25l", stdout); }
+/* Colors: 0 = the terminal's own, 1-8 = black..white, 9-16 = bright black..bright white. */
+void flint_term_color(int32_t fg, int32_t bg) {
+    fputs("\x1b[0m", stdout);
+    if (fg > 0) printf("\x1b[%dm", fg <= 8 ? 29 + fg : 81 + fg);
+    if (bg > 0) printf("\x1b[%dm", bg <= 8 ? 39 + bg : 91 + bg);
+}
+"#;
+
+/// The `clang` to call: `FLINT_CLANG`, else `clang` on PATH, else (Windows)
+/// the usual LLVM install folder.
+pub fn find_clang() -> String {
+    if let Ok(c) = std::env::var("FLINT_CLANG") {
+        return c;
+    }
+    if cfg!(windows) && Command::new("clang").arg("--version").output().is_err() {
+        for p in [r"C:\Program Files\LLVM\bin\clang.exe", r"C:\Program Files (x86)\LLVM\bin\clang.exe"] {
+            if Path::new(p).is_file() {
+                return p.to_string();
+            }
+        }
+    }
+    "clang".to_string()
+}
+
+/// Compiles the changed modules and links the executable.
+pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) -> Result<Report, Failure> {
+    // What the main file reaches through `use` and the prelude.
+    let mods = project.reachable(0);
+    let mut errs = check_items(program, project, &mods);
+    let ctx = program_ctx(program, project, info, &mods, &mut errs);
+    let n = project.files.len();
+    let mut code = HashMap::new();
+    for i in (0..n).filter(|i| mods.contains(i)) {
+        match emit_module(program, project, info, &ctx, i) {
+            Ok(c) => {
+                code.insert(i, c);
+            }
+            Err(mut e) => errs.append(&mut e),
+        }
+    }
+    if !errs.is_empty() {
+        return Err(Failure::Program(errs));
+    }
+    let tool = |e: std::io::Error, what: &Path| Failure::Tool(format!("cannot write `{}`: {e}", what.display()));
+    std::fs::create_dir_all(&opts.build_dir).map_err(|e| tool(e, &opts.build_dir))?;
+    let cache_path = opts.build_dir.join("cache.txt");
+    let old = read_cache(&cache_path);
+    let mut cache = String::new();
+    let mut objects = Vec::new();
+
+    let flags = opts.cflags();
+    if opts.no_std {
+        // The freestanding runtime (no C library) and the bridge to the panic handler.
+        let c_flags: Vec<String> = flags.iter().cloned().chain(["-ffreestanding".into(), "-fno-builtin".into()]).collect();
+        let bridge = nostd_bridge(program, &ctx);
+        let rt_hash = hash(&format!("{NOSTD_C}{bridge}{c_flags:?}"));
+        let rt_obj = opts.build_dir.join("flint_nostd.o");
+        let bridge_obj = opts.build_dir.join("_panic.o");
+        if !(old.get("@nostd").is_some_and(|e| e.src == rt_hash) && rt_obj.is_file() && bridge_obj.is_file()) {
+            let c = opts.build_dir.join("flint_nostd.c");
+            std::fs::write(&c, NOSTD_C).map_err(|e| tool(e, &c))?;
+            let mut a = c_flags.clone();
+            a.extend(["-c".into(), c.to_string_lossy().to_string(), "-o".into(), rt_obj.to_string_lossy().to_string()]);
+            run_clang(&opts.clang, &a.iter().map(String::as_str).collect::<Vec<_>>())?;
+            let ll = opts.build_dir.join("_panic.ll");
+            std::fs::write(&ll, &bridge).map_err(|e| tool(e, &ll))?;
+            let mut a = flags.clone();
+            a.extend(["-c".into(), "-Wno-override-module".into(), ll.to_string_lossy().to_string(), "-o".into(), bridge_obj.to_string_lossy().to_string()]);
+            run_clang(&opts.clang, &a.iter().map(String::as_str).collect::<Vec<_>>())?;
+        }
+        let _ = writeln!(cache, "@nostd {rt_hash} -");
+        objects.push(rt_obj.to_string_lossy().to_string());
+        objects.push(bridge_obj.to_string_lossy().to_string());
+    } else {
+        // The runtime.
+        let rt_hash = hash(&format!("{RUNTIME_C}{flags:?}"));
+        let rt_obj = opts.build_dir.join("flint_rt.o");
+        if !(old.get("@runtime").is_some_and(|e| e.src == rt_hash) && rt_obj.is_file()) {
+            let c = opts.build_dir.join("flint_rt.c");
+            std::fs::write(&c, RUNTIME_C).map_err(|e| tool(e, &c))?;
+            let mut a = flags.clone();
+            a.extend(["-c".into(), c.to_string_lossy().to_string(), "-o".into(), rt_obj.to_string_lossy().to_string()]);
+            run_clang(&opts.clang, &a.iter().map(String::as_str).collect::<Vec<_>>())?;
+        }
+        let _ = writeln!(cache, "@runtime {rt_hash} -");
+        objects.push(rt_obj.to_string_lossy().to_string());
+
+        // The start (globals' values, then `main`).
+        let start = start_module(program, project, info, &ctx);
+        let start_hash = hash(&start);
+        let start_obj = opts.build_dir.join("_start.o");
+        if !(old.get("@start").is_some_and(|e| e.src == start_hash) && start_obj.is_file()) {
+            let ll = opts.build_dir.join("_start.ll");
+            std::fs::write(&ll, &start).map_err(|e| tool(e, &ll))?;
+            let mut a = flags.clone();
+            a.extend(["-c".into(), "-Wno-override-module".into(), ll.to_string_lossy().to_string(), "-o".into(), start_obj.to_string_lossy().to_string()]);
+            run_clang(&opts.clang, &a.iter().map(String::as_str).collect::<Vec<_>>())?;
+        }
+        let _ = writeln!(cache, "@start {start_hash} -");
+        objects.push(start_obj.to_string_lossy().to_string());
+    }
+
+    let stems: Vec<String> = project.files.iter().map(|f| file_stem(&f.module)).collect();
+    let ifaces: Vec<String> = (0..n).map(|i| hash(&interface(program, project, i))).collect();
+    let mut report = Report { compiled: Vec::new(), up_to_date: Vec::new() };
+    for i in (0..n).filter(|i| mods.contains(i)) {
+        let stem = &stems[i];
+        // the clang options too: other `[target] flags` give other code
+        let src = hash(&format!("{}{flags:?}", project.files[i].src));
+        let mut deps = BTreeMap::new();
+        for (from, _, to) in &project.links {
+            if *from == i && mods.contains(to) {
+                deps.insert(stems[*to].clone(), ifaces[*to].clone());
+            }
+        }
+        let obj = opts.build_dir.join(format!("{stem}.o"));
+        let fresh = match old.get(stem) {
+            Some(e) => e.src == src && e.deps == deps && obj.is_file(),
+            None => false,
+        };
+        if fresh {
+            report.up_to_date.push(stem.clone());
+        } else {
+            let ll = opts.build_dir.join(format!("{stem}.ll"));
+            std::fs::write(&ll, &code[&i]).map_err(|e| tool(e, &ll))?;
+            let mut a = flags.clone();
+            a.extend(["-c".into(), "-Wno-override-module".into(), ll.to_string_lossy().to_string(), "-o".into(), obj.to_string_lossy().to_string()]);
+            run_clang(&opts.clang, &a.iter().map(String::as_str).collect::<Vec<_>>())?;
+            report.compiled.push(stem.clone());
+        }
+        let deps_text: String = deps.iter().map(|(m, h)| format!(" {m}={h}")).collect();
+        let _ = writeln!(cache, "{stem} {src} {}{deps_text}", ifaces[i]);
+        objects.push(obj.to_string_lossy().to_string());
+    }
+    std::fs::write(&cache_path, cache).map_err(|e| tool(e, &cache_path))?;
+
+    let mut args: Vec<&str> = objects.iter().map(String::as_str).collect();
+    args.extend(opts.link.iter().map(String::as_str));
+    let target_flag = opts.target.as_ref().map(|t| format!("--target={t}"));
+    if let Some(t) = &target_flag {
+        args.push(t);
+    }
+    args.extend(opts.target_flags.iter().map(String::as_str));
+    let script = opts.linker_script.as_ref().map(|p| p.to_string_lossy().to_string());
+    if opts.no_std {
+        // No C library, no start files: the linker script says where everything goes.
+        args.extend(["-nostdlib", "-ffreestanding", "-fuse-ld=lld"]);
+        if let Some(sc) = &script {
+            args.push("-T");
+            args.push(sc);
+        }
+    } else {
+        // Threads of the runtime (`flint_thread_spawn`) use pthreads outside of Windows.
+        let windows = opts.target.as_deref().map_or(cfg!(windows), |t| t.contains("windows"));
+        if !windows {
+            args.push("-pthread");
+        }
+    }
+    let out = opts.output.to_string_lossy().to_string();
+    args.push("-o");
+    args.push(&out);
+    run_clang(&opts.clang, &args)?;
+    Ok(report)
+}

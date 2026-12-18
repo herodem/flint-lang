@@ -1,0 +1,90 @@
+// Flint v0.2 – structs and methods
+
+copy struct Point {
+    i32 x;
+    i32 y;
+}
+
+struct Person {
+    String name;
+    i32 age;
+}
+
+copy struct Line {
+    Point a;
+    Point b;
+}
+
+struct Button {
+    void fn() on_click;
+}
+
+impl Point {
+    // no `this` – called as Point::origin()
+    Point fn origin() {
+        return Point { x = 0, y = 0 };
+    }
+
+    // `this` – only reads
+    i32 fn sum(this) {
+        return this.x + this.y;
+    }
+
+    // `mut this` – changes the point
+    void fn shift(mut this, i32 dx) {
+        this.x += dx;
+    }
+}
+
+impl Person {
+    void fn birthday(mut this) {
+        this.age++;
+    }
+
+    // returns a borrow of a field (no `own`)
+    String fn get_name(this) {
+        return this.name;
+    }
+
+    // `own this` – the person is given away to the method
+    i32 fn retire(own this) {
+        return this.age;
+    }
+}
+
+// A `mut` parameter: changes reach the caller.
+void fn rename(mut Person p, string new_name) {
+    p.name = own String::from(new_name);
+}
+
+void fn main() {
+    mut p := Point::origin();
+    p.shift(5);                 // lent for changing automatically, p must be `mut`
+    print(p.sum());             // 5
+    p.y = 3;
+    print(p.y);                 // 3
+
+    p.x = 10;
+    q := p;                     // Point is a copy struct: always copied, never borrowed
+    p.shift(1);
+    print(p.x);                 // 11
+    print(q.x);                 // 10
+
+    mut jan := Person { name = own String::from("Jan"), age = 29 };
+    r := mut jan;               // a borrow for changing
+    r.age = 30;                 // fields through a borrow: plain `.`
+    r.birthday();               // methods too
+    print(jan.age);             // 31
+    rename(mut jan, "Honza");
+    print(jan.get_name());      // Honza
+
+    mut line := Line { a = p, b = Point::origin() };
+    line.a.x = 99;
+    print(line.a.x);            // 99
+
+    button := Button { on_click = void fn() => { print("klik"); } };
+    button.on_click();          // a field holding a function
+
+    age := jan.retire();        // takes `own this`: jan is given away
+    print(age);                 // 31
+}

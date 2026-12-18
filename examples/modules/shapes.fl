@@ -1,0 +1,31 @@
+// Module `shapes`. Without `pub`, things are private to this file.
+
+use geometry::vector::Vec2;
+use std::math;
+
+pub struct Circle {
+    Vec2 middle;          // private: only this file sees the fields
+    f64 radius;
+}
+
+impl Circle {
+    /// Other files create a circle with this function (its fields are private).
+    pub own Circle fn new(Vec2 middle, f64 radius) {
+        return Circle { middle = middle, radius = radius };
+    }
+
+    pub f64 fn area(this) { return math::PI * this.radius * this.radius; }
+
+    pub Vec2 fn center(this) { return this.middle; }
+}
+
+pub struct Rect {
+    pub Vec2 size;        // `pub` field: other files may read, change and set it
+}
+
+impl Rect {
+    pub f64 fn area(this) { return this.size.x * this.size.y; }
+}
+
+// Private helper: only for this file.
+f64 fn unit() { return 1.0; }

@@ -1,0 +1,15 @@
+[package]
+name = "flint"
+version = "0.2.0"
+edition = "2021"
+description = "Flint programming language – compiler front end and interpreter"
+
+[[bin]]
+name = "flint"
+path = "src/main.rs"
+
+[dependencies]
+logos = "0.14"
+chumsky = "0.9"
+ariadne = "0.4"
+clap = { version = "4", features = ["derive"] }

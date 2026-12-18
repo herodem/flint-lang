@@ -1,0 +1,245 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Flint",
+  "scopeName": "source.flint",
+  "fileTypes": ["fl"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#declarations" },
+    { "include": "#expressions" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.flint",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "captures": { "0": { "name": "punctuation.definition.comment.flint" } }
+        },
+        {
+          "name": "comment.line.double-slash.flint",
+          "begin": "//",
+          "end": "$",
+          "beginCaptures": { "0": { "name": "punctuation.definition.comment.flint" } }
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "comment": "copy struct Point / struct Person",
+          "match": "\\b(?:(copy)\\s+)?(struct)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.copy.flint" },
+            "2": { "name": "storage.type.struct.flint" },
+            "3": { "name": "entity.name.type.struct.flint" }
+          }
+        },
+        {
+          "comment": "enum Color / copy enum Pos / enum Status : u8",
+          "match": "\\b(?:(copy)\\s+)?(enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.copy.flint" },
+            "2": { "name": "storage.type.enum.flint" },
+            "3": { "name": "entity.name.type.enum.flint" }
+          }
+        },
+        {
+          "comment": "impl Point",
+          "match": "\\b(impl)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.impl.flint" },
+            "2": { "name": "entity.name.type.flint" }
+          }
+        },
+        {
+          "comment": "trait Shape",
+          "match": "\\b(trait)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.trait.flint" },
+            "2": { "name": "entity.name.type.trait.flint" }
+          }
+        },
+        {
+          "comment": "type Count = int;",
+          "match": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.alias.flint" },
+            "2": { "name": "entity.name.type.alias.flint" }
+          }
+        },
+        {
+          "comment": "i32 fn add(  -- a named function",
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\(|<)",
+          "captures": {
+            "1": { "name": "storage.type.function.flint" },
+            "2": { "name": "entity.name.function.flint" }
+          }
+        }
+      ]
+    },
+    "expressions": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#tupleIndex" },
+        { "include": "#numbers" },
+        { "include": "#member" },
+        { "include": "#keywords" },
+        { "include": "#types" },
+        { "include": "#calls" },
+        { "include": "#operators" },
+        { "include": "#punctuation" },
+        { "include": "#identifiers" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.flint",
+      "begin": "\"",
+      "end": "\"|$",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.flint" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.flint" } },
+      "patterns": [
+        { "name": "constant.character.escape.flint", "match": "\\\\[ntr0\\\\\"]" },
+        { "name": "invalid.illegal.escape.flint", "match": "\\\\." }
+      ]
+    },
+    "tupleIndex": {
+      "comment": "t.0, pair.0.1 -- elements of a tuple",
+      "match": "(?<=[A-Za-z_\\)])(\\.)([0-9]+(?:\\.[0-9]+)*)",
+      "captures": {
+        "1": { "name": "punctuation.accessor.flint" },
+        "2": { "name": "variable.other.property.flint" }
+      }
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.flint", "match": "\\b0x[0-9a-fA-F][0-9a-fA-F_]*\\b" },
+        { "name": "constant.numeric.binary.flint", "match": "\\b0b[01][01_]*\\b" },
+        { "name": "constant.numeric.float.flint", "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?\\b" },
+        { "name": "constant.numeric.integer.flint", "match": "\\b[0-9][0-9_]*\\b" }
+      ]
+    },
+    "member": {
+      "patterns": [
+        {
+          "comment": "x.copy(), p.shift(5)",
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.flint" },
+            "2": { "name": "entity.name.function.member.flint" }
+          }
+        },
+        {
+          "comment": "p.x, this.age",
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.accessor.flint" },
+            "2": { "name": "variable.other.property.flint" }
+          }
+        },
+        {
+          "comment": "Point::origin(), Status::from(n), i32::parse(s), m::sqrt(x)",
+          "match": "(::)\\s*([a-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "captures": {
+            "1": { "name": "punctuation.separator.namespace.flint" },
+            "2": { "name": "entity.name.function.flint" }
+          }
+        },
+        {
+          "comment": "Color::Red, shapes::Circle",
+          "match": "(::)\\s*([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.separator.namespace.flint" },
+            "2": { "name": "entity.name.type.flint" }
+          }
+        },
+        {
+          "comment": "std::collections::List, physics::Body -- module names",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=::)",
+          "captures": {
+            "1": { "name": "entity.name.namespace.flint" }
+          }
+        },
+        { "name": "punctuation.separator.namespace.flint", "match": "::" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.flint", "match": "\\b(if|else|while|do|foreach|for|in|break|continue|return|match|try|using)\\b" },
+        { "name": "storage.modifier.flint", "match": "\\b(mut|own|copy|const|static)\\b" },
+        { "name": "storage.type.flint", "match": "\\b(fn|struct|enum|impl|type|trait)\\b" },
+        { "name": "keyword.other.where.flint", "match": "\\bwhere\\b" },
+        { "name": "keyword.other.import.flint", "match": "\\b(use|as)\\b" },
+        { "name": "storage.modifier.pub.flint", "match": "\\bpub\\b" },
+        { "name": "variable.language.this.flint", "match": "\\bthis\\b" },
+        { "name": "constant.language.boolean.flint", "match": "\\b(true|false)\\b" },
+        { "name": "meta.attribute.flint", "match": "#\\[[^\\]]*\\]" },
+        { "name": "keyword.other.unsafe.flint", "match": "\\b(unsafe|undefined|extern|asm)\\b" },
+        { "name": "invalid.deprecated.flint", "match": "\\bref\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.flint",
+          "match": "\\b(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64|bool|string|void|Result|Option|String|Writer)\\b"
+        },
+        {
+          "comment": "built-in traits and Self",
+          "name": "support.type.trait.flint",
+          "match": "\\b(Comparable|Equatable|Printable|Copy|Sliceable|Iterable|Enum|Drop|Deref|DerefMut|Index|IndexMut|Self)\\b"
+        },
+        {
+          "comment": "user types start with a capital letter by convention",
+          "name": "entity.name.type.flint",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b(?!\\s*\\()"
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        { "name": "support.function.builtin.flint", "match": "\\b(print|panic|drop)\\b(?=\\s*\\()" },
+        { "name": "support.function.builtin.result.flint", "match": "\\b(Ok|Err|Some)\\b(?=\\s*\\()" },
+        { "name": "constant.language.none.flint", "match": "\\bNone\\b" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": { "1": { "name": "entity.name.function.call.flint" } }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.declaration.flint", "match": ":=" },
+        { "name": "keyword.operator.range.flint", "match": "\\.\\.<?" },
+        { "name": "variable.language.last-index.flint", "match": "\\$" },
+        { "name": "keyword.operator.arrow.flint", "match": "=>" },
+        { "name": "keyword.operator.increment.flint", "match": "\\+\\+|--" },
+        { "name": "keyword.operator.assignment.compound.flint", "match": "<<=|>>=|[+\\-*/%&|^]=" },
+        { "name": "keyword.operator.bitwise.flint", "match": "(?<![&|])\\|(?!\\|)|\\^" },
+        { "name": "keyword.operator.comparison.flint", "match": "==|!=|<=|>=|<|>" },
+        { "name": "keyword.operator.logical.flint", "match": "&&|\\|\\||!" },
+        { "name": "keyword.operator.address.flint", "match": "&" },
+        { "name": "keyword.operator.assignment.flint", "match": "=" },
+        { "name": "keyword.operator.arithmetic.flint", "match": "[+\\-*/%]" },
+        { "name": "keyword.operator.ternary.flint", "match": "\\?|:" },
+        { "name": "invalid.illegal.operator.flint", "match": "->|@" }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.terminator.statement.flint", "match": ";" },
+        { "name": "punctuation.separator.comma.flint", "match": "," },
+        { "name": "punctuation.section.block.begin.flint", "match": "\\{" },
+        { "name": "punctuation.section.block.end.flint", "match": "\\}" },
+        { "name": "punctuation.section.parens.begin.flint", "match": "\\(" },
+        { "name": "punctuation.section.parens.end.flint", "match": "\\)" }
+      ]
+    },
+    "identifiers": {
+      "name": "variable.other.flint",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+    }
+  }
+}

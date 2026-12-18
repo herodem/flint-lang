@@ -1,0 +1,120 @@
+// Option<T>, generic enums, methods and traits on enums, and default methods in traits.
+
+// `Option<T>` is built in: `Some(value)` or `None` (Flint has no null).
+Option<i32> fn find(i32[5] a, i32 x) {
+    foreach (i in 0..<a.length) {
+        if (a[i] == x) { return Some(i); }
+    }
+    return None;
+}
+
+// `try` gives the value of `Some`; `None` is returned from the function at once.
+Option<i32> fn findBoth(i32[5] a, i32 x, i32 y) {
+    i := try find(a, x);
+    j := try find(a, y);
+    return Some(i + j);
+}
+
+// An Option of a move type (here `string`) is a move type too, like a Result.
+own Option<string> fn nickname(string name) {
+    if (name == "Robert") { return Some("Bob"); }
+    return None;
+}
+
+// A generic enum: like a generic struct, with `<T>` after the name.
+enum Tree<T> {
+    Leaf(T),
+    Pair(T, T),
+    Empty,
+}
+
+// Methods of a (generic) enum, as for structs.
+impl<T> Tree<T> where T : Printable {
+    own String fn show(this) {
+        match (this) {
+            Leaf(v) => { return own string::format("leaf {0}", v); }
+            Pair(a, b) => { return own string::format("pair {0}, {1}", a, b); }
+            Empty => { return own String::from("empty"); }
+        }
+    }
+}
+
+enum Shape {
+    Circle(f64),
+    Rect { f64 w, f64 h },
+}
+
+impl Shape {
+    f64 fn area(this) {
+        match (this) {
+            Circle(r) => { return 3.14159 * r * r; }
+            Rect { w, h } => { return w * h; }
+        }
+    }
+
+    // A function without `this`: called as `Shape::square(2.0)`.
+    own Shape fn square(f64 side) {
+        return Shape::Rect { w = side, h = side };
+    }
+}
+
+// A trait with a default method: `describe` is used unless an impl writes its own.
+trait Named {
+    string fn name(this);
+    own String fn describe(this) {
+        return "this is " + this.name();
+    }
+}
+
+impl Named for Shape {
+    string fn name(this) {
+        match (this) {
+            Circle(_) => { return "a circle"; }
+            Rect { w, h } => { return w == h ? "a square" : "a rectangle"; }
+        }
+    }
+}
+
+// Traits on enums: `<`, `>` now work on `Level`.
+enum Level { Low, Mid, High }
+
+impl Comparable for Level {
+    i32 fn compare(this, Level other) {
+        return (i32)this - (i32)other;
+    }
+}
+
+void fn main() {
+    i32[5] a = [4, 8, 15, 16, 23];
+    print(find(a, 15));                 // Some(2)
+    print(find(a, 42));                 // None
+    print(find(a, 42).or(-1));          // -1
+    print(findBoth(a, 4, 23));          // Some(4)
+    print(findBoth(a, 4, 5));           // None
+
+    match (find(a, 16)) {
+        Some(i) => { print("16 is at " + i.toString()); }
+        None => { print("no 16"); }
+    }
+
+    nick := own nickname("Robert");
+    if (nick.isSome()) {
+        print(nick);                    // Some(Bob)
+    }
+
+    Option<i32> nothing = None;
+    print(nothing == None);             // true
+
+    t := Tree::Leaf(7);
+    Tree<string> p = Tree::Pair("x", "y");
+    print(t.show());
+    print(p.show());
+    print(Tree<f64>::Empty.show());
+
+    s := own Shape::square(2.0);
+    print(s.area());                    // 4
+    print(s.describe());                // this is a square
+    print(Shape::Circle(1.0).describe()); // this is a circle
+
+    print(Level::Low < Level::High);      // true
+}

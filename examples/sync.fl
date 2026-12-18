@@ -1,0 +1,62 @@
+// Values that change safely in a `static`, and automatic dereference.
+//
+//     flint run examples/sync.fl
+
+use std::sync::{Atomic, Mutex, OnceLock, Ordering};
+use std::heap::{Box, String};
+use std::heapless::List;
+
+struct Player {
+    String name;
+    i32 hp;
+}
+
+impl Player {
+    void fn heal(mut this, i32 n) {
+        this.hp += n;
+    }
+}
+
+struct Config {
+    i32 width;
+    String title;
+}
+
+// Counted from anywhere without `static mut` and `unsafe`.
+static Atomic<u32> EVENTS = own Atomic::new(0);
+// A list only one part of the program changes at a time (a `static` holds
+// no heap memory when the program starts, so the list is a heapless one).
+static Mutex<List<i32, 16>> LOG = own Mutex::new(own List<i32, 16>::new());
+// Set once, on first use.
+static OnceLock<Config> CONFIG = own OnceLock::new();
+
+own Config fn loadConfig() {
+    print("loading the configuration (only once)");
+    return Config { width = 80, title = own String::from("Flint") };
+}
+
+void fn log(i32 code) {
+    EVENTS.fetchAdd(1, Ordering::Relaxed);   // or just `EVENTS++;` (SeqCst)
+    mut g := own LOG.lock();          // locked until `g` ends
+    g.push(code);                     // the List inside the Mutex
+}
+
+void fn main() {
+    // Automatic dereference: fields and methods of the value inside a Box.
+    mut b := own Box::new(Player { name = own String::from("Jan"), hp = 10 });
+    b.heal(5);
+    b.hp += 1;
+    print("{0} has {1} hp", b.name, b.hp);
+
+    log(100);
+    log(200);
+    c := CONFIG.getOrInit(loadConfig);
+    print("{0}: {1} columns", c.title, c.width);
+    print(CONFIG.getOrInit(loadConfig).width);
+
+    g := own LOG.lock();
+    print("{0} events, {1} in the log", EVENTS, g.length);
+    foreach (line in g.slice()) {
+        print("  {0}", line);
+    }
+}

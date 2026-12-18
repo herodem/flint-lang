@@ -1,0 +1,9 @@
+#![noStd]
+// Working with values themselves (like Rust's `std::mem`).
+// `drop` is in the prelude (`std::core`, `std::prelude`), so it needs no `use`.
+
+/// Ends the value now: it is taken over (`own`), so its `Drop` runs here
+/// (a `MutexGuard` unlocks, a `Box` frees its memory) and the variable cannot
+/// be used any more. `drop(own g);`
+pub void fn drop<T>(own T value) {
+}

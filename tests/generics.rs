@@ -1,0 +1,488 @@
+//! Tests of generics: generic functions and structs, number parameters,
+//! traits, `impl Trait for`, `where` and the built-in traits.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes `src` to a temporary `.fl` file and runs `flint <cmd>` on it.
+/// Returns (success, stdout, stderr without colors).
+fn flint(cmd: &str, src: &str) -> (bool, String, String) {
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let path: PathBuf = std::env::temp_dir().join(format!("flint_generics_test_{}_{n}.fl", std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flint"))
+        .arg(cmd).args(if cmd == "run" { &["--interp"][..] } else { &[][..] })
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    let strip = |b: &[u8]| {
+        let s = String::from_utf8_lossy(b).to_string();
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    (out.status.success(), strip(&out.stdout), strip(&out.stderr))
+}
+
+
+fn run_ok(src: &str) -> String {
+    let (ok, out, err) = flint("run", src);
+    assert!(ok, "program failed:\n{err}");
+    out
+}
+
+/// Checks that the program is rejected and every expected text appears in the errors.
+fn check_err(src: &str, expected: &[&str]) {
+    let (ok, _, err) = flint("check", src);
+    assert!(!ok, "program was accepted, expected errors: {expected:?}");
+    for e in expected {
+        assert!(err.contains(e), "expected `{e}` in:\n{err}");
+    }
+}
+
+
+fn run_err(src: &str, expected: &str) {
+    let (ok, _, err) = flint("run", src);
+    assert!(!ok, "program succeeded, expected a runtime error");
+    assert!(err.contains(expected), "expected `{expected}` in:\n{err}");
+}
+
+const POINT: &str = r#"
+copy struct Point { i32 x; i32 y; }
+impl Comparable for Point {
+    i32 fn compare(this, Point other) { return (this.x + this.y) - (other.x + other.y); }
+}
+impl Equatable for Point {
+    bool fn equals(this, Point other) { return this.x == other.x && this.y == other.y; }
+}
+impl Printable for Point {
+    void fn write(this, mut Writer out) { out.format("({0}, {1})", this.x, this.y); }
+}
+"#;
+
+#[test]
+fn generic_function_infers_types() {
+    let out = run_ok(r#"
+T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+void fn main() {
+    print(max(3, 7));
+    print(max("pear", "apple"));
+    print(max(2.5, 1.5));
+    u8 x = 200;
+    print(max(x, 100));
+}
+"#);
+    assert_eq!(out, "7\npear\n2.5\n200\n");
+}
+
+#[test]
+fn explicit_type_arguments() {
+    let out = run_ok(r#"
+T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+T[N] fn fill<T, i32 N>(T v) where T : Copy { return [v; N]; }
+void fn main() {
+    print(max<f64>(1.5, 0.5));
+    print(fill<u8, 3>(7));
+    i32[4] a = fill(1);
+    print(a);
+}
+"#);
+    assert_eq!(out, "1.5\n[7, 7, 7]\n[1, 1, 1, 1]\n");
+}
+
+#[test]
+fn comparison_operators_need_comparable() {
+    check_err(
+        "T fn max<T>(T a, T b) { return a > b ? a : b; }\nvoid fn main() { }",
+        &["operator `>` cannot be used with `T`", "add `where T : Comparable`"],
+    );
+}
+
+#[test]
+fn errors_are_found_at_the_definition() {
+    // The body is checked even when the function is never called.
+    check_err(
+        "void fn show<T>(T x) { print(x); }\nvoid fn main() { }",
+        &["cannot print `T`", "where T : Printable"],
+    );
+    check_err(
+        "void fn f<T>(T x) { x.go(); }\nvoid fn main() { }",
+        &["`T` has no method `go`"],
+    );
+    check_err(
+        "void fn f<T>(T a, T b) { x := a + b; }\nvoid fn main() { }",
+        &["operator `+` cannot be used with `T`"],
+    );
+}
+
+#[test]
+fn struct_traits_enable_operators_and_print() {
+    let src = format!("{POINT}{}", r#"
+T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+void fn main() {
+    p := Point { x = 1, y = 2 };
+    q := Point { x = 5, y = 0 };
+    print(max(p, q));
+    print(p == q);
+    print(p != q);
+    print(p < q);
+    print(p);
+    print(string::format("{0}!", q));
+    Point[2] ps = [p, q];
+    print(ps);
+}
+"#);
+    assert_eq!(run_ok(&src), "(5, 0)\nfalse\ntrue\ntrue\n(1, 2)\n(5, 0)!\n[(1, 2), (5, 0)]\n");
+}
+
+#[test]
+fn missing_trait_is_reported_at_the_call() {
+    check_err(
+        r#"
+struct Point { i32 x; }
+T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+void fn main() { a := Point { x = 1 }; b := Point { x = 2 }; m := max(a, b); }
+"#,
+        &["`Point` does not have the trait `Comparable`, which `T` of `max` needs", "impl Comparable for Point"],
+    );
+    check_err(
+        "struct P { i32 x; }\nvoid fn main() { p := P { x = 1 }; print(p == p); }",
+        &["operator `==` cannot be used with `P`", "impl Equatable for P"],
+    );
+}
+
+#[test]
+fn where_with_several_traits() {
+    let out = run_ok(r#"
+void fn report<K, V>(K key, V value)
+    where K : Printable, Equatable
+    where V : Printable
+{
+    print(string::format("{0} = {1}", key, value));
+    print(key == key);
+}
+void fn main() { report("speed", 42); }
+"#);
+    assert_eq!(out, "speed = 42\ntrue\n");
+}
+
+#[test]
+fn user_traits() {
+    let out = run_ok(r#"
+trait Shape {
+    f64 fn area(this);
+    string fn name(this);
+}
+trait Counter { void fn inc(mut this); }
+struct Circle { f64 r; }
+impl Shape for Circle {
+    f64 fn area(this) { return 3.0 * this.r * this.r; }
+    string fn name(this) { return "circle"; }
+}
+struct C { i32 n; }
+impl Counter for C { void fn inc(mut this) { this.n++; } }
+void fn describe<S>(S s) where S : Shape { print(string::format("{0}: {1}", s.name(), s.area())); }
+void fn twice<T>(mut T c) where T : Counter { c.inc(); c.inc(); }
+void fn main() {
+    describe(Circle { r = 2.0 });
+    mut c := C { n = 0 };
+    twice(mut c);
+    print(c.n);
+}
+"#);
+    assert_eq!(out, "circle: 12\n2\n");
+}
+
+#[test]
+fn trait_impl_must_match() {
+    check_err(
+        r#"
+trait Shape { f64 fn area(this); }
+struct P { i32 x; }
+impl Shape for P { i32 fn area(this) { return 1; } }
+struct Q { i32 x; }
+impl Shape for Q { }
+struct R { i32 x; }
+impl Shape for R { f64 fn area(this) { return 1.0; } void fn extra(this) { } }
+void fn main() { }
+"#,
+        &[
+            "method `area` does not match trait `Shape`",
+            "`impl Shape for Q` is missing the method `area`",
+            "`extra` is not a method of trait `Shape`",
+        ],
+    );
+    check_err(
+        "struct P { i32 x; }\nimpl Copy for P { }\nvoid fn main() { }",
+        &["`Copy` cannot be implemented with `impl`", "copy struct P"],
+    );
+    check_err(
+        "struct P { i32 x; }\nimpl Nope for P { }\nvoid fn main() { }",
+        &["cannot find trait `Nope`"],
+    );
+}
+
+#[test]
+fn generic_struct_and_methods() {
+    let out = run_ok(r#"
+struct Pair<A, B> { A first; B second; }
+impl<A, B> Pair<A, B> {
+    A fn getFirst(this) { return this.first; }
+    void fn setSecond(mut this, own B v) { this.second = own v; }
+    own Pair<B, A> fn swap(this) { return Pair<B, A> { first = own this.second.copy(), second = own this.first.copy() }; }
+}
+void fn main() {
+    mut p := Pair { first = own String::from("jan"), second = 3 };
+    print(p.getFirst());
+    p.setSecond(9);
+    q := own p.swap();
+    print(q.first);
+    print(q.second);
+    Pair<i32, bool> r = Pair { first = 1, second = true };
+    print(r.second);
+    n := Pair<Pair<i32, i32>, string> { first = Pair { first = 1, second = 2 }, second = "x" };
+    print(n.first.second);
+}
+"#);
+    assert_eq!(out, "jan\n9\njan\ntrue\n2\n");
+}
+
+#[test]
+fn generic_struct_errors() {
+    check_err(
+        "struct Pair<A, B> { A first; B second; }\nvoid fn main() { Pair p = Pair { first = 1, second = 2 }; }",
+        &["`Pair` needs its type arguments"],
+    );
+    check_err(
+        "struct S<T> where T : Copy { T v; }\nvoid fn main() { S<string> s = S { v = \"a\" }; }",
+        &["`string` does not have the trait `Copy`, which `T` of `S` needs"],
+    );
+    check_err(
+        "struct W<T> { T v; }\nimpl W { }\nvoid fn main() { }",
+        &["an `impl` of the generic struct `W` must declare its parameters", "impl<T> W<T>"],
+    );
+    check_err(
+        "copy struct W<T> { T v; }\nvoid fn main() { }",
+        &["field `v` has type `T`, which is not copy", "where T : Copy"],
+    );
+}
+
+#[test]
+fn conditional_trait_impl() {
+    let out = run_ok(r#"
+struct Box<T> { T v; }
+impl<T> Printable for Box<T> where T : Printable {
+    void fn write(this, mut Writer out) { out.format("Box({0})", this.v); }
+}
+impl<T> Equatable for Box<T> where T : Equatable {
+    bool fn equals(this, Box<T> other) { return this.v == other.v; }
+}
+void fn main() {
+    print(Box { v = 5 });
+    print(Box { v = "a" } == Box { v = "a" });
+}
+"#);
+    assert_eq!(out, "Box(5)\ntrue\n");
+    check_err(
+        r#"
+struct P { i32 x; }
+struct Box<T> { T v; }
+impl<T> Printable for Box<T> where T : Printable {
+    void fn write(this, mut Writer out) { out.format("Box({0})", this.v); }
+}
+void fn main() { print(Box { v = P { x = 1 } }); }
+"#,
+        &["cannot print `Box<P>`"],
+    );
+}
+
+#[test]
+fn number_parameters() {
+    let out = run_ok(r#"
+struct Stack<T, i32 N> where T : Copy { T[N] items; i32 count; }
+impl<T, i32 N> Stack<T, N> where T : Copy {
+    own Stack<T, N> fn filled(T zero) { return Stack<T, N> { items = [zero; N], count = 0 }; }
+    i32 fn capacity(this) { return N; }
+    void fn push(mut this, T v) { this.items[this.count] = v; this.count++; }
+    T fn top(this) { return this.items[this.count - 1]; }
+}
+i32 fn sum<i32 N>(i32[N] a) {
+    mut s := 0;
+    for (mut i := 0; i < N; i++) { s += a[i]; }
+    return s;
+}
+i32 fn total<i32 N>(i32[N] a) { return sum(a) * 100 + N; }
+void fn main() {
+    mut s := own Stack<u8, 3>::filled(0);
+    s.push(5);
+    s.push(6);
+    print(s.top());
+    print(s.capacity());
+    print(total([1, 2, 3, 4]));
+}
+"#);
+    assert_eq!(out, "6\n3\n1004\n");
+    // The capacity is fixed: a fourth push is out of bounds.
+    run_err(r#"
+struct Stack<T, i32 N> where T : Copy { T[N] items; i32 count; }
+impl<T, i32 N> Stack<T, N> where T : Copy {
+    void fn push(mut this, T v) { this.items[this.count] = v; this.count++; }
+}
+void fn main() {
+    mut s := Stack<i32, 3> { items = [0; 3], count = 0 };
+    s.push(1); s.push(2); s.push(3); s.push(4);
+}
+"#, "out of bounds");
+}
+
+#[test]
+fn number_parameter_errors() {
+    check_err(
+        "struct L<T, i32 N> { T x; }\nvoid fn main() { }",
+        &["`N` must be the length of a field"],
+    );
+    check_err(
+        "i32 fn f<i32 N>() { g := i32 fn(i32 a) => a + N; return 0; }\nvoid fn main() { }",
+        &["a lambda cannot use the number parameter `N`"],
+    );
+    check_err(
+        "struct S<T, i32 N> { T[N] a; }\nvoid fn main() { S<i32, -1> s = S { a = [] }; }",
+        &[],
+    );
+}
+
+#[test]
+fn inference_errors() {
+    check_err(
+        "void fn none<T>() { }\nvoid fn main() { none(); }",
+        &["cannot tell what `T` is in this call of `none`", "none<T>(...)"],
+    );
+    check_err(
+        "T fn id<T>(T a) { return a; }\nvoid fn main() { x := id<i32, i32>(1); }",
+        &["`id` takes 1 type argument(s), but 2 were given"],
+    );
+    check_err(
+        "T fn id<T>(T a) { return a; }\nvoid fn main() { f := id; }",
+        &["`id` is a generic function, so it can only be called"],
+    );
+}
+
+#[test]
+fn ownership_rules_apply_to_type_parameters() {
+    // `T` may be a move type, so a plain `T` parameter is only borrowed.
+    check_err(
+        "own T fn keep<T>(T a) { return a; }\nvoid fn main() { }",
+        &["`a` is only borrowed, so it cannot be given away"],
+    );
+    // `own T` moves the argument.
+    check_err(
+        "void fn take<T>(own T x) { }\nvoid fn main() { s := own String::from(\"hi\"); take(own s); print(s); }",
+        &["`s` was given away"],
+    );
+    // A borrowed result keeps its source alive.
+    check_err(
+        r#"
+struct P { i32 x; }
+T fn first<T>(T a, T b) { return a; }
+void fn take(own P p) { }
+void fn main() { a := P { x = 1 }; b := P { x = 2 }; f := first(a, b); take(own a); print(f.x); }
+"#,
+        &["cannot give away `a` because it is borrowed"],
+    );
+    // With `Copy` values are copied freely.
+    let out = run_ok(r#"
+T fn twice<T>(T a) where T : Copy { b := a; c := a; return c; }
+void fn main() { print(twice(4)); }
+"#);
+    assert_eq!(out, "4\n");
+}
+
+#[test]
+fn borrowed_result_is_a_copy_for_copy_types() {
+    let out = run_ok(r#"
+struct Pair<A, B> { A first; B second; }
+impl<A, B> Pair<A, B> { A fn getFirst(this) { return this.first; } }
+void fn main() {
+    mut p := Pair { first = 1, second = "a" };
+    mut x := p.getFirst();
+    p.first = 10;
+    x++;
+    print(x);
+    print(p.first);
+}
+"#);
+    assert_eq!(out, "2\n10\n");
+}
+
+#[test]
+fn builtin_trait_methods() {
+    let out = run_ok(r#"
+bool fn less<T>(T a, T b) where T : Comparable { return a.compare(b) < 0; }
+own String fn text<T>(T x) where T : Printable { return own x.toString(); }
+void fn main() {
+    print(3.compare(5));
+    print("b".compare("a"));
+    print("x".equals("x"));
+    print(less(2.5, 3.5));
+    print(text(true));
+}
+"#);
+    assert_eq!(out, "-1\n1\ntrue\ntrue\ntrue\n");
+}
+
+#[test]
+fn recursion_and_nested_generic_calls() {
+    let out = run_ok(r#"
+T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+T fn max3<T>(T a, T b, T c) where T : Comparable, Copy { return max(max(a, b), c); }
+i32 fn depth<T>(T x, i32 n) where T : Printable { if (n == 0) { print(x); return 0; } return 1 + depth(x, n - 1); }
+void fn main() {
+    print(max3(1, 9, 4));
+    print(depth("hi", 3));
+}
+"#);
+    assert_eq!(out, "9\nhi\n3\n");
+}
+
+#[test]
+fn where_errors() {
+    check_err(
+        "void fn f<T>(T x) where U : Copy { }\nvoid fn main() { }",
+        &["`U` is not a type parameter of this function"],
+    );
+    check_err(
+        "void fn f<T>(T x) where T : Nope { }\nvoid fn main() { }",
+        &["cannot find trait `Nope`"],
+    );
+    check_err(
+        "void fn f(i32 x) where T : Copy { }\nvoid fn main() { }",
+        &["has no type parameters, so it cannot have `where`"],
+    );
+    check_err(
+        "struct P { i32 x; }\nvoid fn f(Comparable x) { }\nvoid fn main() { }",
+        &["`Comparable` is a trait, not a type"],
+    );
+}
+
+#[test]
+fn generics_example_runs() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/generics.fl")).unwrap();
+    let out = run_ok(&src);
+    assert!(out.starts_with("7\npear\n1.5\n(5, 0)\nfalse\ntrue\n"), "{out}");
+    assert!(out.contains("top 20, capacity 4"), "{out}");
+}

@@ -1,0 +1,412 @@
+// std::heapless – types that never use the heap, written in Flint
+// (usable on every target, also with `--no-heap`).
+//
+//     use std::heapless::{List, Set, String};
+//
+// `List<T, N>`: a list of at most N values, stored inline (like Rust's
+// `heapless::Vec`). The length changes, the capacity never does.
+// `Set<E>`: a set of variants of an enum without data, stored as bits (Pascal-style).
+// `String<N>`: text of at most N bytes, stored inline.
+//
+// `std::heap` has types with the same names and methods that grow on the heap.
+
+/// A list with room for `N` values, stored inline: no heap, no growing.
+/// Use it like an array: `list[i]`, `list[$]`, `list.length`, `list[1..3]`,
+/// `foreach (x in list)`, `foreach (mut x in list)`, pass it where `T[]` is expected.
+pub struct List<T, i32 N> {
+    T[N] items;
+    i32 count;
+}
+
+impl<T, i32 N> List<T, N> {
+    /// An empty list: `mut List<i32, 16> list = List::new();`
+    pub const own List<T, N> fn new() {
+        unsafe {
+            return List<T, N> { items = [undefined; N], count = 0 };
+        }
+    }
+
+    /// A list with copies of the values: `List<i32, 8>::of([1, 2, 3])`.
+    /// More values than `N` stop the program.
+    pub own List<T, N> fn of(T[] values) {
+        if (values.length > N) {
+            panic("List::of: {0} values do not fit into a list of capacity {1}", values.length, N);
+        }
+        mut list := own List<T, N>::new();
+        foreach (v in values) {
+            list.items[list.count] = own v.copy();
+            list.count++;
+        }
+        return list;
+    }
+
+    /// How many values the list can hold (`N`).
+    pub i32 fn capacity(this) {
+        return N;
+    }
+
+    /// Whether the list has no values.
+    pub bool fn isEmpty(this) {
+        return this.count == 0;
+    }
+
+    /// Whether the list cannot take another value.
+    pub bool fn isFull(this) {
+        return this.count == N;
+    }
+
+    /// Adds a value at the end. A full list stops the program (use `tryPush`
+    /// to handle it).
+    pub void fn push(mut this, own T value) {
+        if (this.count == N) {
+            panic("List::push: the list is full (capacity {0})", N);
+        }
+        this.items[this.count] = own value;
+        this.count++;
+    }
+
+    /// Adds a value at the end. When the list is full, the value comes back in `Err`.
+    pub own Result<void, T> fn tryPush(mut this, own T value) {
+        if (this.count == N) {
+            return Err(own value);
+        }
+        this.items[this.count] = own value;
+        this.count++;
+        return Ok();
+    }
+
+    /// Takes the last value out (`None` when the list is empty).
+    pub own Option<T> fn pop(mut this) {
+        if (this.count == 0) {
+            return None;
+        }
+        this.count--;
+        unsafe {
+            return Some(own this.items[this.count]);
+        }
+    }
+
+    /// Puts a value at `index` (0 to `length`); the values from there move one
+    /// place on. A full list stops the program (use `tryInsert` to handle it).
+    pub void fn insert(mut this, i32 index, own T value) {
+        if (this.count == N) {
+            panic("List::insert: the list is full (capacity {0})", N);
+        }
+        this.tryInsert(index, own value).unwrap();
+    }
+
+    /// Puts a value at `index` (0 to `length`); the values from there move one
+    /// place on. When the list is full, the value comes back in `Err`.
+    pub own Result<void, T> fn tryInsert(mut this, i32 index, own T value) {
+        if (index < 0 || index > this.count) {
+            panic("List::insert: index {0} is out of bounds (length {1})", index, this.count);
+        }
+        if (this.count == N) {
+            return Err(own value);
+        }
+        mut i := this.count;
+        while (i > index) {
+            unsafe {
+                this.items[i] = own this.items[i - 1];
+            }
+            i--;
+        }
+        this.items[index] = own value;
+        this.count++;
+        return Ok();
+    }
+
+    /// Takes the value at `index` out; the values after it move one place back.
+    /// An index outside the list stops the program.
+    pub own T fn remove(mut this, i32 index) {
+        if (index < 0 || index >= this.count) {
+            panic("List::remove: index {0} is out of bounds (length {1})", index, this.count);
+        }
+        unsafe {
+            removed := own this.items[index];
+            for (mut i := index; i < this.count - 1; i++) {
+                this.items[i] = own this.items[i + 1];
+            }
+            this.count--;
+            return removed;
+        }
+    }
+
+    /// Removes all values (the capacity stays).
+    pub void fn clear(mut this) {
+        unsafe {
+            this.items = [undefined; N];
+        }
+        this.count = 0;
+    }
+}
+
+impl<T, i32 N> List<T, N> where T : Equatable {
+    /// Whether some value of the list equals `value`.
+    pub bool fn contains(this, T value) {
+        return this.indexOf(value).isSome();
+    }
+
+    /// The index of the first value equal to `value`, or `None`.
+    pub Option<i32> fn indexOf(this, T value) {
+        foreach (i in 0..<this.count) {
+            if (this.items[i] == value) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+}
+
+// The values of a list are the first `count` elements of `items`.
+impl<T, i32 N> Sliceable for List<T, N> {
+    type Item = T;
+
+    T[] fn slice(this) {
+        return this.items[0..<this.count];
+    }
+}
+
+impl<T, i32 N> Printable for List<T, N> where T : Printable {
+    void fn write(this, mut Writer out) {
+        out.write(this.slice());
+    }
+}
+
+impl<T, i32 N> Equatable for List<T, N> where T : Equatable {
+    bool fn equals(this, List<T, N> other) {
+        if (this.count != other.count) {
+            return false;
+        }
+        foreach (i in 0..<this.count) {
+            if (this.items[i] != other.items[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/// A set of variants of an enum without data, stored as the bits of one
+/// `u64` (so the enum may have at most 64 variants). It is copied like a number.
+pub copy struct Set<E> where E : Enum {
+    u64 bits;
+}
+
+// 2 to the power `i`: the bit of the variant with index `i`.
+u64 fn bitOf(i32 i) {
+    mut b := (u64)1;
+    foreach (k in 0..<i) {
+        b *= 2;
+    }
+    return b;
+}
+
+bool fn hasBit(u64 bits, i32 i) {
+    return (bits / bitOf(i)) % 2 == 1;
+}
+
+impl<E> Set<E> {
+    /// An empty set: `Set<Color> s = Set::new();`
+    pub const Set<E> fn new() {
+        if (E::count() > 64) {
+            panic("Set: an enum with {0} variants does not fit into a set (at most 64)", E::count());
+        }
+        return Set<E> { bits = 0 };
+    }
+
+    /// A set with every variant of the enum.
+    pub Set<E> fn all() {
+        mut s := Set<E>::new();
+        foreach (i in 0..<E::count()) {
+            s.bits += bitOf(i);
+        }
+        return s;
+    }
+
+    /// A set with these variants: `Set::of([Color::Red, Color::Blue])`.
+    pub Set<E> fn of(E[] values) {
+        mut s := Set<E>::new();
+        foreach (v in values) {
+            s.add(v);
+        }
+        return s;
+    }
+
+    /// Whether `value` is in the set.
+    pub bool fn has(this, E value) {
+        return hasBit(this.bits, value.index());
+    }
+
+    /// Puts `value` into the set (nothing happens when it is there already).
+    pub void fn add(mut this, E value) {
+        if (!this.has(value)) {
+            this.bits += bitOf(value.index());
+        }
+    }
+
+    /// Takes `value` out of the set (nothing happens when it is not there).
+    pub void fn remove(mut this, E value) {
+        if (this.has(value)) {
+            this.bits -= bitOf(value.index());
+        }
+    }
+
+    /// The number of variants in the set.
+    pub i32 fn count(this) {
+        mut n := 0;
+        foreach (i in 0..<E::count()) {
+            if (hasBit(this.bits, i)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /// Whether the set has no variants.
+    pub bool fn isEmpty(this) {
+        return this.bits == 0;
+    }
+
+    /// The variants that are in this set or in `other` (or in both).
+    pub Set<E> fn union(this, Set<E> other) {
+        return this.pick(other, true, true);
+    }
+
+    /// The variants that are in both sets.
+    pub Set<E> fn intersect(this, Set<E> other) {
+        return this.pick(other, false, true);
+    }
+
+    /// The variants of this set that are not in `other`.
+    pub Set<E> fn without(this, Set<E> other) {
+        return this.pick(other, true, false);
+    }
+
+    /// The variants that are not in this set.
+    pub Set<E> fn complement(this) {
+        return Set<E>::all().without(this);
+    }
+
+    /// Whether every variant of this set is also in `other`.
+    pub bool fn isSubsetOf(this, Set<E> other) {
+        return this.without(other).isEmpty();
+    }
+
+    // The variants `i` for which `in_this` / `in_other` decide, bit by bit:
+    // (true, true) = union, (false, true) = intersection, (true, false) = difference.
+    Set<E> fn pick(this, Set<E> other, bool either, bool needOther) {
+        mut s := Set<E>::new();
+        foreach (i in 0..<E::count()) {
+            a := hasBit(this.bits, i);
+            b := hasBit(other.bits, i);
+            keep := either ? (needOther ? a || b : a && !b) : a && b;
+            if (keep) {
+                s.bits += bitOf(i);
+            }
+        }
+        return s;
+    }
+}
+
+// `foreach (c in set)` goes through the variants in the set, in declaration order.
+impl<E> Iterable for Set<E> {
+    type Iter = List<E, 64>;
+
+    own List<E, 64> fn iter(this) {
+        mut list := own List<E, 64>::new();
+        foreach (i in 0..<E::count()) {
+            if (hasBit(this.bits, i)) {
+                list.items[list.count] = E::fromIndex(i);
+                list.count++;
+            }
+        }
+        return list;
+    }
+}
+
+impl<E> Equatable for Set<E> {
+    bool fn equals(this, Set<E> other) {
+        return this.bits == other.bits;
+    }
+}
+
+// `{Red, Blue}`
+impl<E> Printable for Set<E> {
+    void fn write(this, mut Writer out) {
+        out.write("{");
+        mut first := true;
+        foreach (v in this) {
+            if (!first) {
+                out.write(", ");
+            }
+            out.write(v);
+            first = false;
+        }
+        out.write("}");
+    }
+}
+
+/// Text of at most `N` bytes (UTF-8), stored inline: no heap, no growing.
+/// It can be passed where a `string` is read: `print(name)`, `greet(name)`.
+pub struct String<i32 N> {
+    u8[N] bytes;
+    i32 count;
+}
+
+impl<i32 N> String<N> {
+    /// An empty string: `mut String<32> name = String::new();`
+    pub const own String<N> fn new() {
+        return String<N> { bytes = [0; N], count = 0 };
+    }
+
+    /// A string with a copy of the text. Text longer than `N` bytes stops the program.
+    pub extern own String<N> fn from(string text);
+
+    /// A string with a copy of the text, or `Err` when it is longer than `N` bytes.
+    pub extern own Result<String<N>, string> fn tryFrom(string text);
+
+    /// Adds text at the end. When it does not fit, the program stops.
+    pub extern void fn append(mut this, string text);
+
+    /// Adds text at the end, or gives `Err` (and changes nothing) when it does not fit.
+    pub extern own Result<void, string> fn tryAppend(mut this, string text);
+
+    /// The length in bytes.
+    pub i32 fn length(this) {
+        return this.count;
+    }
+
+    /// How many bytes the string can hold (`N`).
+    pub i32 fn capacity(this) {
+        return N;
+    }
+
+    /// Whether the string has no text.
+    pub bool fn isEmpty(this) {
+        return this.count == 0;
+    }
+
+    /// Whether no more text fits in.
+    pub bool fn isFull(this) {
+        return this.count == N;
+    }
+
+    /// Removes all text.
+    pub void fn clear(mut this) {
+        this.bytes = [0; N];
+        this.count = 0;
+    }
+}
+
+impl<i32 N> Printable for String<N> {
+    void fn write(this, mut Writer out) {
+        out.write(this);
+    }
+}
+
+impl<i32 N> Equatable for String<N> {
+    bool fn equals(this, String<N> other) {
+        return this.count == other.count && this.bytes == other.bytes;
+    }
+}

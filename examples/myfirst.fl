@@ -1,0 +1,17 @@
+//use std::heap::Box;
+//use std::heap::List;
+
+use std::heap::Box;
+use std::heap::List;
+use std::sync::Atomic;
+
+
+static Atomic<i32> Counter = own Atomic::new(0);
+const f32 C_PI = 3.14;
+
+
+void fn main()
+{
+
+    
+}

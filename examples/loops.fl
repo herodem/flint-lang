@@ -1,0 +1,64 @@
+// Flint – loops: while, do ... while, for, break, continue
+
+struct Player {
+    string name;
+    i32 score;
+}
+
+// An endless `for (;;)` that leaves the function with `return`.
+i32 fn firstSquareOver(i32 limit) {
+    for (mut i := 0; ; i++) {
+        if (i * i > limit) {
+            return i;
+        }
+    }
+}
+
+void fn main() {
+    // while: the condition is checked before every round
+    mut n := 3;
+    while (n > 0) {
+        print(n);
+        n--;
+    }
+
+    // do ... while: the body runs at least once
+    mut tries := 0;
+    do {
+        tries++;
+    } while (tries < 3);
+    print(tries);
+
+    // for (start; condition; step) – `i` exists only inside the loop
+    mut sum := 0;
+    for (mut i := 1; i <= 10; i++) {
+        if (i % 2 == 0) {
+            continue;       // skips the rest of this round (the step still runs)
+        }
+        if (i > 7) {
+            break;          // leaves the loop
+        }
+        sum += i;
+    }
+    print(sum);             // 1 + 3 + 5 + 7 = 16
+
+    // several variables and steps, separated by `,`
+    for (mut lo := 0, mut hi := 4; lo < hi; lo++, hi--) {
+        print(lo * 10 + hi);
+    }
+
+    // `i` can be declared again: the first one ended with its loop
+    for (mut i := 1; i < 100; i *= 3) {
+        print(i);
+    }
+
+    // a struct borrowed for changing inside the loop
+    mut jan := Player { name = "Jan", score = 0 };
+    for (mut round := 0; round < 3; round++) {
+        p := mut jan;
+        p.score += 10;
+    }
+    print(jan.score);
+
+    print(firstSquareOver(50));
+}

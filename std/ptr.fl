@@ -1,0 +1,17 @@
+#![noStd]
+// Raw pointers (like Rust's `std::ptr`).
+
+/// A pointer that points to nothing (address 0), for C functions that take
+/// "no value": `ptr::null<u8>()`, or just `ptr::null()` where the type is known.
+pub const * const T fn null<T>() {
+    unsafe {
+        return (* const T)0;
+    }
+}
+
+/// Like `null`, for pointers through which data may be written (`* mut T`).
+pub const * mut T fn nullMut<T>() {
+    unsafe {
+        return (* mut T)0;
+    }
+}

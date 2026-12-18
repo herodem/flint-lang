@@ -1,0 +1,98 @@
+//! The atomic functions of std::core in the interpreter.
+
+use super::*;
+
+impl Interpreter<'_> {
+    /// The atomic functions of std::core (`atomicLoad(p, order)`...) on the
+    /// value the pointer points to. The interpreter runs one thread, so every
+    /// operation is simply done on the value in its place.
+    pub(super) fn atomic_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
+        let mut args = args.into_iter().map(deref);
+        let p = args.next().expect("checker guarantees the pointer");
+        let (s, path) = self.ptr_target(p, span)?;
+        let old = deref(at(&s.borrow(), &path).clone());
+        let mut arg = move || args.next().expect("checker guarantees the arguments");
+        let new = match name {
+            "atomicLoad" => return Ok(old),
+            "atomicIsLockFree" => return Ok(Value::Bool(lock_free(&old))),
+            "atomicStore" => {
+                *at_mut(&mut s.borrow_mut(), &path) = arg();
+                return Ok(Value::Void);
+            }
+            "atomicSwap" => arg(),
+            "atomicCompareExchange" => {
+                let (expected, desired) = (arg(), arg());
+                if !same_bits(&old, &expected) {
+                    return Ok(Value::Result(false, Box::new(old)));
+                }
+                *at_mut(&mut s.borrow_mut(), &path) = desired;
+                return Ok(Value::Result(true, Box::new(old)));
+            }
+            "atomicAdd" | "atomicSub" | "atomicAnd" | "atomicOr" | "atomicXor" => match atomic_op(name, &old, &arg()) {
+                Some(v) => v,
+                None => return Err(runtime_error(span, format!("`{name}` works only on built-in numbers and `bool`, not on this value"))),
+            },
+            _ => return Err(runtime_error(span, format!("internal error: the interpreter has no built-in function `{name}`"))),
+        };
+        *at_mut(&mut s.borrow_mut(), &path) = new;
+        Ok(old)
+    }
+}
+
+/// Like the native compiler: one number (up to 64 bits), `bool`, pointer or
+/// enum without data has atomic instructions; other values use a lock.
+fn lock_free(v: &Value) -> bool {
+    match v {
+        Value::Int(_, t) | Value::UInt(_, t) => int_bits(*t) <= 64,
+        Value::Float(..) | Value::Bool(_) | Value::Ptr(_) => true,
+        Value::Enum(_, _, data) => data.is_empty(),
+        _ => false,
+    }
+}
+
+/// Like `compareExchange` in C++: the values are compared bit by bit
+/// (so `-0.0` differs from `0.0`, and a NaN equals the same NaN).
+fn same_bits(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(x, _), Value::Float(y, _)) => x.to_bits() == y.to_bits(),
+        (Value::Struct(_, x), Value::Struct(_, y)) | (Value::Tuple(x), Value::Tuple(y)) | (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_bits(a, b))
+        }
+        _ => values_equal(a, b),
+    }
+}
+
+/// `atomicAdd` ... `atomicXor`: the new value. Integers wrap around like C++ and Rust atomics.
+fn atomic_op(method: &str, a: &Value, b: &Value) -> Option<Value> {
+    Some(match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => Value::Bool(match method {
+            "atomicAnd" => *x && *y,
+            "atomicOr" => *x || *y,
+            _ => x ^ y,
+        }),
+        (Value::Float(x, t), Value::Float(y, _)) => {
+            let r = if method == "atomicAdd" { x + y } else { x - y };
+            cast(Value::Float(r, *t), *t)
+        }
+        _ => {
+            let t = match a {
+                Value::Int(_, t) | Value::UInt(_, t) => *t,
+                _ => return None,
+            };
+            let bits = |v: &Value| match v {
+                Value::Int(i, _) => *i as u128,
+                Value::UInt(u, _) => *u,
+                _ => 0,
+            };
+            let (x, y) = (bits(a), bits(b));
+            let r = match method {
+                "atomicAdd" => x.wrapping_add(y),
+                "atomicSub" => x.wrapping_sub(y),
+                "atomicAnd" => x & y,
+                "atomicOr" => x | y,
+                _ => x ^ y,
+            };
+            cast(Value::UInt(r, Type::U128), t)
+        }
+    })
+}

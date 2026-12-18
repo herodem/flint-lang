@@ -1,0 +1,90 @@
+#![noStd]
+// Board: ESP32 DevKit (ESP32-WROOM-32, Xtensa LX6), LED on GPIO2.
+// Registers from the ESP32 Technical Reference Manual (Rust PAC `esp32` 0.39).
+// The bootloader runs the CPU at 80 MHz.
+
+use hal::{OutputPin, DelayNs};
+use boards::espidf;
+
+const u32 LED_PIN = 2;
+const u32 CPU_MHZ = 80;
+
+// Watchdogs (on after reset: the bootloader's RTC one, TIMG0 from the ROM)
+const const* mut u32 RTC_WDT_CONFIG0 = (* mut u32)0x3FF4808C;
+const const* mut u32 RTC_WDT_PROTECT = (* mut u32)0x3FF480A4;
+const const* mut u32 TIMG0_WDT_CONFIG0 = (* mut u32)0x3FF5F048;
+const const* mut u32 TIMG0_WDT_PROTECT = (* mut u32)0x3FF5F064;
+const const* mut u32 TIMG1_WDT_CONFIG0 = (* mut u32)0x3FF60048;
+const const* mut u32 TIMG1_WDT_PROTECT = (* mut u32)0x3FF60064;
+const u32 WDT_KEY = 0x50D83AA1;               // unlocks the watchdog registers
+
+// GPIO
+const const* mut u32 GPIO_OUT_W1TS = (* mut u32)0x3FF44008;      // 1 = pin high
+const const* mut u32 GPIO_OUT_W1TC = (* mut u32)0x3FF4400C;      // 1 = pin low
+const const* mut u32 GPIO_ENABLE_W1TS = (* mut u32)0x3FF44024;   // 1 = output
+const const* mut u32 GPIO_FUNC2_OUT_SEL = (* mut u32)0x3FF44538; // 0x530 + 4 * pin
+const const* mut u32 IO_MUX_GPIO2 = (* mut u32)0x3FF49040;
+const u32 SIG_GPIO_OUT = 0x100;               // the pin follows GPIO_OUT
+const u32 MCU_SEL_GPIO = 2;                   // IO_MUX function "GPIO"
+
+/// The LED pin.
+pub struct Led { u32 mask; }
+
+impl OutputPin for Led {
+    type Error = Infallible;
+    Result<void, Infallible> fn setHigh(mut this) {
+        unsafe { GPIO_OUT_W1TS.writeVolatile(this.mask); }
+        return Ok();
+    }
+    Result<void, Infallible> fn setLow(mut this) {
+        unsafe { GPIO_OUT_W1TC.writeVolatile(this.mask); }
+        return Ok();
+    }
+}
+
+/// Waiting by counting CPU cycles (the `ccount` register).
+pub struct Delay { }
+
+u32 fn cycles() {
+    mut u32 c = 0;
+    unsafe { asm("rsr {0}, ccount", out(reg) c); }
+    return c;
+}
+
+impl DelayNs for Delay {
+    void fn delayNs(mut this, u32 ns) {
+        u32 wait = ns / 1000 * CPU_MHZ + ns % 1000 * CPU_MHZ / 1000;
+        u32 start = cycles();
+        // the counter wraps around after 2^32 cycles
+        while ((u32)((u64)cycles() + 0x100000000 - (u64)start) < wait) { }
+    }
+}
+
+/// Everything on the board that a program uses.
+pub struct Board {
+    pub Led led;
+    pub Delay delay;
+}
+
+void fn disableWatchdog(const* mut u32 config, const* mut u32 protect) {
+    unsafe {
+        protect.writeVolatile(WDT_KEY);
+        config.writeVolatile(0);
+        protect.writeVolatile(0);
+    }
+}
+
+/// Stops the watchdogs, sets the LED pin as an output and gives the board.
+pub own Board fn init() {
+    disableWatchdog(RTC_WDT_CONFIG0, RTC_WDT_PROTECT);
+    disableWatchdog(TIMG0_WDT_CONFIG0, TIMG0_WDT_PROTECT);
+    disableWatchdog(TIMG1_WDT_CONFIG0, TIMG1_WDT_PROTECT);
+    unsafe {
+        GPIO_FUNC2_OUT_SEL.writeVolatile(SIG_GPIO_OUT);
+        u32 pad = IO_MUX_GPIO2.readVolatile();
+        // MCU_SEL (bits 12-14) = GPIO, FUN_IE (bit 9) = 0: no input
+        IO_MUX_GPIO2.writeVolatile(pad & !(0x7 << 12) & !(1 << 9) | MCU_SEL_GPIO << 12);
+        GPIO_ENABLE_W1TS.writeVolatile(1 << LED_PIN);
+    }
+    return Board { led = Led { mask = 1 << LED_PIN }, delay = Delay { } };
+}

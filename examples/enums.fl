@@ -1,0 +1,65 @@
+// Enums: simple ones (like in C#) and ones whose variants carry data (like in Rust).
+
+// A simple enum: the variants are numbered 0, 1, 2 and copied like numbers.
+enum Color { Red, Green, Blue }
+
+// Own numbers and their type after `:`. `= Unknown;` after the braces is the
+// default: `(Status)n` gives it for a number that is no variant.
+enum Status : u8 {
+    Ok = 1,
+    Warning = 2,
+    Error = 255,
+    Unknown = 0,
+} = Unknown;
+
+// Variants with data: values in `( )` or named fields in `{ }`.
+enum Shape {
+    Circle(f64),
+    Point(f64, f64),
+    Rect { f64 w, f64 h },
+    Empty,
+}
+
+// The data is read with `match`; every variant must be handled (or `_`).
+f64 fn area(Shape s) {
+    match (s) {
+        Shape::Circle(r) => { return 3.14159 * r * r; }
+        Shape::Rect { w, h } => { return w * h; }
+        _ => { return 0.0; }
+    }
+}
+
+own string fn describe(Color c) {
+    match (c) {
+        Color::Red => { return "warm"; }
+        Color::Green => { return "natural"; }
+        Color::Blue => { return "cold"; }
+    }
+}
+
+void fn main() {
+    c := Color::Blue;
+    print(c);                           // Blue
+    print(describe(c));                 // cold
+    if (c == Color::Blue) {
+        print("it is blue");
+    }
+
+    // Enum <-> number
+    print((u8)Status::Error);            // 255
+    mut u8 code = 2;
+    print((Status)code);                // Warning
+    code = 42;
+    print((Status)code);                // Unknown (the default)
+
+    // `from` tells whether the number is a variant at all.
+    match (Status::from(42)) {
+        Ok(s) => { print(s); }
+        Err(e) => { print(e); }         // 42 is not a value of Status
+    }
+
+    Shape[3] shapes = [Shape::Circle(1.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Point(1.0, 2.0)];
+    foreach (s in shapes) {
+        print(s.toString() + " has area " + area(s).toString());
+    }
+}

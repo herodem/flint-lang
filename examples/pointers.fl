@@ -1,0 +1,98 @@
+// Raw pointers and `unsafe` (Flint v0.2).
+// `&x` takes an address (safe anywhere); `*p` reads or writes through a pointer
+// and is allowed only inside `unsafe { ... }`.
+// A pointer type is written in front and read left to right. Every `*` has
+// `const` or `mut` in front of it (the first one: may the pointer itself
+// change?), and so has the type it points to (may the data be written?):
+//   const* const i32 p        read only, cannot point elsewhere
+//   mut* const i32 p          read only, can point elsewhere
+//   const* mut i32 p          data may be written through it
+//   mut* mut i32 p            both
+//   const* mut* const i32 pp  through pp, p may be pointed elsewhere
+//   const* const i32[4] pa    a pointer to an array
+//   (* mut i32)[4] ps         an array of pointers
+// `const*` / `mut*` first is written only on variables and parameters. In a
+// field, an array element, a return type or a cast the first `*` is bare
+// (`* mut u8 data;`): whether it may change follows the variable holding it.
+// Run: flint run examples/pointers.fl
+
+struct Point {
+    i32 x;
+    i32 y;
+}
+
+static mut u8[8] POOL = [0; 8];
+
+// `const* mut u8 buf` – data may be written through `buf`.
+void fn fill(const* mut u8 buf, i32 count, u8 value) {
+    mut* mut u8 p = buf;      // a local copy that can move
+    unsafe {
+        for (mut i := 0; i < count; i++) {
+            *p = value;
+            p++;              // the next element
+        }
+    }
+}
+
+// `const* const i32 values` – read only.
+i32 fn sum(const* const i32 values, i32 count) {
+    mut total := 0;
+    unsafe {
+        for (mut i := 0; i < count; i++) {
+            total += *(values + i);
+        }
+    }
+    return total;
+}
+
+// The first `mut*` on a parameter: the caller's pointer variable itself is
+// changed (called with `take(mut slot, ...)`).
+void fn take(mut* mut u8 out, i32 offset) {
+    unsafe { out = &mut POOL[offset]; }   // `POOL` is a `static mut`
+}
+
+void fn main() {
+    mut x := 5;
+    const* const i32 r = &x;  // read only
+    const* mut i32 w = &mut x;    // may write (x is `mut`)
+    unsafe {
+        *w = 10;
+        (*w)++;
+        print(*r);            // 11
+    }
+
+    mut u8[4] buffer = [0; 4];
+    fill(&mut buffer[0], 4, 7);
+    print(buffer);            // [7, 7, 7, 7]
+
+    i32[5] numbers = [1, 2, 3, 4, 5];
+    print(sum(&numbers[0], 5));   // 15
+    print(sum(&numbers[3], 2));   // 9
+
+    mut p := Point { x = 1, y = 2 };
+    const* mut Point pp = &mut p;
+    unsafe {
+        (*pp).x = 40;
+        print((*pp).x + (*pp).y);  // 42
+    }
+
+    // The first `mut*`: the pointer itself can point elsewhere.
+    mut* const i32 cur = &numbers[0];
+    cur = cur + 4;
+    print(cur == &numbers[4]);    // true
+
+    // A pointer to a pointer: writing through `pc` points `cur` elsewhere.
+    const* mut* const i32 pc = &mut cur;
+    unsafe { *pc = &numbers[1]; }
+    unsafe { print(*cur); }       // 2
+
+    mut* mut u8 slot = &mut buffer[0];
+    take(mut slot, 2);            // now points to POOL[2]
+    unsafe { *slot = 9; }
+    unsafe { print(POOL); }       // [0, 0, 9, 0, 0, 0, 0, 0]
+
+    // A fixed address (embedded registers). The interpreter has no real memory,
+    // so such a pointer can be stored, moved and compared, but not used with `*`.
+    const* mut u32 status = (* mut u32)0x40021000;
+    print(status + 1 == (* mut u32)0x40021004);  // true
+}

@@ -1,0 +1,48 @@
+// Flint v0.2 – basic example
+
+type int = i32;
+type Count = int;      // an alias can refer to another alias
+
+int fn add(int a, int b) {
+    return a + b;
+}
+
+i64 fn factorial(i64 n) {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+
+own String fn greet(string name) {
+    return "Hello, " + name + "!";
+}
+
+void fn main() {
+    x := 5;            // immutable, type inferred (i32)
+    i32 y = 7;         // immutable, explicit type
+    print(add(x, y));
+
+    mut Count counter = 0;
+    while (counter < 3) {
+        print(counter);
+        counter = counter + 1;
+    }
+
+    print(factorial(20));
+
+    u8 small = 200;    // the literal adapts to the declared type
+    print(small);
+
+    name := "Flint";
+    message := own greet(name);   // a new value; `name` is only lent
+    print(message);
+
+    if (x > 3) {
+        print("x is greater than 3");
+    } else if (x == 3) {
+        print("x is 3");
+    } else {
+        print("x is less than 3");
+    }
+}

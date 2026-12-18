@@ -1,0 +1,25 @@
+// std::time – waiting and measuring time.
+//
+//     use std::time;
+//     start := time::now();
+//     time::sleep(100);                  // waits 100 ms
+//     print(time::now() - start);        // about 100
+//
+// The functions are written in the C runtime of native programs and in the
+// interpreter (`flint_time_*`).
+
+extern "C" void fn flint_time_sleep(i32 ms);
+extern "C" i64 fn flint_time_now();
+
+/// Waits `ms` milliseconds.
+pub void fn sleep(i32 ms) {
+    unsafe { flint_time_sleep(ms); }
+}
+
+/// Milliseconds since some fixed moment (only differences mean something).
+/// The clock never goes back.
+pub i64 fn now() {
+    mut i64 t = 0;
+    unsafe { t = flint_time_now(); }
+    return t;
+}

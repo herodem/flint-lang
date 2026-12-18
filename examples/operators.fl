@@ -1,0 +1,47 @@
+// Flint v0.2 – compound assignment and ++ / --
+
+copy struct Counter {
+    i32 value;
+}
+
+void fn bump(mut i32 n) {
+    ++n;               // changes the caller's variable
+    n += 10;
+}
+
+void fn main() {
+    mut i := 5;
+    a := i++;          // a = 5, i = 6 (returns the old value)
+    b := ++i;          // b = 7, i = 7 (returns the new value)
+    c := i++ + i;      // evaluated left to right: 7 + 8
+    print(a);          // 5
+    print(b);          // 7
+    print(c);          // 15
+    print(i);          // 8
+
+    mut total := 100;
+    total -= 30;
+    total *= 2;
+    total /= 7;
+    total %= 6;
+    print(total);      // 2
+
+    mut counter := Counter { value = 0 };
+    counter.value += 5;
+    counter.value++;
+    print(counter.value);   // 6
+
+    mut n := 1;
+    bump(mut n);
+    print(n);          // 12
+
+    mut text := own String::from("Flint");
+    text += "!";
+    print(text);       // Flint!
+
+    mut steps := 0;
+    while (steps < 3) {
+        print(steps);
+        steps++;
+    }
+}

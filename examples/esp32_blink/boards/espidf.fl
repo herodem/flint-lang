@@ -1,0 +1,42 @@
+#![noStd]
+// What ESP-IDF's second-stage bootloader (which espflash adds) expects in
+// every app image, for all ESP32 chips: the app description, first in the
+// flash data (the linker scripts put section `.rodata_desc` there).
+// Rust: `esp_bootloader_esp_idf::esp_app_desc!()`.
+
+/// `esp_app_desc_t` of ESP-IDF, 256 bytes.
+pub extern "C" struct AppDesc {
+    u32 magicWord;                            // 0xABCD5432
+    u32 secureVersion;
+    u32[2] reserv1;
+    u8[32] version;                           // texts end with 0 (all 0 = empty)
+    u8[32] projectName;
+    u8[16] time;
+    u8[16] date;
+    u8[32] idfVer;
+    u8[32] appElfSha256;
+    u16 minEfuseBlkRevFull;
+    u16 maxEfuseBlkRevFull;
+    u8 mmuPageSize;                           // log2 of the flash page: 16 = 64 KB
+    u8[3] reserv3;
+    u32[18] reserv2;
+}
+
+#[unsafe(section(".rodata_desc"))]
+#[unsafe(export)]
+pub static AppDesc esp_app_desc = AppDesc {
+    magicWord = 0xABCD5432,
+    secureVersion = 0,
+    reserv1 = [0; 2],
+    version = [0; 32],
+    projectName = [0; 32],
+    time = [0; 16],
+    date = [0; 16],
+    idfVer = [0; 32],
+    appElfSha256 = [0; 32],
+    minEfuseBlkRevFull = 0,
+    maxEfuseBlkRevFull = 0xFFFF,
+    mmuPageSize = 16,
+    reserv3 = [0; 3],
+    reserv2 = [0; 18],
+};

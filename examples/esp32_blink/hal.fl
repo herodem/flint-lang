@@ -1,0 +1,39 @@
+#![noStd]
+// Hardware abstraction: what a program needs from a board, without knowing
+// which chip it is. The same traits as Rust's `embedded-hal` 1.0.
+// Board modules (boards/*.fl) implement them for their chip.
+
+/// A pin that drives an output: an LED, a relay... (`embedded_hal::digital::OutputPin`)
+pub trait OutputPin {
+    /// What can go wrong; `Infallible` when nothing can.
+    type Error;
+
+    own Result<void, Error> fn setLow(mut this);
+    own Result<void, Error> fn setHigh(mut this);
+}
+
+/// Waiting by spinning the CPU (`embedded_hal::delay::DelayNs`).
+pub trait DelayNs {
+    /// Waits at least `ns` nanoseconds.
+    void fn delayNs(mut this, u32 ns);
+
+    /// Waits at least `us` microseconds.
+    void fn delayUs(mut this, u32 us) {
+        mut u32 left = us;
+        while (left > 4000000) {              // 4 s at a time, so `* 1000` fits
+            this.delayNs(4000000000);
+            left = left - 4000000;
+        }
+        this.delayNs(left * 1000);
+    }
+
+    /// Waits at least `ms` milliseconds.
+    void fn delayMs(mut this, u32 ms) {
+        mut u32 left = ms;
+        while (left > 4000) {
+            this.delayNs(4000000000);
+            left = left - 4000;
+        }
+        this.delayNs(left * 1000000);
+    }
+}

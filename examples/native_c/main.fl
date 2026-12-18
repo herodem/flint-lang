@@ -1,0 +1,42 @@
+// Calling C from Flint (native programs only):
+//   flint run examples/native_c/main.fl --link examples/native_c/geo.c -l m
+// (on Windows leave out `-l m`). A library is linked the same way:
+// `--link libgeo.a`, or `-L folder -l geo`.
+
+// A struct laid out like the C struct `Pt` in geo.c.
+extern "C" struct Pt {
+    i32 x;
+    i32 y;
+    u8 tag;
+    f64 w;
+}
+
+extern "C" f64 fn area(const* const Pt p);
+extern "C" void fn grow(const* mut Pt p, i32 by);
+extern "C" bool fn is_big(i32 v);
+extern "C" i8 fn neg(i8 v);
+extern "C" u8 fn inc(u8 v);
+extern "C" f32 fn half(f32 f);
+extern "C" * const u8 fn greet();
+// From the C library (libm).
+extern "C" f64 fn sqrt(f64 x);
+extern "C" i32 fn puts(const* const u8 text);
+
+void fn main() {
+    mut p := Pt { x = 2, y = 3, tag = 0, w = 1.5 };
+    mut hello := own String::from("Hello from Flint, printed by C");
+    unsafe {
+        print(area(&p));
+        grow(&mut p, 10);
+        print("{0} {1} {2}", p.x, p.y, p.tag);
+        print(is_big(5));
+        print(is_big(500));
+        print(neg(-100));
+        print(inc(254));
+        print(half(3.0));
+        s := own String::fromC(greet());
+        print(s);
+        print(sqrt(2.0));
+        puts(hello.cText());
+    }
+}

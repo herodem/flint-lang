@@ -1,0 +1,18 @@
+// Module `geometry::vector` (the file geometry/vector.fl).
+
+pub copy struct Vec2 {
+    pub f64 x;
+    pub f64 y;
+}
+
+impl Printable for Vec2 {
+    void fn write(this, mut Writer out) {
+        out.format("({0}, {1})", this.x, this.y);
+    }
+}
+
+impl Vec2 {
+    pub Vec2 fn plus(this, Vec2 other) {
+        return Vec2 { x = this.x + other.x, y = this.y + other.y };
+    }
+}

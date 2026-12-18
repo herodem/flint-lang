@@ -1,0 +1,26 @@
+// A program made of several files (modules).
+//
+// Every file is a module. `use` brings another module in; its path starts in
+// the folder of this file (`geometry::vector` is `geometry/vector.fl`), and
+// `std.` starts in the standard library. Only what is marked `pub` there can
+// be used here.
+
+use shapes;                        // the whole module: shapes::Circle, shapes::area(...)
+use geometry::vector::Vec2;          // one item: then just `Vec2`
+use std::math::{max, clamp};         // several items from the standard library
+use std::math as m;                 // a module under a shorter name
+
+void fn main() {
+    c := own shapes::Circle::new(Vec2 { x = 1.0, y = 2.0 }, 3.0);
+    print(string::format("circle at {0}, area {1:F2}", c.center(), c.area()));
+
+    r := shapes::Rect { size = Vec2 { x = 4.0, y = 2.5 } };   // all its fields are `pub`
+    print(string::format("rect area {0:F1}", r.area()));
+
+    print(max(c.area(), r.area()));
+    print(clamp(42, 0, 10));
+    print(string::format("sqrt(2) = {0:F5}, pi = {1:F5}", m::sqrt(2.0), m::PI));
+
+    // c.radius        – error: field `radius` of `shapes::Circle` is private
+    // shapes::unit()   – error: function `unit` is private in module `shapes`
+}

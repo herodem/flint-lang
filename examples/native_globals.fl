@@ -1,0 +1,47 @@
+use std::heapless::String as Text;
+
+const i32 SIZE = 4;
+static mut i32 counter = 0;
+static i32[SIZE] PRIMES = [2, 3, 5, 7];
+const string GREETING = "hi";
+
+const i32 fn twice(i32 x) {
+    return x * 2;
+}
+
+static i32 BIG = twice(21);
+
+type Grid = i32[2][SIZE];
+
+void fn bump() {
+    unsafe {
+        counter += 1;
+    }
+}
+
+void fn main() {
+    mut Text<8> t = own Text::from("abc");
+    t.append("de");
+    print(t);
+    print(t.length());
+    print(t == Text<8>::from("abcde"));
+    match (t.tryAppend("xyzw")) {
+        Ok(_) => { print("ok"); }
+        Err(e) => { print(e); }
+    }
+    print(GREETING);
+    print(PRIMES);
+    print(BIG);
+    bump();
+    bump();
+    unsafe {
+        print(counter);
+    }
+    Grid g = [[1; SIZE]; 2];
+    print(g);
+    const i32 LOCAL = 3;
+    i32[LOCAL] small = [9; LOCAL];
+    print(small);
+    t.append("1234");
+    print("not reached");
+}

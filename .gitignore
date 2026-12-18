@@ -1,0 +1,10 @@
+﻿target/
+build/
+**/build/
+*.vsix
+*.elf
+*.exe
+*.tgz
+_xfer/
+Claude outputs/
+.claude/

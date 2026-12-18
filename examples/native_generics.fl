@@ -1,0 +1,108 @@
+// What `flint build` compiles in step 6: generic functions, structs and
+// impls (also with number parameters), traits, default methods,
+// Comparable/Equatable. Exit code 6.
+
+trait Shape {
+    f64 fn area(this);
+    f64 fn doubled(this) { return this.area() * 2.0; }
+}
+
+copy struct Point { i32 x; i32 y; }
+
+impl Comparable for Point {
+    i32 fn compare(this, Point other) {
+        return (this.x + this.y) - (other.x + other.y);
+    }
+}
+
+impl Equatable for Point {
+    bool fn equals(this, Point other) {
+        return this.x == other.x && this.y == other.y;
+    }
+}
+
+struct Circle { f64 r; }
+struct Square { f64 side; }
+
+impl Shape for Circle {
+    f64 fn area(this) { return 3.0 * this.r * this.r; }
+}
+
+impl Shape for Square {
+    f64 fn area(this) { return this.side * this.side; }
+    f64 fn doubled(this) { return 100.0; }
+}
+
+T fn max<T>(T a, T b) where T : Comparable {
+    return a > b ? a : b;
+}
+
+f64 fn totalArea<S>(S a, S b) where S : Shape {
+    return a.area() + b.area();
+}
+
+struct Pair<A, B> { A first; B second; }
+
+impl<A, B> Pair<A, B> {
+    A fn getFirst(this) { return this.first; }
+    B fn getSecond(this) { return this.second; }
+}
+
+struct Stack<T, i32 N> where T : Copy {
+    T[N] items;
+    i32 count;
+}
+
+impl<T, i32 N> Stack<T, N> where T : Copy {
+    own Stack<T, N> fn filled(T zero) {
+        return Stack<T, N> { items = [zero; N], count = 0 };
+    }
+    i32 fn capacity(this) { return N; }
+    void fn push(mut this, T value) {
+        this.items[this.count] = value;
+        this.count++;
+    }
+    T fn top(this) { return this.items[this.count - 1]; }
+}
+
+i32 fn sum<i32 N>(i32[N] values) {
+    mut total := 0;
+    foreach (v in values) { total += v; }
+    return total;
+}
+
+i32 fn main() {
+    print(max(3, 7));
+    print(max<f64>(1.5, 0.5));
+    p := Point { x = 1, y = 2 };
+    q := Point { x = 5, y = 0 };
+    m := max(p, q);
+    print(m.x);
+    print(p == q);
+    print(p != q);
+    print(p < q);
+
+    c := Circle { r = 1.0 };
+    print(c.doubled());
+    print(Square { side = 2.0 }.doubled());
+    print(totalArea(c, Circle { r = 2.0 }));
+
+    pair := Pair { first = 7, second = 2.5 };
+    print(pair.getFirst());
+    print(pair.getSecond());
+    Pair<bool, i64> other = Pair<bool, i64> { first = true, second = 9 };
+    print(other.getFirst());
+
+    mut s := own Stack<i32, 4>::filled(0);
+    s.push(10);
+    s.push(20);
+    print(s.top());
+    print(s.capacity());
+    mut t := own Stack<f64, 2>::filled(0.0);
+    t.push(1.5);
+    print(t.top());
+
+    print(sum([1, 2, 3, 4]));
+    print(sum([5, 5]));
+    return 6;
+}

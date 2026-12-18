@@ -1,0 +1,24 @@
+#![noStd]
+#![noMain]
+// Blinks the board's LED once a second. Which board it is comes from
+// flint.toml ([modules] board = ...); this file stays the same for all.
+
+use hal::{OutputPin, DelayNs};
+use board;
+
+#[panicHandler]
+void fn onPanic(PanicInfo info) {
+    while (true) { }                          // stop here (a debugger shows info)
+}
+
+// The second-stage bootloader (added by espflash) jumps here.
+#[unsafe(export)]
+extern "C" void fn app_main() {
+    mut b := own board::init();
+    while (true) {
+        b.led.setHigh().unwrap();
+        b.delay.delayMs(500);
+        b.led.setLow().unwrap();
+        b.delay.delayMs(500);
+    }
+}

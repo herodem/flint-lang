@@ -1,0 +1,39 @@
+// Errors without exceptions: a function that can fail returns `Result<T, E>`.
+// The value inside can only be used after the error is handled.
+
+// `try` passes an error on to the caller.
+own Result<i32, string> fn readAge(string text) {
+    age := try i32::parse(text);
+    if (age < 0) {
+        return Err("age cannot be negative");
+    }
+    return Ok(age);
+}
+
+void fn main() {
+    // `match` handles both cases.
+    match (readAge("42")) {
+        Ok(age) => { print("age: " + age.toString()); }
+        Err(e) => { print("error: " + e); }
+    }
+    match (readAge("abc")) {
+        Ok(age) => { print("age: " + age.toString()); }
+        Err(e) => { print("error: " + e); }
+    }
+
+    // `.or(default)` uses a default value instead of the error.
+    n := i32::parse("x").or(0);
+    print(n);                         // 0
+
+    // A Result can be kept in a variable (it is a new value: `own`).
+    r := own readAge("-5");
+    print(r.isErr());                 // true
+    match (r) {
+        Ok(age) => { print(age); }
+        Err(e) => { print(e); }       // age cannot be negative
+    }
+
+    // Numbers to text.
+    s := own 3.14.toString();
+    print(s + "!");                   // 3.14!
+}

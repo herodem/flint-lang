@@ -1,0 +1,365 @@
+// Flint for VS Code: runs `flint check --json -` and shows the errors in the editor;
+// `flint def` / `flint refs` answer Go to Definition, hover and Find All References.
+'use strict';
+
+const vscode = require('vscode');
+const cp = require('child_process');
+const fs = require('fs');
+const path = require('path');
+
+const EXE = process.platform === 'win32' ? 'flint.exe' : 'flint';
+
+let diagnostics;
+let output;
+const timers = new Map();   // uri -> pending timeout
+const running = new Map();  // uri -> child process
+let warnedMissing = false;
+let warnedOld = false;
+
+function config() {
+    return vscode.workspace.getConfiguration('flint');
+}
+
+/** Finds the compiler: setting, then target/{release,debug} in the open folders, then PATH. */
+function compilerPath(document) {
+    const configured = config().get('path', '').trim();
+    if (configured) {
+        return configured;
+    }
+    const roots = [];
+    const folder = document && vscode.workspace.getWorkspaceFolder(document.uri);
+    if (folder) {
+        roots.push(folder.uri.fsPath);
+    }
+    for (const f of vscode.workspace.workspaceFolders || []) {
+        if (!roots.includes(f.uri.fsPath)) {
+            roots.push(f.uri.fsPath);
+        }
+    }
+    for (const root of roots) {
+        for (const profile of ['release', 'debug']) {
+            const candidate = path.join(root, 'target', profile, EXE);
+            if (fs.existsSync(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    return 'flint';
+}
+
+function toRange(r) {
+    return new vscode.Range(r.start.line, r.start.col, r.end.line, r.end.col);
+}
+
+function toDiagnostic(document, item) {
+    let range = toRange(item.range);
+    if (range.isEmpty) {
+        // Make zero-width errors (e.g. "unexpected end of file") visible.
+        const line = document.lineAt(Math.min(range.start.line, document.lineCount - 1));
+        range = range.start.character < line.range.end.character
+            ? new vscode.Range(range.start, range.start.translate(0, 1))
+            : line.range;
+    }
+    let message = item.message;
+    if (item.label && item.label !== item.message) {
+        message += `\n${item.label}`;
+    }
+    if (item.help) {
+        message += `\nhelp: ${item.help}`;
+    }
+    const d = new vscode.Diagnostic(range, message,
+        item.severity === 'warning' ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Error);
+    d.source = 'flint';
+    if (Array.isArray(item.notes) && item.notes.length) {
+        d.relatedInformation = item.notes.map(n =>
+            new vscode.DiagnosticRelatedInformation(
+                new vscode.Location(document.uri, toRange(n.range)), n.message));
+    }
+    return d;
+}
+
+function check(document) {
+    if (document.languageId !== 'flint' || !config().get('check.enabled', true)) {
+        return;
+    }
+    const key = document.uri.toString();
+    const previous = running.get(key);
+    if (previous) {
+        previous.kill();
+    }
+    const version = document.version;
+    const exe = compilerPath(document);
+    const cwd = document.uri.scheme === 'file' ? path.dirname(document.uri.fsPath) : undefined;
+
+    let child;
+    try {
+        // `--path` tells the compiler where the file is, so its `use` declarations
+        // (other files of the project, `std`) can be found.
+        const args = document.uri.scheme === 'file'
+            ? ['check', '--json', '--path', document.uri.fsPath, '-']
+            : ['check', '--json', '-'];
+        if (config().get('noHeap')) {
+            args.splice(1, 0, '--no-heap');
+        }
+        child = cp.spawn(exe, args, { cwd, windowsHide: true });
+    } catch (e) {
+        reportSpawnError(exe, e);
+        return;
+    }
+    running.set(key, child);
+
+    let stdout = '';
+    let stderr = '';
+    let failed = false;
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', e => {
+        failed = true;
+        running.delete(key);
+        reportSpawnError(exe, e);
+    });
+    child.on('close', (code, signal) => {
+        if (running.get(key) === child) {
+            running.delete(key);
+        }
+        if (failed || signal || document.isClosed || document.version !== version) {
+            return; // superseded by a newer check
+        }
+        let items;
+        try {
+            items = JSON.parse(stdout.trim() || 'null');
+        } catch (_) {
+            items = null;
+        }
+        if (!Array.isArray(items)) {
+            output.appendLine(`[check] ${exe} exited with ${code}`);
+            if (stderr) {
+                output.appendLine(stderr);
+            }
+            if (!warnedOld) {
+                warnedOld = true;
+                vscode.window.showWarningMessage(
+                    'Flint: the compiler did not return JSON. Is it a version with `flint check --json`? See the "Flint" output for details.');
+            }
+            return;
+        }
+        diagnostics.set(document.uri, items.map(item => toDiagnostic(document, item)));
+    });
+    child.stdin.on('error', () => { /* the process ended early; handled in 'close' */ });
+    child.stdin.end(document.getText());
+}
+
+function reportSpawnError(exe, e) {
+    output.appendLine(`[check] cannot start ${exe}: ${e.message}`);
+    if (warnedMissing) {
+        return;
+    }
+    warnedMissing = true;
+    vscode.window.showWarningMessage(
+        `Flint: cannot start the compiler (${exe}). Build it with \`cargo build --release\` or set "flint.path".`,
+        'Open Settings'
+    ).then(choice => {
+        if (choice === 'Open Settings') {
+            vscode.commands.executeCommand('workbench.action.openSettings', 'flint.path');
+        }
+    });
+}
+
+function schedule(document) {
+    const key = document.uri.toString();
+    clearTimeout(timers.get(key));
+    timers.set(key, setTimeout(() => {
+        timers.delete(key);
+        check(document);
+    }, config().get('check.delay', 400)));
+}
+
+function quote(arg) {
+    return /[\s"&'()]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
+}
+
+async function runFile(interp) {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.languageId !== 'flint') {
+        vscode.window.showInformationMessage('Flint: open a .fl file first.');
+        return;
+    }
+    const document = editor.document;
+    if (document.isUntitled) {
+        vscode.window.showInformationMessage('Flint: save the file first.');
+        return;
+    }
+    if (document.isDirty) {
+        await document.save();
+    }
+    const exe = compilerPath(document);
+    let terminal = vscode.window.terminals.find(t => t.name === 'Flint');
+    if (!terminal) {
+        terminal = vscode.window.createTerminal('Flint');
+    }
+    terminal.show(true);
+    const prefix = process.platform === 'win32' && /^"|\s/.test(quote(exe)) ? '& ' : '';
+    let flags = config().get('noHeap') ? ' --no-heap' : '';
+    if (interp === true || config().get('run.interpreter')) {
+        flags += ' --interp';
+    } else if (config().get('run.release')) {
+        flags += ' --release';
+    }
+    terminal.sendText(`${prefix}${quote(exe)} run${flags} ${quote(document.uri.fsPath)}`);
+}
+
+/**
+ * Asks the compiler about the name at `position`: `flint def` (where it is
+ * declared, with hover text) or `flint refs` (all its uses). The unsaved text
+ * of the document is sent on stdin. Resolves to the parsed JSON, or `null`.
+ */
+function query(command, document, position, token) {
+    return new Promise(resolve => {
+        if (document.uri.scheme !== 'file') {
+            resolve(null);
+            return;
+        }
+        const exe = compilerPath(document);
+        const args = [command, '--path', document.uri.fsPath,
+            '--line', String(position.line), '--col', String(position.character), '-'];
+        if (config().get('noHeap')) {
+            args.splice(1, 0, '--no-heap');
+        }
+        let child;
+        try {
+            child = cp.spawn(exe, args, { cwd: path.dirname(document.uri.fsPath), windowsHide: true });
+        } catch (e) {
+            reportSpawnError(exe, e);
+            resolve(null);
+            return;
+        }
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', chunk => { stdout += chunk; });
+        child.stderr.on('data', chunk => { stderr += chunk; });
+        child.on('error', e => {
+            reportSpawnError(exe, e);
+            resolve(null);
+        });
+        child.on('close', code => {
+            try {
+                resolve(JSON.parse(stdout.trim() || 'null'));
+            } catch (_) {
+                output.appendLine(`[${command}] ${exe} exited with ${code}`);
+                if (stderr) {
+                    output.appendLine(stderr);
+                }
+                resolve(null);
+            }
+        });
+        if (token) {
+            token.onCancellationRequested(() => child.kill());
+        }
+        child.stdin.on('error', () => { /* handled in 'close' */ });
+        child.stdin.end(document.getText());
+    });
+}
+
+function toLocation(loc) {
+    return new vscode.Location(vscode.Uri.file(loc.file), toRange(loc.range));
+}
+
+const definitionProvider = {
+    async provideDefinition(document, position, token) {
+        const answer = await query('def', document, position, token);
+        return answer && answer.location ? toLocation(answer.location) : null;
+    }
+};
+
+const hoverProvider = {
+    async provideHover(document, position, token) {
+        if (!config().get('hover.enabled', true)) {
+            return null;
+        }
+        const word = document.getWordRangeAtPosition(position);
+        if (!word) {
+            return null;
+        }
+        const answer = await query('def', document, position, token);
+        if (!answer || !answer.hover) {
+            return null;
+        }
+        return new vscode.Hover(new vscode.MarkdownString(answer.hover), word);
+    }
+};
+
+const referenceProvider = {
+    async provideReferences(document, position, context, token) {
+        const answer = await query('refs', document, position, token);
+        if (!Array.isArray(answer)) {
+            return [];
+        }
+        let locations = answer.map(toLocation);
+        if (context && !context.includeDeclaration) {
+            const def = await query('def', document, position, token);
+            if (def && def.location) {
+                const d = toLocation(def.location);
+                locations = locations.filter(l => !(l.uri.fsPath === d.uri.fsPath && l.range.isEqual(d.range)));
+            }
+        }
+        return locations;
+    }
+};
+
+function activate(context) {
+    diagnostics = vscode.languages.createDiagnosticCollection('flint');
+    output = vscode.window.createOutputChannel('Flint');
+    context.subscriptions.push(diagnostics, output);
+
+    const selector = { language: 'flint', scheme: 'file' };
+    context.subscriptions.push(
+        vscode.languages.registerDefinitionProvider(selector, definitionProvider),
+        vscode.languages.registerHoverProvider(selector, hoverProvider),
+        vscode.languages.registerReferenceProvider(selector, referenceProvider),
+        vscode.commands.registerCommand('flint.run', () => runFile(false)),
+        vscode.commands.registerCommand('flint.runInterp', () => runFile(true)),
+        vscode.commands.registerCommand('flint.check', () => {
+            const editor = vscode.window.activeTextEditor;
+            if (editor) {
+                warnedMissing = false;
+                warnedOld = false;
+                check(editor.document);
+            }
+        }),
+        vscode.workspace.onDidOpenTextDocument(check),
+        vscode.workspace.onDidSaveTextDocument(check),
+        vscode.workspace.onDidChangeTextDocument(e => {
+            if (e.document.languageId === 'flint' && config().get('check.onType', true)) {
+                schedule(e.document);
+            }
+        }),
+        vscode.workspace.onDidCloseTextDocument(document => {
+            const key = document.uri.toString();
+            clearTimeout(timers.get(key));
+            timers.delete(key);
+            diagnostics.delete(document.uri);
+        }),
+        vscode.workspace.onDidChangeConfiguration(e => {
+            if (e.affectsConfiguration('flint')) {
+                warnedMissing = false;
+                if (!config().get('check.enabled', true)) {
+                    diagnostics.clear();
+                }
+                vscode.workspace.textDocuments.forEach(check);
+            }
+        })
+    );
+
+    vscode.workspace.textDocuments.forEach(check);
+}
+
+function deactivate() {
+    for (const child of running.values()) {
+        child.kill();
+    }
+    for (const t of timers.values()) {
+        clearTimeout(t);
+    }
+}
+
+module.exports = { activate, deactivate };

@@ -1,0 +1,117 @@
+use std::heap::{Box, List};
+
+struct Res {
+    String name;
+}
+
+impl Drop for Res {
+    void fn drop(mut this) {
+        print("drop {0}", this.name);
+    }
+}
+
+struct Person {
+    String name;
+    List<i32> scores;
+}
+
+enum Expr {
+    Num(i32),
+    Add(Box<Expr>, Box<Expr>),
+}
+
+i32 fn eval(Expr e) {
+    match (e) {
+        Expr::Num(n) => { return n; }
+        Expr::Add(a, b) => { return eval(a.get()) + eval(b.get()); }
+    }
+}
+
+own Res fn make(string n) {
+    return Res { name = own String::from(n) };
+}
+
+own Result<i32, String> fn half(i32 x) {
+    if (x % 2 != 0) {
+        return Err(own string::format("{0} is odd", x));
+    }
+    return Ok(x / 2);
+}
+
+own Result<i32, String> fn quarter(i32 x) {
+    h := try half(x);
+    return own half(h);
+}
+
+void fn main() {
+    mut list := own List<i32>::new();
+    for (mut i := 0; i < 10; i++) {
+        list.push(i * i);
+    }
+    print(list.length);
+    print(list.capacity());
+    print(list[3]);
+    print(list[$]);
+    print(list);
+    mut sum := 0;
+    foreach (x in list) {
+        sum += x;
+    }
+    print(sum);
+    print(list[2..4]);
+    print(list.pop());
+    list.insert(0, 100);
+    print(list.remove(1));
+    print(list);
+    print(list.contains(16));
+    print(list.indexOf(49));
+
+    mut names := own List<String>::new();
+    names.push(own String::from("Ann"));
+    names.push(own String::from("Bob"));
+    names.push(own "Cy".toString());
+    print(names);
+    saved := own names.copy();
+    names.clear();
+    print(names.length);
+    print(saved);
+
+    b := own Box::new(41);
+    print(b.get() + 1);
+    mut bb := own Box::new(own String::from("boxed"));
+    bb.set(own String::from("reboxed"));
+    print(bb);
+    s := own bb.take();
+    print(s);
+
+    e := Expr::Add(own Box::new(Expr::Num(2)), own Box::new(Expr::Add(own Box::new(Expr::Num(3)), own Box::new(Expr::Num(4)))));
+    print(eval(e));
+
+    if (true) {
+        r := own make("first");
+        print("inside");
+    }
+    r2 := own make("second");
+    mut r3 := own make("third");
+    r3 = own make("fourth");
+    print("end of main");
+
+    p := Person { name = own String::from("Eve"), scores = own List<i32>::of([1, 2, 3]) };
+    print(p.name);
+    print(p.scores);
+
+    match (quarter(12)) {
+        Ok(v) => { print(v); }
+        Err(m) => { print(m); }
+    }
+    match (quarter(6)) {
+        Ok(v) => { print(v); }
+        Err(m) => { print(m); }
+    }
+    mut text := own String::new();
+    for (mut i := 0; i < 5; i++) {
+        text.append(i.toString());
+        text = text + ",";
+    }
+    print(text);
+}

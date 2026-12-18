@@ -1,0 +1,740 @@
+{
+  "main": {
+    "prefix": "main",
+    "body": [
+      "void fn main() {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Program entry point"
+  },
+  "main with exit code": {
+    "prefix": "maini",
+    "body": [
+      "i32 fn main() {",
+      "\t$0",
+      "\treturn 0;",
+      "}"
+    ],
+    "description": "Program entry point that returns an exit code (0 = success)"
+  },
+  "fn": {
+    "prefix": "fn",
+    "body": [
+      "${1:void} fn ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function"
+  },
+  "struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:i32} ${3:field};",
+      "}"
+    ],
+    "description": "Struct"
+  },
+  "copy struct": {
+    "prefix": "copystruct",
+    "body": [
+      "copy struct ${1:Name} {",
+      "\t${2:i32} ${3:field};",
+      "}"
+    ],
+    "description": "Copy struct (always copied, never borrowed)"
+  },
+  "impl": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Name} {",
+      "\t${2:void} fn ${3:method}(${4:this}) {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Methods of a struct"
+  },
+  "if": {
+    "prefix": "if",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if"
+  },
+  "ifelse": {
+    "prefix": "ifelse",
+    "body": [
+      "if (${1:condition}) {",
+      "\t$2",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "if / else"
+  },
+  "while": {
+    "prefix": "while",
+    "body": [
+      "while (${1:condition}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "while loop"
+  },
+  "for": {
+    "prefix": "for",
+    "body": [
+      "for (mut ${1:i} := ${2:0}; ${1:i} < ${3:count}; ${1:i}++) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "for loop (counting)"
+  },
+  "forr": {
+    "prefix": "forr",
+    "body": [
+      "for (mut ${1:i} := ${2:count} - 1; ${1:i} >= 0; ${1:i}--) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "for loop counting down"
+  },
+  "dowhile": {
+    "prefix": "dowhile",
+    "body": [
+      "do {",
+      "\t$0",
+      "} while (${1:condition});"
+    ],
+    "description": "do ... while loop (runs at least once)"
+  },
+  "match": {
+    "prefix": "match",
+    "body": [
+      "match (${1:value}) {",
+      "\tOk(${2:v}) => {",
+      "\t\t$0",
+      "\t}",
+      "\tErr(${3:e}) => {",
+      "\t\tprint(${3:e});",
+      "\t}",
+      "}"
+    ],
+    "description": "Handle a Result: both Ok and Err"
+  },
+  "format": {
+    "prefix": "format",
+    "body": [
+      "${1:s} := own string::format(\"${2:{0\\} is {1\\}}\", ${3:a}, ${4:b});"
+    ],
+    "description": "Build text with string::format (C#-style {0}, {1,8}, {0:F2})"
+  },
+  "parse": {
+    "prefix": "parse",
+    "body": [
+      "${1:n} := ${2:i32}::parse(${3:text}).or(${4:0});"
+    ],
+    "description": "Read a number from text, with a default value"
+  },
+  "fnresult": {
+    "prefix": "fnresult",
+    "body": [
+      "own Result<${1:i32}, string> fn ${2:name}(${3}) {",
+      "\t$0",
+      "\treturn Ok(${4:value});",
+      "}"
+    ],
+    "description": "Function that can fail (returns Result)"
+  },
+  "fntuple": {
+    "prefix": "fntuple",
+    "body": [
+      "(${1:i32}, ${2:i32}) fn ${3:name}(${4}) {",
+      "\t$0",
+      "\treturn (${5:a}, ${6:b});",
+      "}"
+    ],
+    "description": "Function returning more values (a tuple)"
+  },
+  "foreach": {
+    "prefix": "foreach",
+    "body": [
+      "foreach (${1:x} in ${2:items}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "foreach over an array or slice"
+  },
+  "foreachmut": {
+    "prefix": "foreachm",
+    "body": [
+      "foreach (mut ${1:x} in ${2:items}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "foreach that changes the elements"
+  },
+  "foreachrange": {
+    "prefix": "foreachr",
+    "body": [
+      "foreach (${1:i} in ${2:0}..<${3:count}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "foreach over numbers (..< stops before the end)"
+  },
+  "array": {
+    "prefix": "arr",
+    "body": [
+      "${1:i32}[${2:3}] ${3:name} = [${4:0}; ${2:3}];"
+    ],
+    "description": "fixed-length array"
+  },
+  "enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Color} {",
+      "\t${2:Red},",
+      "\t${3:Green},",
+      "\t${4:Blue},",
+      "}"
+    ],
+    "description": "Simple enum (like C#)"
+  },
+  "enum with values": {
+    "prefix": "enumv",
+    "body": [
+      "enum ${1:Status} : ${2:u8} {",
+      "\t${3:Ok} = ${4:1},",
+      "\t${5:Error} = ${6:2},",
+      "\t${7:Unknown} = ${8:0},",
+      "} = ${7:Unknown};"
+    ],
+    "description": "Enum with numbers, their type and a default for (Status)n"
+  },
+  "enum with data": {
+    "prefix": "enumd",
+    "body": [
+      "enum ${1:Shape} {",
+      "\t${2:Circle}(${3:f64}),",
+      "\t${4:Rect} { ${5:f64} ${6:w}, ${7:f64} ${8:h} },",
+      "\t${9:Empty},",
+      "}"
+    ],
+    "description": "Enum whose variants carry data (like Rust)"
+  },
+  "match enum": {
+    "prefix": "matche",
+    "body": [
+      "match (${1:value}) {",
+      "\t${2:Shape}::${3:Circle}(${4:r}) => {",
+      "\t\t$0",
+      "\t}",
+      "\t_ => {",
+      "\t}",
+      "}"
+    ],
+    "description": "match on an enum (every variant, or _ for the others)"
+  },
+  "const": {
+    "prefix": "const",
+    "body": [
+      "const ${1:i32} ${2:MAX} = ${3:100};"
+    ],
+    "description": "const: known when compiling, put in at every use; can be an array length (global or inside a function)"
+  },
+  "static": {
+    "prefix": "static",
+    "body": [
+      "static ${1:i32[4]} ${2:TABLE} = ${3:[1, 2, 3, 4]};"
+    ],
+    "description": "static: global known when compiling, stored once"
+  },
+  "static mut": {
+    "prefix": "global",
+    "body": [
+      "static mut ${1:i32} ${2:counter} = ${3:0};"
+    ],
+    "description": "static mut: global variable any function can change (use it only inside unsafe { })"
+  },
+  "const fn": {
+    "prefix": "constfn",
+    "body": [
+      "const ${1:i32} fn ${2:name}(${3:i32 x}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "const fn: can compute const and static values while compiling"
+  },
+  "later": {
+    "prefix": "later",
+    "body": [
+      "${1:i32} ${2:x};",
+      "if (${3:cond}) {",
+      "\t${2:x} = ${4:1};",
+      "} else {",
+      "\t${2:x} = ${5:2};",
+      "}"
+    ],
+    "description": "A variable that gets its value later (exactly once, on every path)"
+  },
+  "using block": {
+    "prefix": "using",
+    "body": [
+      "using (${1:mut} ${2:g} := ${3:own DATA.lock()}) {",
+      "\t.$0",
+      "}"
+    ],
+    "description": "Variable for a block, ended at `}`; members as `.x`"
+  },
+  "unsafe block": {
+    "prefix": "unsafe",
+    "body": [
+      "unsafe {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Block where pointers may be used with `*`"
+  },
+  "pointer": {
+    "prefix": "ptr",
+    "body": [
+      "const* const ${1:i32} ${2:p} = &${3:x};"
+    ],
+    "description": "Read-only pointer to a variable"
+  },
+  "pointer mut": {
+    "prefix": "ptrmut",
+    "body": [
+      "const* mut ${1:i32} ${2:p} = &mut ${3:x};"
+    ],
+    "description": "Pointer through which data may be written (`const* mut`)"
+  },
+  "pointer walk": {
+    "prefix": "ptrwalk",
+    "body": [
+      "mut* mut ${1:u8} ${2:p} = ${3:buf};",
+      "unsafe {",
+      "\tfor (mut i := 0; i < ${4:n}; i++) {",
+      "\t\t*${2:p} = ${5:0};$0",
+      "\t\t${2:p}++;",
+      "\t}",
+      "}"
+    ],
+    "description": "Walk through a buffer with a local copy of a pointer"
+  },
+  "pointer to pointer": {
+    "prefix": "ptrptr",
+    "body": [
+      "const* mut* ${1|const,mut|} ${2:i32} ${3:pp} = &mut ${4:p};"
+    ],
+    "description": "Pointer to a pointer variable (`p` must be `mut*`); writing `*pp` points `p` elsewhere"
+  },
+  "pointer out parameter": {
+    "prefix": "ptrout",
+    "body": [
+      "void fn ${1:take}(mut* ${2|const,mut|} ${3:u8} ${4:out}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Parameter that points the caller's pointer elsewhere (call `take(mut p)`)"
+  },
+  "array of pointers": {
+    "prefix": "ptrarr",
+    "body": [
+      "(* ${1|const,mut|} ${2:i32})[${3:2}] ${4:ptrs} = [${5:&a, &b}];"
+    ],
+    "description": "Array of pointers (the parentheses: `const* const i32[4] p` is a pointer to an array; an element starts with a bare `*`)"
+  },
+  "register": {
+    "prefix": "reg",
+    "body": [
+      "const const* mut ${1:u32} ${2:REG} = (const* mut ${1:u32})${3:0x40021000};"
+    ],
+    "description": "Global pointer to a fixed address (hardware register)"
+  },
+  "trait": {
+    "prefix": "trait",
+    "body": [
+      "trait ${1:Shape} {",
+      "\t${2:f64} fn ${3:area}(this);",
+      "}"
+    ],
+    "description": "Trait: methods a type must have"
+  },
+  "impl trait": {
+    "prefix": "impltrait",
+    "body": [
+      "impl ${1:Comparable} for ${2:Point} {",
+      "\t${3:i32} fn ${4:compare}(this, ${2:Point} other) {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Implement a trait for a struct"
+  },
+  "generic fn": {
+    "prefix": "fng",
+    "body": [
+      "${1:T} fn ${2:name}<${3:T}>(${3:T} ${4:a}) where ${3:T} : ${5:Comparable} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Generic function with a constraint"
+  },
+  "generic struct": {
+    "prefix": "structg",
+    "body": [
+      "struct ${1:Pair}<${2:T}> {",
+      "\t${2:T} ${3:value};",
+      "}",
+      "",
+      "impl<${2:T}> ${1:Pair}<${2:T}> {",
+      "\t${2:T} fn ${4:get}(this) {",
+      "\t\treturn this.${3:value};",
+      "\t}",
+      "}"
+    ],
+    "description": "Generic struct with methods"
+  },
+  "printable": {
+    "prefix": "printable",
+    "body": [
+      "impl Printable for ${1:Point} {",
+      "\tvoid fn write(this, mut Writer out) {",
+      "\t\tout.format(\"$2\", $3);",
+      "\t}",
+      "}"
+    ],
+    "description": "Make a struct printable (print, string::format)"
+  },
+  "option fn": {
+    "prefix": "fnoption",
+    "body": [
+      "Option<${1:i32}> fn ${2:find}(${3:i32 x}) {",
+      "\tif (${4:x > 0}) {",
+      "\t\treturn Some(${5:x});",
+      "\t}",
+      "\treturn None;",
+      "}"
+    ],
+    "description": "Function that returns an Option (Some(value) or None)"
+  },
+  "match option": {
+    "prefix": "matcho",
+    "body": [
+      "match (${1:value}) {",
+      "\tSome(${2:v}) => { $3 }",
+      "\tNone => { $0 }",
+      "}"
+    ],
+    "description": "match on an Option: Some(v) / None"
+  },
+  "generic enum": {
+    "prefix": "enumg",
+    "body": [
+      "enum ${1:Tree}<${2:T}> {",
+      "\t${3:Leaf}($2),",
+      "\t${4:Empty},",
+      "}"
+    ],
+    "description": "Generic enum with a type parameter"
+  },
+  "impl enum": {
+    "prefix": "implenum",
+    "body": [
+      "impl ${1:Shape} {",
+      "\t${2:f64} fn ${3:area}(this) {",
+      "\t\tmatch (this) {",
+      "\t\t\t${4:Circle}(${5:r}) => { return $6; }",
+      "\t\t\t_ => { return $0; }",
+      "\t\t}",
+      "\t}",
+      "}"
+    ],
+    "description": "Methods of an enum (match on this)"
+  },
+  "trait default": {
+    "prefix": "traitd",
+    "body": [
+      "trait ${1:Named} {",
+      "\t${2:string} fn ${3:name}(this);",
+      "\t${4:own String} fn ${5:describe}(this) {",
+      "\t\treturn $0;",
+      "\t}",
+      "}"
+    ],
+    "description": "Trait with a required method and a method with a default body"
+  },
+  "use module": {
+    "prefix": "use",
+    "body": [
+      "use ${1:std::math};$0"
+    ],
+    "description": "Use a module (then module.name)"
+  },
+  "use items": {
+    "prefix": "useitems",
+    "body": [
+      "use ${1:std::math}::{${2:min}, ${3:max}};$0"
+    ],
+    "description": "Use several items of a module"
+  },
+  "use as": {
+    "prefix": "useas",
+    "body": [
+      "use ${1:std::math} as ${2:m};$0"
+    ],
+    "description": "Use a module under a shorter name"
+  },
+  "pub fn": {
+    "prefix": "pubfn",
+    "body": [
+      "pub ${1:void} fn ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Public function (usable from other files)"
+  },
+  "pub struct": {
+    "prefix": "pubstruct",
+    "body": [
+      "pub struct ${1:Name} {",
+      "\tpub ${2:i32} ${3:field};",
+      "}",
+      "",
+      "impl ${1:Name} {",
+      "\tpub own ${1:Name} fn new(${2:i32} ${3:field}) {",
+      "\t\treturn ${1:Name} { ${3:field} = ${3:field} };",
+      "\t}$0",
+      "}"
+    ],
+    "description": "Public struct with a pub field and a constructor"
+  },
+  "use heapless": {
+    "prefix": "useheapless",
+    "body": [
+      "use std::heapless::{List, Set, String};$0"
+    ],
+    "description": "Types without the heap: List<T, N>, Set<E>, String<N>"
+  },
+  "use heap": {
+    "prefix": "useheap",
+    "body": [
+      "use std::heap::{Box, List, String};$0"
+    ],
+    "description": "Types on the heap: Box<T>, List<T>, String"
+  },
+  "list": {
+    "prefix": "list",
+    "body": [
+      "mut List<${1:i32}, ${2:16}> ${3:list} = own List::new();",
+      "${3:list}.push(${4:value});$0"
+    ],
+    "description": "A list with a fixed capacity (std::heapless, no heap)"
+  },
+  "heap list": {
+    "prefix": "listh",
+    "body": [
+      "mut List<${1:i32}> ${2:list} = own List::new();",
+      "${2:list}.push(${3:value});$0"
+    ],
+    "description": "A list that grows on the heap (std::heap)"
+  },
+  "box": {
+    "prefix": "box",
+    "body": [
+      "${1:b} := own Box::new(${2:value});$0"
+    ],
+    "description": "A value on the heap (std::heap::Box)"
+  },
+  "recursive enum": {
+    "prefix": "enumrec",
+    "body": [
+      "enum ${1:Expr} {",
+      "\t${2:Num}(i32),",
+      "\t${3:Add}(Box<${1:Expr}>, Box<${1:Expr}>),",
+      "}$0"
+    ],
+    "description": "A recursive enum with Box"
+  },
+  "impl Drop": {
+    "prefix": "impldrop",
+    "body": [
+      "impl Drop for ${1:Name} {",
+      "\tvoid fn drop(mut this) {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Code that runs when the owner of a value ends"
+  },
+  "string heap": {
+    "prefix": "strh",
+    "body": [
+      "mut ${1:text} := own String::from(\"${2}\");",
+      "${1:text}.append(\"${3}\");$0"
+    ],
+    "description": "Growing text on the heap (String, imported everywhere)"
+  },
+  "print format": {
+    "prefix": "printf",
+    "body": [
+      "print(\"${1:{0\\} = {1\\}}\", ${2:a}, ${3:b});$0"
+    ],
+    "description": "Print formatted text (like string::format, no heap needed)"
+  },
+  "set": {
+    "prefix": "set",
+    "body": [
+      "mut Set<${1:Color}> ${2:set} = Set::of([${1:Color}::${3:Red}]);$0"
+    ],
+    "description": "A set of enum variants (bits)"
+  },
+  "impl sliceable": {
+    "prefix": "implslice",
+    "body": [
+      "impl Sliceable for ${1:Name} {",
+      "\ttype Item = ${2:i32};",
+      "\t${2:i32}[] fn slice(this) {",
+      "\t\treturn this.${3:items}[0..<this.${4:count}];",
+      "\t}",
+      "}$0"
+    ],
+    "description": "Let a struct be indexed and used in foreach like an array"
+  },
+  "impl iterable": {
+    "prefix": "impliter",
+    "body": [
+      "impl Iterable for ${1:Name} {",
+      "\ttype Iter = ${2:List<i32, 16>};",
+      "\town ${2:List<i32, 16>} fn iter(this) {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Let foreach go through a struct (iter() gives an array, slice or List)"
+  },
+  "panic": {
+    "prefix": "panic",
+    "body": [
+      "panic(\"${1:message}\");$0"
+    ],
+    "description": "Stop the program with a message"
+  },
+  "externc": {
+    "prefix": "externc",
+    "body": [
+      "extern \"C\" ${1:i32} fn ${2:name}(${3:i32 x});"
+    ],
+    "description": "Function of a C library (call it inside `unsafe`)"
+  },
+  "exportc": {
+    "prefix": "exportc",
+    "body": [
+      "#[unsafe(export)] extern \"C\" ${1:void} fn ${2:app_main}(${3}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Flint function C sees under its plain name (like Rust #[unsafe(no_mangle)])"
+  },
+  "section": {
+    "prefix": "section",
+    "body": [
+      "#[unsafe(section(\"${1:.iram1}\"))]"
+    ],
+    "description": "Put the next function or static into a linker section"
+  },
+  "asm": {
+    "prefix": "asm",
+    "body": [
+      "asm(\"${1:add {0}, {1}, {2}}\", out(reg) ${2:r}, in(reg) ${3:a}, in(reg) ${4:b});"
+    ],
+    "description": "Assembler inside a function (inside unsafe), like Rust asm!"
+  },
+  "externcstruct": {
+    "prefix": "externcstruct",
+    "body": [
+      "extern \"C\" struct ${1:Name} {",
+      "\t${2:i32} ${3:x};",
+      "}"
+    ],
+    "description": "Struct laid out like in C"
+  },
+  "atomic static": {
+    "prefix": "atomic",
+    "body": [
+      "static Atomic<${1:u32}> ${2:COUNT} = own Atomic::new(${3:0});"
+    ],
+    "description": "A value in a static that changes without a lock (use std::sync::Atomic)"
+  },
+  "mutex static": {
+    "prefix": "mutex",
+    "body": [
+      "static Mutex<${1:T}> ${2:DATA} = own Mutex::new(${3:value});"
+    ],
+    "description": "A value in a static used by one part of the program at a time (use std::sync::Mutex)"
+  },
+  "lock mutex": {
+    "prefix": "lock",
+    "body": [
+      "mut ${1:g} := own ${2:DATA}.lock();",
+      "$0"
+    ],
+    "description": "Lock a Mutex; it unlocks when the guard ends"
+  },
+  "oncelock static": {
+    "prefix": "oncelock",
+    "body": [
+      "static OnceLock<${1:T}> ${2:CONFIG} = own OnceLock::new();"
+    ],
+    "description": "A value set once while the program runs (use std::sync::OnceLock)"
+  },
+  "lazylock static": {
+    "prefix": "lazylock",
+    "body": [
+      "static LazyLock<${1:T}> ${2:TABLE} = own LazyLock::new(${3:make});"
+    ],
+    "description": "A value made on first use by a function (use std::sync::LazyLock)"
+  },
+  "impl index": {
+    "prefix": "implindex",
+    "body": [
+      "impl Index<${1:string}> for ${2:Type} {",
+      "\ttype Output = ${3:T};",
+      "\t${3:T} fn index(this, $1 key) {",
+      "\t\treturn this.${4:items}[$0];",
+      "\t}",
+      "}",
+      "impl IndexMut<$1> for $2 {",
+      "\ttype Output = $3;",
+      "\tmut $3 fn indexMut(mut this, $1 key) {",
+      "\t\treturn mut this.$4[];",
+      "\t}",
+      "}"
+    ],
+    "description": "An indexer: x[key] with impl Index<K> + IndexMut<K>"
+  },
+  "impl deref": {
+    "prefix": "implderef",
+    "body": [
+      "impl Deref for ${1:Wrapper} {",
+      "\ttype Target = ${2:T};",
+      "\t${2:T} fn deref(this) {",
+      "\t\treturn this.${3:value};",
+      "\t}",
+      "}",
+      "",
+      "impl DerefMut for ${1:Wrapper} {",
+      "\tmut ${2:T} fn derefMut(mut this) {",
+      "\t\treturn mut this.${3:value};",
+      "\t}",
+      "}"
+    ],
+    "description": "Automatic dereference: .field and .method() reach the value inside"
+  }
+}

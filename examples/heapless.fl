@@ -1,0 +1,74 @@
+// Types without the heap: `List<T, N>` and `Set<E>` from `std::heapless`.
+// Both are stored inline (on the stack or inside a struct), so they work on
+// small embedded devices too. A list never grows beyond its capacity `N`.
+
+use std::heapless::{List, Set};
+
+enum Day { Mon, Tue, Wed, Thu, Fri, Sat, Sun }
+
+struct Task {
+    string name;
+    i32 minutes;
+}
+
+// A `List` can be passed where a slice `T[]` is expected.
+i32 fn total(i32[] values) {
+    mut sum := 0;
+    foreach (v in values) { sum += v; }
+    return sum;
+}
+
+void fn main() {
+    // A list for at most 8 numbers.
+    mut List<i32, 8> temps = own List::new();
+    temps.push(21);
+    temps.push(23);
+    temps.push(19);
+    print(temps);                                   // [21, 23, 19]
+    print(string::format("{0} of {1}", temps.length, temps.capacity()));
+
+    // Used like an array: index (checked against the length), `$`, slices, foreach.
+    temps[0] = 22;
+    temps[$] += 1;
+    print(temps[1..$]);                             // [23, 20]
+    print(total(temps));                            // 65
+    foreach (mut t in temps) { t -= 20; }
+    print(temps);                                   // [2, 3, 0]
+
+    // `tryPush` gives the value back when the list is full (`push` would stop the program).
+    mut List<i32, 2> small = own List::new();
+    small.push(1);
+    small.push(2);
+    match (small.tryPush(3)) {
+        Ok(_) => { print("added"); }
+        Err(v) => { print(string::format("full, {0} was not added", v)); }
+    }
+    print(small.pop());                             // Some(2)
+    small.insert(0, 7);
+    print(small);                                   // [7, 1]
+
+    // A list of structs.
+    mut todo := own List<Task, 4>::new();
+    todo.push(Task { name = "shop", minutes = 30 });
+    todo.push(Task { name = "cook", minutes = 45 });
+    todo[1].minutes = 40;
+    foreach (t in todo) { print(string::format("{0}: {1} min", t.name, t.minutes)); }
+    done := own todo.remove(0);
+    print(done.name + " done, " + todo.length.toString() + " left");
+
+    // A set of enum variants, stored as bits.
+    weekend := Set::of([Day::Sat, Day::Sun]);
+    work := weekend.complement();
+    print(work);                                    // {Mon, Tue, Wed, Thu, Fri}
+    print(weekend.has(Day::Sun));                    // true
+
+    mut Set<Day> gym = Set::new();
+    gym.add(Day::Mon);
+    gym.add(Day::Thu);
+    gym.add(Day::Sat);
+    print(gym.intersect(weekend));                  // {Sat}
+    foreach (d in gym.without(weekend)) {
+        print(string::format("gym on {0} (day {1})", d, d.index() + 1));
+    }
+    print(Day::count());                             // 7
+}

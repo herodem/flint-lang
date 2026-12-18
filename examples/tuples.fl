@@ -1,0 +1,42 @@
+// Tuples: several values in one, without declaring a struct.
+
+// A function can return more values at once.
+(i32, i32) fn divmod(i32 a, i32 b) {
+    return (a / b, a % b);
+}
+
+// A tuple with a string is a move type: `own` returns a new one.
+own (String, i32) fn person(string name, i32 age) {
+    return (own String::from(name), age);
+}
+
+void fn birthday(mut (String, i32) p) {
+    p.1++;
+}
+
+struct Line {
+    (i32, i32) from;
+    (i32, i32) to;
+}
+
+void fn main() {
+    q, r := divmod(17, 5);           // take it apart
+    print(q);                        // 3
+    print(r);                        // 2
+
+    _, rest := divmod(9, 4);         // `_` ignores a value
+    print(rest);                     // 1
+
+    t := divmod(7, 2);               // or keep it whole
+    print(t.0);                      // 3
+    print(t);                        // (3, 1)
+
+    mut p := own person("Eva", 20);
+    birthday(mut p);
+    print(p.0 + " is " + p.1.toString());   // Eva is 21
+
+    line := Line { from = (0, 0), to = (3, 4) };
+    print(line.to.1);                // 4
+
+    print((1, 2) == (1, 2));         // true
+}

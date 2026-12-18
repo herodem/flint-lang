@@ -1,0 +1,264 @@
+//! Tests of C#-style casts `(T)x`.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes `src` to a temporary `.fl` file and runs `flint <cmd>` on it.
+/// Returns (success, stdout, stderr without colors).
+fn flint(cmd: &str, src: &str) -> (bool, String, String) {
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let path: PathBuf = std::env::temp_dir().join(format!("flint_cast_test_{}_{n}.fl", std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flint"))
+        .arg(cmd).args(if cmd == "run" { &["--interp"][..] } else { &[][..] })
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    let strip = |b: &[u8]| {
+        let s = String::from_utf8_lossy(b).to_string();
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    (out.status.success(), strip(&out.stdout), strip(&out.stderr))
+}
+
+
+fn run_ok(src: &str) -> String {
+    let (ok, out, err) = flint("run", src);
+    assert!(ok, "program failed:\n{err}");
+    out
+}
+
+/// Checks that the program is rejected and every expected text appears in the errors.
+fn check_err(src: &str, expected: &[&str]) {
+    let (ok, _, err) = flint("check", src);
+    assert!(!ok, "program was accepted, expected errors: {expected:?}");
+    for e in expected {
+        assert!(err.contains(e), "expected `{e}` in:\n{err}");
+    }
+}
+
+#[test]
+fn int_to_float_and_back() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    x := 7;
+    f := 2.9;
+    print((f64)x / 2.0);
+    print((i32)f);
+    print((i32)-2.9);
+    print((f32)x);
+}
+"#,
+    );
+    assert_eq!(out, "3.5\n2\n-2\n7\n");
+}
+
+#[test]
+fn cast_binds_tighter_than_binary_operators() {
+    // `(f64)a / b` casts only `a`; like in C#.
+    let out = run_ok(
+        r#"
+void fn main() {
+    a := 7;
+    b := 2.0;
+    print((f64)a / b);
+    n := 7;
+    m := 2;
+    print((f64)(n / m));
+    print((f64)n / (f64)m);
+}
+"#,
+    );
+    assert_eq!(out, "3.5\n3\n3.5\n");
+}
+
+#[test]
+fn cast_with_unary_and_fields() {
+    let out = run_ok(
+        r#"
+copy struct P { i32 x; }
+void fn main() {
+    p := P { x = 5 };
+    print((f64)p.x * 1.5);
+    print((i64)-p.x);
+    print(-(i64)p.x);
+    print((u8)(i32)-1);
+}
+"#,
+    );
+    assert_eq!(out, "7.5\n-5\n-5\n255\n");
+}
+
+#[test]
+fn int_to_int_wraps() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    big := 300;
+    print((u8)big);
+    neg := -1;
+    print((u32)neg);
+    u := (u8)200;
+    print((i8)u);
+    x := 2147483647;
+    print((i64)x + 1);
+}
+"#,
+    );
+    assert_eq!(out, "44\n4294967295\n-56\n2147483648\n");
+}
+
+#[test]
+fn float_to_int_saturates() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    huge := 100000000000000000000.0;
+    print((i32)huge);
+    print((i32)-huge);
+    print((u8)-3.5);
+    print((u8)1000.0);
+    zero := 0.0;
+    print((i32)(zero / zero));
+}
+"#,
+    );
+    assert_eq!(out, "2147483647\n-2147483648\n0\n255\n0\n");
+}
+
+#[test]
+fn literals_take_the_target_type() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    print((i64)5000000000);
+    f := (f32)0.5;
+    g := f * 2.0;
+    print(g);
+    print((u8)true);
+    print((i32)false);
+}
+"#,
+    );
+    assert_eq!(out, "5000000000\n1\n1\n0\n");
+}
+
+#[test]
+fn literal_out_of_range_for_cast_is_an_error() {
+    check_err(
+        "void fn main() { print((u8)300); }",
+        &["literal `300` does not fit into `u8`"],
+    );
+}
+
+#[test]
+fn parentheses_and_tuples_still_work() {
+    let out = run_ok(
+        r#"
+void fn main() {
+    a := 2;
+    b := (a) * (a + 1);
+    print(b);
+    t := (a, 3);
+    print(t.1);
+    f := i32 fn(i32 x) => x * 2;
+    print((f)(4));
+}
+"#,
+    );
+    assert_eq!(out, "6\n3\n8\n");
+}
+
+#[test]
+fn cast_result_in_typed_variable() {
+    let out = run_ok(
+        r#"
+f64 fn avg(i32 total, i32 count) {
+    return (f64)total / (f64)count;
+}
+void fn main() {
+    print(avg(7, 2));
+    i64 big = (i64)avg(9, 2);
+    print(big);
+}
+"#,
+    );
+    assert_eq!(out, "3.5\n4\n");
+}
+
+#[test]
+fn string_cast_is_an_error_with_help() {
+    check_err(
+        r#"void fn main() { s := "5"; x := (i32)s; }"#,
+        &["cannot cast `string` to `i32`", "i32::parse(text)"],
+    );
+    check_err(
+        "void fn main() { x := 5; s := (string)x; }",
+        &["cannot cast to `string`", "x.toString()"],
+    );
+}
+
+#[test]
+fn number_to_bool_is_an_error() {
+    check_err(
+        "void fn main() { x := 5; b := (bool)x; }",
+        &["cannot cast `i32` to `bool`", "x != 0"],
+    );
+    check_err(
+        "void fn main() { b := true; f := (f64)b; }",
+        &["cannot cast `bool` to `f64`"],
+    );
+}
+
+#[test]
+fn struct_cast_is_an_error() {
+    check_err(
+        r#"
+copy struct P { i32 x; }
+void fn main() { p := P { x = 1 }; n := (i32)p; }
+"#,
+        &["cannot cast `P` to `i32`", "only between number types"],
+    );
+}
+
+#[test]
+fn type_names_cannot_name_variables_or_functions() {
+    check_err(
+        "void fn main() { i32 := 5; }",
+        &["`i32` is a built-in type and cannot be used as a variable name"],
+    );
+    check_err(
+        "i32 fn f32() { return 1; } void fn main() { }",
+        &["`f32` is a built-in type and cannot be used as a function name"],
+    );
+}
+
+#[test]
+fn mixed_number_error_suggests_cast() {
+    check_err(
+        "void fn main() { x := 7; f := 2.5; y := x * f; }",
+        &["cannot apply `*` to `i32` and `f64`", "cast"],
+    );
+    check_err(
+        "void fn main() { f := 2.5; i32 z = f; }",
+        &["expected `i32`, found `f64`", "`(i32)value`"],
+    );
+}

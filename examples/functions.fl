@@ -1,0 +1,43 @@
+// Flint v0.2 – functions as values, lambdas and the `? :` operator
+
+type Op = i32 fn(i32);
+
+i32 fn double(i32 x) { return x * 2; }
+i32 fn negate(i32 x) { return -x; }
+
+// Takes a function as a parameter.
+i32 fn apply(i32 fn(i32) f, i32 x) {
+    return f(x);
+}
+
+// Returns a function.
+Op fn make(bool neg) {
+    if (neg) {
+        return negate;
+    }
+    return double;
+}
+
+void fn main() {
+    i32 fn(i32) f = double;          // a named function as a value
+    print(f(21));                    // 42
+
+    print(apply(negate, 5));         // -5
+    print(make(false)(5));           // 10
+
+    // lambdas: short form and block form
+    triple := i32 fn(i32 x) => x * 3;
+    print(apply(triple, 5));         // 15
+    print(apply(i32 fn(i32 x) => {
+        if (x > 0) { return x; }
+        return -x;
+    }, -7));                         // 7
+
+    hello := void fn() => { print("ahoj"); };
+    hello();
+
+    a := 7;
+    x := a > 5 ? 1 : 0;              // ternary operator
+    print(x);                        // 1
+    print(a % 2 == 0 ? "sudé" : "liché");
+}

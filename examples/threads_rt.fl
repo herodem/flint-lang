@@ -1,0 +1,33 @@
+// Threads of the C runtime (the base for a future std::thread).
+// `flint run examples/threads_rt.fl` should print 400000 and [10, 20, 30, 40].
+use std::sync::Atomic;
+
+extern "C" u64 fn flint_thread_spawn(extern "C" void fn(const* mut void) f, const* mut void arg);
+extern "C" void fn flint_thread_join(u64 handle);
+
+static Atomic<i32> HITS = own Atomic::new(0);
+
+extern "C" void fn work(const* mut void arg) {
+    for (mut i := 0; i < 100000; i++) {
+        HITS += 1;
+    }
+    unsafe {
+        p := (* mut i32)arg;
+        *p = *p * 10;
+    }
+}
+
+void fn main() {
+    mut i32[4] slots = [1, 2, 3, 4];
+    mut u64[4] hs = [0; 4];
+    unsafe {
+        for (mut i := 0; i < 4; i++) {
+            hs[i] = flint_thread_spawn(work, (* mut void)&mut slots[i]);
+        }
+        for (mut i := 0; i < 4; i++) {
+            flint_thread_join(hs[i]);
+        }
+    }
+    print(HITS.load(Ordering::SeqCst));
+    print(slots);
+}

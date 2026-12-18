@@ -1,0 +1,84 @@
+struct Point { i32 x; i32 y; }
+
+impl Printable for Point {
+    void fn write(this, mut Writer out) {
+        out.format("({0}, {1})", this.x, this.y);
+    }
+}
+
+enum Shape { Circle(f64), Rect { f64 w, f64 h }, Empty }
+
+string fn pick(bool first) {
+    return first ? "first" : "second";
+}
+
+void fn greet(string name) {
+    print("Hello, {0}!", name);
+}
+
+own String fn shout(string text) {
+    mut s := own String::from(text);
+    s.append("!");
+    return s;
+}
+
+void fn showI(own Result<i32, string> r) {
+    match (r) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+}
+void fn showU(own Result<u8, string> r) {
+    match (r) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+}
+void fn showF(own Result<f64, string> r) {
+    match (r) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(e); }
+    }
+}
+
+void fn main() {
+    s := "Flint";
+    print(s);
+    greet(s);
+    print(pick(false));
+    mut name := own String::from("Ada");
+    name.append(" Lovelace");
+    greet(name);
+    print(name);
+    print(name.length());
+    print(name == "Ada Lovelace");
+    print("abc" < "abd");
+    t := own shout("hey");
+    print(t);
+    n := 42;
+    print(n.toString() + " is the answer");
+    print(string::format("{0,6}|{1,-6}|{2:F2}|{3:X}|{4:N0}|{5:P1}|{6:E2}", 7, "ab", 3.14159, 255, 1234567, 0.256, 12345.678));
+    print("{0} and {1}", true, 2.5);
+    p := Point { x = 3, y = 4 };
+    print(p);
+    print("point {0}", p);
+    print(p.toString());
+    print([1, 2, 3]);
+    print((1, "two", 3.0));
+    print(Shape::Circle(2.5));
+    print(Shape::Rect { w = 2.0, h = 3.0 });
+    print(Shape::Empty);
+    Option<i32> o = Some(5);
+    print(o);
+    showI(own i32::parse(" 123 "));
+    showI(own i32::parse("12x"));
+    showU(own u8::parse("-5"));
+    showU(own u8::parse("300"));
+    showF(own f64::parse("2.5e3"));
+    showF(own f64::parse("1e400"));
+    showF(own f64::parse("999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"));
+    print(bool::parse("true").or(false));
+    print(7.compare(3));
+    print("b".compare("a"));
+    print(1.5.equals(1.5));
+}
