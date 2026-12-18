@@ -1,0 +1,112 @@
+# Builds the Flint compiler for Windows, Linux and macOS, runs the tests and
+# offers the result for download.
+#
+#   - on every push to main and on every pull request
+#   - by hand: GitHub -> Actions -> "Build" -> "Run workflow"
+#   - a tag like `v0.3.0` also publishes a GitHub Release with the downloads
+#
+# Each download (`flint-<os>.zip` / `.tar.gz`) has the `flint` program, the `std` folder
+# it needs next to it, the examples and the specification.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # clang is preinstalled on the runner, so the native compiler tests run too
+      - run: clang --version
+      - run: cargo test --release
+
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, exe: flint.exe }
+          - { name: linux-x64,   os: ubuntu-latest,  exe: flint }
+          - { name: macos-arm64, os: macos-latest,   exe: flint }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+
+      - name: Package
+        shell: bash
+        run: |
+          out=dist/flint-${{ matrix.name }}
+          mkdir -p "$out"
+          cp target/release/${{ matrix.exe }} "$out/"
+          cp -r std examples README.md SPEC.md SPEC.cs.md "$out/"
+
+      - name: Smoke test (interpreter)
+        shell: bash
+        run: dist/flint-${{ matrix.name }}/${{ matrix.exe }} run --interp examples/hello.fl
+
+      # an archive keeps the program executable on Linux and macOS
+      - name: Archive
+        shell: bash
+        run: |
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip -bso0 flint-${{ matrix.name }}.zip flint-${{ matrix.name }}
+          else
+            tar czf flint-${{ matrix.name }}.tar.gz flint-${{ matrix.name }}
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flint-${{ matrix.name }}
+          path: dist/flint-${{ matrix.name }}.*
+
+  vscode:
+    name: VS Code extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - working-directory: editors/vscode
+        run: npx --yes @vscode/vsce package --allow-missing-repository --skip-license
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flint-vscode
+          path: editors/vscode/*.vsix
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build, vscode]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          generate_release_notes: true
