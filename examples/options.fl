@@ -105,8 +105,8 @@ void fn main() {
     Option<i32> nothing = None;
     print(nothing == None);             // true
 
-    t := Tree::Leaf(7);
-    Tree<string> p = Tree::Pair("x", "y");
+    t := own Tree::Leaf(7);
+    Tree<string> p = own Tree::Pair("x", "y");
     print(t.show());
     print(p.show());
     print(Tree<f64>::Empty.show());

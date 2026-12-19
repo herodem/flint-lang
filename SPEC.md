@@ -268,7 +268,7 @@ void fn main() {
 }
 ```
 
-- **Each use of a `const` is a new value**, like a literal written there (Rust's `const`): `h := H { s = NAME }`, `mut s := NAME;` owns its text; `own NAME` is not needed. A `const` has no address (`&NAME` is an error) and never changes.
+- **Each use of a `const` is a new value**, like a literal written there (Rust's `const`): `h := own H { s = NAME }`, `mut s := NAME;` owns its text; `own NAME` is not needed. A `const` has no address (`&NAME` is an error) and never changes.
 - **A compile-time value** may use literals, operators, casts, arrays, tuples, structs, enum values, other `const`s and `static`s (in any order, but not in a cycle) and calls of **`const fn`** functions and of built-in functions (`T::parse`, `copy`, ...; not `toString`, `string::format` or `+` on text, which need the heap, §4.5). A variable, a `static mut`, `print`, a lambda, a function value or `try` there is a compile error.
 - **Array lengths and counts** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) need an integer `const` computed from numbers and other integer `const`s (calls of `const fn` are not evaluated for lengths yet). Inside a type only a number or a name is allowed (`i32[MAX]`, not `i32[MAX * 2]`). A `static` or a normal variable as a length is an error that suggests `const`.
 - **`const fn`** (`const i32 fn f(...)`, also methods `const i32 fn sum(this)`, `pub const ...`) is a function that may run while compiling. Its body may only call other `const fn` functions and built-in functions, and it may not print, use a `static mut` (read or write), call a function value, or call trait methods of a type parameter other than the built-in `compare` / `equals` / `toString`. It may use loops, local variables (also `mut`), `const`s, `static`s and `panic`. A `const fn` can also be called normally while the program runs. The functions of `std::math` are `const fn`.
@@ -297,7 +297,7 @@ void fn tick() {
 | `static T NAME = v;` | no | once; every use reads it (a move type is lent) |
 | `static mut T name = v;` | yes, from any function, only inside `unsafe { }` | once |
 
-- **`static` versus `const`:** a `static` exists once and every use reads (borrows) it, so it cannot be stored or given away without `.copy()`: `h := H { s = NAME.copy() }`. In a native compiler a `static` is "one copy in memory, used by reference" (it has one address), a `const` is "copied into the code at every use".
+- **`static` versus `const`:** a `static` exists once and every use reads (borrows) it, so it cannot be stored or given away without `.copy()`: `h := own H { s = NAME.copy() }`. In a native compiler a `static` is "one copy in memory, used by reference" (it has one address), a `const` is "copied into the code at every use".
 - The value of a global (also the start value of a `static mut`) follows the rules for compile-time values (§5.2). A value computed while the program runs (reading a file, asking the user) belongs in a variable in `main` that is passed on. **[OPEN]** a once-initialised global like Rust's `OnceLock` may come later in the standard library.
 - The old forms are errors with a hint: a global without `const`/`static` (`i32 X = 1;`, `mut i32 x = 0;`), `inline` (now `const`) and `readonly` (removed).
 - **Globals always own their values.** `own NAME` and storing a move-type `static` somewhere (`take(own W)`, `H { s = W }`, `return W` from a function returning a borrow) are errors: use `NAME.copy()`. `g = value;` on a `static mut` needs an owned value, like a struct field. A local variable or a parameter cannot have the name of a global, a global not the name of a function or a type.
@@ -318,14 +318,29 @@ Every value has exactly one owner. When the owner goes out of scope, the value i
 | copy | numbers, `bool`, function types, `copy struct` | copy, `a` stays valid | error – `own` is not needed |
 | move | `string`, `struct` (without `copy`) | `b` **borrows** `a` (section 7) | move, `a` is no longer valid |
 
-A new value (a literal, the result of an expression, a struct literal, the result of an `own` function) always belongs to the variable it is stored in. A call of a function that gives a new value is marked `own` (7.6):
+A new value (a literal, the result of an expression, a struct literal, the result of an `own` function) always belongs to the variable it is stored in. A call of a function that gives a new value is marked `own` (7.6), and so is a literal of a move type that gets an owner:
 
 ```
 name := "Flint";          // name owns the text
 total := add(1, 2);       // a number: always a copy
 hero := own create("Jan"); // a new value from an `own` function
-p := Point { x = 1, y = 2 };
+p := Point { x = 1, y = 2 };                   // `copy struct`: no `own`
+jan := own Player { name = own String::from("Jan"), score = 0 };   // a move type: `own`
 ```
+
+**`own` before literals.** A struct literal, an array literal, a tuple literal or an enum value with data (including `Some(...)`, `Ok(...)`, `Err(...)`) of a **move type** is marked `own` where it gets an owner, so every transfer of ownership is visible and the reader also sees what kind of type it is:
+
+| Where | Example |
+|-------|---------|
+| a new variable | `p := own Player { ... };`, `Player p = own Player { ... };` |
+| assignment | `p = own Player { ... };`, `team.leader = own Player { ... };` |
+| an `own` parameter | `team.add(own Player { ... });` |
+
+- `own` goes only before the **outermost** literal; the literals inside it are part of it and are not marked: `t := own Team { leader = Player { ... } };`, `players := own [Player { ... }, Player { ... }];`, `pair := own (Player { ... }, 5);`, `x := own Some(Player { ... });`.
+- No `own`: for copy types (`pt := Point { x = 1, y = 2 };` – `own` there is an error), for a temporary that gets no owner (`(Player { ... }).print();`, a read-only parameter `show(Player { ... })`), after `return` (the function already says `own`), and for variants without data (`Option<Player> o = None;`).
+- A type parameter `T` without the `Copy` constraint counts as a move type (`own [a, b]` of `T` values).
+- Calls of `own` functions keep their `own` everywhere, also inside literals: `Player { name = own String::from("Jan") }`.
+- A missing or extra `own` is a compile error whose hint shows the fixed code.
 
 ### 6.2 Giving a value away with `own`
 
@@ -569,7 +584,13 @@ r := mut jan;                         // Person is a plain struct: a borrow for 
 r.age = 31;                           // through a borrow: the same `.`
 ```
 
-A single field can be read or borrowed, but not given away; use `own p.name.copy()`.
+A single field can be read, borrowed, or **given away** out of a variable that owns its value (a partial move, like Rust): `n := own p.name;`, `take(own p.name)`, or a method with `own this` called on the field (`p.name.intoBytes()`). After that:
+
+- the other fields of `p` can still be used (`p.score`), but neither the field nor `p` as a whole (`show(p)`, `own p`, `p.copy()`) – a compile error names the field that is gone;
+- assigning the field again (`p.name = own String::from("Eva");`) makes `p` whole again;
+- when `p` ends, only the fields it still has are cleaned up.
+
+A field cannot be given away out of a borrow (`Player p` parameter, `r := jan`), out of a global, out of an array element, or out of a struct with `Drop` (it is cleaned up as a whole); give away a copy then: `own p.name.copy()`.
 
 ### 9.3 Methods
 
@@ -595,7 +616,9 @@ impl Person {
 | `fn retire(own this)` | `jan.retire()` | given away (copy structs are copied) |
 
 - The receiver of a method is **not** marked at the call (`list.push(1)`, `jan.retire()`), as in C# or Java. The checker still enforces the rules; an error message points at the call that changed or gave away the value.
-- Methods with `this` can be called on a temporary value (`make().sum()`); methods with `mut this` need a variable.
+- Methods can be called on a temporary value (`make().sum()`, `(Counter { n = 0 }).inc()`). A temporary lives until the end of its statement (`;`) – then it is cleaned up (`Drop` runs there) – so a borrow of it cannot be kept in a variable: `x := make().first();` is an error with the hint to store the value first (like Rust's "temporary value dropped while borrowed").
+- **Chaining:** a method that returns a borrow for changing (`mut Builder fn add(mut this, i32 n) { ...; return mut this; }`) passes it on to the next call, like Rust's `&mut self`: `b.add(1).add(2);` changes `b` (which must be changeable). A method that returns a read-only borrow cannot be followed by a `mut this` method.
+- A method with `own this` needs a value it can take: a variable that owns it, a field of one (see 9.2) or a new temporary value. Called on the result of a function that only lends a value (`t.first().consume()`), it is an error, like Rust's "cannot move out of a reference".
 - A field holding a function is called like a method: `button.on_click()`.
 - A method and a field of a struct cannot have the same name.
 - A struct can be printed and compared once it implements `Printable`, `Equatable` or `Comparable` (section 16).
@@ -729,7 +752,7 @@ mut a, b := (1, 2);         // `mut` per name
 
 ```
 s := own "Eva".copy();
-p := (own s, 20);              // the tuple owns its elements: give `s` away (or `own s.copy()`)
+p := own (own s, 20);          // the tuple owns its elements: give `s` away (or `own s.copy()`)
 show(p);                       // read borrow – `void fn show((string, i32) p)`
 birthday(mut p);               // `void fn birthday(mut (string, i32) p) { p.1++; }`
 name, age := own p;            // taking apart needs an owned tuple
@@ -770,7 +793,7 @@ There are three ways to handle a `Result`:
 **Why this syntax.** `match` reads like `switch` in C# and `match` in Python, and makes forgetting the error case impossible. `try` (a word, not Rust's `?`) reads naturally to a C#/Python programmer and does not clash with the `? :` operator. `.or(...)` covers the common "use a default" case in one call.
 
 **Rules.**
-- `Ok(...)` / `Err(...)` take their type from where they go: a return type, a typed variable (`Result<i32, string> r = Ok(1);`), a parameter. `r := Ok(1);` is an error (the error type is unknown).
+- `Ok(...)` / `Err(...)` take their type from where they go: a return type, a typed variable (`Result<i32, string> r = own Ok(1);`), a parameter. `r := Ok(1);` is an error (the error type is unknown).
 - `Result<T, E>` is a copy type when `T` and `E` are; `Result<i32, string>` is a move type. A function returning it as a new value is therefore written `own Result<i32, string> fn ...`, and keeping a call's result in a variable is marked: `r := own i32::parse(s);`. Inside `match (...)`, `try`, `.or()`, `print` and operators no marker is needed.
 - `match`, `try`, `.or()`, `.unwrap()` and `.expect()` **use the `Result` up**: a variable that owns it cannot be used afterwards (`r` is given away, as with `own r`). A borrowed `Result` must be copied first (`own r.copy()`).
 - `match` counts like `if` for `return` (a function ends on every path when every arm returns) and for moves (a value given away in one arm may have been given away afterwards).
@@ -1158,7 +1181,7 @@ Collections like `List<T, N>` (§17.6) need room for `N` values before they have
 
 ```
 unsafe {
-    T[N] items = [undefined; N];       // N elements without a value (no `T` value is needed)
+    T[N] items = own [undefined; N];   // N elements without a value (no `T` value is needed)
     removed := own items[i];          // takes an element out; its place is `undefined` again
 }
 ```
@@ -1222,8 +1245,8 @@ impl<A, B> Pair<A, B> {
     own Pair<B, A> fn swap(this) { return Pair<B, A> { first = own this.second.copy(), second = own this.first.copy() }; }
 }
 
-Pair<string, i32> p = Pair { first = "age", second = 30 };   // arguments found from the fields
-q := Pair<i32, bool> { first = 1, second = true };           // or written out
+Pair<string, i32> p = own Pair { first = "age", second = 30 };   // arguments found from the fields
+q := own Pair<i32, bool> { first = 1, second = true };           // or written out
 ```
 
 - A generic struct is always used with arguments (`Pair<string, i32>`); `Pair` alone is an error, except in a struct literal, where the arguments are found from the field values or the expected type.
@@ -1245,7 +1268,7 @@ impl<T, i32 N> Stack<T, N> where T : Copy {
 
 i32 fn sum<i32 N>(i32[N] values) { ... }   // N found from the array: sum([1, 2, 3])
 
-mut s := Stack<u8, 16> { items = [0; 16], count = 0 };
+mut s := own Stack<u8, 16> { items = [0; 16], count = 0 };
 ```
 
 - `N` can be an array length (`T[N]`, `[v; N]`) and a value of its type inside the code.
@@ -1408,7 +1431,7 @@ impl Drop for File {
 **`Deref` and `DerefMut`: automatic dereference** (like Rust). A type that wraps one value (`Box<T>`, the guard of a `Mutex`, a struct of the program) lets the value inside be used directly through it:
 
 ```
-mut b := own Box::new(Player { name = own String::from("Jan"), hp = 10 });
+mut b := own Box::new(own Player { name = own String::from("Jan"), hp = 10 });
 print(b.hp);          // b.deref().hp
 b.hp = 20;            // b.derefMut().hp = 20
 b.heal(5);            // b.derefMut().heal(5)  (`heal` takes `mut this`)
@@ -1913,7 +1936,7 @@ extern "C" struct Pt {                   // fields laid out like the C struct
 }
 
 void fn main() {
-    mut p := Pt { x = 2, y = 3 };
+    mut p := own Pt { x = 2, y = 3 };
     mut name := own String::from("HOME");
     unsafe {                             // C code is not checked: calls only inside `unsafe`
         print(sqrt(2.0));
@@ -1982,7 +2005,7 @@ void fn main() {
 
 - What is imported: functions (as `pub extern "C"`, called inside `unsafe`), structs (`extern "C" struct` with their fields; a struct whose fields are not in the header or cannot be used, e.g. with bit fields or unions inside, has no fields: only pointers to it are used), enum values and object-like `#define` constants of numbers, simple expressions (`(1 << 3)`) and texts (`const`), and `typedef` names of numbers and structs (`pub type uLong = u64;`).
 - Types: `char` → `u8` (text is `* const u8`, see `cText()`/`String::fromC`), `int` → `i32`, `long` → `i64` (`i32` on Windows), `size_t` → `u64`, `const T*` → `* const T`, `T*` → `* mut T`, `T**` → `* mut* mut T` (a parameter starts with `const*`: `const* mut T p`), enums → `i32`, function pointers → `* mut void` (pass `ptr::nullMut()` for none).
-- Variadic functions (`printf`) are imported with `...`.
+- Variadic functions (`printf`) are imported with `...`. The Windows C runtime (UCRT) defines `printf` and its relatives only `inline` in `stdio.h`; to use them, ask for the real functions like Rust's `libc` crate does: `defines = ["_NO_CRT_STDIO_INLINE"]` and `libs = ["legacy_stdio_definitions"]` in `[c]` of `flint.toml` (18.4).
 - Not imported (with the reason, shown when the name is used): functions with structs or unions by value or `long double`, `static`/`inline` functions, macros with parameters, global variables of the library. Names that start with `_` are left out.
 - The header is looked for in the folder of the file, the project folder, folders given with `-I DIR` (`flint run/build/check -I include`, or the environment variable `FLINT_CFLAGS`), and clang's system folders. The library itself is linked as in 18.2 (`-l sqlite3`, `--link file.c`).
 - The module is written to `build/c/<name>.fl` (readable, with a list of what was not imported) and made again only when the header or a file it includes changes.
@@ -2070,7 +2093,7 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 - Generics: methods with their own type parameters, generic functions as values, traits for built-in types, number parameters of enums
 - Heap: `Rc` (shared ownership), a map and a set on the heap, `drop(x)` and plain blocks `{ }` to end a value earlier, calling `mut` methods on elements (`list[0].push(1)`)
 - Several patterns in one `match` arm, `match` as an expression; short forms for `Option` (`T?`, `?.`, `??`) are possible later
-- Giving away single fields of a struct, more precise field borrows
+- More precise field borrows
 - Borrows stored in struct fields
 - Project file (name, version, dependencies); warnings for unused `use` and for private types in `pub` signatures
 - Explicit lifetime annotations (optional)

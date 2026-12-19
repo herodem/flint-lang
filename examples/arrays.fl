@@ -65,7 +65,7 @@ void fn main() {
     }
 
     // Arrays of structs are listed with commas (a struct is never copied by itself).
-    mut team := [Player { name = "Jan", score = 3 }, Player { name = "Eva", score = 5 }];
+    mut team := own [Player { name = "Jan", score = 3 }, Player { name = "Eva", score = 5 }];
     foreach (mut p in team) {
         p.score += 10;
     }

@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -157,7 +157,7 @@ f64 fn area(Shape s) {
 }
 
 void fn main() {
-    Shape[4] shapes = [Shape::Circle(1.0), Shape::Point(1.5, 2.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Empty];
+    Shape[4] shapes = own [Shape::Circle(1.0), Shape::Point(1.5, 2.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Empty];
     foreach (s in shapes) {
         print(s);
         print(area(s));
@@ -186,7 +186,7 @@ fn short_patterns_without_enum_name() {
 enum Shape { Circle(f64), Empty }
 
 void fn main() {
-    s := Shape::Circle(4.0);
+    s := own Shape::Circle(4.0);
     match (s) {
         Circle(r) => { print(r); }
         Empty => { print("empty"); }
@@ -215,7 +215,7 @@ void fn show(Message m) {
 }
 
 void fn main() {
-    m := Message::Text(own String::from("hello"));
+    m := own Message::Text(own String::from("hello"));
     show(m);
     show(m);
     match (m) {
@@ -288,7 +288,7 @@ fn match_pattern_errors() {
         r#"
 enum Shape { Circle(f64), Rect { f64 w, f64 h } }
 void fn main() {
-    s := Shape::Circle(1.0);
+    s := own Shape::Circle(1.0);
     match (s) {
         Shape::Circle { r } => { }
         Shape::Rect(a, b) => { }
@@ -321,11 +321,11 @@ fn creating_variants_wrongly() {
 enum Shape { Circle(f64), Rect { f64 w, f64 h }, Empty }
 void fn main() {
     a := Shape::Circle;
-    b := Shape::Empty(1);
-    c := Shape::Circle(1.0, 2.0);
-    d := Shape::Rect { w = 1.0 };
+    b := own Shape::Empty(1);
+    c := own Shape::Circle(1.0, 2.0);
+    d := own Shape::Rect { w = 1.0 };
     e := Shape::Triangle;
-    f := Shape::Circle("x");
+    f := own Shape::Circle("x");
 }
 "#,
         &[
@@ -459,7 +459,7 @@ fn borrowed_data_keeps_the_enum_borrowed() {
         r#"
 enum Message { Text(string), Quit }
 void fn main() {
-    mut m := Message::Text("a");
+    mut m := own Message::Text("a");
     match (m) {
         Message::Text(t) => {
             m = Message::Quit;
@@ -480,7 +480,7 @@ fn enum_with_data_is_not_copied_implicitly() {
 enum Message { Text(string), Quit }
 void fn take(own Message m) { }
 void fn main() {
-    m := Message::Text("a");
+    m := own Message::Text("a");
     take(m);
 }
 "#,

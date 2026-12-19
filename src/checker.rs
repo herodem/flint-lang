@@ -168,6 +168,68 @@ enum VarState {
     Unset(Span),
     /// Set on some paths only (in one branch of an `if`, or in a loop).
     MaybeUnset(Span),
+    /// Some fields were given away (`p.name.intoBytes()`, `own p.name`): the
+    /// other fields can still be used, the whole value not (like Rust).
+    Partial(Vec<PartMove>),
+}
+
+/// A field given away out of a variable: its path (`["pos", "name"]`).
+#[derive(Clone, Debug, PartialEq)]
+struct PartMove {
+    path: Vec<String>,
+    at: Span,
+    /// Given away only on some paths (in a branch, in a loop).
+    maybe: bool,
+}
+
+/// The name of the variable a place made of fields and indexes starts with.
+fn field_chain_root(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(n) => Some(n.clone()),
+        Expr::Field { base, .. } | Expr::Index { base, .. } => field_chain_root(&base.0),
+        Expr::Deref(inner) => field_chain_root(&inner.0),
+        _ => None,
+    }
+}
+
+/// Whether one path of fields starts with the other.
+fn path_prefix(a: &[String], b: &[String]) -> bool {
+    a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+/// The variable at the start of a place made of fields (`p.pos.x`), with the
+/// path of fields that belongs to it. Fields after an index or `*` belong to an
+/// element, so they are left out (`p.items[0].name` gives `["items"]`).
+fn field_chain(e: &Expr) -> Option<(Span, Vec<String>)> {
+    let mut names: Vec<String> = Vec::new();
+    let mut cur = e;
+    loop {
+        match cur {
+            Expr::Field { base, field } => {
+                names.push(field.0.clone());
+                if let Expr::Var(_) = base.0 {
+                    names.reverse();
+                    return Some((base.1.clone(), names));
+                }
+                cur = &base.0;
+            }
+            Expr::Index { base, .. } => {
+                names.clear();
+                if let Expr::Var(_) = base.0 {
+                    return Some((base.1.clone(), names));
+                }
+                cur = &base.0;
+            }
+            Expr::Deref(inner) => {
+                names.clear();
+                if let Expr::Var(_) = inner.0 {
+                    return Some((inner.1.clone(), names));
+                }
+                cur = &inner.0;
+            }
+            _ => return None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +267,9 @@ enum Origin {
     },
     /// Something the caller lent to this function through a parameter.
     Param,
+    /// A temporary value (a struct literal, the result of a call): it lives
+    /// only until the end of the statement (`;`), like in Rust.
+    Temp(Span),
 }
 
 struct Var {
@@ -422,6 +487,21 @@ struct Checker {
     /// An expression where a call needs no `own` / `mut` marker (an argument
     /// of a read-only parameter, a returned borrow).
     marker_optional: Option<(usize, usize)>,
+    /// The next call checked is the receiver of a method (`b.add(1).add(2)`):
+    /// a `mut` borrow it returns stays a borrow.
+    chain_recv: bool,
+    /// The value of a place that gives a new value an owner (`p := ...`,
+    /// `p = ...`, `t.leader = ...`, an `own` argument): a literal of a move
+    /// type is marked `own` there (`p := own Player { ... }`).
+    own_lit_site: Option<(usize, usize)>,
+    /// The type of the value at `own_lit_site`, once checked.
+    own_lit_ty: Option<Ty>,
+    /// The fields used after a variable (`p.pos.x` gives `["pos", "x"]` for
+    /// the span of `p`): a variable with some fields given away can still be
+    /// used for its other fields.
+    part_hint: HashMap<(usize, usize), Vec<String>>,
+    /// `resolve_place` is for the target of `=`.
+    assign_target: bool,
     /// Origins of the borrow produced by the last checked expression.
     origins: Vec<Origin>,
     builtins: HashSet<(usize, usize)>,
@@ -611,6 +691,11 @@ fn check_with(program: &Program, sugar: bool) -> Result<Info, Vec<Diag>> {
         write_through: HashSet::new(),
         mut_arg: false,
         marker_optional: None,
+        chain_recv: false,
+        own_lit_site: None,
+        own_lit_ty: None,
+        part_hint: HashMap::new(),
+        assign_target: false,
         origins: Vec::new(),
         builtins: HashSet::new(),
         loops: Vec::new(),
@@ -1095,6 +1180,24 @@ fn merge(a: &VarState, b: &VarState) -> VarState {
         | (VarState::MaybeMoved(s), _)
         | (_, VarState::Moved(s))
         | (_, VarState::MaybeMoved(s)) => VarState::MaybeMoved(s.clone()),
+        (VarState::Partial(x), VarState::Partial(y)) => {
+            let mut out: Vec<PartMove> = x
+                .iter()
+                .map(|m| match y.iter().find(|n| n.path == m.path) {
+                    Some(n) => PartMove { maybe: m.maybe || n.maybe, ..m.clone() },
+                    None => PartMove { maybe: true, ..m.clone() },
+                })
+                .collect();
+            for n in y {
+                if !x.iter().any(|m| m.path == n.path) {
+                    out.push(PartMove { maybe: true, ..n.clone() });
+                }
+            }
+            VarState::Partial(out)
+        }
+        (VarState::Partial(x), VarState::Ok) | (VarState::Ok, VarState::Partial(x)) => {
+            VarState::Partial(x.iter().map(|m| PartMove { maybe: true, ..m.clone() }).collect())
+        }
         (VarState::Unset(s), VarState::Unset(_)) => VarState::Unset(s.clone()),
         (VarState::Unset(s) | VarState::MaybeUnset(s), _) | (_, VarState::Unset(s) | VarState::MaybeUnset(s)) => {
             VarState::MaybeUnset(s.clone())
@@ -2733,6 +2836,7 @@ impl Checker {
                     ..
                 } => self.add_loan(target, mutable, Some(holder), span),
                 Origin::Param => self.vars[holder].from_param = true,
+                Origin::Temp(span) => self.temp_kept(&span, &format!("`{}`", self.vars[holder].name)),
             }
         }
     }
@@ -2750,6 +2854,57 @@ impl Checker {
                 self.add_loan(*target, *mutable, None, span.clone());
             }
         }
+    }
+
+    /// A literal that makes a new value: its kind and a short text of it
+    /// (`Player { ... }`, `[...]`, `Some(...)`). `None` for other expressions.
+    fn literal_kind(&self, e: &Expr) -> Option<(&'static str, String)> {
+        match e {
+            Expr::StructLit { name, .. } => Some(("struct literal", format!("{} {{ ... }}", name.0))),
+            Expr::Array(_) | Expr::ArrayRepeat { .. } => Some(("array literal", "[...]".to_string())),
+            Expr::Tuple(_) => Some(("tuple literal", "(...)".to_string())),
+            Expr::Variant { ty, variant, args, .. } if !self.is_enum_fn(ty, variant) && variant.0 != "from" => {
+                let enum_name = if ty.0 == "Option" { String::new() } else { format!("{}::", ty.0) };
+                match args {
+                    VariantArgs::Tuple(..) => Some(("enum value", format!("{enum_name}{}(...)", variant.0))),
+                    VariantArgs::Named(_) => Some(("enum value", format!("{enum_name}{} {{ ... }}", variant.0))),
+                    // A variant without data holds nothing that could be owned (`None`).
+                    VariantArgs::None => None,
+                }
+            }
+            Expr::Call(callee, _) if self.is_result_ctor(callee) => match &callee.0 {
+                Expr::Var(n) => Some(("`Result` value", format!("{n}(...)"))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Marks `value` as the value that gets an owner here (see `own_lit_site`).
+    fn own_site(&mut self, value: &Spanned<Expr>) {
+        self.own_lit_site = Some((value.1.start, value.1.end));
+        self.own_lit_ty = None;
+    }
+
+    /// After checking the value of an owner site: a literal of a move type
+    /// written without `own`. `line` shows the fixed code, with `{}` for the value.
+    fn literal_own_check(&mut self, value: &Spanned<Expr>, line: &str) {
+        self.own_lit_site = None;
+        let Some(t) = self.own_lit_ty.take() else { return };
+        if t.is_unknown() || t.is_copy() || t.is_ref() || t.base == Type::Void {
+            return;
+        }
+        let Some((kind, text)) = self.literal_kind(&value.0) else { return };
+        self.err(&value.1, format!("this {kind} makes a new `{}`, which gets an owner here, so it must be marked `own`", t.base))
+            .label("ownership is given here")
+            .help(format!("write `{}`", line.replace("{}", &format!("own {text}"))));
+    }
+
+    /// A borrow of a temporary value would be kept past the end of its statement.
+    fn temp_kept(&mut self, temp: &Span, holder: &str) {
+        self.err(temp, "this temporary value ends at the end of the statement, but a borrow of it is kept")
+            .label(format!("borrowed by {holder}"))
+            .help("store the value in a variable first, e.g. `v := own ...;`, and call the method on `v`");
     }
 
     /// What the borrow stored in variable `id` points to.
@@ -2786,7 +2941,7 @@ impl Checker {
                     span,
                     reborrow,
                 },
-                Origin::Param => Origin::Param,
+                o => o,
             })
             .collect()
     }
@@ -2894,6 +3049,20 @@ impl Checker {
                     .help(format!("give it a value first: `{name} = ...;`"));
                 false
             }
+            VarState::Partial(parts) => {
+                let m = parts[0].clone();
+                let field = format!("{name}.{}", m.path.join("."));
+                let (msg, note) = if m.maybe {
+                    (format!("`{name}` may have been partly given away: `{field}`"), "given away here (in a branch or in an earlier loop iteration)")
+                } else {
+                    (format!("`{name}` was partly given away: `{field}`"), "given away here")
+                };
+                self.err(span, msg)
+                    .label("the whole value is used here")
+                    .note(m.at, note)
+                    .help(format!("its other fields can still be used; to use `{name}` as a whole, give `{field}` a new value first (`{field} = ...;`), or give away a copy instead (`.copy()`)"));
+                false
+            }
             VarState::MaybeUnset(at) => {
                 self.err(span, format!("`{name}` may be used before it gets a value"))
                     .label("used here")
@@ -2902,6 +3071,105 @@ impl Checker {
                 false
             }
         }
+    }
+
+    /// Like `check_not_moved`, for a part of a variable (`path` of fields):
+    /// fine when only other fields were given away. `assign`: the part gets a
+    /// new value here, which may put back a field that was given away.
+    fn check_part_not_moved(&mut self, id: usize, path: &[String], span: &Span, assign: bool) -> bool {
+        let VarState::Partial(parts) = self.states[id].clone() else {
+            return self.check_not_moved(id, span);
+        };
+        if path.is_empty() && !assign {
+            return self.check_not_moved(id, span);
+        }
+        let hit = parts.iter().find(|m| {
+            if assign {
+                m.path.len() < path.len() && path_prefix(&m.path, path)
+            } else {
+                path_prefix(&m.path, path) || path_prefix(path, &m.path)
+            }
+        });
+        let Some(m) = hit.cloned() else { return true };
+        let name = &self.vars[id].name;
+        let field = format!("{name}.{}", m.path.join("."));
+        let msg = if m.maybe {
+            format!("`{field}` may have been given away")
+        } else {
+            format!("`{field}` was given away and cannot be used any more")
+        };
+        self.err(span, msg)
+            .label("used here")
+            .note(m.at, "given away here")
+            .help(format!("give `{field}` a new value first (`{field} = ...;`), or give away a copy instead (`.copy()`)"));
+        false
+    }
+
+    /// `own p.name` / `p.name.intoBytes()` with `own this`: a field is given
+    /// away out of a variable that owns its value, like a partial move in Rust.
+    /// Returns whether it is allowed (errors are reported).
+    fn move_field(&mut self, e: &Spanned<Expr>, span: &Span) -> bool {
+        let text = place_text(&e.0).unwrap_or_default();
+        let Some((vspan, path)) = field_chain(&e.0) else { return false };
+        let plain_fields = {
+            let mut cur = &e.0;
+            let mut ok = true;
+            while let Expr::Field { base, .. } = cur {
+                cur = &base.0;
+            }
+            if !matches!(cur, Expr::Var(_)) {
+                ok = false;
+            }
+            ok
+        };
+        let root_name = match field_chain_root(&e.0) {
+            Some(n) => n,
+            None => return false,
+        };
+        let Some(id) = self.lookup(&root_name) else { return false };
+        if !plain_fields || path.is_empty() {
+            self.err(span, format!("cannot give away `{text}`: it is inside an array or behind a pointer"))
+                .help(format!("give away a copy: `own {text}.copy()`"));
+            return false;
+        }
+        if !self.check_part_not_moved(id, &path, &vspan, false) {
+            return false;
+        }
+        let v = &self.vars[id];
+        if v.global.is_some() {
+            self.err(span, format!("cannot give away `{text}`: `{root_name}` is a global variable"))
+                .help(format!("give away a copy: `own {text}.copy()`"));
+            return false;
+        }
+        if v.ty.is_ref() {
+            self.err(span, format!("cannot give away `{text}`: `{root_name}` is only borrowed"))
+                .label("borrowed, not owned")
+                .help(format!("give away a copy: `own {text}.copy()`"));
+            return false;
+        }
+        // A value with `Drop` cleans itself up as a whole, so no part can be taken out (like Rust).
+        let mut t = Ty::value(v.ty.base);
+        for f in &path {
+            if crate::types::implements(t.base, "std::core::Drop") {
+                self.err(span, format!("cannot give away `{text}`: `{}` has the trait `Drop`, so it is cleaned up as a whole", t.base))
+                    .help(format!("give away a copy: `own {text}.copy()`"));
+                return false;
+            }
+            match self.member_of(t.base, f) {
+                Some(ft) => t = ft,
+                None => return false,
+            }
+        }
+        self.access(id, Access::Move, &vspan);
+        let mut parts = match self.states[id].clone() {
+            VarState::Partial(p) => p,
+            _ => Vec::new(),
+        };
+        parts.retain(|m| !path_prefix(&path, &m.path));
+        parts.push(PartMove { path, at: span.clone(), maybe: false });
+        self.states[id] = VarState::Partial(parts);
+        self.moves.insert((e.1.start, e.1.end));
+        true
     }
 
     // ----- places ---------------------------------------------------------
@@ -3037,7 +3305,17 @@ impl Checker {
             self.missing_var(name, span);
             return None;
         };
-        if !self.check_not_moved(root, span) {
+        let mut part = Vec::new();
+        for seg in &place.path {
+            match seg {
+                Seg::Field(f) => part.push(f.0.clone()),
+                _ => {
+                    break;
+                }
+            }
+        }
+        let assign = std::mem::take(&mut self.assign_target) && part.len() == place.path.len();
+        if !self.check_part_not_moved(root, &part, span, assign) {
             return None;
         }
         self.const_global_use(root, span);
@@ -3281,7 +3559,7 @@ impl Checker {
                     .iter()
                     .filter_map(|o| match o {
                         Origin::Local { target, .. } => Some(self.vars[*target].name.clone()),
-                        Origin::Param => None,
+                        _ => None,
                     })
                     .collect();
                 let help = match targets.as_slice() {
@@ -3385,6 +3663,7 @@ impl Checker {
                             name.0
                         ));
                 }
+                self.own_site(value);
                 let (var_ty, origins) = match ty {
                     Some(te) => match self.resolve_type(te, false, false) {
                         Some(t) => {
@@ -3412,6 +3691,11 @@ impl Checker {
                         }
                     }
                 };
+                let line = match ty {
+                    Some(te) => format!("{}{} {} = {{}};", if *mutable { "mut " } else { "" }, te.0, name.0),
+                    None => format!("{}{} := {{}};", if *mutable { "mut " } else { "" }, name.0),
+                };
+                self.literal_own_check(value, &line);
                 let id = self.declare(name, var_ty, *mutable);
                 self.hold(id, origins);
                 false
@@ -3422,11 +3706,13 @@ impl Checker {
                 false
             }
             Stmt::Assign { target, value } => {
+                self.own_site(value);
                 if target.is_plain_var() {
                     self.assign_var(&target.root, value);
                 } else {
                     self.assign_field(target, value);
                 }
+                self.literal_own_check(value, &format!("{} = {{}};", place_string(target)));
                 self.take_origins();
                 false
             }
@@ -4803,6 +5089,13 @@ impl Checker {
             _ => {}
         }
         for o in origins {
+            if let Origin::Temp(at) = &o {
+                self.err(&v.1, "cannot return a borrow of a temporary value")
+                    .label("the temporary ends with this statement")
+                    .note(at.clone(), "the temporary value is made here")
+                    .help(format!("return a new value instead: `own {} fn ...`", ret.base));
+                continue;
+            }
             if let Origin::Local {
                 target,
                 span: at,
@@ -4974,7 +5267,10 @@ impl Checker {
 
     /// `p.x = value;`
     fn assign_field(&mut self, target: &Place, value: &Spanned<Expr>) {
-        let Some(info) = self.resolve_place_mut(target) else {
+        self.assign_target = true;
+        let info = self.resolve_place_mut(target);
+        self.assign_target = false;
+        let Some(info) = info else {
             self.check_expr(value, None, Ctx::Read);
             return;
         };
@@ -4982,6 +5278,18 @@ impl Checker {
         let action = format!("change `{}`", place_string(target));
         if self.check_changeable(info.root, &target.root.1, &action) {
             self.access(info.root, Access::Write, &target.root.1);
+        }
+        // `p.name = ...` puts back a field that was given away.
+        if let VarState::Partial(parts) = self.states[info.root].clone() {
+            let mut path = Vec::new();
+            for seg in &target.path {
+                match seg {
+                    Seg::Field(f) => path.push(f.0.clone()),
+                    _ => return,
+                }
+            }
+            let left: Vec<PartMove> = parts.into_iter().filter(|m| !path_prefix(&path, &m.path)).collect();
+            self.states[info.root] = if left.is_empty() { VarState::Ok } else { VarState::Partial(left) };
         }
     }
 
@@ -5090,6 +5398,9 @@ impl Checker {
             return t;
         }
         let (mut t, mut origins) = self.check_expr_inner(e, expected, ctx);
+        if self.own_lit_site == Some((e.1.start, e.1.end)) {
+            self.own_lit_ty = Some(t);
+        }
         if matches!(e.0, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. }) {
             self.note_one_access(e, t.base);
         }
@@ -5910,7 +6221,8 @@ impl Checker {
         };
         let ty = self.vars[id].ty;
         let base = Ty::value(ty.base);
-        if !self.check_not_moved(id, span) {
+        let part = self.part_hint.remove(&(span.start, span.end)).unwrap_or_default();
+        if !self.check_part_not_moved(id, &part, span, false) {
             return (base, Vec::new());
         }
         self.const_global_use(id, span);
@@ -5967,6 +6279,7 @@ impl Checker {
     fn check_call(&mut self, e: &Spanned<Expr>, ctx: Ctx, marker: Option<Mode>) -> (Ty, Vec<Origin>) {
         // Read before the arguments are checked: they set it for themselves.
         let optional = ctx == Ctx::Read || self.marker_optional == Some((e.1.start, e.1.end));
+        let chain = std::mem::take(&mut self.chain_recv);
         // `inc(mut c.at(0))` / `return mut c.at(0);` may keep a borrowed number, a variable may not.
         let lends_number = self.mut_arg;
         let (t, o) = match &e.0 {
@@ -5986,7 +6299,7 @@ impl Checker {
         if t.is_unknown() || t.base == Type::Void {
             return (t, o);
         }
-        if t.reference == RefKind::Mut && t.is_copy() && marker != Some(Mode::Mut) {
+        if t.reference == RefKind::Mut && t.is_copy() && marker != Some(Mode::Mut) && !chain {
             // `mut i32 fn` used as a value: the number is copied.
             self.value_results.insert((e.1.start, e.1.end));
             return (Ty::value(t.base), Vec::new());
@@ -6060,12 +6373,29 @@ impl Checker {
             return r;
         }
         let text = place_text(&inner.0).unwrap_or_else(|| "...".to_string());
-        if let Expr::Call(callee, _) = &inner.0 {
-            if self.is_result_ctor(callee) {
-                self.err(span, "`own` is not needed: this is already a new value")
-                    .help("remove `own`");
-                return self.check_expr_inner(inner, expected, ctx);
+        if let Some((kind, lit)) = self.literal_kind(&inner.0) {
+            // `p := own Player { ... }` – a new value gets its owner.
+            let at_site = self.own_lit_site == Some((span.start, span.end));
+            self.own_lit_site = None;
+            let (t, o) = if matches!(inner.0, Expr::Call(..)) {
+                self.check_expr_inner(inner, expected, ctx)
+            } else {
+                let t = self.check_expr(inner, expected, ctx);
+                (t, self.take_origins())
+            };
+            if t.is_unknown() {
+            } else if t.is_copy() {
+                self.err(span, format!("`own` is not allowed here: `{}` is a copy type, its values are simply copied", t.base))
+                    .help(format!("write just `{lit}`"));
+            } else if ctx == Ctx::Return {
+                self.err(span, "`own` is not written at `return`: the function already says that it gives a new value")
+                    .help(format!("write `return {lit};`"));
+            } else if !at_site {
+                self.err(span, format!("`own` is written only before a {kind} that gets an owner"))
+                    .label("this value has no owner of its own here")
+                    .help(format!("write just `{lit}`; `own` goes before the outermost literal stored in a variable or field, or given to an `own` parameter"));
             }
+            return (t, o);
         }
         if let Expr::Call(..) | Expr::MethodCall { .. } = inner.0 {
             if matches!(inner.0, Expr::Call(..)) {
@@ -6091,10 +6421,18 @@ impl Checker {
         let (name, nspan) = match &inner.0 {
             Expr::Var(n) => (n.clone(), inner.1.clone()),
             Expr::Field { .. } => {
-                let t = self.check_expr(inner, expected, Ctx::Read);
-                self.err(span, format!("cannot give away `{text}`: a single field cannot be taken out of a struct"))
-                    .help(format!("give away a copy: `own {text}.copy()`"));
-                return (t, Vec::new());
+                // `own p.name`: the field is given away (a partial move, like Rust).
+                let errors = self.errors.len();
+                let t = self.peek_type_in(inner, Ctx::Read);
+                if self.errors.len() == errors && !t.is_unknown() {
+                    if t.is_copy() {
+                        self.err(span, format!("`own` is not needed: `{t}` is copied automatically"))
+                            .help(format!("write just `{text}`"));
+                    } else {
+                        self.move_field(inner, span);
+                    }
+                }
+                return (Ty::value(t.base), Vec::new());
             }
             Expr::Index { .. } if self.unsafe_depth > 0 => {
                 // Inside `unsafe` an element can be taken out; its place is then
@@ -6573,6 +6911,9 @@ impl Checker {
         field: &Spanned<String>,
         ctx: Ctx,
     ) -> (Ty, Vec<Origin>) {
+        if let Some((vspan, path)) = field_chain(&whole.0) {
+            self.part_hint.entry((vspan.start, vspan.end)).or_insert(path);
+        }
         let bt = self.check_expr(base, None, Ctx::Read);
         self.take_origins();
         if field.0 == "length" && matches!(bt.base, Type::Struct(_)) && !self.has_field(bt.base, "length") && self.view_elem(bt.base).is_none() {
@@ -6619,8 +6960,8 @@ impl Checker {
             }
             _ => {
                 let help = match text {
-                    Some(t) => format!("use `own {t}.copy()`; moving single fields out of a struct is not supported yet"),
-                    None => "use `.copy()`; moving single fields out of a struct is not supported yet".to_string(),
+                    Some(t) => format!("write `own {t}` to give the field away, or `own {t}.copy()` to keep it"),
+                    None => "use `.copy()` to keep the value".to_string(),
                 };
                 self.err(&field.1, format!("cannot give away field `{}` (type `{ft}`) of a struct", field.0))
                     .help(help);
@@ -7037,7 +7378,8 @@ impl Checker {
             // `this` – lent for reading; a temporary is simply read.
             Some(Mode::Read) => match place {
                 Some(info) => {
-                    let ok = self.check_not_moved(info.root, &recv.1);
+                    let part = field_chain(&recv.0).map(|(_, p)| p).unwrap_or_default();
+                    let ok = self.check_part_not_moved(info.root, &part, &recv.1, false);
                     if !ok {
                         return unknown();
                     }
@@ -7057,8 +7399,8 @@ impl Checker {
                     }
                 }
                 None => {
-                    self.check_expr(recv, None, Ctx::Read);
-                    self.take_origins();
+                    let (_, o) = self.temp_receiver(recv);
+                    recv_origins = Self::with_mutability(o, false);
                 }
             },
             // `mut this` – lent for changing; the variable must allow changes.
@@ -7070,14 +7412,31 @@ impl Checker {
                     return self.call_with(fn_ty, args, span, what, Vec::new());
                 }
                 let Some(info) = place else {
-                    self.check_expr(recv, None, Ctx::Read);
-                    self.take_origins();
-                    self.err(&recv.1, format!("`{m}` changes `this`; call it on a variable"))
-                        .help("store the value in a variable first");
-                    self.check_args_read(args);
-                    return unknown();
+                    if matches!(recv.0, Expr::Field { .. } | Expr::Index { .. }) {
+                        // `make().part.inc()` – a part of a temporary.
+                        self.check_expr(recv, None, Ctx::Read);
+                        self.take_origins();
+                        self.err(&recv.1, format!("`{m}` changes `this`, but this is a part of a temporary value"))
+                            .help("store the value in a variable first");
+                        self.check_args_read(args);
+                        return unknown();
+                    }
+                    // A temporary (`(Counter { n = 0 }).inc()`) lives until the end of
+                    // the statement; a `mut` borrow returned by a call
+                    // (`b.add(1).add(2)`) is passed on to the next call.
+                    let (t, o) = self.temp_receiver(recv);
+                    if t.reference == RefKind::Shared {
+                        let text = place_text(&recv.0).map(|t| format!("`{t}`")).unwrap_or("this call".into());
+                        self.err(&recv.1, format!("`{m}` changes `this`, but {text} only lends the value for reading"))
+                            .help("the method that gives the value must return a borrow for changing (`mut T fn ...` with `return mut ...;`)");
+                        self.check_args_read(args);
+                        return unknown();
+                    }
+                    recv_origins = Self::with_mutability(o, true);
+                    return self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, ret, recv_origins);
                 };
-                if !self.check_not_moved(info.root, &recv.1) {
+                let part = field_chain(&recv.0).map(|(_, p)| p).unwrap_or_default();
+                if !self.check_part_not_moved(info.root, &part, &recv.1, false) {
                     return unknown();
                 }
                 let text = place_text(&recv.0).unwrap_or_default();
@@ -7126,11 +7485,27 @@ impl Checker {
                             }
                         }
                     }
+                    (Expr::Field { .. }, Some(_)) => {
+                        // `p.name.intoBytes()`: the field is given away, the other
+                        // fields of `p` stay usable (a partial move, like Rust).
+                        self.peek_type_in(recv, Ctx::Read);
+                        self.move_field(recv, &recv.1);
+                    }
                     (_, Some(_)) => {
                         let text = place_text(&recv.0).unwrap_or_default();
                         self.check_expr(recv, None, Ctx::Read);
-                        self.err(&recv.1, format!("`{m}` takes `own this`, which would give away a field of a struct"))
+                        self.err(&recv.1, format!("`{m}` takes `own this`, which would take a value out of an array or from behind a pointer"))
                             .help(format!("call it on a copy: `{text}.copy().{m}(...)`"));
+                    }
+                    (Expr::Call(..) | Expr::MethodCall { .. }, None) => {
+                        // `pick(a, b).consume()`: a borrowed value cannot be given away.
+                        let (t, _) = self.temp_receiver(recv);
+                        if t.is_ref() {
+                            let text = place_text(&recv.0).map(|t| format!("`{t}`")).unwrap_or("this call".into());
+                            self.err(&recv.1, format!("`{m}` takes `own this`, but {text} only lends the value"))
+                                .label("borrowed, not owned")
+                                .help(format!("call it on your own copy: `....copy().{m}(...)`"));
+                        }
                     }
                     (_, None) => {
                         self.check_expr(recv, None, Ctx::Read);
@@ -7139,6 +7514,47 @@ impl Checker {
                 self.take_origins();
             }
         }
+        self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, ret, recv_origins)
+    }
+
+    /// The receiver of a method that is not a variable: a call or a temporary
+    /// value. Gives its type (a borrow stays a borrow) and what it borrows; a
+    /// temporary that is not a borrow is `Origin::Temp`.
+    fn temp_receiver(&mut self, recv: &Spanned<Expr>) -> (Ty, Vec<Origin>) {
+        let (t, o) = if matches!(recv.0, Expr::Call(..) | Expr::MethodCall { .. }) {
+            self.chain_recv = true;
+            let r = self.check_call(recv, Ctx::Read, None);
+            self.chain_recv = false;
+            if r.0.reference == RefKind::Mut {
+                // A look at the type of the receiver may have marked it as copied.
+                self.value_results.remove(&(recv.1.start, recv.1.end));
+            }
+            r
+        } else {
+            let t = self.check_expr(recv, None, Ctx::Read);
+            self.take_origins();
+            (t, Vec::new())
+        };
+        if t.is_ref() {
+            (t, o)
+        } else {
+            (t, vec![Origin::Temp(recv.1.clone())])
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_method_call(
+        &mut self,
+        effects_key: Option<String>,
+        b: Type,
+        m: String,
+        what: String,
+        span: &Span,
+        fn_ty: Ty,
+        args: &[Spanned<Expr>],
+        ret: Ty,
+        recv_origins: Vec<Origin>,
+    ) -> (Ty, Vec<Origin>) {
         match (&effects_key, b) {
             (None, Type::Param(_)) if self.const_ctx.is_some() && !matches!(m.as_str(), "compare" | "equals" | "toString") => {
                 let ctx = self.const_ctx.unwrap();
@@ -7718,8 +8134,12 @@ impl Checker {
                         strip_marker(a)
                     }
                     Expr::Own(inner) if !matches!(inner.0, Expr::Call(..) | Expr::MethodCall { .. }) => {
+                        let shown = match self.literal_kind(&inner.0) {
+                            Some((_, lit)) => lit,
+                            None => t.clone(),
+                        };
                         self.err(&a.1, format!("{what} only reads this argument; it does not take ownership"))
-                            .help(format!("write just `{t}`"));
+                            .help(format!("write just `{shown}`"));
                         strip_marker(a)
                     }
                     _ => a.clone(),
@@ -7754,7 +8174,9 @@ impl Checker {
                         return Vec::new();
                     }
                 }
+                self.own_site(a);
                 self.check_expr_expect(a, base, Ctx::Own);
+                self.literal_own_check(a, "{}");
             }
         }
         self.take_origins()

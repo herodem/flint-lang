@@ -108,7 +108,7 @@ void fn main() {
     report("speed", 42);
     describe(Circle { r = 1.0 });
 
-    pair := Pair { first = "age", second = 30 };   // Pair<string, i32>
+    pair := own Pair { first = "age", second = 30 };   // Pair<string, i32>
     print(pair.getFirst());
     print(pair);
 

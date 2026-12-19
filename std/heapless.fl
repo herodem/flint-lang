@@ -135,7 +135,7 @@ impl<T, i32 N> List<T, N> {
     /// Removes all values (the capacity stays).
     pub void fn clear(mut this) {
         unsafe {
-            this.items = [undefined; N];
+            this.items = own [undefined; N];
         }
         this.count = 0;
     }

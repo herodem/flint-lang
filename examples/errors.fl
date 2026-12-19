@@ -45,8 +45,8 @@ void fn main() {
     mut count := 1;
     alias := mut count;  // simple values are always copied, never borrowed
 
-    owner := Named { name = "x" };
-    other := Named { name = owner.name };   // a field cannot be given away
+    owner := own Named { name = "x" };
+    other := own Named { name = owner.name };   // a field cannot be given away
     add_k := i32 fn(i32 q) => q + k;        // a lambda cannot use `k` (no closures yet)
 }
 

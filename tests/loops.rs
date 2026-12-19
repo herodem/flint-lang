@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -273,7 +273,7 @@ fn borrow_declared_in_loop_ends_with_the_round() {
     run_ok(
         r#"struct P { i32 x; }
 void fn main() {
-    mut a := P { x = 1 };
+    mut a := own P { x = 1 };
     for (mut i := 0; i < 3; i++) {
         v := mut a;
         v.x++;
@@ -290,8 +290,8 @@ fn borrow_kept_across_rounds_is_checked() {
     check_err(
         r#"struct P { i32 x; }
 void fn main() {
-    mut a := P { x = 1 };
-    mut b := P { x = 2 };
+    mut a := own P { x = 1 };
+    mut b := own P { x = 2 };
     mut v := mut b;
     for (mut i := 0; i < 3; i++) {
         a.x = v.x;

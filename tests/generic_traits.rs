@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -65,6 +65,7 @@ fn run_ok(src: &str) -> String {
 }
 
 /// A program that runs into a runtime error (in both): the interpreter's stderr.
+#[allow(dead_code)]
 fn run_fails(src: &str) -> String {
     let (ok, _, err) = run_mode(src, true);
     assert!(!ok, "expected a runtime error");
@@ -103,10 +104,10 @@ void fn main() {
     print(c.convert());
     print(twice(c));
     print(c.again());
-    w := Wrap<f64> { inner = 2.5 };
+    w := own Wrap<f64> { inner = 2.5 };
     print(twice(w));
     print(conv<Celsius, f64>(Celsius { deg = 0.0 }));
-    n := Wrap<i32> { inner = 7 };
+    n := own Wrap<i32> { inner = 7 };
     print(n.again());
 }
 "#);
@@ -125,7 +126,7 @@ f64 fn twice<X>(X x) where X : Convert<f64> { return x.convert() * 2.0; }
 f64 fn three<X>(X x) where X : Convert { return 1.0; }
 f64 fn four<X>(X x) where X : Printable<i32> { return 1.0; }
 void fn main() {
-    w := Wrap<i32> { inner = 2 };
+    w := own Wrap<i32> { inner = 2 };
     print(twice(w));
 }
 "#);
@@ -249,7 +250,7 @@ void fn main() { }
 #[test]
 fn generic_code_uses_the_traits_receiver() {
     // The impl takes `this`, but generic code knows only the trait's `mut this`.
-    let src = "trait Bump { void fn bump(mut this); }\nstruct A { i32 n; }\nimpl Bump for A { void fn bump(this) { } }\nvoid fn twice<T>(T x) where T : Bump { x.bump(); }\nvoid fn main() { a := A { n = 1 }; a.bump(); twice(a); }\n";
+    let src = "trait Bump { void fn bump(mut this); }\nstruct A { i32 n; }\nimpl Bump for A { void fn bump(this) { } }\nvoid fn twice<T>(T x) where T : Bump { x.bump(); }\nvoid fn main() { a := own A { n = 1 }; a.bump(); twice(a); }\n";
     let dir = std::env::temp_dir().join(format!("flint_gt_recv_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("main.fl");
@@ -288,7 +289,7 @@ struct V { i32 x; }
 impl Name<i32> for V { string fn name(this) { return "i32"; } }
 impl Name<f64> for V { string fn name(this) { return "f64"; } }
 impl Name<i32> for V { string fn name(this) { return "again"; } }
-void fn main() { v := V { x = 1 }; print(v.name()); }
+void fn main() { v := own V { x = 1 }; print(v.name()); }
 "#);
     assert!(err.contains("already has `impl Name<i32>`"), "{err}");
     assert!(err.contains("has `name` from several impls"), "{err}");

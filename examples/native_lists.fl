@@ -68,8 +68,8 @@ void fn main() {
         print(tmp);
     }
     mut items := own List<Item>::new();
-    items.push(Item { name = own String::from("apple"), count = 3 });
-    items.push(Item { name = own String::from("plum"), count = 5 });
+    items.push(own Item { name = own String::from("apple"), count = 3 });
+    items.push(own Item { name = own String::from("plum"), count = 5 });
     print(items);
     items[0].count = 7;
     items[0].name = own String::from("APPLE");
@@ -80,7 +80,7 @@ void fn main() {
     if (i > 0) {
         consume(own s);
     }
-    m := Msg::Text(own String::from("hello"));
+    m := own Msg::Text(own String::from("hello"));
     match (m) {
         Msg::Text(t) => { print("text {0}", t); }
         Msg::Quit => { print("quit"); }
@@ -103,7 +103,7 @@ void fn main() {
     a := own List<i32>::of([1, 2]);
     b := own List<i32>::of([1, 2]);
     print(a == b);
-    big := own Box::new(Item { name = own String::from("boxed"), count = 1 });
+    big := own Box::new(own Item { name = own String::from("boxed"), count = 1 });
     print(big);
     print(big.get().name);
     print("stop at {0} with {1}", i, words[0]);

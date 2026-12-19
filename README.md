@@ -36,7 +36,7 @@ own Result<i32, string> fn parseScore(string text) {
 }
 
 void fn main() {
-    mut p := Player { name = own String::from("Jan"), score = 0 };
+    mut p := own Player { name = own String::from("Jan"), score = 0 };
     p.addPoints(10);                     // `p` is lent for changing: it must be `mut`
 
     match (parseScore("32")) {
@@ -55,7 +55,8 @@ Jan has 42 points
 What you can find in the language:
 
 - ownership and borrowing checked at compile time; only `mut` (the callee changes my value)
-  and `own` (I give my value away) are written, both at the definition and at the call
+  and `own` (I give my value away) are written, both at the definition and at the call;
+  a new value of a move type also shows that it gets an owner (`p := own Player { ... }`)
 - structs, enums with data, tuples, `match`, `Option` / `Result` with `try`
 - generics and traits (operator traits, `Deref`, indexers `impl Index<K>`), modules with `use` / `pub`
 - a standard library (`std::heap`, `std::sync` with `Atomic`, `Mutex`, `OnceLock`, threads, `std::math`, …)

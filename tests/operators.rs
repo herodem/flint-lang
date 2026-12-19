@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -65,6 +65,7 @@ fn run_ok(src: &str) -> String {
 }
 
 /// A program that runs into a runtime error (in both): the interpreter's stderr.
+#[allow(dead_code)]
 fn run_fails(src: &str) -> String {
     let (ok, _, err) = run_mode(src, true);
     assert!(!ok, "expected a runtime error");
@@ -131,8 +132,8 @@ impl Not for Name {
     }
 }
 void fn main() {
-    a := Name { text = own String::from("Jan") };
-    b := Name { text = own String::from("Novak") };
+    a := own Name { text = own String::from("Jan") };
+    b := own Name { text = own String::from("Novak") };
     c := a + b;
     print(c.text);
     print((!a).text);
@@ -224,7 +225,7 @@ void fn main() {
     w := v * 3.0;
     print(w.y);
     print(v * w);
-    mut t := Total { n = 1 };
+    mut t := own Total { n = 1 };
     t += 2;
     t++;
     t += Tens { n = 1 };

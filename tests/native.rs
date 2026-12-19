@@ -34,8 +34,8 @@ fn build(dir: &Path) -> (i32, String, String) {
         .unwrap();
     (
         out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
     )
 }
 
@@ -349,7 +349,7 @@ fn panic_stops_the_program() {
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "1\n");
     assert!(String::from_utf8_lossy(&out.stderr).contains("runtime error: panic: bad 1 (at "), "{:?}", out);
     let dir = project(&[("main.fl", "use std::heap::List;\nvoid fn main() {\n    mut l := own List<i32>::new();\n    print(l.remove(3));\n}\n")]);
     assert_eq!(build(&dir).0, 0);
@@ -468,7 +468,7 @@ fn c_functions_are_called() {
         extern \"C\" i64 fn count(const* const u8 s);\n\
         extern \"C\" f64 fn sqrt(f64 x);\n\
         void fn main() {\n\
-            mut p := Pt { x = 2, y = 3, tag = 0, w = 1.5 };\n\
+            mut p := own Pt { x = 2, y = 3, tag = 0, w = 1.5 };\n\
             mut t := own String::from(\"four\");\n\
             unsafe {\n\
                 print(area(&p));\n\
@@ -557,7 +557,10 @@ fn c_headers_are_imported() {
     let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/c_import");
     let read = |f: &str| std::fs::read_to_string(format!("{ex}/{f}")).unwrap();
     let (main, h, c) = (read("main.fl"), read("shapes.h"), read("shapes.c"));
-    let dir = project(&[("main.fl", main.as_str()), ("shapes.h", h.as_str()), ("shapes.c", c.as_str())]);
+    // The C runtime of Windows (UCRT) has `printf` only inline in `stdio.h`; like Rust's `libc`
+    // crate, the program asks for the real functions through the project file.
+    let toml = if cfg!(windows) { "[c]\ndefines = [\"_NO_CRT_STDIO_INLINE\"]\nlibs = [\"legacy_stdio_definitions\"]\n" } else { "" };
+    let dir = project(&[("main.fl", main.as_str()), ("shapes.h", h.as_str()), ("shapes.c", c.as_str()), ("flint.toml", toml)]);
     let lib = dir.join("shapes.c").to_string_lossy().to_string();
     let mut extra = vec!["--link", lib.as_str()];
     if !cfg!(windows) {
@@ -633,7 +636,7 @@ fn project_file_gives_main_and_libraries() {
     let ex = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/c_import");
     let read = |f: &str| std::fs::read_to_string(format!("{ex}/{f}")).unwrap();
     let (main, h, c) = (read("main.fl"), read("shapes.h"), read("shapes.c").replace("#include \"shapes.h\"", "#include \"../inc/shapes.h\""));
-    let libs = if cfg!(windows) { "" } else { "libs = [\"m\"]" };
+    let libs = if cfg!(windows) { "defines = [\"_NO_CRT_STDIO_INLINE\"]\nlibs = [\"legacy_stdio_definitions\"]" } else { "libs = [\"m\"]" };
     let toml = format!("# demo\n[project]\nname = \"demo\"\nmain = \"src/main.fl\"\n\n[c]\ninclude = [\"inc\"]\nlink = [\n  \"lib/shapes.c\",  # the library\n]\n{libs}\n");
     let dir = project(&[("flint.toml", toml.as_str())]);
     for (f, text) in [("src/main.fl", main.as_str()), ("inc/shapes.h", h.as_str()), ("lib/shapes.c", c.as_str())] {
@@ -647,7 +650,7 @@ fn project_file_gives_main_and_libraries() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let out = flint(&["run"], &dir.join("lib"));
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with("shapes 1.0, at most 16 shapes\n"));
+        assert!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").starts_with("shapes 1.0, at most 16 shapes\n"));
         let out = flint(&["build"], &dir);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(dir.join("src").join(if cfg!(windows) { "demo.exe" } else { "demo" }).exists());
@@ -875,7 +878,7 @@ fn inline_and_global_asm() {
         void fn main() {\n\
             print(add(40, 2));\n\
             mut i64 x = 5;\n\
-            mut P p = P { v = 0 };\n\
+            mut P p = own P { v = 0 };\n\
             unsafe {\n\
                 asm(\"add ${0}, {1}\", const 10, inout(reg) x);\n\
                 asm(\"lea 3({1}), {0}\", lateout(reg) p.v, in(reg) x);\n\
@@ -902,7 +905,7 @@ fn asm_errors() {
         void fn main() {\n\
             i32 a = 1;\n\
             i32 r;\n\
-            S s = S { x = 1 };\n\
+            S s = own S { x = 1 };\n\
             asm(\"nop\");\n\
             unsafe {\n\
                 asm(\"mov {0}, {1}\", out(reg) r);\n\
@@ -1013,7 +1016,7 @@ fn volatile_access() {
         let ll = std::fs::read_to_string(dir.join("build").join("main.ll")).unwrap();
         assert!(ll.contains("store volatile i32") && ll.contains("load volatile i32"), "{ll}");
     }
-    let dir = project(&[("main.fl", "struct S { i32 x; }\nvoid fn main() {\n u32 r = 1;\n const* const u32 q = &r;\n q.writeVolatile(2);\n S s = S { x = 1 };\n unsafe { (&s).readVolatile(); }\n}\n")]);
+    let dir = project(&[("main.fl", "struct S { i32 x; }\nvoid fn main() {\n u32 r = 1;\n const* const u32 q = &r;\n q.writeVolatile(2);\n S s = own S { x = 1 };\n unsafe { (&s).readVolatile(); }\n}\n")]);
     let (code, _, err) = flint_run(&dir, &["--interp"]);
     assert_eq!(code, 1);
     assert!(err.contains("only allowed inside `unsafe"), "{err}");

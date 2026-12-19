@@ -20,7 +20,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -156,12 +156,12 @@ fn missing_trait_is_reported_at_the_call() {
         r#"
 struct Point { i32 x; }
 T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
-void fn main() { a := Point { x = 1 }; b := Point { x = 2 }; m := max(a, b); }
+void fn main() { a := own Point { x = 1 }; b := own Point { x = 2 }; m := max(a, b); }
 "#,
         &["`Point` does not have the trait `Comparable`, which `T` of `max` needs", "impl Comparable for Point"],
     );
     check_err(
-        "struct P { i32 x; }\nvoid fn main() { p := P { x = 1 }; print(p == p); }",
+        "struct P { i32 x; }\nvoid fn main() { p := own P { x = 1 }; print(p == p); }",
         &["operator `==` cannot be used with `P`", "impl Equatable for P"],
     );
 }
@@ -200,7 +200,7 @@ void fn describe<S>(S s) where S : Shape { print(string::format("{0}: {1}", s.na
 void fn twice<T>(mut T c) where T : Counter { c.inc(); c.inc(); }
 void fn main() {
     describe(Circle { r = 2.0 });
-    mut c := C { n = 0 };
+    mut c := own C { n = 0 };
     twice(mut c);
     print(c.n);
 }
@@ -247,15 +247,15 @@ impl<A, B> Pair<A, B> {
     own Pair<B, A> fn swap(this) { return Pair<B, A> { first = own this.second.copy(), second = own this.first.copy() }; }
 }
 void fn main() {
-    mut p := Pair { first = own String::from("jan"), second = 3 };
+    mut p := own Pair { first = own String::from("jan"), second = 3 };
     print(p.getFirst());
     p.setSecond(9);
     q := own p.swap();
     print(q.first);
     print(q.second);
-    Pair<i32, bool> r = Pair { first = 1, second = true };
+    Pair<i32, bool> r = own Pair { first = 1, second = true };
     print(r.second);
-    n := Pair<Pair<i32, i32>, string> { first = Pair { first = 1, second = 2 }, second = "x" };
+    n := own Pair<Pair<i32, i32>, string> { first = Pair { first = 1, second = 2 }, second = "x" };
     print(n.first.second);
 }
 "#);
@@ -265,7 +265,7 @@ void fn main() {
 #[test]
 fn generic_struct_errors() {
     check_err(
-        "struct Pair<A, B> { A first; B second; }\nvoid fn main() { Pair p = Pair { first = 1, second = 2 }; }",
+        "struct Pair<A, B> { A first; B second; }\nvoid fn main() { Pair p = own Pair { first = 1, second = 2 }; }",
         &["`Pair` needs its type arguments"],
     );
     check_err(
@@ -344,7 +344,7 @@ impl<T, i32 N> Stack<T, N> where T : Copy {
     void fn push(mut this, T v) { this.items[this.count] = v; this.count++; }
 }
 void fn main() {
-    mut s := Stack<i32, 3> { items = [0; 3], count = 0 };
+    mut s := own Stack<i32, 3> { items = [0; 3], count = 0 };
     s.push(1); s.push(2); s.push(3); s.push(4);
 }
 "#, "out of bounds");
@@ -400,7 +400,7 @@ fn ownership_rules_apply_to_type_parameters() {
 struct P { i32 x; }
 T fn first<T>(T a, T b) { return a; }
 void fn take(own P p) { }
-void fn main() { a := P { x = 1 }; b := P { x = 2 }; f := first(a, b); take(own a); print(f.x); }
+void fn main() { a := own P { x = 1 }; b := own P { x = 2 }; f := first(a, b); take(own a); print(f.x); }
 "#,
         &["cannot give away `a` because it is borrowed"],
     );
@@ -418,7 +418,7 @@ fn borrowed_result_is_a_copy_for_copy_types() {
 struct Pair<A, B> { A first; B second; }
 impl<A, B> Pair<A, B> { A fn getFirst(this) { return this.first; } }
 void fn main() {
-    mut p := Pair { first = 1, second = "a" };
+    mut p := own Pair { first = 1, second = "a" };
     mut x := p.getFirst();
     p.first = 10;
     x++;

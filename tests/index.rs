@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -65,6 +65,7 @@ fn run_ok(src: &str) -> String {
 }
 
 /// A program that runs into a runtime error (in both): the interpreter's stderr.
+#[allow(dead_code)]
 fn run_fails(src: &str) -> String {
     let (ok, _, err) = run_mode(src, true);
     assert!(!ok, "expected a runtime error");
@@ -96,7 +97,7 @@ impl Config {
         panic("no such key");
     }
     void fn add(mut this, string key, i32 value) {
-        this.items.push(Entry { key = own String::from(key), value = value, hist = own List<i32>::new() });
+        this.items.push(own Entry { key = own String::from(key), value = value, hist = own List<i32>::new() });
     }
 }
 impl Index<string> for Config {
@@ -117,7 +118,7 @@ impl Index<i32> for Config {
 fn indexers_read_and_change() {
     let out = run_ok(&format!("{CONFIG}{}", r#"
 void fn main() {
-    mut c := Config { items = own List<Entry>::new() };
+    mut c := own Config { items = own List<Entry>::new() };
     c.add("port", 80);
     c.add("debug", 1);
     print(c["port"].value);
@@ -141,7 +142,7 @@ void fn main() {
 fn indexer_through_a_mutex_and_a_param() {
     let out = run_ok(&format!("{CONFIG}{}", r#"
 use std::sync::Mutex;
-static Mutex<Config> CFG = own Mutex::new(Config { items = own List<Entry>::new() });
+static Mutex<Config> CFG = own Mutex::new(own Config { items = own List<Entry>::new() });
 void fn bump(mut Config c, string key) {
     c[key].value += 10;
 }
@@ -153,7 +154,7 @@ void fn main() {
     }
     g := own CFG.lock();
     print((*g)["a"].value);
-    mut c := Config { items = own List<Entry>::new() };
+    mut c := own Config { items = own List<Entry>::new() };
     c.add("b", 5);
     bump(mut c, "b");
     print(c["b"].value);
@@ -251,7 +252,7 @@ void fn main() {
 fn indexer_through_a_wrapper() {
     let out = run_ok(&format!("{COUNTS}{}", r#"
 use std::sync::Mutex;
-static Mutex<Counts> WORDS = own Mutex::new(Counts { keys = own List<String>::new(), values = own List<i32>::new() });
+static Mutex<Counts> WORDS = own Mutex::new(own Counts { keys = own List<String>::new(), values = own List<i32>::new() });
 void fn count(string w) {
     mut g := own WORDS.lock();
     g[w] += 1;
@@ -278,7 +279,7 @@ struct Counter { i32 n; }
 impl Deref for Counter { type Target = i32; i32 fn deref(this) { return this.n; } }
 impl DerefMut for Counter { mut i32 fn derefMut(mut this) { return mut this.n; } }
 void fn main() {
-    mut c := Counter { n = 1 };
+    mut c := own Counter { n = 1 };
     *c += 5;
     (*c)++;
     print(*c);
@@ -317,7 +318,7 @@ void fn main() {
     mut g := own N.lock();
     inc(mut *g);
     print(*g);
-    mut bp := own Box::new(P { hp = 1 });
+    mut bp := own Box::new(own P { hp = 1 });
     heal(mut *bp);
     print((*bp).hp);
     mut c := own newCounts();
@@ -372,7 +373,7 @@ void fn setBlue(mut Col c) { c = Color::Blue; }
 "#;
     let out = run_ok(&format!("{src}{}", r#"
 void fn main() {
-    mut c := Counts { keys = own List<String>::new(), values = own List<int>::new() };
+    mut c := own Counts { keys = own List<String>::new(), values = own List<int>::new() };
     c["a"] += 1;
     c["a"]++;
     c["b"] = 5;
@@ -381,7 +382,7 @@ void fn main() {
     int x = c["a"];
     print(x);
     print(c["b"]);
-    mut p := Paint { c = Color::Red };
+    mut p := own Paint { c = Color::Red };
     setBlue(mut p.color());
     print(p.c);
     Col k = p.color();

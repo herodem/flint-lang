@@ -20,7 +20,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -54,6 +54,7 @@ fn check_err(src: &str, expected: &[&str]) {
     }
 }
 
+#[allow(dead_code)]
 fn example(name: &str) -> String {
     let path = format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(path).unwrap()
@@ -78,11 +79,11 @@ void fn main() {
 fn plain_struct_of_numbers_is_borrowed_not_copied() {
     // `q := p` borrows even though `P` has only numbers.
     check_err(
-        "struct P { i32 x; } void fn main() { mut p := P { x = 1 }; q := p; p.x = 2; print(q.x); }",
+        "struct P { i32 x; } void fn main() { mut p := own P { x = 1 }; q := p; p.x = 2; print(q.x); }",
         &["cannot change `p` because it is borrowed"],
     );
     check_err(
-        "struct P { i32 x; } void fn take(own P a) {} void fn main() { p := P { x = 1 }; take(own p); print(p.x); }",
+        "struct P { i32 x; } void fn take(own P a) {} void fn main() { p := own P { x = 1 }; take(own p); print(p.x); }",
         &["`p` was given away", "own p.copy()"],
     );
 }
@@ -90,7 +91,7 @@ fn plain_struct_of_numbers_is_borrowed_not_copied() {
 #[test]
 fn changing_a_borrowed_struct_suggests_copy() {
     check_err(
-        "struct P { i32 x; } void fn main() { p := P { x = 1 }; mut q := p; q.x = 2; }",
+        "struct P { i32 x; } void fn main() { p := own P { x = 1 }; mut q := p; q.x = 2; }",
         &[
             "`q` is a read-only borrow",
             "a plain struct is never copied by itself",
@@ -104,7 +105,7 @@ fn changing_a_borrowed_struct_suggests_copy() {
 fn explicit_copy_of_a_plain_struct() {
     let out = run_ok(
         r#"struct P { i32 x; string s; }
-void fn main() { a := P { x = 1, s = "a" }; mut b := own a.copy(); b.x = 2; print(a.x); print(b.x); }"#,
+void fn main() { a := own P { x = 1, s = "a" }; mut b := own a.copy(); b.x = 2; print(a.x); print(b.x); }"#,
     );
     assert_eq!(out, "1\n2\n");
 }

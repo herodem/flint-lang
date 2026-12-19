@@ -21,7 +21,7 @@ fn project(files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -108,7 +108,7 @@ use shapes;
 void fn main() {
     c := own shapes::Circle::new(2.0);
     print(c.area());
-    r := shapes::Rect { w = 2.0, h = 3.0 };
+    r := own shapes::Rect { w = 2.0, h = 3.0 };
     print(r.area());
     print(r.w);
     print(shapes::describe(shapes::Kind::Round));
@@ -206,7 +206,7 @@ void fn main() {
     print(Dog { n = "Rex" }.greet());
     Points p = 7;
     print(p + START);
-    o := u::Opt<i32>::Has(4);
+    o := own u::Opt<i32>::Has(4);
     match (o) {
         u::Opt::Has(v) => { print(v); }
         Nothing => { print("none"); }
@@ -464,7 +464,7 @@ fn prelude_names_can_be_replaced() {
 struct String { i32 n; }
 void fn drop(i32 x) { print(x); }
 void fn main() {
-    s := String { n = 3 };
+    s := own String { n = 3 };
     drop(s.n);
     t := "a" + "b";
     print(t);

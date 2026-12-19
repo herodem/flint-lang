@@ -39,8 +39,8 @@ void fn greet(string name) {
 
 void fn main() {
     // 2 + 3 * 4
-    e := Expr::Add(own Box::new(Expr::Num(2)),
-                   own Box::new(Expr::Mul(own Box::new(Expr::Num(3)), own Box::new(Expr::Num(4)))));
+    e := Expr::Add(own Box::new(own Expr::Num(2)),
+                   own Box::new(Expr::Mul(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
     print(eval(e));                          // 14
 
     // A list that grows.
@@ -59,8 +59,8 @@ void fn main() {
 
     // A list of owned values: the list owns them.
     mut conns := own List<Connection>::new();
-    conns.push(Connection { host = "db.local" });
-    conns.push(Connection { host = "cache.local" });
+    conns.push(own Connection { host = "db.local" });
+    conns.push(own Connection { host = "cache.local" });
     first := own conns.remove(0);
     print("got " + first.host);
     print("end of main");

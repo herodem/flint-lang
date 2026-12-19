@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -74,10 +74,10 @@ void fn eat(own Noisy n) { print("ate " + n.name); }
 fn drop_runs_when_the_owner_ends_in_reverse_order() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 void fn main() {
-    a := Noisy { name = "a" };
+    a := own Noisy { name = "a" };
     b := own make("b");
     if (true) {
-        c := Noisy { name = "c" };
+        c := own Noisy { name = "c" };
         print("block");
     }
     print("end");
@@ -90,8 +90,8 @@ void fn main() {
 fn a_moved_value_is_dropped_by_its_new_owner_only() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 void fn main() {
-    a := Noisy { name = "a" };
-    b := Noisy { name = "b" };
+    a := own Noisy { name = "a" };
+    b := own Noisy { name = "b" };
     eat(own a);
     c := own b;
     print("end");
@@ -104,7 +104,7 @@ void fn main() {
 fn a_value_moved_in_one_branch_is_dropped_once() {
     let src = format!("{NOISY}{}", r#"
 void fn main() {
-    a := Noisy { name = "a" };
+    a := own Noisy { name = "a" };
     if (COND) { eat(own a); }
     print("end");
 }
@@ -118,10 +118,10 @@ fn assigning_drops_the_old_value() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 struct Holder { Noisy n; }
 void fn main() {
-    mut x := Noisy { name = "1" };
-    x = Noisy { name = "2" };
-    mut h := Holder { n = Noisy { name = "3" } };
-    h.n = Noisy { name = "4" };
+    mut x := own Noisy { name = "1" };
+    x = own Noisy { name = "2" };
+    mut h := own Holder { n = Noisy { name = "3" } };
+    h.n = own Noisy { name = "4" };
     print("end");
 }
 "#));
@@ -136,7 +136,7 @@ own Noisy fn pass(own Noisy n) { return n; }
 void fn main() {
     print(len(make("temp")));
     foreach (i in 0..<2) {
-        t := Noisy { name = i == 0 ? "loop0" : "loop1" };
+        t := own Noisy { name = i == 0 ? "loop0" : "loop1" };
     }
     k := own pass(own make("kept"));
     print("end");
@@ -149,7 +149,7 @@ void fn main() {
 fn try_cleans_up_the_function_it_leaves() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 own Result<i32, string> fn twice(string text) {
-    guard := Noisy { name = "guard" };
+    guard := own Noisy { name = "guard" };
     v := try i32::parse(text);
     return Ok(v * 2);
 }
@@ -169,7 +169,7 @@ impl Drop for Pair {
     void fn drop(mut this) { print("drop pair of " + this.a.name); }
 }
 void fn main() {
-    p := Pair { a = Noisy { name = "x" }, b = Noisy { name = "y" } };
+    p := own Pair { a = Noisy { name = "x" }, b = Noisy { name = "y" } };
 }
 "#));
     assert_eq!(out, "drop pair of x\ndrop x\ndrop y\n");
@@ -181,7 +181,7 @@ fn drop_errors() {
     assert!(err.contains("`A` is a `copy struct`, so it cannot have `Drop`"), "{err}");
     let err = run_err("enum A { X }\nimpl Drop for A { void fn drop(mut this) { } }\nvoid fn main() { }\n");
     assert!(err.contains("only a struct can have `Drop`"), "{err}");
-    let err = run_err("struct A { i32 x; }\nimpl Drop for A { void fn drop(mut this) { } }\nvoid fn main() { mut a := A { x = 1 }; a.drop(); }\n");
+    let err = run_err("struct A { i32 x; }\nimpl Drop for A { void fn drop(mut this) { } }\nvoid fn main() { mut a := own A { x = 1 }; a.drop(); }\n");
     assert!(err.contains("`drop` is called automatically and cannot be called by hand"), "{err}");
     // `this` is enough where the trait has `mut this`, but not `own this`.
     let err = run_err("struct A { i32 x; }\nimpl Drop for A { void fn drop(own this) { } }\nvoid fn main() { }\n");
@@ -196,12 +196,12 @@ fn box_basics() {
 use std::heap::Box;
 struct P { i32 x; }
 void fn main() {
-    mut b := own Box<P>::new(P { x = 1 });
+    mut b := own Box<P>::new(own P { x = 1 });
     print(b.get().x);
     m := mut b.getMut();
     m.x = 7;
     print(b.get().x);
-    b.set(P { x = 8 });
+    b.set(own P { x = 8 });
     c := own b.copy();
     p := own b.take();
     print(p.x);
@@ -235,7 +235,7 @@ own Expr fn tree(i32 depth) {
     return Expr::Add(own Box::new(own tree(depth - 1)), own Box::new(own tree(depth - 1)));
 }
 void fn main() {
-    e := Expr::Add(own Box::new(Expr::Num(2)), own Box::new(Expr::Mul(own Box::new(Expr::Num(3)), own Box::new(Expr::Num(4)))));
+    e := Expr::Add(own Box::new(own Expr::Num(2)), own Box::new(Expr::Mul(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
     print(eval(e));
     print(eval(tree(5)));
     match (tree(1)) {
@@ -249,7 +249,7 @@ void fn main() {
 
 #[test]
 fn box_borrow_is_checked() {
-    let err = run_err("use std::heap::Box;\nstruct P { i32 x; }\nvoid fn main() { mut b := own Box<P>::new(P { x = 1 }); v := b.get(); b.set(P { x = 2 }); print(v.x); }\n");
+    let err = run_err("use std::heap::Box;\nstruct P { i32 x; }\nvoid fn main() { mut b := own Box<P>::new(own P { x = 1 }); v := b.get(); b.set(own P { x = 2 }); print(v.x); }\n");
     assert!(err.contains("cannot lend `b` for changing because it is borrowed"), "{err}");
     let err = run_err("use std::heap::Box;\nvoid fn main() { b := Box<i32>::new(1); }\n");
     assert!(err.contains("must be marked `own`"), "{err}");
@@ -295,8 +295,8 @@ use std::heap::List;
 void fn main() {
     mut l := own List<Noisy>::new();
     l.push(own make("1"));
-    l.push(Noisy { name = "2" });
-    l.push(Noisy { name = "3" });
+    l.push(own Noisy { name = "2" });
+    l.push(own Noisy { name = "3" });
     x := own l.remove(0);
     print("removed " + x.name);
     l.pop();

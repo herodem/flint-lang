@@ -14,7 +14,7 @@ void fn main() {
     c := own shapes::Circle::new(Vec2 { x = 1.0, y = 2.0 }, 3.0);
     print(string::format("circle at {0}, area {1:F2}", c.center(), c.area()));
 
-    r := shapes::Rect { size = Vec2 { x = 4.0, y = 2.5 } };   // all its fields are `pub`
+    r := own shapes::Rect { size = Vec2 { x = 4.0, y = 2.5 } };   // all its fields are `pub`
     print(string::format("rect area {0:F1}", r.area()));
 
     print(max(c.area(), r.area()));

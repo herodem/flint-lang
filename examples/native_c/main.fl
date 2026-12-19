@@ -23,7 +23,7 @@ extern "C" f64 fn sqrt(f64 x);
 extern "C" i32 fn puts(const* const u8 text);
 
 void fn main() {
-    mut p := Pt { x = 2, y = 3, tag = 0, w = 1.5 };
+    mut p := own Pt { x = 2, y = 3, tag = 0, w = 1.5 };
     mut hello := own String::from("Hello from Flint, printed by C");
     unsafe {
         print(area(&p));

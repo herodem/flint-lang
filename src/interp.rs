@@ -1560,6 +1560,12 @@ impl<'a> Interpreter<'a> {
                 *at_mut(&mut s.borrow_mut(), &path) = Value::Void;
                 Ok(v)
             }
+            // `own p.name` takes the field out; `p` no longer cleans it up.
+            Expr::Own(inner) if matches!(inner.0, Expr::Field { .. }) && self.info.moves.contains(&(inner.1.start, inner.1.end)) => {
+                let (s, path) = self.expr_ref(inner)?;
+                let v = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), Value::Void);
+                Ok(deref(v))
+            }
             // A move of a variable empties it (see `Expr::Var` above).
             // `f(mut *b)`: the value inside the wrapper (or behind the pointer).
             Expr::MutOf(inner) if matches!(inner.0, Expr::Deref(_)) => {

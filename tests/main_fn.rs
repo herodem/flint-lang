@@ -16,8 +16,8 @@ fn flint(cmd: &str, src: &str) -> (i32, String, String) {
     let _ = std::fs::remove_file(&path);
     (
         out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
     )
 }
 

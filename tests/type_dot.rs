@@ -21,7 +21,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {

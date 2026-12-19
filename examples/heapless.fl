@@ -49,8 +49,8 @@ void fn main() {
 
     // A list of structs.
     mut todo := own List<Task, 4>::new();
-    todo.push(Task { name = "shop", minutes = 30 });
-    todo.push(Task { name = "cook", minutes = 45 });
+    todo.push(own Task { name = "shop", minutes = 30 });
+    todo.push(own Task { name = "cook", minutes = 45 });
     todo[1].minutes = 40;
     foreach (t in todo) { print(string::format("{0}: {1} min", t.name, t.minutes)); }
     done := own todo.remove(0);

@@ -45,7 +45,7 @@ impl Config {
     /// The project of a file or folder: the nearest `flint.toml` in it or above it.
     pub fn find(start: &Path) -> Result<Option<Config>, String> {
         let start = if start.as_os_str().is_empty() { Path::new(".") } else { start };
-        let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+        let start = std::fs::canonicalize(start).map(plain_path).unwrap_or_else(|_| start.to_path_buf());
         let mut dir = if start.is_dir() { Some(start.as_path()) } else { start.parent() };
         while let Some(d) = dir {
             let f = d.join(FILE);
@@ -249,4 +249,28 @@ fn parse_value(v: &str) -> Option<Value> {
         return Some(Value::List(items));
     }
     (v == "true" || v == "false" || v.parse::<f64>().is_ok()).then_some(Value::Other)
+}
+
+/// A path from `canonicalize` without the Windows `\\?\` prefix (like the
+/// `dunce` crate): clang and other tools cannot follow `..` from such paths.
+pub fn plain_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    #[test]
+    fn verbatim_prefix_is_removed() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\Temp\x")), PathBuf::from(r"C:\Temp\x"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\srv\share")), PathBuf::from(r"\\srv\share"));
+        assert_eq!(plain_path(PathBuf::from("/tmp/x")), PathBuf::from("/tmp/x"));
+    }
 }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -65,6 +65,7 @@ fn run_ok(src: &str) -> String {
 }
 
 /// A program that runs into a runtime error (in both): the interpreter's stderr.
+#[allow(dead_code)]
 fn run_fails(src: &str) -> String {
     let (ok, _, err) = run_mode(src, true);
     assert!(!ok, "expected a runtime error");
@@ -93,16 +94,16 @@ impl Drop for Noisy { void fn drop(mut this) { print("drop " + this.id.toString(
 fn block_ends_its_variables() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 void fn main() {
-    a := Noisy { id = 1 };
+    a := own Noisy { id = 1 };
     {
-        b := Noisy { id = 2 };
+        b := own Noisy { id = 2 };
         x := 5;
         print(x);
     }
     print("after");
     for (mut i := 0; i < 3; i++) {
         {
-            n := Noisy { id = 10 + i };
+            n := own Noisy { id = 10 + i };
             if (i == 1) { continue; }
             if (i == 2) { break; }
             print("body");
@@ -132,11 +133,11 @@ fn drop_ends_a_value_now() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 use std::heap::Box;
 void fn main() {
-    a := Noisy { id = 1 };
-    b := Noisy { id = 2 };
+    a := own Noisy { id = 1 };
+    b := own Noisy { id = 2 };
     drop(own a);
     print("between");
-    bx := own Box::new(Noisy { id = 3 });
+    bx := own Box::new(own Noisy { id = 3 });
     drop(own bx);
     print("end");
 }

@@ -82,15 +82,15 @@ i32 fn main() {
     print(p != q);
     print(p < q);
 
-    c := Circle { r = 1.0 };
+    c := own Circle { r = 1.0 };
     print(c.doubled());
     print(Square { side = 2.0 }.doubled());
     print(totalArea(c, Circle { r = 2.0 }));
 
-    pair := Pair { first = 7, second = 2.5 };
+    pair := own Pair { first = 7, second = 2.5 };
     print(pair.getFirst());
     print(pair.getSecond());
-    Pair<bool, i64> other = Pair<bool, i64> { first = true, second = 9 };
+    Pair<bool, i64> other = own Pair<bool, i64> { first = true, second = 9 };
     print(other.getFirst());
 
     mut s := own Stack<i32, 4>::filled(0);

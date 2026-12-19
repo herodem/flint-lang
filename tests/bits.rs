@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -179,7 +179,7 @@ struct Flags { u8 bits; }
 impl BitOrAssign<u8> for Flags { void fn bitOrAssign(mut this, u8 value) { this.bits |= value; } }
 impl ShlAssign<i32> for Flags { void fn shlAssign(mut this, i32 n) { this.bits <<= n; } }
 void fn main() {
-    mut f := Flags { bits = 1 };
+    mut f := own Flags { bits = 1 };
     f |= 4;
     f <<= 1;
     print(f.bits);

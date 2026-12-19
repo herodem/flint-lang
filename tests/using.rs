@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -65,6 +65,7 @@ fn run_ok(src: &str) -> String {
 }
 
 /// A program that runs into a runtime error (in both): the interpreter's stderr.
+#[allow(dead_code)]
 fn run_fails(src: &str) -> String {
     let (ok, _, err) = run_mode(src, true);
     assert!(!ok, "expected a runtime error");
@@ -101,7 +102,7 @@ impl P {
 fn members_with_a_leading_dot() {
     let out = run_ok(&format!("{PLAYER}{}", r#"
 void fn main() {
-    mut player := P { x = 0, y = 0, hp = 1 };
+    mut player := own P { x = 0, y = 0, hp = 1 };
     using (mut p := mut player) {
         .x = 10;
         .y += 20;
@@ -123,12 +124,12 @@ void fn main() {
 fn using_ends_its_value() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 void fn main() {
-    using (n := Noisy { id = 1 }) {
+    using (n := own Noisy { id = 1 }) {
         print(.id);
     }
     print("after");
     for (mut i := 0; i < 3; i++) {
-        using (n := Noisy { id = 10 + i }) {
+        using (n := own Noisy { id = 10 + i }) {
             if (i == 1) { continue; }
             print("body");
         }
@@ -145,7 +146,7 @@ use std::sync::Mutex;
 use std::heap::{Box, List};
 static Mutex<List<i32>> DATA = own Mutex::new(own List<i32>::new());
 void fn main() {
-    mut player := P { x = 4, y = 0, hp = 1 };
+    mut player := own P { x = 4, y = 0, hp = 1 };
     using (mut p := mut player) {
         using (mut d := own DATA.lock()) {
             n := .length;
@@ -158,11 +159,11 @@ void fn main() {
         print(.length);
         print(g[1]);
     }
-    using (mut b := own Box::new(P { x = 1, y = 2, hp = 3 })) {
+    using (mut b := own Box::new(own P { x = 1, y = 2, hp = 3 })) {
         .x = 7;
         print(.sum());
     }
-    using (P t = P { x = 2, y = 3, hp = 0 }) {
+    using (P t = own P { x = 2, y = 3, hp = 0 }) {
         print(.sum());
     }
 }

@@ -69,7 +69,7 @@ void fn main() {
     print(sum(&numbers[0], 5));   // 15
     print(sum(&numbers[3], 2));   // 9
 
-    mut p := Point { x = 1, y = 2 };
+    mut p := own Point { x = 1, y = 2 };
     const* mut Point pp = &mut p;
     unsafe {
         (*pp).x = 40;

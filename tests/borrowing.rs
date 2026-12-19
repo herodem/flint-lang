@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -237,7 +237,7 @@ impl Box {
 }
 void fn fill(mut Box b) { b.bump(); b.label = "filled"; }
 void fn main() {
-    mut b := Box { label = "x", n = 1 };
+    mut b := own Box { label = "x", n = 1 };
     fill(mut b);
     print(b.get());
     l := b.label_of();
@@ -262,7 +262,7 @@ fn own_this_gives_the_receiver_away() {
         r#"
 struct P { i32 a; string n; }
 impl P { i32 fn eat(own this) { return this.a; } }
-void fn main() { p := P { a = 1, n = "x" }; p.eat(); p.eat(); }
+void fn main() { p := own P { a = 1, n = "x" }; p.eat(); p.eat(); }
 "#,
         &["`p` was given away"],
     );
@@ -271,7 +271,7 @@ void fn main() { p := P { a = 1, n = "x" }; p.eat(); p.eat(); }
 #[test]
 fn struct_field_needs_owned_value() {
     check_err(
-        "struct P { string n; }\nvoid fn main() { a := \"x\"; p := P { n = a }; }",
+        "struct P { string n; }\nvoid fn main() { a := \"x\"; p := own P { n = a }; }",
         &["storing `a` here would give it away", "own a"],
     );
 }
@@ -370,10 +370,10 @@ fn fields_change_through_a_borrow() {
         r#"
 struct P { string name; i32 a; }
 void fn main() {
-    mut p := P { name = "x", a = 1 };
+    mut p := own P { name = "x", a = 1 };
     mut q := mut p;
     q.a = 5;
-    q = P { name = "new", a = 9 };
+    q = own P { name = "new", a = 9 };
     print(p.a);
     print(q.name);
 }
@@ -387,8 +387,8 @@ fn mut_parameter_assignment_reaches_the_caller() {
     let out = run_ok(
         r#"
 struct P { string name; }
-void fn reset(mut P p) { p = P { name = "reset" }; }
-void fn main() { mut p := P { name = "x" }; reset(mut p); print(p.name); }
+void fn reset(mut P p) { p = own P { name = "reset" }; }
+void fn main() { mut p := own P { name = "x" }; reset(mut p); print(p.name); }
 "#,
     );
     assert_eq!(out, "reset\n");
@@ -405,7 +405,7 @@ fn reassigning_needs_mut_on_the_left() {
 #[test]
 fn read_borrow_cannot_change_fields() {
     check_err(
-        "struct P { i32 a; }\nvoid fn main() { p := P { a = 1 }; v := p; v.a = 2; }",
+        "struct P { i32 a; }\nvoid fn main() { p := own P { a = 1 }; v := p; v.a = 2; }",
         &["`v` is a read-only borrow"],
     );
 }
@@ -413,7 +413,7 @@ fn read_borrow_cannot_change_fields() {
 #[test]
 fn borrow_from_a_mut_borrow_blocks_changes() {
     check_err(
-        "struct P { i32 a; }\nvoid fn main() { mut p := P { a = 1 }; v := mut p; w := v; v.a = 2; print(w.a); }",
+        "struct P { i32 a; }\nvoid fn main() { mut p := own P { a = 1 }; v := mut p; w := v; v.a = 2; print(w.a); }",
         &["cannot change `v` because it is borrowed"],
     );
 }
@@ -472,7 +472,7 @@ fn call_of_own_function_must_be_marked() {
 #[test]
 fn own_on_a_borrowing_function_is_an_error() {
     check_err(
-        "struct P { string n; }\nP fn same(P a) { return a; }\nvoid fn main() { a := P { n = \"a\" }; b := own same(a); }",
+        "struct P { string n; }\nP fn same(P a) { return a; }\nvoid fn main() { a := own P { n = \"a\" }; b := own same(a); }",
         &["returns a borrow, not a new value"],
     );
 }
@@ -480,7 +480,7 @@ fn own_on_a_borrowing_function_is_an_error() {
 #[test]
 fn mut_result_must_be_marked() {
     check_err(
-        "struct P { string n; }\nmut P fn pick(mut P a) { return mut a; }\nvoid fn main() { mut a := P { n = \"a\" }; b := pick(mut a); }",
+        "struct P { string n; }\nmut P fn pick(mut P a) { return mut a; }\nvoid fn main() { mut a := own P { n = \"a\" }; b := pick(mut a); }",
         &["must be marked `mut`", "write `mut pick(...)`"],
     );
 }

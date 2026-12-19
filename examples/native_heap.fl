@@ -84,7 +84,7 @@ void fn main() {
     s := own bb.take();
     print(s);
 
-    e := Expr::Add(own Box::new(Expr::Num(2)), own Box::new(Expr::Add(own Box::new(Expr::Num(3)), own Box::new(Expr::Num(4)))));
+    e := Expr::Add(own Box::new(own Expr::Num(2)), own Box::new(Expr::Add(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
     print(eval(e));
 
     if (true) {
@@ -96,7 +96,7 @@ void fn main() {
     r3 = own make("fourth");
     print("end of main");
 
-    p := Person { name = own String::from("Eve"), scores = own List<i32>::of([1, 2, 3]) };
+    p := own Person { name = own String::from("Eve"), scores = own List<i32>::of([1, 2, 3]) };
     print(p.name);
     print(p.scores);
 

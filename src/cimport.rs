@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Changes when the generated text changes, so old caches are made again.
-const VERSION: &str = "flint-cimport-3";
+const VERSION: &str = "flint-cimport-4";
 
 /// Extra flags for clang from the command line (`-I DIR`, `-D NAME`).
 pub static C_FLAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -505,7 +505,17 @@ fn generate(ast: &Json, macros: &str) -> String {
                 let Some(name) = n.str("name") else { continue };
                 let q = n.qual().unwrap_or("").to_string();
                 // `typedef struct { ... } name;` – the anonymous struct gets the typedef's name.
-                let owned = n.items("inner").first().and_then(|e| e.get("ownedTagDecl")).and_then(|d| Some((d.str("id")?.to_string(), d.str("kind")?.to_string(), d.str("name").unwrap_or("").to_string())));
+                // clang up to 20 wraps the type in an `ElaboratedType` with `ownedTagDecl`;
+                // newer clang (no `ElaboratedType`) gives the `RecordType`/`EnumType` with its `decl`.
+                let first = n.items("inner").first();
+                let tag = |d: &Json| Some((d.str("id")?.to_string(), d.str("kind")?.to_string(), d.str("name").unwrap_or("").to_string()));
+                let owned = first.and_then(|e| e.get("ownedTagDecl")).and_then(tag).or_else(|| {
+                    first
+                        .filter(|e| matches!(e.str("kind"), Some("RecordType" | "EnumType")))
+                        .and_then(|e| e.get("decl"))
+                        .and_then(tag)
+                        .filter(|(_, _, name)| name.is_empty())
+                });
                 if let Some((id, kind, tag)) = owned {
                     if kind == "RecordDecl" {
                         if let Some(&r) = rec_ids.get(&id) {

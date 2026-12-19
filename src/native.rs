@@ -764,6 +764,9 @@ struct Gen<'a> {
     loops: Vec<(String, String, usize, usize)>,
     /// Per scope: the variables that may own a value to clean up, in the order they were made.
     owned: Vec<Vec<Var>>,
+    /// Fields given away out of a variable (`own p.name`), by the variable's
+    /// slot: the path of fields and an `i1` that is set while the field is gone.
+    parts: HashMap<String, Vec<(Vec<String>, String)>>,
     /// New values of the statement being compiled that nobody took yet:
     /// address, type and the `i1` that says whether it still must be cleaned up.
     temps: Vec<(String, Ty, String)>,
@@ -1243,10 +1246,108 @@ impl<'a> Gen<'a> {
 
     fn drop_var(&mut self, v: &Var) {
         let Some(flag) = v.flag.clone() else { return };
+        let parts = self.parts.get(&v.slot).cloned().unwrap_or_default();
         self.if_flag(&flag, |g| {
             let a = g.var_addr(v);
-            g.drop_at(&a, &v.t);
+            g.drop_except(&a, &v.t, &parts);
         });
+        // The variable may get a new value (in a loop): all its fields are back.
+        for (_, f) in &parts {
+            self.emit(&format!("store i1 false, ptr {f}"));
+        }
+    }
+
+    /// Cleans up the value at `addr` except the fields given away (`parts`:
+    /// paths below this value, with their flags).
+    fn drop_except(&mut self, addr: &str, t: &Ty, parts: &[(Vec<String>, String)]) {
+        if parts.is_empty() {
+            self.drop_at(addr, t);
+            return;
+        }
+        if let Some((_, f)) = parts.iter().find(|(p, _)| p.is_empty()) {
+            // The whole value may be gone.
+            let f = f.clone();
+            let rest: Vec<_> = parts.iter().filter(|(p, _)| !p.is_empty()).cloned().collect();
+            let c = self.tmp();
+            self.emit(&format!("{c} = load i1, ptr {f}"));
+            let (yes, no) = (self.new_label("keep"), self.new_label("kept"));
+            self.term(&format!("br i1 {c}, label %{no}, label %{yes}"));
+            self.start(&yes);
+            self.drop_except(addr, t, &rest);
+            self.br(&no);
+            self.start(&no);
+            return;
+        }
+        let Ty::Struct(n) = t else {
+            self.drop_at(addr, t);
+            return;
+        };
+        for (fname, _) in self.ctx.sfields(n) {
+            let sub: Vec<(Vec<String>, String)> = parts
+                .iter()
+                .filter(|(p, _)| p[0] == fname)
+                .map(|(p, f)| (p[1..].to_vec(), f.clone()))
+                .collect();
+            let Ok((fa, ft)) = self.field_addr(addr, t, &(fname.clone(), 0..0)) else { continue };
+            self.drop_except(&fa, &ft, &sub);
+        }
+    }
+
+    /// `own p.name` (or `p.name.intoBytes()` with `own this`): the field is gone,
+    /// so `p` no longer cleans it up.
+    fn part_moved(&mut self, e: &Spanned<Expr>) {
+        if !self.info.moves.contains(&(e.1.start, e.1.end)) {
+            return;
+        }
+        let mut path = Vec::new();
+        let mut cur = e;
+        while let Expr::Field { base, field } = &cur.0 {
+            path.push(field.0.clone());
+            cur = base;
+        }
+        let Expr::Var(name) = &cur.0 else { return };
+        let Some(var) = self.var(name) else { return };
+        if var.flag.is_none() || path.is_empty() {
+            return;
+        }
+        path.reverse();
+        let list = self.parts.get(&var.slot).cloned().unwrap_or_default();
+        let flag = match list.iter().find(|(p, _)| *p == path) {
+            Some((_, f)) => f.clone(),
+            None => {
+                let f = self.flag_alloca();
+                self.parts.entry(var.slot.clone()).or_default().push((path, f.clone()));
+                f
+            }
+        };
+        self.emit(&format!("store i1 true, ptr {flag}"));
+    }
+
+    /// `p.name = ...`: the old value of the place is cleaned up, unless it was
+    /// given away; a field given away is back.
+    fn drop_place_old(&mut self, target: &Place, addr: &str, t: &Ty) {
+        let mut path = Vec::new();
+        for seg in &target.path {
+            match seg {
+                Seg::Field(f) => path.push(f.0.clone()),
+                _ => {
+                    self.drop_at(addr, t);
+                    return;
+                }
+            }
+        }
+        let slot = self.var(&target.root.0).map(|v| v.slot);
+        let parts: Vec<(Vec<String>, String)> = slot
+            .and_then(|s| self.parts.get(&s).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(p, _)| p.len() >= path.len() && p[..path.len()] == path[..])
+            .map(|(p, f)| (p[path.len()..].to_vec(), f))
+            .collect();
+        self.drop_except(addr, t, &parts);
+        for (_, f) in &parts {
+            self.emit(&format!("store i1 false, ptr {f}"));
+        }
     }
 
     /// Cleans up the temporaries from `mark` on that nobody took.
@@ -1444,7 +1545,7 @@ impl<'a> Gen<'a> {
                     let hint = self.static_ty(&target.to_expr());
                     let (v, _) = self.expr_with(value, hint)?;
                     let (addr, t) = self.place_addr(target)?;
-                    self.drop_at(&addr, &t);
+                    self.drop_place_old(target, &addr, &t);
                     self.store(&addr, &v, &t);
                 }
             }
@@ -3717,6 +3818,11 @@ impl<'a> Gen<'a> {
                 let (a, t) = self.addr_of(e)?;
                 Ok((self.load(&a, &t), t))
             }
+            Expr::Own(inner) if matches!(inner.0, Expr::Field { .. }) => {
+                let r = self.expr_with(inner, hint)?;
+                self.part_moved(inner);
+                Ok(r)
+            }
             Expr::Own(inner) | Expr::MutOf(inner) => self.expr_with(inner, hint),
             Expr::MutRef(place) => {
                 let (a, t) = self.place_addr(place)?;
@@ -4455,6 +4561,7 @@ impl<'a> Gen<'a> {
             if m == Mode::Own {
                 let c = self.alloca(&t, "arg");
                 self.store(&c, &a, &t);
+                self.part_moved(recv);
                 vals.push(format!("ptr {c}"));
             } else {
                 vals.push(format!("ptr {a}"));
@@ -5050,6 +5157,7 @@ fn new_gen<'a>(
         scopes: vec![HashMap::new()],
         loops: Vec::new(),
         owned: vec![Vec::new()],
+        parts: HashMap::new(),
         temps: Vec::new(),
         dollars: Vec::new(),
         sig: sig.clone(),

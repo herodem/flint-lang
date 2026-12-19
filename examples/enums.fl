@@ -58,7 +58,7 @@ void fn main() {
         Err(e) => { print(e); }         // 42 is not a value of Status
     }
 
-    Shape[3] shapes = [Shape::Circle(1.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Point(1.0, 2.0)];
+    Shape[3] shapes = own [Shape::Circle(1.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Point(1.0, 2.0)];
     foreach (s in shapes) {
         print(s.toString() + " has area " + area(s).toString());
     }

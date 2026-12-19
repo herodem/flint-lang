@@ -61,7 +61,7 @@ void fn main() {
     print(text);
 
     // A struct borrowed for changing: fields and methods change the original.
-    mut jan := Person { name = "Jan", age = 30 };
+    mut jan := own Person { name = "Jan", age = 30 };
     mut who := mut jan;
     who.age = 31;
     print(jan.age);          // 31 (last use of who was above)

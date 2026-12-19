@@ -16,7 +16,7 @@ void fn main() {
     print(greeting);
 
     // A small table.
-    Item[3] items = [
+    Item[3] items = own [
         Item { name = "apple", count = 12, price = 0.5 },
         Item { name = "melon", count = 2, price = 2.75 },
         Item { name = "kiwi", count = 1250, price = 0.125 },

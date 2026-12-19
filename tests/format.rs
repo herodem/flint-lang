@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -165,7 +165,7 @@ fn arguments_are_only_read() {
         r#"
 struct P { string name; }
 void fn main() {
-    p := P { name = "Jan" };
+    p := own P { name = "Jan" };
     s := own string::format("{0}!", p.name);
     print(p.name + " " + s);
 }
@@ -198,7 +198,7 @@ fn specifier_must_fit_the_type() {
 fn bad_arguments() {
     check_err(
         r#"struct P { i32 x; }
-void fn main() { p := P { x = 1 }; print(string::format("{0}", p)); }"#,
+void fn main() { p := own P { x = 1 }; print(string::format("{0}", p)); }"#,
         &["cannot format `P`: it does not have the trait `Printable`"],
     );
     check_err(r#"void fn main() { print(string::format("{0}", i32::parse("1"))); }"#, &["cannot format a `Result`"]);

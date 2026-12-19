@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -65,6 +65,7 @@ fn run_ok(src: &str) -> String {
 }
 
 /// A program that runs into a runtime error (in both): the interpreter's stderr.
+#[allow(dead_code)]
 fn run_fails(src: &str) -> String {
     let (ok, _, err) = run_mode(src, true);
     assert!(!ok, "expected a runtime error");
@@ -162,7 +163,7 @@ struct Wrap { Inner inner; i32 reads; }
 impl Deref for Wrap { type Target = Inner; Inner fn deref(this) { return this.inner; } }
 impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return mut this.inner; } }
 void fn main() {
-    mut w := Wrap { inner = Inner { n = 4 }, reads = 0 };
+    mut w := own Wrap { inner = Inner { n = 4 }, reads = 0 };
     print(w.twice());
     w.n = 5;
     print(w.n);
@@ -180,7 +181,7 @@ impl P { void fn heal(mut this) { this.hp++; } }
 struct Ro { P p; }
 impl Deref for Ro { type Target = P; P fn deref(this) { return this.p; } }
 void fn main() {
-    mut r := Ro { p = P { hp = 1 } };
+    mut r := own Ro { p = P { hp = 1 } };
     print(r.hp);
     r.hp = 5;
     r.heal();
@@ -197,7 +198,7 @@ use std::heap::Box;
 struct P { i32 hp; }
 impl P { own P fn eat(own this) { return this; } }
 void fn main() {
-    b := own Box::new(P { hp = 1 });
+    b := own Box::new(own P { hp = 1 });
     x := own b.eat();
 }
 "#);
@@ -228,7 +229,7 @@ struct Wrap { Inner inner; i32 n; }
 impl Wrap { i32 fn name(this) { return 2; } }
 impl Deref for Wrap { type Target = Inner; Inner fn deref(this) { return this.inner; } }
 void fn main() {
-    w := Wrap { inner = Inner { n = 10 }, n = 20 };
+    w := own Wrap { inner = Inner { n = 10 }, n = 20 };
     print(w.n);
     print(w.name());
 }
@@ -261,7 +262,7 @@ void fn main() {
     (*s).append("c");
     print(*s);
     print((*s).length());
-    mut bp := own Box::new(P { x = 1 });
+    mut bp := own Box::new(own P { x = 1 });
     (*bp).x = 9;
     print((*bp).x);
     mut bb := own Box::new(own Box::new(3));
@@ -282,7 +283,7 @@ struct Wrap { Inner inner; }
 impl Deref for Wrap { type Target = Inner; Inner fn deref(this) { return this.inner; } }
 impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return mut this.inner; } }
 void fn main() {
-    mut w := Wrap { inner = Inner { n = 4 } };
+    mut w := own Wrap { inner = Inner { n = 4 } };
     (*w).n = 5;
     print((*w).n);
     *w = Inner { n = 6 };
@@ -300,7 +301,7 @@ struct P { i32 hp; }
 struct Ro { P p; }
 impl Deref for Ro { type Target = P; P fn deref(this) { return this.p; } }
 void fn main() {
-    mut r := Ro { p = P { hp = 1 } };
+    mut r := own Ro { p = P { hp = 1 } };
     print((*r).hp);
     *r = P { hp = 2 };
     b := own Box::new(1);
@@ -376,7 +377,7 @@ fn index_writes_need_deref_mut() {
 struct Ro { i32[3] v; }
 impl Deref for Ro { type Target = i32[3]; i32[3] fn deref(this) { return this.v; } }
 void fn main() {
-    mut r := Ro { v = [1, 2, 3] };
+    mut r := own Ro { v = [1, 2, 3] };
     print(r[0]);
     r[1] = 5;
 }

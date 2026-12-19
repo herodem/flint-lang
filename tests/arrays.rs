@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -191,10 +191,10 @@ fn foreach_read_and_mut() {
 
 #[test]
 fn foreach_over_structs_borrows() {
-    let out = run_ok("struct P { string n; i32 hp; } void fn main() { mut ps := [P { n = \"a\", hp = 1 }, P { n = \"b\", hp = 2 }]; foreach (mut p in ps) { p.hp += 1; } foreach (p in ps) { print(p.n); print(p.hp); } }");
+    let out = run_ok("struct P { string n; i32 hp; } void fn main() { mut ps := own [P { n = \"a\", hp = 1 }, P { n = \"b\", hp = 2 }]; foreach (mut p in ps) { p.hp += 1; } foreach (p in ps) { print(p.n); print(p.hp); } }");
     assert_eq!(out, "a\n2\nb\n3\n");
     check_err(
-        "void fn main() { mut names := [\"a\", \"b\"]; foreach (n in names) { names[0] = \"x\"; print(n); } }",
+        "void fn main() { mut names := own [\"a\", \"b\"]; foreach (n in names) { names[0] = \"x\"; print(n); } }",
         &["cannot change `names` because it is borrowed"],
     );
 }
@@ -209,13 +209,13 @@ fn foreach_ranges_break_continue_return() {
 
 #[test]
 fn elements_of_move_types() {
-    check_err("void fn main() { names := [\"a\", \"b\"]; x := own names[0]; }", &["a single element cannot be taken out of an array"]);
+    check_err("void fn main() { names := own [\"a\", \"b\"]; x := own names[0]; }", &["a single element cannot be taken out of an array"]);
     let out = run_ok("own string[2] fn make() { return [\"a\", \"b\"]; } void fn main() { n := own make(); x := own String::from(n[1]); print(x); print(n == [\"a\", \"b\"]); }");
     assert_eq!(out, "b\ntrue\n");
 }
 
 #[test]
 fn arrays_in_structs_and_methods() {
-    let out = run_ok("struct P { string name; i32[3] s; } impl P { void fn bump(mut this) { this.s[0] += 1; } } void fn main() { mut ps := [P { name = \"a\", s = [1, 2, 3] }]; ps[0].bump(); ps[0].s[2] = 9; print(ps[0].s); }");
+    let out = run_ok("struct P { string name; i32[3] s; } impl P { void fn bump(mut this) { this.s[0] += 1; } } void fn main() { mut ps := own [P { name = \"a\", s = [1, 2, 3] }]; ps[0].bump(); ps[0].s[2] = 9; print(ps[0].s); }");
     assert_eq!(out, "[2, 2, 9]\n");
 }

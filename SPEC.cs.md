@@ -268,7 +268,7 @@ void fn main() {
 }
 ```
 
-- **Každé použití `const` je nová hodnota**, jako by tam byl napsaný literál (jako `const` v Rustu): `h := H { s = NAME }`, `mut s := NAME;` vlastní svůj text; `own NAME` není potřeba. `const` nemá adresu (`&NAME` je chyba) a nikdy se nemění.
+- **Každé použití `const` je nová hodnota**, jako by tam byl napsaný literál (jako `const` v Rustu): `h := own H { s = NAME }`, `mut s := NAME;` vlastní svůj text; `own NAME` není potřeba. `const` nemá adresu (`&NAME` je chyba) a nikdy se nemění.
 - **Hodnota známá při překladu** smí používat literály, operátory, přetypování, pole, n-tice, struktury, hodnoty výčtů, jiné `const` a `static` (v libovolném pořadí, ale ne v kruhu) a volání funkcí **`const fn`** a vestavěných funkcí (`T::parse`, `copy`, ...; ne `toString`, `string::format` ani `+` na textu, které potřebují haldu, §4.5). Proměnná, `static mut`, `print`, lambda, funkce jako hodnota nebo `try` tam je chyba při překladu.
 - **Délky polí a počty** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) potřebují celočíselnou `const` spočítanou z čísel a jiných celočíselných `const` (volání `const fn` se pro délky zatím nepočítá). V typu je dovolené jen číslo nebo jméno (`i32[MAX]`, ne `i32[MAX * 2]`). `static` nebo obyčejná proměnná jako délka je chyba s nápovědou na `const`.
 - **`const fn`** (`const i32 fn f(...)`, i metody `const i32 fn sum(this)`, `pub const ...`) je funkce, která smí běžet při překladu. Její tělo smí volat jen jiné `const fn` a vestavěné funkce a nesmí vypisovat, používat `static mut` (číst ani zapisovat), volat funkci předanou jako hodnotu ani volat metody traitů u typového parametru kromě vestavěných `compare` / `equals` / `toString`. Smí používat cykly, lokální proměnné (i `mut`), `const`, `static` a `panic`. `const fn` jde volat i normálně za běhu programu. Funkce z `std::math` jsou `const fn`.
@@ -297,7 +297,7 @@ void fn tick() {
 | `static T NAME = v;` | ne | jednou; použití ji čtou (přesouvací typ se půjčuje) |
 | `static mut T name = v;` | ano, z každé funkce, jen uvnitř `unsafe { }` | jednou |
 
-- **`static` vs. `const`:** `static` existuje jednou a každé použití ji čte (půjčuje si ji), takže ji nejde uložit ani předat bez `.copy()`: `h := H { s = NAME.copy() }`. V nativním překladači je `static` „jedna kopie v paměti, používaná odkazem“ (má jednu adresu), `const` „zkopíruje se do kódu na každé místo použití“.
+- **`static` vs. `const`:** `static` existuje jednou a každé použití ji čte (půjčuje si ji), takže ji nejde uložit ani předat bez `.copy()`: `h := own H { s = NAME.copy() }`. V nativním překladači je `static` „jedna kopie v paměti, používaná odkazem“ (má jednu adresu), `const` „zkopíruje se do kódu na každé místo použití“.
 - Hodnota globální proměnné (i počáteční hodnota `static mut`) se řídí pravidly pro hodnoty známé při překladu (§5.2). Hodnota spočítaná za běhu (načtení souboru, dotaz na uživatele) patří do proměnné v `main`, která se předává dál. **[OTEVŘENÉ]** globální proměnná nastavená jednou za běhu, jako `OnceLock` v Rustu, může přijít později ve standardní knihovně.
 - Staré tvary jsou chyby s nápovědou: globální proměnná bez `const`/`static` (`i32 X = 1;`, `mut i32 x = 0;`), `inline` (teď `const`) a `readonly` (zrušené).
 - **Globální proměnné vždy vlastní svou hodnotu.** `own NAME` a uložení `static` přesouvacího typu jinam (`take(own W)`, `H { s = W }`, `return W` z funkce vracející výpůjčku) jsou chyby: použij `NAME.copy()`. `g = hodnota;` do `static mut` potřebuje vlastněnou hodnotu, stejně jako pole struktury. Lokální proměnná ani parametr se nesmí jmenovat jako globální proměnná, globální proměnná ne jako funkce nebo typ.
@@ -318,14 +318,29 @@ Každá hodnota má právě jednoho vlastníka. Když vlastník opustí rozsah p
 | kopírovací | čísla, `bool`, typy funkcí, `copy struct` | kopie, `a` zůstává platné | chyba – `own` není potřeba |
 | přesouvací | `string`, `struct` (bez `copy`) | `b` si **půjčí** `a` (kapitola 7) | přesun, `a` už neplatí |
 
-Nová hodnota (literál, výsledek výrazu, literál struktury, výsledek funkce `own`) vždy patří proměnné, do které se uloží. Volání funkce, která dává novou hodnotu, se označuje `own` (7.6):
+Nová hodnota (literál, výsledek výrazu, literál struktury, výsledek funkce `own`) vždy patří proměnné, do které se uloží. Volání funkce, která dává novou hodnotu, se označuje `own` (7.6), a stejně tak literál move typu, který dostává vlastníka:
 
 ```
 name := "Flint";          // name vlastní text
 total := add(1, 2);       // číslo: vždy kopie
 hero := own create("Jan"); // nová hodnota z funkce `own`
-p := Point { x = 1, y = 2 };
+p := Point { x = 1, y = 2 };                   // `copy struct`: bez `own`
+jan := own Player { name = own String::from("Jan"), score = 0 };   // move typ: `own`
 ```
+
+**`own` před literály.** Literál struktury, pole, n-tice nebo hodnota enumu s daty (včetně `Some(...)`, `Ok(...)`, `Err(...)`) **move typu** se označuje `own` tam, kde dostává vlastníka. Každý přesun vlastnictví je tak vidět a čtenář zároveň pozná, o jaký druh typu jde:
+
+| Kde | Příklad |
+|-----|---------|
+| nová proměnná | `p := own Player { ... };`, `Player p = own Player { ... };` |
+| přiřazení | `p = own Player { ... };`, `team.leader = own Player { ... };` |
+| parametr `own` | `team.add(own Player { ... });` |
+
+- `own` se píše jen před **vnější** literál; literály uvnitř jsou jeho součástí a neoznačují se: `t := own Team { leader = Player { ... } };`, `players := own [Player { ... }, Player { ... }];`, `pair := own (Player { ... }, 5);`, `x := own Some(Player { ... });`.
+- Bez `own`: u copy typů (`pt := Point { x = 1, y = 2 };` – `own` je tam chyba), u dočasné hodnoty, která vlastníka nedostane (`(Player { ... }).print();`, parametr jen pro čtení `show(Player { ... })`), za `return` (funkce už říká `own`) a u variant bez dat (`Option<Player> o = None;`).
+- Typový parametr `T` bez omezení `Copy` se počítá jako move typ (`own [a, b]` s hodnotami `T`).
+- Volání funkcí `own` si své `own` nechávají všude, i uvnitř literálů: `Player { name = own String::from("Jan") }`.
+- Chybějící nebo přebytečné `own` je chyba překladu a nápověda ukazuje opravený kód.
 
 ### 6.2 Předání hodnoty pomocí `own`
 
@@ -569,7 +584,13 @@ r := mut jan;                         // Person je obyčejná struktura: výpůj
 r.age = 31;                           // přes výpůjčku: stejná `.`
 ```
 
-Jednotlivé pole jde číst nebo si půjčit, ale ne předat; použijte `own p.name.copy()`.
+Jednotlivé pole jde číst, půjčit si ho, nebo ho **předat** z proměnné, která svou hodnotu vlastní (částečný přesun, jako v Rustu): `n := own p.name;`, `take(own p.name)`, nebo metodou s `own this` volanou na poli (`p.name.intoBytes()`). Potom:
+
+- ostatní pole `p` jde dál používat (`p.score`), ale ne předané pole ani `p` jako celek (`show(p)`, `own p`, `p.copy()`) – chyba překladu jmenuje pole, které chybí;
+- nové přiřazení do pole (`p.name = own String::from("Eva");`) udělá `p` zase celé;
+- když `p` skončí, uklidí se jen pole, která ještě má.
+
+Pole nejde předat z výpůjčky (parametr `Player p`, `r := jan`), z globální proměnné, z prvku pole ani ze struktury s `Drop` (ta se uklízí celá); pak předejte kopii: `own p.name.copy()`.
 
 ### 9.3 Metody
 
@@ -595,7 +616,9 @@ impl Person {
 | `fn retire(own this)` | `jan.retire()` | předá se (copy struktury se zkopírují) |
 
 - Příjemce metody se při volání **neoznačuje** (`list.push(1)`, `jan.retire()`), stejně jako v C# nebo Javě. Checker pravidla přesto hlídá; chybová hláška ukáže na volání, které hodnotu změnilo nebo předalo.
-- Metody s `this` jde volat i na dočasné hodnotě (`make().sum()`); metody s `mut this` potřebují proměnnou.
+- Metody jde volat i na dočasné hodnotě (`make().sum()`, `(Counter { n = 0 }).inc()`). Dočasná hodnota žije do konce svého příkazu (`;`) – tam se uklidí (spustí se `Drop`) – takže její výpůjčku nejde uložit do proměnné: `x := make().first();` je chyba s nápovědou nejdřív hodnotu uložit (jako „temporary value dropped while borrowed“ v Rustu).
+- **Řetězení:** metoda, která vrací výpůjčku pro změnu (`mut Builder fn add(mut this, i32 n) { ...; return mut this; }`), ji předá dalšímu volání, jako `&mut self` v Rustu: `b.add(1).add(2);` mění `b` (musí jít měnit). Za metodou, která vrací výpůjčku jen pro čtení, nemůže následovat metoda s `mut this`.
+- Metoda s `own this` potřebuje hodnotu, kterou si může vzít: proměnnou, která ji vlastní, její pole (viz 9.2) nebo novou dočasnou hodnotu. Volat ji na výsledku funkce, která hodnotu jen půjčuje (`t.first().consume()`), je chyba, jako „cannot move out of a reference“ v Rustu.
 - Pole, které obsahuje funkci, se volá jako metoda: `button.on_click()`.
 - Metoda a pole jedné struktury se nesmí jmenovat stejně.
 - Strukturu jde vypsat a porovnat, jakmile implementuje `Printable`, `Equatable` nebo `Comparable` (kapitola 16).
@@ -729,7 +752,7 @@ mut a, b := (1, 2);         // `mut` u každého jména zvlášť
 
 ```
 s := own "Eva".copy();
-p := (own s, 20);              // n-tice své prvky vlastní: `s` předej (nebo `own s.copy()`)
+p := own (own s, 20);          // n-tice své prvky vlastní: `s` předej (nebo `own s.copy()`)
 show(p);                       // výpůjčka ke čtení – `void fn show((string, i32) p)`
 birthday(mut p);               // `void fn birthday(mut (string, i32) p) { p.1++; }`
 name, age := own p;            // rozložit jde jen vlastněnou n-tici
@@ -770,7 +793,7 @@ own Result<i32, string> fn readAge(string text) {
 **Proč tento zápis.** `match` se čte jako `switch` v C# a `match` v Pythonu a nedovolí zapomenout na chybu. `try` (slovo, ne Rustí `?`) je pro programátora v C#/Pythonu přirozené a nekoliduje s operátorem `? :`. `.or(...)` vyřeší častý případ „použij výchozí hodnotu“ jedním voláním.
 
 **Pravidla.**
-- `Ok(...)` / `Err(...)` berou typ z místa, kam jdou: návratový typ, proměnná s typem (`Result<i32, string> r = Ok(1);`), parametr. `r := Ok(1);` je chyba (typ chyby není známý).
+- `Ok(...)` / `Err(...)` berou typ z místa, kam jdou: návratový typ, proměnná s typem (`Result<i32, string> r = own Ok(1);`), parametr. `r := Ok(1);` je chyba (typ chyby není známý).
 - `Result<T, E>` je kopírovací typ, když jsou `T` i `E` kopírovací; `Result<i32, string>` je přesouvací. Funkce, která ho vrací jako novou hodnotu, se proto píše `own Result<i32, string> fn ...` a uložení výsledku volání do proměnné se označí: `r := own i32::parse(s);`. V `match (...)`, `try`, `.or()`, `print` a operátorech značka není potřeba.
 - `match`, `try`, `.or()`, `.unwrap()` a `.expect()` **`Result` spotřebují**: proměnnou, která ho vlastní, potom nejde použít (`r` je předané, jako u `own r`). Vypůjčený `Result` je nutné nejdřív zkopírovat (`own r.copy()`).
 - `match` se počítá jako `if` pro `return` (funkce skončí na každé cestě, když vrací každá větev) i pro předání hodnot (hodnota předaná v jedné větvi může být potom pryč).
@@ -1158,7 +1181,7 @@ Kolekce jako `List<T, N>` (§17.6) potřebují místo pro `N` hodnot dřív, ne�
 
 ```
 unsafe {
-    T[N] items = [undefined; N];       // N prvků bez hodnoty (není potřeba žádná hodnota typu `T`)
+    T[N] items = own [undefined; N];   // N prvků bez hodnoty (není potřeba žádná hodnota typu `T`)
     removed := own items[i];          // vyjme prvek; jeho místo je zase `undefined`
 }
 ```
@@ -1222,8 +1245,8 @@ impl<A, B> Pair<A, B> {
     own Pair<B, A> fn swap(this) { return Pair<B, A> { first = own this.second.copy(), second = own this.first.copy() }; }
 }
 
-Pair<string, i32> p = Pair { first = "age", second = 30 };   // argumenty zjištěné z polí
-q := Pair<i32, bool> { first = 1, second = true };           // nebo napsané
+Pair<string, i32> p = own Pair { first = "age", second = 30 };   // argumenty zjištěné z polí
+q := own Pair<i32, bool> { first = 1, second = true };           // nebo napsané
 ```
 
 - Generická struktura se vždy používá s argumenty (`Pair<string, i32>`); samotné `Pair` je chyba, kromě literálu struktury, kde se argumenty zjistí z hodnot polí nebo z očekávaného typu.
@@ -1245,7 +1268,7 @@ impl<T, i32 N> Stack<T, N> where T : Copy {
 
 i32 fn sum<i32 N>(i32[N] values) { ... }   // N se zjistí z pole: sum([1, 2, 3])
 
-mut s := Stack<u8, 16> { items = [0; 16], count = 0 };
+mut s := own Stack<u8, 16> { items = [0; 16], count = 0 };
 ```
 
 - `N` může být délka pole (`T[N]`, `[v; N]`) a uvnitř kódu hodnota svého typu.
@@ -1408,7 +1431,7 @@ impl Drop for File {
 **`Deref` a `DerefMut`: automatická dereference** (jako v Rustu). Typ, který obaluje jednu hodnotu (`Box<T>`, strážce `Mutex`, struktura programu), dovolí používat hodnotu uvnitř přímo přes sebe:
 
 ```
-mut b := own Box::new(Player { name = own String::from("Jan"), hp = 10 });
+mut b := own Box::new(own Player { name = own String::from("Jan"), hp = 10 });
 print(b.hp);          // b.deref().hp
 b.hp = 20;            // b.derefMut().hp = 20
 b.heal(5);            // b.derefMut().heal(5)  (`heal` má `mut this`)
@@ -1913,7 +1936,7 @@ extern "C" struct Pt {                   // pole rozložená jako struktura v C
 }
 
 void fn main() {
-    mut p := Pt { x = 2, y = 3 };
+    mut p := own Pt { x = 2, y = 3 };
     mut name := own String::from("HOME");
     unsafe {                             // kód v C se nekontroluje: volání jen v `unsafe`
         print(sqrt(2.0));
@@ -1982,7 +2005,7 @@ void fn main() {
 
 - Co se importuje: funkce (jako `pub extern "C"`, volají se v `unsafe`), struktury (`extern "C" struct` s poli; struktura, jejíž pole v hlavičce nejsou nebo je nejde použít, např. s bitovými poli nebo uniemi uvnitř, je bez polí a používají se jen ukazatele na ni), hodnoty enumů a konstanty `#define` s čísly, jednoduchými výrazy (`(1 << 3)`) a texty (`const`) a jména `typedef` čísel a struktur (`pub type uLong = u64;`).
 - Typy: `char` → `u8` (text je `* const u8`, viz `cText()`/`String::fromC`), `int` → `i32`, `long` → `i64` (na Windows `i32`), `size_t` → `u64`, `const T*` → `* const T`, `T*` → `* mut T`, `T**` → `* mut* mut T` (parametr začíná `const*`: `const* mut T p`), enumy → `i32`, ukazatele na funkce → `* mut void` (bez funkce předej `ptr::nullMut()`).
-- Funkce s proměnným počtem argumentů (`printf`) se importují s `...`.
+- Funkce s proměnným počtem argumentů (`printf`) se importují s `...`. Běhová knihovna C ve Windows (UCRT) má `printf` a příbuzné funkce v `stdio.h` jen jako `inline`; pro jejich použití si o skutečné funkce řekněte jako crate `libc` v Rustu: `defines = ["_NO_CRT_STDIO_INLINE"]` a `libs = ["legacy_stdio_definitions"]` v sekci `[c]` souboru `flint.toml` (18.4).
 - Neimportuje se (s důvodem, který se ukáže při použití jména): funkce se strukturami nebo uniemi hodnotou nebo s `long double`, funkce `static`/`inline`, makra s parametry, globální proměnné knihovny. Jména začínající `_` se vynechají.
 - Hlavička se hledá ve složce souboru, ve složce projektu, ve složkách z `-I SLOŽKA` (`flint run/build/check -I include` nebo proměnná prostředí `FLINT_CFLAGS`) a v systémových složkách clangu. Samotná knihovna se linkuje jako v 18.2 (`-l sqlite3`, `--link soubor.c`).
 - Modul se zapíše do `build/c/<jméno>.fl` (dá se číst, se seznamem toho, co se neimportovalo) a vytvoří se znovu, jen když se změní hlavička nebo soubor, který vkládá.
@@ -2070,7 +2093,7 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 - Generika: metody s vlastními typovými parametry, generické funkce jako hodnoty, traity pro vestavěné typy, číselné parametry enumů
 - Halda: `Rc` (sdílené vlastnictví), mapa a množina na haldě, `drop(x)` a samostatné bloky `{ }` pro dřívější úklid, volání `mut` metod na prvcích (`list[0].push(1)`)
 - Více vzorů v jedné větvi `match`, `match` jako výraz; později možné zkratky pro `Option` (`T?`, `?.`, `??`)
-- Předání jednotlivých polí ze struktury, přesnější výpůjčky polí
+- Přesnější výpůjčky polí
 - Výpůjčky uložené v polích struktur
 - Projektový soubor (jméno, verze, závislosti); varování pro nepoužité `use` a pro soukromé typy v `pub` signaturách
 - Explicitní lifetime anotace (volitelné)

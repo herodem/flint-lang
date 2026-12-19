@@ -62,10 +62,10 @@ f64 fn total<T>(T s) where T : Shape {
     return s.area() + s.twice();
 }
 void fn main() {
-    q := Sq { side = 2.0 };
+    q := own Sq { side = 2.0 };
     print(q.twice());
     print(total(q));
-    k := Kind::Big(LIMIT);
+    k := own Kind::Big(LIMIT);
     match (k) {
         Big(n) => { print(n); }
         _ => { }

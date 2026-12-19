@@ -56,7 +56,7 @@ i32 fn main() {
     n = 1;
     print((Status)n == Status::Ok);
 
-    shapes := [Shape::Circle(1.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Empty];
+    shapes := own [Shape::Circle(1.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Empty];
     mut total := 0.0;
     foreach (sh in shapes) {
         total += sh.area();

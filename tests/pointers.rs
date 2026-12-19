@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -359,7 +359,7 @@ struct Buf {
 * mut u8 fn first(mut u8[] s) { return &mut s[0]; }
 void fn main() {
     mut u8[3] raw = [1, 2, 3];
-    b := Buf { data = &mut raw[0], view = &raw[1] };
+    b := own Buf { data = &mut raw[0], view = &raw[1] };
     unsafe {
         *(b.data + 2) = 9;
         print(*b.view);
@@ -372,7 +372,7 @@ void fn main() {
     );
     assert_eq!(out, "2\n[4, 2, 9]\n");
     check_err(
-        "struct S { const* mut i32 w; }\nvoid fn main() { x := 1; s := S { w = &x }; }",
+        "struct S { const* mut i32 w; }\nvoid fn main() { x := 1; s := own S { w = &x }; }",
         &["this pointer is read-only, but data must be written through it here"],
     );
 }
@@ -404,7 +404,7 @@ impl P {
     void fn bump(mut this) { this.x++; }
 }
 void fn main() {
-    mut a := P { x = 1, y = 2 };
+    mut a := own P { x = 1, y = 2 };
     const* mut P pa = &mut a;
     const* mut i32 py = &mut a.y;
     unsafe {
@@ -419,7 +419,7 @@ void fn main() {
     );
     assert_eq!(out, "31\n11\n");
     check_err(
-        "struct P { i32 x; }\nimpl P { void fn bump(mut this) { this.x++; } }\nvoid fn main() { mut a := P { x = 1 }; p := &a; unsafe { (*p).bump(); } }",
+        "struct P { i32 x; }\nimpl P { void fn bump(mut this) { this.x++; } }\nvoid fn main() { mut a := own P { x = 1 }; p := &a; unsafe { (*p).bump(); } }",
         &["cannot write through `p`"],
     );
 }
@@ -534,7 +534,7 @@ fn values_behind_pointers_are_not_borrowed() {
         run_ok(
             "struct In { String s; } struct W { * const In p; } \
              impl W { String fn text(this) { unsafe { return (*this.p).s; } } } \
-             void fn main() { i := In { s = own String::from(\"in\") }; w := W { p = &i }; print(w.text()); }"
+             void fn main() { i := own In { s = own String::from(\"in\") }; w := own W { p = &i }; print(w.text()); }"
         ),
         "in\n"
     );
@@ -695,7 +695,7 @@ struct S { * const i32 p; }
 void fn main() {
     a := 1;
     b := 2;
-    mut s := S { p = &a };
+    mut s := own S { p = &a };
     s.p = &b;
     unsafe { print(*s.p); }
     mut (* const i32)[2] ps = [&a, &a];
@@ -706,7 +706,7 @@ void fn main() {
     );
     assert_eq!(out, "2\n2\n");
     check_err(
-        "struct S { * const i32 p; }\nvoid fn main() { a := 1; s := S { p = &a }; s.p = &a; }",
+        "struct S { * const i32 p; }\nvoid fn main() { a := 1; s := own S { p = &a }; s.p = &a; }",
         &["because `s` is not `mut`"],
     );
 }
@@ -741,7 +741,7 @@ fn pointer_casts_check_rights() {
     check_ok(
         "struct Cell { i32 n; } impl InnerMut for Cell { } \
          void fn bump(Cell c) { unsafe { p := (* mut i32)&c.n; *p = *p + 1; } } \
-         void fn main() { c := Cell { n = 1 }; bump(c); print(c.n); }",
+         void fn main() { c := own Cell { n = 1 }; bump(c); print(c.n); }",
     );
 }
 
@@ -761,7 +761,7 @@ void fn main() {
     TOTAL.bump();
     TOTAL.bump();
     print(TOTAL.n);
-    h := Holder { c = Counter { n = 5 } };
+    h := own Holder { c = Counter { n = 5 } };
     unsafe { p := (* mut i32)&h.c.n; *p = 9; }
     print(h.c.n);
 }
@@ -773,7 +773,7 @@ void fn main() {
         "struct C { i32 n; } impl InnerMut for C { } struct H { C c; } const H X = H { c = C { n = 1 } }; void fn main() { }",
         &["`X` cannot be a `const`"],
     );
-    check_err("struct C { i32 n; } impl InnerMut for C { } void fn main() { c := C { n = 1 }; d := own c.copy(); }", &["a `C` cannot be copied"]);
+    check_err("struct C { i32 n; } impl InnerMut for C { } void fn main() { c := own C { n = 1 }; d := own c.copy(); }", &["a `C` cannot be copied"]);
 }
 
 #[test]

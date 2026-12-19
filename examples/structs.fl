@@ -70,7 +70,7 @@ void fn main() {
     print(p.x);                 // 11
     print(q.x);                 // 10
 
-    mut jan := Person { name = own String::from("Jan"), age = 29 };
+    mut jan := own Person { name = own String::from("Jan"), age = 29 };
     r := mut jan;               // a borrow for changing
     r.age = 30;                 // fields through a borrow: plain `.`
     r.birthday();               // methods too
@@ -82,7 +82,7 @@ void fn main() {
     line.a.x = 99;
     print(line.a.x);            // 99
 
-    button := Button { on_click = void fn() => { print("klik"); } };
+    button := own Button { on_click = void fn() => { print("klik"); } };
     button.on_click();          // a field holding a function
 
     age := jan.retire();        // takes `own this`: jan is given away

@@ -1,7 +1,9 @@
 // `use c "file.h";` reads a C header with clang and makes its functions,
 // structs, enums and constants usable from Flint (as `shapes::...`).
 // Run:  flint run examples/c_import/main.fl --link examples/c_import/shapes.c
-// (add `-l m` on Linux for `math.h`).
+// (add `-l m` on Linux for `math.h`). On Windows `printf` is only inline in
+// `stdio.h`: add a flint.toml with `[c]`, `defines = ["_NO_CRT_STDIO_INLINE"]`
+// and `libs = ["legacy_stdio_definitions"]` (what Rust's `libc` crate does).
 use c "shapes.h";
 use c "math.h";
 use c "stdio.h";
@@ -9,8 +11,8 @@ use std::ptr;
 
 void fn main() {
     print("{0}, at most {1} shapes", shapes::SHAPES_NAME, shapes::SHAPES_MAX);
-    mut circle := shapes::shape { kind = shapes::SHAPE_CIRCLE, w = 1.0, h = 0.0, flags = 0 };
-    mut rect := shapes::shape { kind = shapes::SHAPE_RECT, w = 2.0, h = shapes::SHAPES_SCALE, flags = (u8)shapes::SHAPES_FLAG_BIG };
+    mut circle := own shapes::shape { kind = shapes::SHAPE_CIRCLE, w = 1.0, h = 0.0, flags = 0 };
+    mut rect := own shapes::shape { kind = shapes::SHAPE_RECT, w = 2.0, h = shapes::SHAPES_SCALE, flags = (u8)shapes::SHAPES_FLAG_BIG };
     unsafe {
         c := shapes::canvas_new(4);
         shapes::canvas_add(c, &circle);

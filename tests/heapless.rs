@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -145,8 +145,8 @@ use std::heapless::List;
 struct Player { string name; i32 score; }
 void fn main() {
     mut team := own List<Player, 4>::new();
-    team.push(Player { name = "Jan", score = 1 });
-    team.push(Player { name = "Eva", score = 2 });
+    team.push(own Player { name = "Jan", score = 1 });
+    team.push(own Player { name = "Eva", score = 2 });
     team[0].score += 10;
     foreach (mut p in team) { p.score++; }
     foreach (p in team) { print(p.name + " " + p.score.toString()); }
@@ -297,7 +297,7 @@ impl Iterable for Evens {
     i32[3] fn iter(this) { return [0, 2, this.upTo]; }
 }
 void fn main() {
-    mut r := Ring { values = [1, 2, 3, 4], used = 2 };
+    mut r := own Ring { values = [1, 2, 3, 4], used = 2 };
     print(r.length);
     r[1] = 7;
     foreach (x in r) { print(x); }
@@ -307,7 +307,7 @@ void fn main() {
     assert_eq!(out, "2\n1\n7\n0\n2\n4\n");
     let err = run_err("struct S { i32 x; }\nimpl Sliceable for S { type Item = i32; i32 fn slice(this) { return this.x; } }\nvoid fn main() { }\n");
     assert!(err.contains("`slice` must return a read-only slice"), "{err}");
-    let err = run_err("struct S { i32 x; }\nvoid fn main() { s := S { x = 1 }; foreach (v in s) { } }\n");
+    let err = run_err("struct S { i32 x; }\nvoid fn main() { s := own S { x = 1 }; foreach (v in s) { } }\n");
     assert!(err.contains("give `S` the trait `Sliceable`"), "{err}");
 }
 
@@ -316,9 +316,9 @@ fn undefined_and_taking_elements_out() {
     let out = run_ok(r#"
 struct Bag { string[2] items; i32 count; }
 void fn main() {
-    mut b := Bag { items = ["", ""], count = 0 };
+    mut b := own Bag { items = ["", ""], count = 0 };
     unsafe {
-        b.items = [undefined; 2];
+        b.items = own [undefined; 2];
     }
     b.items[0] = "x";
     unsafe {

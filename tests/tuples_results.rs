@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -108,20 +108,20 @@ fn tuple_of_copy_types_is_copied() {
 #[test]
 fn tuple_with_string_follows_ownership() {
     check_err(
-        r#"void fn main() { s := own String::from("a"); t := (s, 1); }"#,
+        r#"void fn main() { s := own String::from("a"); t := own (s, 1); }"#,
         &["storing `s` here would give it away", "own s"],
     );
     check_err(
-        r#"void fn main() { s := own String::from("a"); t := (own s, 1); print(s); }"#,
+        r#"void fn main() { s := own String::from("a"); t := own (own s, 1); print(s); }"#,
         &["`s` was given away"],
     );
     check_err(
-        r#"void fn main() { t := (own String::from("a"), 1); a, b := t; }"#,
+        r#"void fn main() { t := own (own String::from("a"), 1); a, b := t; }"#,
         &["storing `t` here would give it away"],
     );
     let out = run_ok(r#"
         void fn main() {
-            t := (own String::from("a"), 1);
+            t := own (own String::from("a"), 1);
             name, n := own t;
             print(name); print(n);
         }
@@ -135,7 +135,7 @@ fn tuple_can_be_borrowed() {
         void fn show((String, i32) p) { print(p.0); }
         void fn grow(mut (String, i32) p) { p.1 = p.1 + 1; }
         void fn main() {
-            mut p := (own String::from("Eva"), 20);
+            mut p := own (own String::from("Eva"), 20);
             show(p);
             grow(mut p);
             v := p;
@@ -144,7 +144,7 @@ fn tuple_can_be_borrowed() {
     "#);
     assert_eq!(out, "Eva\n21\n");
     check_err(
-        r#"void fn main() { mut t := (own String::from("a"), 1); v := mut t; v.1 = 5; print(t.1); print(v.1); }"#,
+        r#"void fn main() { mut t := own (own String::from("a"), 1); v := mut t; v.1 = 5; print(t.1); print(v.1); }"#,
         &["cannot use `t` because it is lent for changing"],
     );
 }
@@ -176,7 +176,7 @@ fn tuple_in_struct_field() {
     let out = run_ok(r#"
         struct Line { (i32, i32) from; (i32, i32) to; }
         void fn main() {
-            l := Line { from = (0, 0), to = (3, 4) };
+            l := own Line { from = (0, 0), to = (3, 4) };
             print(l.to.0 + l.to.1);
         }
     "#);
@@ -358,7 +358,7 @@ fn ok_and_err_need_a_known_result_type() {
     check_err("void fn main() { r := Ok(1); }", &["cannot tell which `Result` type"]);
     let out = run_ok(r#"
         void fn main() {
-            Result<i32, string> r = Err("bad");
+            Result<i32, string> r = own Err("bad");
             print(r.or(3));
         }
     "#);
@@ -369,7 +369,7 @@ fn ok_and_err_need_a_known_result_type() {
 fn result_with_move_type_inside() {
     let out = run_ok(r#"
         void fn main() {
-            Result<String, string> r = Ok(own String::from("a"));
+            Result<String, string> r = own Ok(own String::from("a"));
             s := own r.or(own String::from("b"));
             print(s);
         }

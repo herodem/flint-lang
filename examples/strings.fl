@@ -36,7 +36,7 @@ void fn main() {
     greet(name);                           // lent as `string`
     print(name.length());                  // 5
 
-    p := Point { x = 3, y = 4 };
+    p := own Point { x = 3, y = 4 };
     print(p);                              // (3, 4)
     text := own p.toString();              // a `String`
     print("{0} has {1} characters", text, text.length());

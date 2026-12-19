@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -226,7 +226,7 @@ use std::heap::{List, String};
 struct Stats { i32 count; String last; }
 impl Stats { void fn note(mut this, string s) { this.count++; this.last = own String::from(s); } }
 void fn main() {
-    m := own Mutex::new(Stats { count = 0, last = own String::from("-") });
+    m := own Mutex::new(own Stats { count = 0, last = own String::from("-") });
     if (true) {
         mut g := own m.lock();
         g.note("a");
@@ -263,13 +263,13 @@ fn guard_borrows_its_mutex() {
 use std::sync::{Mutex, MutexGuard};
 struct C { i32 hp; }
 own MutexGuard<C> fn leak() {
-    m := own Mutex::new(C { hp = 1 });
+    m := own Mutex::new(own C { hp = 1 });
     return own m.lock();
 }
 void fn main() {
-    mut m := own Mutex::new(C { hp = 1 });
+    mut m := own Mutex::new(own C { hp = 1 });
     mut g := own m.lock();
-    m = own Mutex::new(C { hp = 2 });
+    m = own Mutex::new(own C { hp = 2 });
     g.hp = 3;
     h := own g.copy();
 }
@@ -284,7 +284,7 @@ fn guard_changes_need_mut() {
     let err = check_err(r#"
 use std::sync::Mutex;
 struct C { i32 hp; }
-static Mutex<C> M = own Mutex::new(C { hp = 0 });
+static Mutex<C> M = own Mutex::new(own C { hp = 0 });
 void fn main() {
     g := own M.lock();
     g.hp = 3;
@@ -536,7 +536,7 @@ impl AddAssign<i32> for Reg { void fn addAssign(mut this, i32 value) { this.bits
 impl MulAssign<i32> for Reg { void fn mulAssign(mut this, i32 value) { this.bits *= value; this.writes++; } }
 impl OneAccessPerStatement for Reg { }
 void fn main() {
-    mut r := Reg { bits = 1, writes = 0 };
+    mut r := own Reg { bits = 1, writes = 0 };
     r = 5;
     r += 2;
     r *= 3;
@@ -554,7 +554,7 @@ impl Get<i32> for Reg { i32 fn get(this) { return this.bits; } }
 impl Set<i32> for Reg { void fn set(mut this, i32 value) { this.bits = value; } }
 impl OneAccessPerStatement for Reg { }
 void fn main() {
-    mut r := Reg { bits = 1 };
+    mut r := own Reg { bits = 1 };
     r = r + 1;
 }
 "#);
@@ -572,7 +572,7 @@ void fn main() { }
 struct Reg { i32 bits; }
 impl Set<i32> for Reg { void fn set(mut this, i32 value) { this.bits = value; } }
 void fn main() {
-    r := Reg { bits = 1 };
+    r := own Reg { bits = 1 };
     r = 5;
 }
 "#);

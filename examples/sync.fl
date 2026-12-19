@@ -43,7 +43,7 @@ void fn log(i32 code) {
 
 void fn main() {
     // Automatic dereference: fields and methods of the value inside a Box.
-    mut b := own Box::new(Player { name = own String::from("Jan"), hp = 10 });
+    mut b := own Box::new(own Player { name = own String::from("Jan"), hp = 10 });
     b.heal(5);
     b.hp += 1;
     print("{0} has {1} hp", b.name, b.hp);

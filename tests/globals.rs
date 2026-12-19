@@ -20,7 +20,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -61,6 +61,7 @@ fn example(name: &str) -> String {
 }
 
 /// Runs a program that must fail at run time; returns its error output.
+#[allow(dead_code)]
 fn run_err(src: &str) -> String {
     let (ok, _, err) = flint("run", src);
     assert!(!ok, "program was expected to fail at run time");
@@ -119,7 +120,7 @@ void fn main() {
     print(sum(a));
     b := [7; N * 2];
     print(b.length);
-    g := Grid { cells = [0; M, N] };
+    g := own Grid { cells = [0; M, N] };
     print(g.cells[1].length);
 }
 "#,
@@ -357,7 +358,7 @@ fn globals_cannot_be_given_away() {
         "static string W = \"w\";\nvoid fn take(own string s) {}\nvoid fn main() { take(own W); }",
         &["cannot give away the global `W`", "own W.copy()"],
     );
-    check_err("static string W = \"w\";\nstruct H { string s; }\nvoid fn main() { h := H { s = W }; }", &["cannot give away the global `W`"]);
+    check_err("static string W = \"w\";\nstruct H { string s; }\nvoid fn main() { h := own H { s = W }; }", &["cannot give away the global `W`"]);
     check_err("static mut string W = \"w\";\nvoid fn main() { unsafe { x := own W; } }", &["cannot give away the global `W`"]);
     check_err(
         "static string W = \"w\";\nstring fn get() { return W; }\nvoid fn main() {}",
@@ -379,7 +380,7 @@ void fn main() {
     mut b := FRESH;       // a new value, owned by `b`
     b = SHARED;           // text is static: just another view of it
     print(b);
-    h := H { s = FRESH }; // no `own` / `.copy()` needed
+    h := own H { s = FRESH }; // no `own` / `.copy()` needed
     print(h.s);
 }
 "#,
@@ -457,7 +458,7 @@ void fn main() {
     s = "text";
     print(s);
     P p;
-    p = P { x = 3 };
+    p = own P { x = 3 };
     print(p.x);
     mut i32 m;
     m = 1;

@@ -19,7 +19,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     let strip = |b: &[u8]| {
-        let s = String::from_utf8_lossy(b).to_string();
+        let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
@@ -237,9 +237,9 @@ own String fn describe<T>(Tree<T> t) where T : Printable {
 }
 
 void fn main() {
-    t := Tree::Leaf(3);
+    t := own Tree::Leaf(3);
     print(describe(t));
-    Tree<string> p = Tree::Pair("a", "b");
+    Tree<string> p = own Tree::Pair("a", "b");
     print(describe(p));
     print(describe(Tree::Node { value = 2.5, depth = 1 }));
     print(describe(Tree<bool>::Empty));
@@ -253,8 +253,8 @@ void fn main() {
 
 #[test]
 fn generic_enum_errors() {
-    check_err("enum Tree<T> { Leaf(T) } void fn main() { Tree<i32> x = Tree::Leaf(\"a\"); }", &["expected `i32`, found `string`"]);
-    check_err("enum Tree<T> { Leaf(T) } void fn main() { Tree x = Tree::Leaf(1); }", &["`Tree` needs its type arguments"]);
+    check_err("enum Tree<T> { Leaf(T) } void fn main() { Tree<i32> x = own Tree::Leaf(\"a\"); }", &["expected `i32`, found `string`"]);
+    check_err("enum Tree<T> { Leaf(T) } void fn main() { Tree x = own Tree::Leaf(1); }", &["`Tree` needs its type arguments"]);
     check_err("enum Tree<T> { Leaf(T), E } void fn main() { x := Tree::E; }", &["cannot tell what `T` is in this `Tree`"]);
     check_err(
         "enum Tree<T> where T : Comparable { Leaf(T) } struct P { i32 x; } void fn main() { t := Tree::Leaf(P { x = 1 }); }",
@@ -286,7 +286,7 @@ impl Shape {
         return Shape::Rect { w = 1.0, h = 1.0 };
     }
     void fn grow(mut this) {
-        this = Shape::Circle(10.0);
+        this = own Shape::Circle(10.0);
     }
 }
 
@@ -303,7 +303,7 @@ impl Dir {
 }
 
 void fn main() {
-    s := Shape::Circle(1.0);
+    s := own Shape::Circle(1.0);
     print(s.area());
     mut u := own Shape::unit();
     print(u.area());
@@ -326,11 +326,11 @@ void fn main() {
         &["`area` takes `this`; call it on a value"],
     );
     check_err(
-        "enum Shape { Circle(f64) } void fn main() { s := Shape::Circle(1.0); print(s.area()); }",
+        "enum Shape { Circle(f64) } void fn main() { s := own Shape::Circle(1.0); print(s.area()); }",
         &["`Shape` has no method `area`", "impl Shape"],
     );
     check_err(
-        "enum Shape { Circle(f64) } void fn main() { s := Shape::Circle(1.0); print(s < s); }",
+        "enum Shape { Circle(f64) } void fn main() { s := own Shape::Circle(1.0); print(s < s); }",
         &["operator `<` cannot be used with `Shape`", "impl Comparable for Shape"],
     );
 }
@@ -435,7 +435,7 @@ void fn main() {
     print(Dir::Down.loud());
     print(Dir::Up.same(Dir::Up));
     print(Dir::Up.same(Dir::Down));
-    d := Dog { age = 3 };
+    d := own Dog { age = 3 };
     print(d.twice());
     hello(d);
     hello(Dir::Up);

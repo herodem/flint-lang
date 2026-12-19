@@ -59,7 +59,7 @@ void fn main() {
     print(n.toString() + " is the answer");
     print(string::format("{0,6}|{1,-6}|{2:F2}|{3:X}|{4:N0}|{5:P1}|{6:E2}", 7, "ab", 3.14159, 255, 1234567, 0.256, 12345.678));
     print("{0} and {1}", true, 2.5);
-    p := Point { x = 3, y = 4 };
+    p := own Point { x = 3, y = 4 };
     print(p);
     print("point {0}", p);
     print(p.toString());

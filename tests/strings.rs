@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn strip(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b).to_string();
+    let s = String::from_utf8_lossy(b).replace("\r\n", "\n");
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -136,7 +136,7 @@ impl Printable for Level {
     }
 }
 void fn main() {
-    p := Point { x = 1, y = 2 };
+    p := own Point { x = 1, y = 2 };
     print(p);
     print([p, p]);
     print(Level::High);
