@@ -330,11 +330,16 @@ fn simple_values_cannot_be_borrowed_locally() {
 }
 
 #[test]
-fn simple_values_returned_as_borrow_need_return_mut() {
-    // `mut i32 fn` returns the place of a number (for `indexMut` / `derefMut`).
+fn simple_values_returned_as_borrow_need_no_marker_at_return() {
+    // `mut i32 fn` returns the place of a number (for `indexMut` / `derefMut`);
+    // `return` does not repeat the `mut` the signature already says.
     check_err(
-        "struct B { i32 n; }\nimpl B { mut i32 fn nOf(mut this) { return this.n; } }\nvoid fn main() {}",
-        &["this function returns a borrow, but this is a new value", "return mut this.values[i];"],
+        "struct B { i32 n; }\nimpl B { mut i32 fn nOf(mut this) { return mut this.n; } }\nvoid fn main() {}",
+        &["`mut` is not written at `return`", "write `return this.n;`"],
+    );
+    check_err(
+        "struct B { i32 n; }\nimpl B { mut i32 fn nOf(mut this) { return 5; } }\nvoid fn main() {}",
+        &["this function returns a borrow, but this is a new value", "return this.values[i];"],
     );
 }
 
@@ -442,8 +447,8 @@ Player fn best(Player a, Player b) {
     return b;
 }
 mut Player fn pick(mut Player a, mut Player b, bool first) {
-    if (first) { return mut a; }
-    return mut b;
+    if (first) { return a; }
+    return b;
 }
 void fn main() {
     mut jan := own create("Jan");
@@ -480,7 +485,7 @@ fn own_on_a_borrowing_function_is_an_error() {
 #[test]
 fn mut_result_must_be_marked() {
     check_err(
-        "struct P { string n; }\nmut P fn pick(mut P a) { return mut a; }\nvoid fn main() { mut a := own P { n = \"a\" }; b := pick(mut a); }",
+        "struct P { string n; }\nmut P fn pick(mut P a) { return a; }\nvoid fn main() { mut a := own P { n = \"a\" }; b := pick(mut a); }",
         &["must be marked `mut`", "write `mut pick(...)`"],
     );
 }

@@ -146,7 +146,7 @@ copy struct P { i32 x; }
 impl Make for P { P fn make() { return P { x = 5 }; } i32 fn size() { return 1; } }
 enum Color { Red, Green }
 impl Make for Color { Color fn make() { return Color::Green; } i32 fn size() { return 2; } }
-own T fn build<T>() where T : Make { return own T::make(); }
+own T fn build<T>() where T : Make { return T::make(); }
 i32 fn sizeOf<T>() where T : Make { return T::size(); }
 void fn main() {
     print(P::make().x);
@@ -165,7 +165,7 @@ fn associated_types() {
 trait Plus<T> {
     type Output;
     own Output fn plus(this, T other);
-    own Output fn twice(this, T other) { return own this.plus(other); }
+    own Output fn twice(this, T other) { return this.plus(other); }
 }
 copy struct V { i32 x; }
 impl Plus<V> for V {
@@ -177,7 +177,7 @@ impl<T> Plus<T> for W<T> where T : Copy {
     type Output = (T, T);
     (T, T) fn plus(this, T o) { return (this.v, o); }
 }
-own T::Output fn sum<T>(T a, T b) where T : Plus<T> { return own a.plus(b); }
+own T::Output fn sum<T>(T a, T b) where T : Plus<T> { return a.plus(b); }
 void fn main() {
     a := V { x = 1 };
     print(sum(a, a).x);
@@ -199,8 +199,8 @@ copy struct V { i32 x; }
 impl Plus<V> for V { V fn plus(this, V o) { return o; } }
 copy struct U { i32 x; }
 impl Plus<U> for U { type Output = U; type Extra = i32; U fn plus(this, U o) { return o; } }
-own T::Nope fn a<T>(T x) where T : Plus<T> { return own x.plus(x); }
-own T::Output fn b<T>(T x) where T : Plus<T> where T : Minus<T> { return own x.plus(x); }
+own T::Nope fn a<T>(T x) where T : Plus<T> { return x.plus(x); }
+own T::Output fn b<T>(T x) where T : Plus<T> where T : Minus<T> { return x.plus(x); }
 void fn main() { }
 "#);
     assert!(err.contains("`impl Plus for V` is missing `type Output = ...;`"), "{err}");
@@ -272,7 +272,7 @@ impl Scale<V> for V { type Output = f64; f64 fn scale(this, V by) { return this.
 trait Name<T> { string fn name(this); }
 impl Name<i32> for V { string fn name(this) { return "i32"; } }
 impl Name<f64> for V { string fn name(this) { return "f64"; } }
-own T::Output fn twice<T>(T v) where T : Scale<f64> { return own v.scale(2.0); }
+own T::Output fn twice<T>(T v) where T : Scale<f64> { return v.scale(2.0); }
 string fn nm<T>(T v) where T : Name<f64> { return v.name(); }
 void fn main() {
     v := V { x = 1.0, y = 2.0 };

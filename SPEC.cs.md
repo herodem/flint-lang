@@ -463,17 +463,18 @@ Player fn best(Player a, Player b) {
 }
 
 mut Player fn pick(mut Player a, mut Player b, bool first) {
-    if (first) { return mut a; }
-    return mut b;
+    if (first) { return a; }
+    return b;
 }
 ```
 
 - Funkce bez `own` vrací výpůjčku, takže potřebuje vypůjčený parametr (nebo `this`). Vrátit z ní novou hodnotu je chyba s nápovědou doplnit `own`.
-- Funkce `own` vrací novou hodnotu, lokálního vlastníka (`return result;`) nebo `own x`; vrácení vypůjčeného parametru je chyba s nápovědou `own x.copy()`.
-- Funkce `mut` vrací `mut x` z parametru `mut` nebo z `mut this`.
-- Při volání jsou `own` a `mut` povinné tam, kde se výsledek uchovává nebo předává dál (`:=`, `=`, argumenty parametrů `own` / `mut`, `return`, pole). Chybějící nebo přebývající označení je chyba s nápovědou. Když se výsledek jen čte – vypisuje, porovnává, předává parametru jen ke čtení, používá se jeho pole nebo metoda – označení není potřeba: `print(own_fn())`, `show(create("Jan"))`.
+- Funkce `own` vrací novou hodnotu, lokálního vlastníka (`return result;`) nebo výsledek jiné funkce `own` (`return make();`); vrácení vypůjčeného parametru je chyba s nápovědou `x.copy()`.
+- Funkce `mut` vrací parametr `mut` nebo část `mut this` (`return this;`, `return a;`).
+- **`return` neopakuje nic, co už říká hlavička:** za `return` se nepíše `own` ani `mut` (`return this;`, `return p;`, `return Player { ... };`). Kompilátor přesto ověří, že hodnota odpovídá hlavičce. `return mut x;` / `return own x;` je chyba s nápovědou slovo smazat.
+- Při volání jsou `own` a `mut` povinné tam, kde se výsledek uchovává nebo předává dál (`:=`, `=`, argumenty parametrů `own` / `mut`, pole). Chybějící nebo přebývající označení je chyba s nápovědou. Když se výsledek jen čte – vypisuje, porovnává, předává parametru jen ke čtení, používá se jeho pole nebo metoda – označení není potřeba: `print(own_fn())`, `show(create("Jan"))`.
 - `own` není dovolené u jednoduchých návratových typů (čísla, `bool`, funkce, `copy struct`): ty se vždy kopírují.
-- `mut` u jednoduchého návratového typu (`mut i32 fn`) vrací **místo** hodnoty, do kterého se zapíše: `return mut this.values[i];`. Je určené pro `indexMut` a `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Použité jako hodnota (`x := c.at(0)`, `print(...)`) se číslo zkopíruje, bez značky. Půjčená jednoduchá hodnota (číslo, `bool`, jednoduchý enum) nikdy nezůstane v proměnné: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` i `mut r := mut *g` jsou chyby překladu. Zapiš do ní přímo na místě (`counts["a"] += 10;`, `*g += 1;`) nebo ji předej parametru `mut i32` (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); taková výpůjčka platí jen po dobu volání.
+- `mut` u jednoduchého návratového typu (`mut i32 fn`) vrací **místo** hodnoty, do kterého se zapíše: `return this.values[i];`. Je určené pro `indexMut` a `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Použité jako hodnota (`x := c.at(0)`, `print(...)`) se číslo zkopíruje, bez značky. Půjčená jednoduchá hodnota (číslo, `bool`, jednoduchý enum) nikdy nezůstane v proměnné: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` i `mut r := mut *g` jsou chyby překladu. Zapiš do ní přímo na místě (`counts["a"] += 10;`, `*g += 1;`) nebo ji předej parametru `mut i32` (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); taková výpůjčka platí jen po dobu volání.
 
 Lifetimy se odvozují:
 
@@ -617,7 +618,7 @@ impl Person {
 
 - Příjemce metody se při volání **neoznačuje** (`list.push(1)`, `jan.retire()`), stejně jako v C# nebo Javě. Checker pravidla přesto hlídá; chybová hláška ukáže na volání, které hodnotu změnilo nebo předalo.
 - Metody jde volat i na dočasné hodnotě (`make().sum()`, `(Counter { n = 0 }).inc()`). Dočasná hodnota žije do konce svého příkazu (`;`) – tam se uklidí (spustí se `Drop`) – takže její výpůjčku nejde uložit do proměnné: `x := make().first();` je chyba s nápovědou nejdřív hodnotu uložit (jako „temporary value dropped while borrowed“ v Rustu).
-- **Řetězení:** metoda, která vrací výpůjčku pro změnu (`mut Builder fn add(mut this, i32 n) { ...; return mut this; }`), ji předá dalšímu volání, jako `&mut self` v Rustu: `b.add(1).add(2);` mění `b` (musí jít měnit). Za metodou, která vrací výpůjčku jen pro čtení, nemůže následovat metoda s `mut this`.
+- **Řetězení:** metoda, která vrací výpůjčku pro změnu (`mut Builder fn add(mut this, i32 n) { ...; return this; }`), ji předá dalšímu volání, jako `&mut self` v Rustu: `b.add(1).add(2);` mění `b` (musí jít měnit). Za metodou, která vrací výpůjčku jen pro čtení, nemůže následovat metoda s `mut this`.
 - Metoda s `own this` potřebuje hodnotu, kterou si může vzít: proměnnou, která ji vlastní, její pole (viz 9.2) nebo novou dočasnou hodnotu. Volat ji na výsledku funkce, která hodnotu jen půjčuje (`t.first().consume()`), je chyba, jako „cannot move out of a reference“ v Rustu.
 - Pole, které obsahuje funkci, se volá jako metoda: `button.on_click()`.
 - Metoda a pole jedné struktury se nesmí jmenovat stejně.
@@ -1026,7 +1027,7 @@ foreach (c in colors) { ... }             // struktura s `Iterable`, např. `Set
 | `\|\|` | zkrácené vyhodnocení |
 | `c ? a : b` | nejnižší, asociativní zprava |
 
-`mut x` a `own x` (i `own f(...)`, `mut f(...)`) jsou dovolené jen tam, kde se hodnota předává nebo ukládá (argumenty, pravá strana `:=` / `=`, `return`, pole struktury).
+`mut x` a `own x` (i `own f(...)`, `mut f(...)`) jsou dovolené jen tam, kde se hodnota předává nebo ukládá (argumenty, pravá strana `:=` / `=`, pole struktury; ne za `return`).
 
 ### 14.2 Ternární operátor
 
@@ -1130,7 +1131,7 @@ struct Buffer { * mut u8 data; i32 length; }
 - `*p` přečte hodnotu, `*p = v;` ji zapíše, dále `*p += 1;`, `(*p)++`, `++(*p)`.
 - Pole struktur a prvky přes ukazatel: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).length`; metody: `(*p).sum()`, `(*p).bump()` (metoda s `mut this` potřebuje ukazatel pro zápis).
 - `*` mimo `unsafe { ... }` je chyba při kompilaci. `unsafe` je potřeba i pro každé použití `static mut` (§5.3). Blok `unsafe` je obyčejný blok (s vlastními proměnnými) a může být uvnitř jakéhokoli příkazu.
-- Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`print(*p)`, `(*p).name.length`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return mut (*(* mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
+- Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`print(*p)`, `(*p).name.length`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
 - `*x` na něčem, co není ukazatel, je chyba („vypůjčená hodnota se používá přímo“), kromě typu s `impl Deref` (`Box`, strážce `Mutex`): tam je `*b` bezpečné a `unsafe` nepotřebuje (§16.7).
 
 ### 15.4 Aritmetika ukazatelů
@@ -1328,7 +1329,7 @@ impl<T> Convert<T> for Wrap<T> where T : Copy { T fn convert(this) { return this
 f64 fn twice<X>(X x) where X : Convert<f64> { return x.convert() * 2.0; }
 ```
 
-**Metody bez `this`.** Metoda traitu nemusí mít `this` (`own Self fn make();`, `i32 fn size();`); impl ji dá jako každou funkci typu a generický kód ji volá na typovém parametru: `own T fn build<T>() where T : Make { return own T::make(); }`. (Ve výchozím těle traitu `Self::make()` zatím nejde.)
+**Metody bez `this`.** Metoda traitu nemusí mít `this` (`own Self fn make();`, `i32 fn size();`); impl ji dá jako každou funkci typu a generický kód ji volá na typovém parametru: `own T fn build<T>() where T : Make { return T::make(); }`. (Ve výchozím těle traitu `Self::make()` zatím nejde.)
 
 **Asociované typy.** Trait může nechat typ na každém impl, jako Rust: `type Output;` v traitu (jeho metody používají `Output` nebo `Self::Output`), `type Output = Vec2;` v každém impl (povinně, jako v Rustu, i když to už říká návratový typ metody). Generický kód ho píše `T::Output` (z traitu `T`, který ho má; když ho mají dva traity, je `T::Output` chyba).
 
@@ -1341,7 +1342,7 @@ impl Plus<Vec2> for Vec2 {
     type Output = Vec2;
     Vec2 fn plus(this, Vec2 o) { return Vec2 { x = this.x + o.x, y = this.y + o.y }; }
 }
-own T::Output fn sum<T>(T a, T b) where T : Plus<T> { return own a.plus(b); }
+own T::Output fn sum<T>(T a, T b) where T : Plus<T> { return a.plus(b); }
 ```
 
 **Nadtraity.** `trait Loud : Named { ... }`: typ s `Loud` musí mít i `Named` (impl bez něj je chyba), požadavek `where T : Loud` přinese i `Named` a metody `Loud` smějí používat metody a asociované typy `Named`. I asociovaný typ může mít požadavky: `where T::Label : Printable`. Impl smí chtít méně než trait: metoda s `this` splní metodu traitu s `mut this`.
@@ -1454,7 +1455,7 @@ impl Index<string> for Config {
 }
 impl IndexMut<string> for Config {
     type Output = Entry;
-    mut Entry fn indexMut(mut this, string key) { return mut this.items[this.find(key)]; }
+    mut Entry fn indexMut(mut this, string key) { return this.items[this.find(key)]; }
 }
 impl Index<i32> for Config {           // druhý indexer pro jiný typ klíče
     type Output = i32;
@@ -1470,7 +1471,7 @@ print(cfg[0]);
 
 - Typ může mít jeden `Index<K>` pro každý typ klíče; `x[klíč]` vybere ten, jehož typ klíče odpovídá typu `klíč` (celočíselný literál se hodí k libovolnému celočíselnému klíči, když je jen jeden). Typ klíče bez indexeru je chyba, která vypíše možné typy klíčů.
 - `index` bere `this` a klíč a vrací výpůjčku prvku (nebo kopii čísla); `indexMut` bere `mut this` a stejný klíč a vrací `mut` výpůjčku stejného typu a potřebuje `Index<K>` pro stejný klíč. Změna prvku (`=`, `+=`, `++`, metoda s `mut this`) jde přes `indexMut`; bez `IndexMut<K>` je to chyba.
-- `indexMut` smí vrátit číslo: `mut i32 fn indexMut(mut this, string key) { return mut this.values[this.find(key)]; }`, takže `counts["a"] += 1`, `counts["a"] = 5`, `counts["a"]++` a `inc(mut counts["a"])` zapíšou do kolekce s jedním vyhledáním (jako Rust). `x := counts["a"]` je kopie. Čtení `counts["a"]` v `counts["a"] += 1` jde také přes `indexMut`.
+- `indexMut` smí vrátit číslo: `mut i32 fn indexMut(mut this, string key) { return this.values[this.find(key)]; }`, takže `counts["a"] += 1`, `counts["a"] = 5`, `counts["a"]++` a `inc(mut counts["a"])` zapíšou do kolekce s jedním vyhledáním (jako Rust). `x := counts["a"]` je kopie. Čtení `counts["a"]` v `counts["a"] += 1` jde také přes `indexMut`.
 - Přes obal (`Box`, strážce `Mutex`, typ s `Deref`) se použije indexer hodnoty uvnitř: `g["a"] += 1`. `index` / `indexMut` se používají jen přes `[ ]`.
 - Indexery mají přednost před `Sliceable`: typ, který má obojí, použije pro `[ ]` indexery.
 

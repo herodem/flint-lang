@@ -433,7 +433,7 @@ void fn main() {
 fn builtin_trait_methods() {
     let out = run_ok(r#"
 bool fn less<T>(T a, T b) where T : Comparable { return a.compare(b) < 0; }
-own String fn text<T>(T x) where T : Printable { return own x.toString(); }
+own String fn text<T>(T x) where T : Printable { return x.toString(); }
 void fn main() {
     print(3.compare(5));
     print("b".compare("a"));

@@ -40,7 +40,7 @@ own Result<i32, String> fn half(i32 x) {
 
 own Result<i32, String> fn quarter(i32 x) {
     h := try half(x);
-    return own half(h);
+    return half(h);
 }
 
 void fn main() {

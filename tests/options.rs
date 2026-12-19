@@ -230,9 +230,9 @@ enum Tree<T> {
 own String fn describe<T>(Tree<T> t) where T : Printable {
     match (t) {
         Leaf(v) => { return "leaf " + v.toString(); }
-        Pair(a, b) => { return own string::format("pair {0} {1}", a, b); }
-        Node { value, depth } => { return own string::format("node {0} at {1}", value, depth); }
-        Empty => { return own String::from("empty"); }
+        Pair(a, b) => { return string::format("pair {0} {1}", a, b); }
+        Node { value, depth } => { return string::format("node {0} at {1}", value, depth); }
+        Empty => { return String::from("empty"); }
     }
 }
 
@@ -416,14 +416,14 @@ trait Describe {
 enum Dir { Up, Down }
 
 impl Describe for Dir {
-    own String fn name(this) { return own this.toString(); }
+    own String fn name(this) { return this.toString(); }
 }
 
 struct Dog { i32 age; }
 
 impl Describe for Dog {
-    own String fn name(this) { return own String::from("dog"); }
-    own String fn loud(this) { return own String::from("WOOF"); }
+    own String fn name(this) { return String::from("dog"); }
+    own String fn loud(this) { return String::from("WOOF"); }
 }
 
 void fn hello<T>(T x) where T : Describe {

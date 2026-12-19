@@ -32,9 +32,9 @@ enum Tree<T> {
 impl<T> Tree<T> where T : Printable {
     own String fn show(this) {
         match (this) {
-            Leaf(v) => { return own string::format("leaf {0}", v); }
-            Pair(a, b) => { return own string::format("pair {0}, {1}", a, b); }
-            Empty => { return own String::from("empty"); }
+            Leaf(v) => { return string::format("leaf {0}", v); }
+            Pair(a, b) => { return string::format("pair {0}, {1}", a, b); }
+            Empty => { return String::from("empty"); }
         }
     }
 }

@@ -161,7 +161,7 @@ struct Inner { i32 n; }
 impl Inner { i32 fn twice(this) { return this.n * 2; } }
 struct Wrap { Inner inner; i32 reads; }
 impl Deref for Wrap { type Target = Inner; Inner fn deref(this) { return this.inner; } }
-impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return mut this.inner; } }
+impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return this.inner; } }
 void fn main() {
     mut w := own Wrap { inner = Inner { n = 4 }, reads = 0 };
     print(w.twice());
@@ -213,7 +213,7 @@ struct P { i32 hp; }
 struct A { P p; }
 impl Deref for A { type Target = P; own P fn deref(this) { return P { hp = 1 }; } }
 struct B { P p; }
-impl DerefMut for B { mut P fn derefMut(mut this) { return mut this.p; } }
+impl DerefMut for B { mut P fn derefMut(mut this) { return this.p; } }
 void fn main() { }
 "#);
     assert!(err.contains("method `deref` does not match trait `Deref`"), "{err}");
@@ -281,7 +281,7 @@ fn star_on_own_deref_type() {
 struct Inner { i32 n; }
 struct Wrap { Inner inner; }
 impl Deref for Wrap { type Target = Inner; Inner fn deref(this) { return this.inner; } }
-impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return mut this.inner; } }
+impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return this.inner; } }
 void fn main() {
     mut w := own Wrap { inner = Inner { n = 4 } };
     (*w).n = 5;

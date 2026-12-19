@@ -3858,6 +3858,11 @@ impl Checker {
 
             Stmt::Return(value) => {
                 let ret = self.ret_ty;
+                if let Some(v) = value {
+                    if ret.base != Type::Void && !ret.is_unknown() {
+                        self.return_marker(v, ret);
+                    }
+                }
                 match value {
                     None => {
                         if ret.base != Type::Void && !ret.is_unknown() {
@@ -3869,13 +3874,15 @@ impl Checker {
                         self.err(&v.1, "a `void` function cannot return a value");
                     }
                     Some(v) if ret.is_ref() => {
-                        // `return mut this.values[i];` in a `mut i32 fn`.
+                        // `return this.values[i];` in a `mut i32 fn` (lent with `mut`).
                         let new = self.mut_arg || ret.is_copy();
                         let old = std::mem::replace(&mut self.mut_arg, new);
                         self.return_borrow(v, ret);
                         self.mut_arg = old;
                     }
                     Some(v) => {
+                        // `return make();` in an `own T fn`: the signature already says `own`.
+                        self.marker_optional = Some((v.1.start, v.1.end));
                         self.check_expr_expect(v, ret, Ctx::Return);
                         if self.keeps_receiver(ret.base) {
                             let origins = self.take_origins();
@@ -5058,6 +5065,27 @@ impl Checker {
         Type::Enum(eid)
     }
 
+    /// `return own x;` / `return mut x;`: what the signature already says is not
+    /// written again at `return`. Reports it; the value is then checked as usual.
+    fn return_marker(&mut self, v: &Spanned<Expr>, ret: Ty) {
+        let (word, inner_start, text) = match &v.0 {
+            Expr::Own(inner) if self.literal_kind(&inner.0).is_none() => ("own", inner.1.start, expr_text(&inner.0)),
+            Expr::MutRef(place) => ("mut", place.root.1.start, Some(place_string(place))),
+            Expr::MutOf(inner) => ("mut", inner.1.start, expr_text(&inner.0)),
+            _ => return,
+        };
+        if v.1.start >= inner_start {
+            return;
+        }
+        let what = if ret.reference == RefKind::Mut { format!("mut {} fn", ret.base) } else { format!("own {} fn", ret.base) };
+        let help = match text {
+            Some(t) => format!("write `return {t};`"),
+            None => format!("remove `{word}`"),
+        };
+        self.err(&v.1, format!("`{word}` is not written at `return`: the function already says `{what}`"))
+            .help(help);
+    }
+
     /// `return x;` in a function that returns a borrow (`T fn` / `mut T fn`).
     fn return_borrow(&mut self, v: &Spanned<Expr>, ret: Ty) {
         self.marker_optional = Some((v.1.start, v.1.end));
@@ -5074,16 +5102,15 @@ impl Checker {
                 self.err(&v.1, "this function returns a borrow, but this is a new value")
                     .label("not borrowed from a parameter")
                     .help(if ret.is_copy() {
-                        "a `mut` number fn returns the place of a number to write into: `return mut this.values[i];`; to return a copy remove `mut` from the return type".to_string()
+                        "a `mut` number fn returns the place of a number to write into: `return this.values[i];`; to return a copy remove `mut` from the return type".to_string()
                     } else {
                         format!("write `own {} fn ...` to return a new value, or return a parameter (or a part of it)", ret.base)
                     });
                 return;
             }
             (RefKind::Mut, RefKind::Shared) => {
-                let text = place_text(&v.0).unwrap_or("x".to_string());
                 self.err(&v.1, format!("this function returns `mut {}`, so the borrow must allow changes", ret.base))
-                    .help(format!("write `return mut {text};`"));
+                    .help("return something the caller lent for changing: a `mut` parameter or a part of `mut this`");
                 return;
             }
             _ => {}
@@ -5107,7 +5134,7 @@ impl Checker {
                 if self.vars[target].global.is_some() {
                     self.err(&v.1, format!("cannot return a borrow of the global `{name}` (yet)"))
                         .note(at, "borrowed here")
-                        .help(format!("only something the caller lent (a parameter) can be returned as a borrow; return a copy with `own {} fn ...` and `return own {name}.copy();`", ret.base));
+                        .help(format!("only something the caller lent (a parameter) can be returned as a borrow; return a copy with `own {} fn ...` and `return {name}.copy();`", ret.base));
                     continue;
                 }
                 let help = match ret.base {
@@ -5503,7 +5530,7 @@ impl Checker {
             }
             Expr::MutOf(inner) => match inner.0 {
                 Expr::Call(..) | Expr::MethodCall { .. } => self.check_call(inner, ctx, Some(Mode::Mut)),
-                // `return mut (*p).value;` inside `unsafe`: a borrow for changing
+                // `return (*p).value;` in a `mut` fn inside `unsafe`: a borrow for changing
                 // the value behind a raw pointer (see `unsafe_ptr_borrow`).
                 _ if !self.mut_arg && self.unsafe_depth > 0 && is_deref_place(&inner.0) && self.raw_ptr_root(&inner.0).is_some() => {
                     let t = self.deref_place_type(inner, true);
@@ -6280,7 +6307,7 @@ impl Checker {
         // Read before the arguments are checked: they set it for themselves.
         let optional = ctx == Ctx::Read || self.marker_optional == Some((e.1.start, e.1.end));
         let chain = std::mem::take(&mut self.chain_recv);
-        // `inc(mut c.at(0))` / `return mut c.at(0);` may keep a borrowed number, a variable may not.
+        // `inc(mut c.at(0))` may keep a borrowed number, a variable may not.
         let lends_number = self.mut_arg;
         let (t, o) = match &e.0 {
             Expr::Call(callee, args) => self.call(callee, args, &e.1),
@@ -7428,7 +7455,7 @@ impl Checker {
                     if t.reference == RefKind::Shared {
                         let text = place_text(&recv.0).map(|t| format!("`{t}`")).unwrap_or("this call".into());
                         self.err(&recv.1, format!("`{m}` changes `this`, but {text} only lends the value for reading"))
-                            .help("the method that gives the value must return a borrow for changing (`mut T fn ...` with `return mut ...;`)");
+                            .help("the method that gives the value must return a borrow for changing (`mut T fn ...`)");
                         self.check_args_read(args);
                         return unknown();
                     }

@@ -463,17 +463,18 @@ Player fn best(Player a, Player b) {
 }
 
 mut Player fn pick(mut Player a, mut Player b, bool first) {
-    if (first) { return mut a; }
-    return mut b;
+    if (first) { return a; }
+    return b;
 }
 ```
 
 - A function without `own` returns a borrow, so it needs a borrowed parameter (or `this`). Returning a new value from it is an error with the hint to add `own`.
-- An `own` function returns a new value, a local owner (`return result;`) or `own x`; returning a borrowed parameter is an error with the hint `own x.copy()`.
-- A `mut` function returns `mut x` of a `mut` parameter or `mut this`.
-- At the call, `own` and `mut` are required where the result is kept or passed on (`:=`, `=`, arguments of `own` / `mut` parameters, `return`, fields). A missing or extra marker is an error with a hint. When the result is only read – printed, compared, passed to a read-only parameter, used for a field or a method – no marker is needed: `print(own_fn())`, `show(create("Jan"))`.
+- An `own` function returns a new value, a local owner (`return result;`) or the result of another `own` function (`return make();`); returning a borrowed parameter is an error with the hint `x.copy()`.
+- A `mut` function returns a `mut` parameter or a part of `mut this` (`return this;`, `return a;`).
+- **`return` repeats nothing the signature already says:** no `own` or `mut` after `return` (`return this;`, `return p;`, `return Player { ... };`). The compiler still checks that the value fits the signature. `return mut x;` / `return own x;` is an error with the hint to drop the word.
+- At the call, `own` and `mut` are required where the result is kept or passed on (`:=`, `=`, arguments of `own` / `mut` parameters, fields). A missing or extra marker is an error with a hint. When the result is only read – printed, compared, passed to a read-only parameter, used for a field or a method – no marker is needed: `print(own_fn())`, `show(create("Jan"))`.
 - `own` is not allowed on simple return types (numbers, `bool`, functions, `copy struct`): they are always copied.
-- `mut` on a simple return type (`mut i32 fn`) returns the **place** of the value, to write into: `return mut this.values[i];`. It is meant for `indexMut` and `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Used as a value (`x := c.at(0)`, `print(...)`) the number is copied, without a marker. A borrowed simple value (number, `bool`, simple enum) is never kept in a variable: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` and `mut r := mut *g` are compile errors. Write to it in place (`counts["a"] += 10;`, `*g += 1;`) or pass it to a `mut i32` parameter (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); that borrow lasts only for the call.
+- `mut` on a simple return type (`mut i32 fn`) returns the **place** of the value, to write into: `return this.values[i];`. It is meant for `indexMut` and `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Used as a value (`x := c.at(0)`, `print(...)`) the number is copied, without a marker. A borrowed simple value (number, `bool`, simple enum) is never kept in a variable: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` and `mut r := mut *g` are compile errors. Write to it in place (`counts["a"] += 10;`, `*g += 1;`) or pass it to a `mut i32` parameter (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); that borrow lasts only for the call.
 
 Lifetimes are inferred:
 
@@ -617,7 +618,7 @@ impl Person {
 
 - The receiver of a method is **not** marked at the call (`list.push(1)`, `jan.retire()`), as in C# or Java. The checker still enforces the rules; an error message points at the call that changed or gave away the value.
 - Methods can be called on a temporary value (`make().sum()`, `(Counter { n = 0 }).inc()`). A temporary lives until the end of its statement (`;`) – then it is cleaned up (`Drop` runs there) – so a borrow of it cannot be kept in a variable: `x := make().first();` is an error with the hint to store the value first (like Rust's "temporary value dropped while borrowed").
-- **Chaining:** a method that returns a borrow for changing (`mut Builder fn add(mut this, i32 n) { ...; return mut this; }`) passes it on to the next call, like Rust's `&mut self`: `b.add(1).add(2);` changes `b` (which must be changeable). A method that returns a read-only borrow cannot be followed by a `mut this` method.
+- **Chaining:** a method that returns a borrow for changing (`mut Builder fn add(mut this, i32 n) { ...; return this; }`) passes it on to the next call, like Rust's `&mut self`: `b.add(1).add(2);` changes `b` (which must be changeable). A method that returns a read-only borrow cannot be followed by a `mut this` method.
 - A method with `own this` needs a value it can take: a variable that owns it, a field of one (see 9.2) or a new temporary value. Called on the result of a function that only lends a value (`t.first().consume()`), it is an error, like Rust's "cannot move out of a reference".
 - A field holding a function is called like a method: `button.on_click()`.
 - A method and a field of a struct cannot have the same name.
@@ -1026,7 +1027,7 @@ foreach (c in colors) { ... }             // a struct with `Iterable`, e.g. `Set
 | `\|\|` | short-circuit |
 | `c ? a : b` | lowest, right-associative |
 
-`mut x` and `own x` (also `own f(...)`, `mut f(...)`) are only allowed where a value is passed or stored (arguments, the right side of `:=` / `=`, `return`, struct fields).
+`mut x` and `own x` (also `own f(...)`, `mut f(...)`) are only allowed where a value is passed or stored (arguments, the right side of `:=` / `=`, struct fields; not after `return`).
 
 ### 14.2 Ternary operator
 
@@ -1130,7 +1131,7 @@ struct Buffer { * mut u8 data; i32 length; }
 - `*p` reads the value, `*p = v;` writes it, also `*p += 1;`, `(*p)++`, `++(*p)`.
 - Fields and elements through a pointer: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).length`; methods: `(*p).sum()`, `(*p).bump()` (a `mut this` method needs a writable pointer).
 - `*` outside of `unsafe { ... }` is a compile error. `unsafe` is also needed for every use of a `static mut` (§5.3). An `unsafe` block is an ordinary block (with its own variables); it can be nested in any statement.
-- A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`print(*p)`, `(*p).name.length`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return mut (*(* mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
+- A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`print(*p)`, `(*p).name.length`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
 - `*x` on something that is not a pointer is an error ("a borrowed value is used directly"), except on a type with `impl Deref` (`Box`, the guard of a `Mutex`): there `*b` is safe and needs no `unsafe` (§16.7).
 
 ### 15.4 Pointer arithmetic
@@ -1328,7 +1329,7 @@ impl<T> Convert<T> for Wrap<T> where T : Copy { T fn convert(this) { return this
 f64 fn twice<X>(X x) where X : Convert<f64> { return x.convert() * 2.0; }
 ```
 
-**Methods without `this`.** A trait method may have no `this` (`own Self fn make();`, `i32 fn size();`); an impl gives it like any function of the type, and generic code calls it on the type parameter: `own T fn build<T>() where T : Make { return own T::make(); }`. (Inside a trait's default body `Self::make()` is not supported yet.)
+**Methods without `this`.** A trait method may have no `this` (`own Self fn make();`, `i32 fn size();`); an impl gives it like any function of the type, and generic code calls it on the type parameter: `own T fn build<T>() where T : Make { return T::make(); }`. (Inside a trait's default body `Self::make()` is not supported yet.)
 
 **Associated types.** A trait may leave a type to each impl, like Rust: `type Output;` in the trait (its methods use `Output` or `Self::Output`), `type Output = Vec2;` in every impl (required, like Rust, also when the method's return type already says it). Generic code names it `T::Output` (from the trait of `T` that has it; when two of its traits have `Output`, `T::Output` is an error).
 
@@ -1341,7 +1342,7 @@ impl Plus<Vec2> for Vec2 {
     type Output = Vec2;
     Vec2 fn plus(this, Vec2 o) { return Vec2 { x = this.x + o.x, y = this.y + o.y }; }
 }
-own T::Output fn sum<T>(T a, T b) where T : Plus<T> { return own a.plus(b); }
+own T::Output fn sum<T>(T a, T b) where T : Plus<T> { return a.plus(b); }
 ```
 
 **Supertraits.** `trait Loud : Named { ... }`: a type with `Loud` must have `Named` too (an impl without it is an error), a bound `where T : Loud` brings `Named` along, and `Loud`'s methods may use `Named`'s methods and associated types. An associated type can get bounds too: `where T::Label : Printable`. An impl may need less than the trait: a method with `this` fits a trait method with `mut this`.
@@ -1454,7 +1455,7 @@ impl Index<string> for Config {
 }
 impl IndexMut<string> for Config {
     type Output = Entry;
-    mut Entry fn indexMut(mut this, string key) { return mut this.items[this.find(key)]; }
+    mut Entry fn indexMut(mut this, string key) { return this.items[this.find(key)]; }
 }
 impl Index<i32> for Config {           // a second indexer, for another key type
     type Output = i32;
@@ -1470,7 +1471,7 @@ print(cfg[0]);
 
 - A type can have one `Index<K>` for each key type; `x[key]` picks the one whose key type is the type of `key` (an integer literal fits any integer key when only one does). A key type without an indexer is an error that lists the key types.
 - `index` takes `this` and the key and returns a borrow of the element (or a copy of a number); `indexMut` takes `mut this` and the same key and returns a `mut` borrow of the same type, and it needs `Index<K>` for the same key. A change of an element (`=`, `+=`, `++`, a `mut this` method) goes through `indexMut`; without `IndexMut<K>` it is an error.
-- `indexMut` may give a number: `mut i32 fn indexMut(mut this, string key) { return mut this.values[this.find(key)]; }`, so `counts["a"] += 1`, `counts["a"] = 5`, `counts["a"]++` and `inc(mut counts["a"])` write into the collection with one lookup (like Rust). `x := counts["a"]` is a copy. The read `counts["a"]` in `counts["a"] += 1` also goes through `indexMut`.
+- `indexMut` may give a number: `mut i32 fn indexMut(mut this, string key) { return this.values[this.find(key)]; }`, so `counts["a"] += 1`, `counts["a"] = 5`, `counts["a"]++` and `inc(mut counts["a"])` write into the collection with one lookup (like Rust). `x := counts["a"]` is a copy. The read `counts["a"]` in `counts["a"] += 1` also goes through `indexMut`.
 - Through a wrapper (`Box`, the guard of a `Mutex`, a type with `Deref`) the indexer of the value inside is used: `g["a"] += 1`. `index` / `indexMut` are used only through `[ ]`.
 - Indexers come before `Sliceable`: a type with both uses its indexers for `[ ]`.
 

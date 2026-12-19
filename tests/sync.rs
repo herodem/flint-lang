@@ -264,7 +264,7 @@ use std::sync::{Mutex, MutexGuard};
 struct C { i32 hp; }
 own MutexGuard<C> fn leak() {
     m := own Mutex::new(own C { hp = 1 });
-    return own m.lock();
+    return m.lock();
 }
 void fn main() {
     mut m := own Mutex::new(own C { hp = 1 });
@@ -335,7 +335,7 @@ void fn main() {
 fn own_fn_parameter_type() {
     let out = run_ok(r#"
 use std::heap::String;
-own String fn mk() { return own String::from("x"); }
+own String fn mk() { return String::from("x"); }
 void fn call(own String fn() f) { s := own f(); print(s); }
 void fn main() { call(mk); }
 "#);
@@ -395,7 +395,7 @@ i32[4] fn squares() {
     return [0, 1, 4, 9];
 }
 own Mutex<List<i32>> fn makeLog() {
-    return own Mutex::new(own List<i32>::new());
+    return Mutex::new(own List<i32>::new());
 }
 static LazyLock<Config> CONFIG = own LazyLock::new(load);
 static LazyLock<i32[4]> TABLE = own LazyLock::new(squares);

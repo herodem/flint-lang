@@ -1626,7 +1626,7 @@ impl<'a> Gen<'a> {
             Stmt::Return(v) => match v {
                 Some(e) => {
                     let (x, t) = if self.sig.how == Ret::Borrow && !self.sig.ret.is_mem() {
-                        // `return mut this.values[i];` in a `mut i32 fn`: its address.
+                        // `return this.values[i];` in a `mut i32 fn`: its address.
                         self.ret_addr(e)?
                     } else {
                         self.expr_with(e, Some(self.sig.ret.clone()))?

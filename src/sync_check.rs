@@ -13,7 +13,7 @@ impl Checker {
         matches!(t, Type::Struct(sid) if self.base_struct_name(sid) == GUARD)
     }
 
-    /// `return own m.lock();` where `m` is a local variable: the guard would
+    /// `return m.lock();` where `m` is a local variable: the guard would
     /// point to a `Mutex` that no longer exists.
     pub(super) fn guard_escape(&mut self, origins: &[Origin], span: &Span) {
         for o in origins {

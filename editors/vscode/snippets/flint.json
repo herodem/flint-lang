@@ -713,7 +713,7 @@
       "impl IndexMut<$1> for $2 {",
       "\ttype Output = $3;",
       "\tmut $3 fn indexMut(mut this, $1 key) {",
-      "\t\treturn mut this.$4[];",
+      "\t\treturn this.$4[];",
       "\t}",
       "}"
     ],
@@ -731,7 +731,7 @@
       "",
       "impl DerefMut for ${1:Wrapper} {",
       "\tmut ${2:T} fn derefMut(mut this) {",
-      "\t\treturn mut this.${3:value};",
+      "\t\treturn this.${3:value};",
       "\t}",
       "}"
     ],

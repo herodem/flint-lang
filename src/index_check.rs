@@ -182,7 +182,7 @@ impl Checker {
                 .help(if tr == "std::core::Index" {
                     "it takes `this` and the key, and returns a borrow of the element (or a copy of a number), e.g. `T fn index(this, string key) { return this.items[...]; }`"
                 } else {
-                    "it takes `mut this` and the key, and returns a `mut` borrow of the element, e.g. `mut T fn indexMut(mut this, string key) { return mut this.items[...]; }`"
+                    "it takes `mut this` and the key, and returns a `mut` borrow of the element, e.g. `mut T fn indexMut(mut this, string key) { return this.items[...]; }`"
                 });
             return;
         }

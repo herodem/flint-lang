@@ -151,7 +151,7 @@ void fn main() {
 fn old_to_string_impl_is_explained() {
     let err = run_err(r#"
 struct P { i32 x; }
-impl Printable for P { own String fn toString(this) { return own string::format("{0}", this.x); } }
+impl Printable for P { own String fn toString(this) { return string::format("{0}", this.x); } }
 void fn main() { }
 "#);
     assert!(err.contains("`Printable` has the method `write`, not `toString`"), "{err}");

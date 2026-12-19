@@ -903,6 +903,7 @@ impl Loader<'_> {
                 errors: Vec::new(),
                 files: &self.files,
                 by_module: &self.by_module,
+                ret_mut: Vec::new(),
             };
             let mut p = self.mods[i].program.take().unwrap();
             r.program(&mut p);
@@ -1287,6 +1288,9 @@ struct Renamer<'a> {
     errors: Vec<Diag>,
     files: &'a [SourceFile],
     by_module: &'a HashMap<String, usize>,
+    /// For each function being walked: whether it returns a borrow for
+    /// changing (`mut T fn`), so `return x;` lends `x` with `mut`.
+    ret_mut: Vec<bool>,
 }
 
 impl Renamer<'_> {
@@ -1457,7 +1461,13 @@ impl Renamer<'_> {
         for p in &f.params {
             self.declare(&p.name);
         }
+        let mark = match &f.ret.0 {
+            TypeExpr::Named { mark, .. } | TypeExpr::Tuple { mark, .. } | TypeExpr::Generic { mark, .. } | TypeExpr::Array { mark, .. } => *mark,
+            _ => Mode::Read,
+        };
+        self.ret_mut.push(mark == Mode::Mut);
         self.block(&mut f.body);
+        self.ret_mut.pop();
         self.pop();
     }
 
@@ -1607,6 +1617,18 @@ impl Renamer<'_> {
             Stmt::Return(v) => {
                 if let Some(v) = v {
                     self.expr(v);
+                    // `return this;` in a `mut T fn`: the signature already says the
+                    // borrow is for changing, so it is lent like `mut this` (the
+                    // marker gets the span of the value: it was not written).
+                    if self.ret_mut.last() == Some(&true) {
+                        let span = v.1.clone();
+                        if let Some(place) = expr_to_place(v) {
+                            *v = (Expr::MutRef(place), span);
+                        } else if matches!(v.0, Expr::Deref(_) | Expr::Field { .. } | Expr::Index { .. }) {
+                            let inner = std::mem::replace(v, (Expr::Undefined, span.clone()));
+                            *v = (Expr::MutOf(Box::new(inner)), span);
+                        }
+                    }
                 }
             }
             Stmt::Expr(e) => self.expr(e),

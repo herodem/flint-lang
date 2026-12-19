@@ -1,17 +1,34 @@
-//use std::heap::Box;
-//use std::heap::List;
+struct Player {
+    String name;
+    i32 score;
+}
 
-use std::heap::Box;
-use std::heap::List;
-use std::sync::Atomic;
+impl Player {
+    mut Player fn addPoints(mut this, i32 points) {
+        this.score += points;
+        return this;
+    }
+}
 
+// A function that can fail returns `Result`; `try` passes the error on.
+own Result<i32, string> fn parseScore(string text) {
+    n := try i32::parse(text);
+    if (n < 0) {
+        return Err("score cannot be negative");
+    }
+    return Ok(n);
+}
 
-static Atomic<i32> Counter = own Atomic::new(0);
-const f32 C_PI = 3.14;
+void fn main() {
+    p := own Player { name = own String::from("Jan"), score = 0 };
+    mut p2 := mut p;
+    p2.score = 15;
+    //p.addPoints(10).addPoints(20).addPoints(30);                     // `p` is lent for changing: it must be `mut`
 
-
-void fn main()
-{
-
-    
+    /*match (parseScore("32")) {
+        Ok(n) => { p.addPoints(n); }
+        Err(e) => { print("error: " + e); }
+    }*/
+    print(String::from("Jan"));
+    print(string::format("{0} has {1} points", p2.name, p2.score));
 }

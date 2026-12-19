@@ -106,7 +106,7 @@ impl Index<string> for Config {
 }
 impl IndexMut<string> for Config {
     type Output = Entry;
-    mut Entry fn indexMut(mut this, string key) { return mut this.items[this.find(key)]; }
+    mut Entry fn indexMut(mut this, string key) { return this.items[this.find(key)]; }
 }
 impl Index<i32> for Config {
     type Output = i32;
@@ -183,7 +183,7 @@ fn indexer_impl_must_match() {
     let err = check_err(r#"
 struct Bag { i32[3] v; }
 impl Index for Bag { type Output = i32; i32 fn index(this, i32 i) { return this.v[i]; } }
-impl IndexMut<i32> for Bag { type Output = i32[3]; mut i32[3] fn indexMut(mut this, i32 i) { return mut this.v; } }
+impl IndexMut<i32> for Bag { type Output = i32[3]; mut i32[3] fn indexMut(mut this, i32 i) { return this.v; } }
 impl Comparable<i32> for Bag { i32 fn compare(this, Bag o) { return 0; } }
 void fn main() { }
 "#);
@@ -203,7 +203,7 @@ impl Counts {
         this.values.push(0);
         return this.keys.length - 1;
     }
-    mut i32 fn at(mut this, i32 i) { return mut this.values[i]; }
+    mut i32 fn at(mut this, i32 i) { return this.values[i]; }
 }
 impl Index<string> for Counts {
     type Output = i32;
@@ -218,7 +218,7 @@ impl IndexMut<string> for Counts {
     type Output = i32;
     mut i32 fn indexMut(mut this, string key) {
         i := this.find(key);
-        return mut this.values[i];
+        return this.values[i];
     }
 }
 own Counts fn newCounts() {
@@ -277,7 +277,7 @@ fn own_deref_to_a_number() {
     let out = run_ok(r#"
 struct Counter { i32 n; }
 impl Deref for Counter { type Target = i32; i32 fn deref(this) { return this.n; } }
-impl DerefMut for Counter { mut i32 fn derefMut(mut this) { return mut this.n; } }
+impl DerefMut for Counter { mut i32 fn derefMut(mut this) { return this.n; } }
 void fn main() {
     mut c := own Counter { n = 1 };
     *c += 5;
@@ -348,7 +348,7 @@ impl Counts {
         this.values.push(0);
         return this.keys.length - 1;
     }
-    mut Num fn at(mut this, int i) { return mut this.values[i]; }
+    mut Num fn at(mut this, int i) { return this.values[i]; }
 }
 impl Index<string> for Counts {
     type Output = int;
@@ -363,11 +363,11 @@ impl IndexMut<string> for Counts {
     type Output = int;
     mut int fn indexMut(mut this, string key) {
         i := this.find(key);
-        return mut this.values[i];
+        return this.values[i];
     }
 }
 struct Paint { Col c; }
-impl Paint { mut Col fn color(mut this) { return mut this.c; } }
+impl Paint { mut Col fn color(mut this) { return this.c; } }
 void fn inc(mut Num x) { x++; }
 void fn setBlue(mut Col c) { c = Color::Blue; }
 "#;

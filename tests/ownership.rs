@@ -65,7 +65,7 @@ fn check_err(src: &str, expected: &[&str]) {
 const BUILDER: &str = "
 struct Builder { i32 total; }
 impl Builder {
-    mut Builder fn add(mut this, i32 n) { this.total += n; return mut this; }
+    mut Builder fn add(mut this, i32 n) { this.total += n; return this; }
     Builder fn view(this) { return this; }
     void fn show(this) { print(this.total); }
 }
@@ -96,7 +96,7 @@ fn mut_methods_on_temporaries() {
 struct Noisy { i32 id; }
 impl Drop for Noisy { void fn drop(mut this) { print(\"drop \" + this.id.toString()); } }
 impl Noisy {
-    mut Noisy fn bump(mut this) { this.id += 10; return mut this; }
+    mut Noisy fn bump(mut this) { this.id += 10; return this; }
     void fn show(this) { print(this.id); }
 }
 own Noisy fn make(i32 id) { return Noisy { id = id }; }
@@ -114,7 +114,7 @@ fn chained_copy_struct_changes_the_original() {
     runs(
         "
 copy struct P { i32 x; }
-impl P { mut P fn inc(mut this) { this.x++; return mut this; } }
+impl P { mut P fn inc(mut this) { this.x++; return this; } }
 void fn main() {
     mut p := P { x = 0 };
     p.inc().inc().inc();

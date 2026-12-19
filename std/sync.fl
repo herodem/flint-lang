@@ -327,7 +327,7 @@ impl<T> DerefMut for MutexGuard<T> {
     // The value changes through the read-only `this` of the `Mutex`, which is
     // allowed because `Mutex` has `InnerMut` (and the guard owns the lock).
     mut T fn derefMut(mut this) {
-        unsafe { return mut (*(* mut Mutex<T>)this.mutex).value; }
+        unsafe { return (*(* mut Mutex<T>)this.mutex).value; }
     }
 }
 

@@ -200,7 +200,7 @@ impl Checker {
                 .help(if tr == "std::core::Deref" {
                     "it takes only `this` and returns a borrow of the value inside, e.g. `T fn deref(this) { return this.value; }`"
                 } else {
-                    "it takes only `mut this` and returns a `mut` borrow of the value inside, e.g. `mut T fn derefMut(mut this) { return mut this.value; }`"
+                    "it takes only `mut this` and returns a `mut` borrow of the value inside, e.g. `mut T fn derefMut(mut this) { return this.value; }`"
                 });
             return;
         }

@@ -52,7 +52,7 @@ impl<T> Deref for Box<T> {
 
 impl<T> DerefMut for Box<T> {
     mut T fn derefMut(mut this) {
-        return mut this.getMut();
+        return this.getMut();
     }
 }
 
