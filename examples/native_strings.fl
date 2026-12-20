@@ -22,19 +22,19 @@ own String fn shout(string text) {
     return s;
 }
 
-void fn showI(own Result<i32, string> r) {
+void fn showI(Result<i32, string> r) {
     match (r) {
         Ok(v) => { print(v); }
         Err(e) => { print(e); }
     }
 }
-void fn showU(own Result<u8, string> r) {
+void fn showU(Result<u8, string> r) {
     match (r) {
         Ok(v) => { print(v); }
         Err(e) => { print(e); }
     }
 }
-void fn showF(own Result<f64, string> r) {
+void fn showF(Result<f64, string> r) {
     match (r) {
         Ok(v) => { print(v); }
         Err(e) => { print(e); }
@@ -50,7 +50,7 @@ void fn main() {
     name.append(" Lovelace");
     greet(name);
     print(name);
-    print(name.length());
+    print(name.len());
     print(name == "Ada Lovelace");
     print("abc" < "abd");
     t := own shout("hey");
@@ -70,13 +70,13 @@ void fn main() {
     print(Shape::Empty);
     Option<i32> o = Some(5);
     print(o);
-    showI(own i32::parse(" 123 "));
-    showI(own i32::parse("12x"));
-    showU(own u8::parse("-5"));
-    showU(own u8::parse("300"));
-    showF(own f64::parse("2.5e3"));
-    showF(own f64::parse("1e400"));
-    showF(own f64::parse("999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"));
+    showI(i32::parse(" 123 "));
+    showI(i32::parse("12x"));
+    showU(u8::parse("-5"));
+    showU(u8::parse("300"));
+    showF(f64::parse("2.5e3"));
+    showF(f64::parse("1e400"));
+    showF(f64::parse("999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"));
     print(bool::parse("true").or(false));
     print(7.compare(3));
     print("b".compare("a"));

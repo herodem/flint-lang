@@ -34,12 +34,12 @@ void fn main() {
     mut name := own String::from("Jan");   // own text on the heap
     name += "ek";                          // grows
     greet(name);                           // lent as `string`
-    print(name.length());                  // 5
+    print(name.len());                  // 5
 
     p := own Point { x = 3, y = 4 };
     print(p);                              // (3, 4)
     text := own p.toString();              // a `String`
-    print("{0} has {1} characters", text, text.length());
+    print("{0} has {1} characters", text, text.len());
 
     print(size(42));
     print(shout("ahoj"));

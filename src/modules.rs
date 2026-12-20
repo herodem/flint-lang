@@ -904,10 +904,12 @@ impl Loader<'_> {
                 files: &self.files,
                 by_module: &self.by_module,
                 ret_mut: Vec::new(),
+                lifetimes: HashMap::new(),
             };
             let mut p = self.mods[i].program.take().unwrap();
             r.program(&mut p);
             self.errors.extend(r.errors);
+            p.lifetimes.extend(r.lifetimes);
             self.mods[i].program = Some(p);
         }
 
@@ -935,6 +937,7 @@ impl Loader<'_> {
             globals: Vec::new(),
             global_asm: Vec::new(),
             vis: Visibility::default(),
+            lifetimes: HashMap::new(),
         };
         for f in &self.files {
             out.vis.files.push((f.base..f.base + f.src.len(), f.module.clone(), f.name.clone()));
@@ -993,6 +996,7 @@ impl Loader<'_> {
             out.impls.extend(p.impls);
             out.traits.extend(p.traits);
             out.funcs.extend(p.funcs);
+            out.lifetimes.extend(p.lifetimes);
             out.globals.extend(p.globals);
             out.global_asm.extend(p.global_asm);
         }
@@ -1291,6 +1295,8 @@ struct Renamer<'a> {
     /// For each function being walked: whether it returns a borrow for
     /// changing (`mut T fn`), so `return x;` lends `x` with `mut`.
     ret_mut: Vec<bool>,
+    /// Lifetimes taken off the types (`'a string`), by the place of the type.
+    lifetimes: HashMap<(usize, usize), Spanned<String>>,
 }
 
 impl Renamer<'_> {
@@ -1423,6 +1429,17 @@ impl Renamer<'_> {
             for a in &mut imp.trait_args {
                 self.ty(a);
             }
+            // `index[Range]` is named after the key type: with its full name now.
+            if let (Some(t), Some(key)) = (&imp.trait_name, imp.trait_args.first()) {
+                if t.0 == "std::core::Index" || t.0 == "std::core::IndexMut" {
+                    for m in &mut imp.methods {
+                        let base = crate::ast::base_method_name(&m.func.name.0).to_string();
+                        if (base == "index" || base == "indexMut") && m.func.name.0.contains('[') {
+                            m.func.name.0 = crate::ast::indexer_name(&base, &key.0);
+                        }
+                    }
+                }
+            }
             for (_, a) in &mut imp.assoc {
                 self.ty(a);
             }
@@ -1472,6 +1489,14 @@ impl Renamer<'_> {
     }
 
     fn ty(&mut self, t: &mut Spanned<TypeExpr>) {
+        if let TypeExpr::Lifetime { name, inner } = &mut t.0 {
+            let name = name.clone();
+            let mut inner = std::mem::replace(&mut **inner, (TypeExpr::Func { ret: Box::new((TypeExpr::Named { name: String::new(), mark: Mode::Read, legacy: None }, 0..0)), params: Vec::new(), c_abi: false }, 0..0));
+            self.lifetimes.insert((inner.1.start, inner.1.end), name);
+            self.ty(&mut inner);
+            *t = inner;
+            return;
+        }
         let span = t.1.clone();
         match &mut t.0 {
             TypeExpr::Named { name, .. } => self.name(name, &span),
@@ -1489,7 +1514,7 @@ impl Renamer<'_> {
                     }
                 }
             }
-            TypeExpr::Ptr { elem, .. } => self.ty(elem),
+            TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.ty(elem),
             TypeExpr::Func { ret, params, .. } => {
                 self.ty(ret);
                 params.iter_mut().for_each(|p| self.ty(&mut p.1));
@@ -1643,7 +1668,7 @@ impl Renamer<'_> {
     fn expr(&mut self, e: &mut Spanned<Expr>) {
         let span = e.1.clone();
         match &mut e.0 {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
             Expr::Var(n) => self.name(n, &span),
             Expr::Own(x) | Expr::MutOf(x) | Expr::Unary(_, x) | Expr::Try(x) | Expr::Deref(x) => self.expr(x),
             Expr::Legacy { inner, .. } => self.expr(inner),

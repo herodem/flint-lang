@@ -29,6 +29,7 @@ pub enum Value {
     UInt(u128, Type),
     Float(f64, Type),
     Bool(bool),
+    Char(char),
     Str(String),
     /// A borrow points to a variable's slot, and optionally into its fields
     /// (`mut p.pos.x` = slot of `p`, path `[index of pos, index of x]`).
@@ -143,6 +144,7 @@ impl fmt::Display for Value {
             Value::Float(v, Type::F32) => write!(f, "{}", *v as f32),
             Value::Float(v, _) => write!(f, "{v}"),
             Value::Bool(b) => write!(f, "{b}"),
+            Value::Char(c) => write!(f, "{c}"),
             Value::Str(s) => f.write_str(s),
             Value::Ref(s, path) => write!(f, "{}", at(&s.borrow(), path)),
             Value::Func(_) => f.write_str("<function>"),
@@ -552,6 +554,13 @@ fn cast(v: Value, to: Type) -> Value {
     if to == Type::Bool {
         return v; // only `bool` -> `bool` gets here
     }
+    if to == Type::Char {
+        // `char` -> `char` or `u8` -> `char`.
+        return match v {
+            Value::UInt(u, _) => Value::Char(u as u8 as char),
+            v => v,
+        };
+    }
     if to.is_float() {
         let f = match v {
             Value::Int(i, _) => i as f64,
@@ -566,6 +575,7 @@ fn cast(v: Value, to: Type) -> Value {
         Value::Int(i, _) => i as u128,
         Value::UInt(u, _) => u,
         Value::Bool(b) => b as u128,
+        Value::Char(c) => c as u128,
         Value::Float(f, _) => {
             return if to.is_signed_int() {
                 let (min, max) = to.signed_bounds();
@@ -743,6 +753,9 @@ impl<'a> Interpreter<'a> {
             self.genv.pop();
             self.depth -= 1;
             let name = f.name.0.rsplit("::").next().unwrap_or(&f.name.0);
+            if name.starts_with("text") {
+                return self.text_intrinsic(name, args, call_span);
+            }
             return self.atomic_intrinsic(name, args, call_span);
         }
         if let Some(name) = self.natives.get(&(f as *const Func)).cloned() {
@@ -807,7 +820,7 @@ impl<'a> Interpreter<'a> {
         };
         let e = self.enums[&name].clone();
         if method == "count" {
-            return Ok(Value::Int(e.variants.len() as i128, Type::I32));
+            return Ok(Value::UInt(e.variants.len() as u128, Type::Usize));
         }
         let i = index_value(deref(self.eval(&args[0])?));
         if i < 0 || i >= e.variants.len() as i128 {
@@ -1467,7 +1480,7 @@ impl<'a> Interpreter<'a> {
         let key = if is_fresh(&index.0) { self.lend_temp(key) } else { key };
         let name: Rc<str> = match deref(this.clone()) {
             Value::Struct(name, _) => name,
-            _ => unreachable!("checker guarantees a struct"),
+            v => builtin_name(&v).expect("checker guarantees a struct or a built-in type"),
         };
         let k = format!("{name}::{method}");
         let f = *self.funcs.get(k.as_str()).expect("checker guarantees the indexer");
@@ -1476,6 +1489,12 @@ impl<'a> Interpreter<'a> {
             Value::Ref(s, path) => (s, path),
             v => (slot(v), Vec::new()),
         })
+    }
+
+    /// The type name of a built-in value whose `impl` has `method` (`impl Twice for i32`).
+    fn impl_of_builtin(&self, v: &Value, method: &str) -> Option<Rc<str>> {
+        let name = builtin_name(v)?;
+        self.funcs.contains_key(format!("{name}::{method}").as_str()).then_some(name)
     }
 
     /// Calls `slice()` / `iter()` of a struct (or enum) value given as `this`.
@@ -1533,6 +1552,7 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Float(round(parse_float_literal(text), t), t))
             }
             Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Char(c) => Ok(Value::Char(*c)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
             Expr::Var(_) if self.info.const_uses.contains_key(&(span.start, span.end)) => {
                 let (name, t) = &self.info.const_uses[&(span.start, span.end)];
@@ -1623,8 +1643,10 @@ impl<'a> Interpreter<'a> {
             } => {
                 let (s, path, start, len) = self.view(base)?;
                 self.dollars.push(len as i128 - 1);
+                // `a..$` ends after the last element (also when there is none).
+                let to_end = *inclusive && matches!(hi.0, Expr::Dollar);
                 let l = self.eval(lo);
-                let h = l.and_then(|l| Ok((l, self.eval(hi)?)));
+                let h = l.and_then(|l| Ok((l, if to_end { Value::Int(len as i128 - 1, Type::I64) } else { self.eval(hi)? })));
                 self.dollars.pop();
                 let (l, h) = h?;
                 let (l, h) = (index_value(deref(l)), index_value(deref(h)));
@@ -1830,9 +1852,9 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Struct(Rc::from(name.0.as_str()), ordered))
             }
             Expr::Field { base, field } if self.info.builtins.contains(&(span.start, span.end)) => {
-                // `a.length`
+                // `a.len`
                 let (_, _, _, len) = if self.info.derefs.contains_key(&(field.1.start, field.1.end)) {
-                    // `g.length` on a wrapper of a list.
+                    // `b.len` on a wrapper of an array.
                     let base_v = if matches!(base.0, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. }) {
                         let (s, path) = self.expr_ref(base)?;
                         Value::Ref(s, path)
@@ -1845,7 +1867,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     self.view(base)?
                 };
-                Ok(Value::Int(len as i128, Type::I32))
+                Ok(Value::UInt(len as u128, Type::Usize))
             }
             Expr::Field { .. } if self.is_borrow_site(span) => {
                 let (s, path) = self.expr_ref(e)?;
@@ -2120,7 +2142,8 @@ impl<'a> Interpreter<'a> {
                     let name = match at(&s.borrow(), &path) {
                         Value::Struct(n, _) => n.clone(),
                         Value::Enum(e, ..) => Rc::<str>::from(e.name.as_str()),
-                        _ => unreachable!("checker guarantees a struct"),
+                        // `name.trim()` on a `String`: a trait method of `string`.
+                        v => builtin_name(v).expect("checker guarantees a struct"),
                     };
                     (name, Some((s, path)), None)
                 }
@@ -2129,7 +2152,7 @@ impl<'a> Interpreter<'a> {
                     let name = match &v {
                         Value::Struct(n, _) => n.clone(),
                         Value::Enum(e, ..) => Rc::<str>::from(e.name.as_str()),
-                        _ => unreachable!("checker guarantees a struct"),
+                        v => builtin_name(v).expect("checker guarantees a struct"),
                     };
                     (name, None, Some(v))
                 }
@@ -2143,6 +2166,8 @@ impl<'a> Interpreter<'a> {
             };
             match found {
                 Ok(name) => (name, Some((s, path)), None),
+                // `x.twice()` with `impl Twice for i32`.
+                Err(v) if self.impl_of_builtin(&v, &method.0).is_some() => (self.impl_of_builtin(&v, &method.0).unwrap(), Some((s, path)), None),
                 // A built-in type in generic code (`a.compare(b)` with `T` = `i32`).
                 Err(v) => return self.builtin_trait_call(v, method, args, span),
             }
@@ -2152,7 +2177,10 @@ impl<'a> Interpreter<'a> {
             let name = match &v {
                 Value::Struct(n, _) => n.clone(),
                 Value::Enum(e, ..) if self.own_method(&v, &method.0) => Rc::<str>::from(e.name.as_str()),
-                _ => return self.builtin_trait_call(v, method, args, span),
+                _ => match self.impl_of_builtin(&v, &method.0) {
+                    Some(n) => n,
+                    None => return self.builtin_trait_call(v, method, args, span),
+                },
             };
             match raw {
                 // A borrow returned by a call: the method works on the borrowed value.
@@ -2273,7 +2301,7 @@ impl<'a> Interpreter<'a> {
     fn builtin_trait_call(&mut self, v: Value, method: &Spanned<String>, args: &[Spanned<Expr>], span: &Span) -> RResult<Value> {
         if method.0 == "index" {
             if let Value::Enum(_, i, _) = v {
-                return Ok(Value::Int(i as i128, Type::I32));
+                return Ok(Value::UInt(i as u128, Type::Usize));
             }
         }
         if method.0 == "toString" {
@@ -2380,7 +2408,7 @@ impl<'a> Interpreter<'a> {
     ) -> RResult<Value> {
         match method.0.as_str() {
             "index" => match deref(self.eval(recv)?) {
-                Value::Enum(_, i, _) => Ok(Value::Int(i as i128, Type::I32)),
+                Value::Enum(_, i, _) => Ok(Value::UInt(i as u128, Type::Usize)),
                 _ => unreachable!("checker guarantees an enum"),
             },
             "format" if matches!(&recv.0, Expr::Var(n) if n == "string") => {
@@ -2555,6 +2583,7 @@ fn builtin_trait_value(v: &Value, method: &str, other: Option<&Value>) -> RResul
         (Value::Float(a, _), Value::Float(b, _)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
         (Value::Str(a), Value::Str(b)) => a.cmp(b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Char(a), Value::Char(b)) => a.cmp(b),
         _ => unreachable!("checker guarantees comparable values"),
     };
     Ok(Value::Int(o as i128, Type::I32))
@@ -2569,6 +2598,7 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::UInt(x, _), Value::UInt(y, _)) => x == y,
         (Value::Float(x, _), Value::Float(y, _)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Char(x), Value::Char(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Enum(_, i, x), Value::Enum(_, j, y)) => {
             i == j && x.len() == y.len() && x.iter().zip(y).all(|(a, b)| values_equal(a, b))
@@ -2640,6 +2670,7 @@ fn binop(a: Value, op: BinOp, b: Value, span: &Span) -> RResult<Value> {
             And | Or | BitAnd | BitOr | BitXor | Shl | Shr => unreachable!(),
         }),
         (Value::Bool(x), Value::Bool(y)) => Ok(Value::Bool(compare(op, x.cmp(&y)))),
+        (Value::Char(x), Value::Char(y)) => Ok(Value::Bool(compare(op, x.cmp(&y)))),
         (Value::Str(x), Value::Str(y)) => match op {
             Add => Ok(Value::Str(x + &y)),
             _ => Ok(Value::Bool(compare(op, x.cmp(&y)))),
@@ -2707,6 +2738,7 @@ fn format_values(text: &str, values: &[Value]) -> Result<String, String> {
 fn value_kind_name(v: &Value) -> &'static str {
     match v {
         Value::Bool(_) => "bool",
+        Value::Char(_) => "char",
         Value::Str(_) => "string",
         Value::Enum(..) => "an enum",
         Value::Tuple(_) => "a tuple",
@@ -2734,5 +2766,65 @@ fn follow_ref(s: Slot, path: Vec<usize>) -> (Slot, Vec<usize>) {
     match inner {
         Some((s2, p2)) => follow_ref(s2, p2),
         None => (s, path),
+    }
+}
+
+/// The name of the type of a built-in value, as an `impl ... for` names it.
+fn builtin_name(v: &Value) -> Option<Rc<str>> {
+    Some(match v {
+        Value::Int(_, t) | Value::UInt(_, t) | Value::Float(_, t) => Rc::from(t.to_string().as_str()),
+        Value::Bool(_) => Rc::from("bool"),
+        Value::Char(_) => Rc::from("char"),
+        Value::Str(_) => Rc::from("string"),
+        _ => return None,
+    })
+}
+
+impl Interpreter<'_> {
+    /// The text functions of std::core (`textLen`, `textByte`, `textSlice`):
+    /// byte lengths and indexes of UTF-8 text, checked at run time.
+    fn text_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
+        if name == "textBytes" {
+            let v = deref(self.as_text(args.into_iter().next().expect("checker guarantees the text")));
+            let Value::Str(text) = v else { unreachable!("checker guarantees a string") };
+            let items: Vec<Value> = text.bytes().map(|b| Value::UInt(b as u128, Type::U8)).collect();
+            let n = items.len();
+            return Ok(Value::Slice(slot(Value::Array(items)), Vec::new(), 0, n));
+        }
+        if name == "textFromBytes" {
+            let v = args.into_iter().next().expect("checker guarantees the bytes");
+            let (s, path, start, len) = self.value_window(v, span)?;
+            let items = match at(&s.borrow(), &path) {
+                Value::Array(items) => items[start..start + len].to_vec(),
+                _ => unreachable!("checker guarantees an array"),
+            };
+            let bytes: Vec<u8> = items.into_iter().map(|b| index_value(deref(b)) as u8).collect();
+            return Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        let mut args = args.into_iter().map(|v| deref(self.as_text(v)));
+        let Some(Value::Str(text)) = args.next() else { unreachable!("checker guarantees a string") };
+        let len = text.len() as i128;
+        let mut num = || index_value(args.next().expect("checker guarantees the arguments"));
+        match name {
+            "textLen" => Ok(Value::UInt(len as u128, Type::Usize)),
+            "textByte" => {
+                let i = num();
+                if i < 0 || i >= len {
+                    return Err(runtime_error(span, format!("index {i} is out of bounds: the text has {len} byte{}", if len == 1 { "" } else { "s" })));
+                }
+                Ok(Value::UInt(text.as_bytes()[i as usize] as u128, Type::U8))
+            }
+            _ => {
+                let (a, b) = (num(), num());
+                if a < 0 || b > len || a > b {
+                    return Err(runtime_error(span, format!("text slice {a}..<{b} is out of bounds: the text has {len} byte{}", if len == 1 { "" } else { "s" })));
+                }
+                let (a, b) = (a as usize, b as usize);
+                if let Some(bad) = [a, b].into_iter().find(|&k| !text.is_char_boundary(k)) {
+                    return Err(runtime_error(span, format!("text slice {a}..<{b}: byte {bad} is inside a character, not on its start")));
+                }
+                Ok(Value::Str(text[a..b].to_string()))
+            }
+        }
     }
 }

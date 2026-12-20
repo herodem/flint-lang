@@ -125,7 +125,7 @@ void fn main() {
         Ok(c) => { print(c); }
         Err(e) => { print(e); }
     }
-    r := own Color::from(5);
+    r := Color::from(5);
     match (r) {
         Ok(c) => { print(c); }
         Err(e) => { print(e); }
@@ -377,7 +377,7 @@ void fn main() {
     n := (i32)s;
     i32 k = 1;
     t := (Shape)k;
-    r := own Shape::from(1);
+    r := Shape::from(1);
 }
 "#,
         &[
@@ -412,7 +412,7 @@ enum B : f32 { X }
 enum C : u8 { X = 300 }
 enum D { X(D) }
 copy enum E { X, Y }
-copy enum F { X(string) }
+copy enum F { X(String) }
 enum G { X(i32) } = X;
 enum H { X, Y } = Z;
 enum I { X(i32) = 1 }
@@ -425,7 +425,7 @@ void fn main() { }
             "the number 300 of `X` does not fit into `u8`",
             "enum `D` contains itself",
             "`copy` is not needed: enum `E` carries no data",
-            "`X` has type `string`, which is not copy",
+            "`X` has type `String`, which is not copy",
             "enum `G` carries data, so it cannot have a default",
             "enum `H` has no variant `Z`",
             "enum `I` carries data, so its variants cannot have numbers",
@@ -457,9 +457,9 @@ void fn main() {
 fn borrowed_data_keeps_the_enum_borrowed() {
     check_err(
         r#"
-enum Message { Text(string), Quit }
+enum Message { Text(String), Quit }
 void fn main() {
-    mut m := own Message::Text("a");
+    mut m := own Message::Text(own String::from("a"));
     match (m) {
         Message::Text(t) => {
             m = Message::Quit;

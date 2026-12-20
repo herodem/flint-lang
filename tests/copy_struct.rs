@@ -113,15 +113,15 @@ void fn main() { a := own P { x = 1, s = "a" }; mut b := own a.copy(); b.x = 2; 
 #[test]
 fn copy_struct_field_must_be_copy() {
     check_err(
-        "copy struct P { i32 x; string s; } void fn main() { }",
-        &["field `s` has type `string`, which is not copy", "`P` is a `copy struct`"],
+        "copy struct P { i32 x; String s; } void fn main() { }",
+        &["field `s` has type `String`, which is not copy", "`P` is a `copy struct`"],
     );
     check_err(
         "struct N { i32 a; } copy struct P { N n; } void fn main() { }",
         &["field `n` has type `N`, which is not copy", "mark `N` as `copy struct` too"],
     );
     check_err(
-        "copy struct P { (i32, string) t; } void fn main() { }",
+        "copy struct P { (i32, String) t; } void fn main() { }",
         &["which is not copy"],
     );
 }

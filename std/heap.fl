@@ -73,7 +73,7 @@ impl<T> Equatable for Box<T> where T : Equatable {
 }
 
 /// A list that grows on the heap (like Rust's `Vec`). Use it like an array:
-/// `list[i]`, `list[$]`, `list.length`, `list[1..3]`, `foreach (x in list)`,
+/// `list[i]`, `list[$]`, `list.len()`, `list[1..3]`, `foreach (x in list)`,
 /// `foreach (mut x in list)`, pass it where `T[]` is expected.
 pub struct List<T> {
     u64 block;
@@ -84,23 +84,28 @@ impl<T> List<T> {
     pub const extern own List<T> fn new();
 
     /// An empty list with room for `capacity` values.
-    pub extern own List<T> fn withCapacity(i32 capacity);
+    pub extern own List<T> fn withCapacity(usize capacity);
 
     /// A list with copies of the values: `List<i32>::of([1, 2, 3])`.
     pub own List<T> fn of(T[] values) {
-        mut list := own List<T>::withCapacity(values.length);
+        mut list := own List<T>::withCapacity(values.len);
         foreach (v in values) {
             list.push(own v.copy());
         }
         return list;
     }
 
+    /// How many values the list has.
+    pub usize fn len(this) {
+        return this.slice().len;
+    }
+
     /// How many values fit in before the list must grow.
-    pub extern i32 fn capacity(this);
+    pub extern usize fn capacity(this);
 
     /// Whether the list has no values.
     pub bool fn isEmpty(this) {
-        return this.slice().length == 0;
+        return this.len() == 0;
     }
 
     /// Adds a value at the end (the list grows when needed).
@@ -112,15 +117,15 @@ impl<T> List<T> {
     /// Takes the last value out (`None` when the list is empty).
     pub extern own Option<T> fn pop(mut this);
 
-    /// Puts a value at `index` (0 to `length`); the values from there move one place on.
-    pub extern void fn insert(mut this, i32 index, own T value);
+    /// Puts a value at `index` (0 to `len()`); the values from there move one place on.
+    pub extern void fn insert(mut this, usize index, own T value);
 
     /// Like `insert`, but a full heap gives the value back in `Err`.
-    pub extern own Result<void, T> fn tryInsert(mut this, i32 index, own T value);
+    pub extern own Result<void, T> fn tryInsert(mut this, usize index, own T value);
 
     /// Takes the value at `index` out; the values after it move one place back.
     /// An index outside the list stops the program.
-    pub extern own T fn remove(mut this, i32 index);
+    pub extern own T fn remove(mut this, usize index);
 
     /// Removes all values (the capacity stays).
     pub extern void fn clear(mut this);
@@ -133,9 +138,9 @@ impl<T> List<T> where T : Equatable {
     }
 
     /// The index of the first value equal to `value`, or `None`.
-    pub Option<i32> fn indexOf(this, T value) {
+    pub Option<usize> fn indexOf(this, T value) {
         items := this.slice();
-        foreach (i in 0..<items.length) {
+        foreach (i in 0..<items.len) {
             if (items[i] == value) {
                 return Some(i);
             }
@@ -163,10 +168,10 @@ impl<T> Equatable for List<T> where T : Equatable {
     bool fn equals(this, List<T> other) {
         a := this.slice();
         b := other.slice();
-        if (a.length != b.length) {
+        if (a.len != b.len) {
             return false;
         }
-        foreach (i in 0..<a.length) {
+        foreach (i in 0..<a.len) {
             if (a[i] != b[i]) {
                 return false;
             }
@@ -186,7 +191,7 @@ impl String {
     pub const extern own String fn new();
 
     /// An empty string with room for `capacity` bytes.
-    pub extern own String fn withCapacity(i32 capacity);
+    pub extern own String fn withCapacity(usize capacity);
 
     /// A string with a copy of the text: `String::from("Hello")`.
     pub extern own String fn from(string text);
@@ -195,17 +200,17 @@ impl String {
     pub extern void fn append(mut this, string text);
 
     /// Like `append`, but a full heap gives `Err` (and changes nothing).
-    pub extern own Result<void, string> fn tryAppend(mut this, string text);
+    pub extern Result<void, string> fn tryAppend(mut this, string text);
 
     /// The length in bytes.
-    pub extern i32 fn length(this);
+    pub extern usize fn len(this);
 
     /// How many bytes fit in before the string must grow.
-    pub extern i32 fn capacity(this);
+    pub extern usize fn capacity(this);
 
     /// Whether the string has no text.
     pub bool fn isEmpty(this) {
-        return this.length() == 0;
+        return this.len() == 0;
     }
 
     /// Removes all text (the capacity stays).
@@ -216,10 +221,54 @@ impl String {
     /// or is dropped. (Native programs only.)
     pub extern * const u8 fn cText(mut this);
 
+    /// The text as a `string` that borrows this string (like Rust's `as_str`).
+    pub extern string fn asStr(this);
+
     /// A new string with a copy of C text: the bytes at `text` up to the first
     /// 0 byte. Only inside `unsafe` (the pointer must point to such text).
     /// (Native programs only.)
     pub extern own String fn fromC(const* const u8 text);
+}
+
+/// A `String` is lent where a `string` is read (`greet(name)`, `string t = name;`):
+/// deref coercion, like Rust's `impl Deref for String { type Target = str; }`.
+impl Deref for String {
+    type Target = string;
+
+    string fn deref(this) {
+        return this.asStr();
+    }
+}
+
+/// Text with ASCII letters changed (like Rust's `str::to_ascii_uppercase`);
+/// other characters stay as they are. The result is a new `String`.
+pub trait AsciiCase {
+    own String fn toAsciiUppercase(this);
+    own String fn toAsciiLowercase(this);
+}
+
+impl AsciiCase for string {
+    own String fn toAsciiUppercase(this) {
+        mut bytes := own List<u8>::withCapacity(this.len());
+        foreach (b in this.bytes()) {
+            bytes.push(b >= 97 && b <= 122 ? b - 32 : b);
+        }
+        // Only ASCII letters changed, so the bytes are still UTF-8.
+        unsafe {
+            return String::from(textFromBytes(bytes.slice()));
+        }
+    }
+
+    own String fn toAsciiLowercase(this) {
+        mut bytes := own List<u8>::withCapacity(this.len());
+        foreach (b in this.bytes()) {
+            bytes.push(b >= 65 && b <= 90 ? b + 32 : b);
+        }
+        // Only ASCII letters changed, so the bytes are still UTF-8.
+        unsafe {
+            return String::from(textFromBytes(bytes.slice()));
+        }
+    }
 }
 
 impl Drop for String {

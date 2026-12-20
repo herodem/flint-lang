@@ -1,5 +1,5 @@
 // What `flint build` compiles in step 4: structs with methods, tuples,
-// fixed arrays, slices, `$`, `.length` and foreach. Exit code 7.
+// fixed arrays, slices, `$`, `.len` and foreach. Exit code 7.
 
 copy struct Point {
     i32 x;
@@ -44,7 +44,7 @@ own Player fn newPlayer(i32 id) {
     return Player { id = id, score = 0, pos = Point::origin(), history = [0; 3] };
 }
 
-Player fn better(Player a, Player b) {
+'a Player fn better('a Player a, 'a Player b) {
     if (a.score >= b.score) { return a; }
     return b;
 }
@@ -96,20 +96,20 @@ i32 fn main() {
     print(b.history[$]);
 
     mut i32[5] nums = [1, 2, 3, 4, 5];
-    print(nums.length);
+    print(nums.len);
     print(sum(nums));
     print(sum(nums[1..3]));
     print(sum(nums[0..<2]));
     doubleAll(mut nums);
     print(nums[4]);
     s := inner(nums);
-    print(s.length);
+    print(s.len);
     print(s[0]);
 
     mut grid := [0; 2, 3];
     grid[1][2] = 9;
-    print(grid.length);
-    print(grid[0].length);
+    print(grid.len);
+    print(grid[0].len);
     print(grid[1][2]);
     foreach (row in grid) {
         print(sum(row));

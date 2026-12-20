@@ -25,7 +25,7 @@ void fn main() {
     temps.push(23);
     temps.push(19);
     print(temps);                                   // [21, 23, 19]
-    print(string::format("{0} of {1}", temps.length, temps.capacity()));
+    print(string::format("{0} of {1}", temps.len(), temps.capacity()));
 
     // Used like an array: index (checked against the length), `$`, slices, foreach.
     temps[0] = 22;
@@ -54,7 +54,7 @@ void fn main() {
     todo[1].minutes = 40;
     foreach (t in todo) { print(string::format("{0}: {1} min", t.name, t.minutes)); }
     done := own todo.remove(0);
-    print(done.name + " done, " + todo.length.toString() + " left");
+    print(done.name + " done, " + todo.len().toString() + " left");
 
     // A set of enum variants, stored as bits.
     weekend := Set::of([Day::Sat, Day::Sun]);

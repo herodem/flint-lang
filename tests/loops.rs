@@ -239,9 +239,9 @@ fn break_and_continue_outside_a_loop() {
 #[test]
 fn moving_in_a_loop_is_an_error() {
     check_err(
-        r#"void fn take(own string s) { }
+        r#"void fn take(own String s) { }
 void fn main() {
-    name := "Jan";
+    name := own String::from("Jan");
     for (mut i := 0; i < 2; i++) { take(own name); }
 }"#,
         &["may have been given away", "earlier loop iteration"],
@@ -251,16 +251,16 @@ void fn main() {
 #[test]
 fn moving_then_break_is_fine_but_value_is_gone_after() {
     run_ok(
-        r#"void fn take(own string s) { print(s); }
+        r#"void fn take(own String s) { print(s); }
 void fn main() {
-    name := "Jan";
+    name := own String::from("Jan");
     while (true) { take(own name); break; }
 }"#,
     );
     check_err(
-        r#"void fn take(own string s) { }
+        r#"void fn take(own String s) { }
 void fn main() {
-    name := "Jan";
+    name := own String::from("Jan");
     for (mut i := 0; i < 2; i++) { if (i == 1) { take(own name); break; } }
     print(name);
 }"#,

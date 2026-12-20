@@ -23,7 +23,7 @@ void fn main() {
     mut Text<8> t = own Text::from("abc");
     t.append("de");
     print(t);
-    print(t.length());
+    print(t.len());
     print(t == Text<8>::from("abcde"));
     match (t.tryAppend("xyzw")) {
         Ok(_) => { print("ok"); }

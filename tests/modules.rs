@@ -86,7 +86,7 @@ impl Rect {
 
 pub own Rect fn square(f64 side) { return Rect { w = side, h = side }; }
 
-pub own string fn describe(Kind k) {
+pub string fn describe(Kind k) {
     match (k) {
         Kind::Round => { return "round"; }
         Kind::Square => { return "square"; }
@@ -173,8 +173,8 @@ fn generics_traits_globals_across_modules() {
         (
             "util.fl",
             r#"
-pub struct Stack<T, i32 N> where T : Copy { T[N] items; pub i32 count; }
-impl<T, i32 N> Stack<T, N> where T : Copy {
+pub struct Stack<T, usize N> where T : Copy { T[N] items; pub usize count; }
+impl<T, usize N> Stack<T, N> where T : Copy {
     pub own Stack<T, N> fn filled(T zero) { return Stack<T, N> { items = [zero; N], count = 0 }; }
     pub void fn push(mut this, T value) { this.items[this.count] = value; this.count++; }
     pub T fn top(this) { return this.items[this.count - 1]; }
@@ -354,7 +354,7 @@ fn pub_rules() {
 fn errors_point_into_the_right_file() {
     let err = run_err(&[("lib.fl", "pub i32 fn f() { return true; }\n"), ("main.fl", "use lib;\nvoid fn main() { print(lib::f()); }\n")]);
     assert!(err.contains("lib.fl:1:"), "{err}");
-    let (ok, _, err) = run(&[("lib.fl", "pub i32 fn at(i32 i) { i32[2] a = [1, 2]; return a[i]; }\n"), ("main.fl", "use lib;\nvoid fn main() { print(lib::at(5)); }\n")]);
+    let (ok, _, err) = run(&[("lib.fl", "pub i32 fn at(usize i) { i32[2] a = [1, 2]; return a[i]; }\n"), ("main.fl", "use lib;\nvoid fn main() { print(lib::at(5)); }\n")]);
     assert!(!ok);
     assert!(err.contains("Runtime error") && err.contains("lib.fl:1:"), "{err}");
 }

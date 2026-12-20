@@ -70,7 +70,7 @@ void fn main() {
         Err(v) => { print("full, got back " + v.toString()); }
     }
     print(list);
-    print(list.length);
+    print(list.len());
     print(list.capacity());
     print(list.pop());
     print(list.pop());
@@ -99,7 +99,7 @@ void fn main() {
     print(l);
     print(l[1..2]);
     part := l[1..$];
-    print(part.length);
+    print(part.len);
     foreach (mut x in l) { x = 0; }
     foreach (x in l) { print(x); }
 }
@@ -130,7 +130,7 @@ void fn main() {
     print(l.indexOf("e"));
     print(l.indexOf("z"));
     l.clear();
-    print(l.length);
+    print(l.len());
     l.push("again");
     print(l);
 }
@@ -152,7 +152,7 @@ void fn main() {
     foreach (p in team) { print(p.name + " " + p.score.toString()); }
     first := own team.remove(0);
     print(first.name);
-    print(team.length);
+    print(team.len());
     print(team[0].name);
 }
 "#);
@@ -262,7 +262,7 @@ fn enum_index_count_from_index() {
     let out = run_ok(r#"
 enum Color { Red, Green, Blue }
 enum Status : u8 { Ok = 10, Bad = 20 }
-i32 fn variants<E>() where E : Enum { return E::count(); }
+usize fn variants<E>() where E : Enum { return E::count(); }
 E fn lastOf<E>() where E : Enum { return E::fromIndex(E::count() - 1); }
 void fn main() {
     print(Color::count());
@@ -286,7 +286,7 @@ void fn main() {
 #[test]
 fn sliceable_and_iterable_on_own_types() {
     let out = run_ok(r#"
-struct Ring { i32[4] values; i32 used; }
+struct Ring { i32[4] values; usize used; }
 impl Sliceable for Ring {
     type Item = i32;
     i32[] fn slice(this) { return this.values[0..<this.used]; }
@@ -298,7 +298,7 @@ impl Iterable for Evens {
 }
 void fn main() {
     mut r := own Ring { values = [1, 2, 3, 4], used = 2 };
-    print(r.length);
+    print(r.slice().len);
     r[1] = 7;
     foreach (x in r) { print(x); }
     foreach (x in Evens { upTo = 4 }) { print(x); }
@@ -314,16 +314,17 @@ void fn main() {
 #[test]
 fn undefined_and_taking_elements_out() {
     let out = run_ok(r#"
-struct Bag { string[2] items; i32 count; }
+struct N { string t; }
+struct Bag { N[2] items; i32 count; }
 void fn main() {
-    mut b := own Bag { items = ["", ""], count = 0 };
+    mut b := own Bag { items = [N { t = "" }, N { t = "" }], count = 0 };
     unsafe {
         b.items = own [undefined; 2];
     }
-    b.items[0] = "x";
+    b.items[0] = own N { t = "x" };
     unsafe {
         s := own b.items[0];
-        print(s);
+        print(s.t);
     }
 }
 "#);
@@ -347,8 +348,8 @@ fn panic_stops_the_program() {
 #[test]
 fn unwrap_expect_and_empty_ok() {
     let out = run_ok(r#"
-own Result<void, string> fn check(i32 x) { if (x > 0) { return Ok(); } return Err("not positive"); }
-own Result<void, string> fn both(i32 a, i32 b) { try check(a); try check(b); return Ok(); }
+Result<void, string> fn check(i32 x) { if (x > 0) { return Ok(); } return Err("not positive"); }
+Result<void, string> fn both(i32 a, i32 b) { try check(a); try check(b); return Ok(); }
 void fn main() {
     check(1).unwrap();
     print(both(1, 2).isOk());

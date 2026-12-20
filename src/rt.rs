@@ -30,6 +30,7 @@ impl Interpreter<'_> {
                 Value::Int(v, _) => v,
                 Value::UInt(v, _) => v as i128,
                 Value::Bool(b) => b as i128,
+                Value::Char(c) => c as i128,
                 _ => 0,
             }
         };

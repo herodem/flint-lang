@@ -27,7 +27,7 @@ struct Person {
 }
 
 // Without a marker a function returns a borrow of a parameter.
-string fn longer(string a, string b) {
+'a string fn longer('a string a, 'a string b) {
     if (a > b) {
         return a;
     }

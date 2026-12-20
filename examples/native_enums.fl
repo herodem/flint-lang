@@ -24,14 +24,14 @@ impl Shape {
     }
 }
 
-Option<i32> fn find(i32[5] a, i32 x) {
-    foreach (i in 0..<a.length) {
+Option<usize> fn find(i32[5] a, i32 x) {
+    foreach (i in 0..<a.len) {
         if (a[i] == x) { return Some(i); }
     }
     return None;
 }
 
-Option<i32> fn findBoth(i32[5] a, i32 x, i32 y) {
+Option<usize> fn findBoth(i32[5] a, i32 x, i32 y) {
     i := try find(a, x);
     j := try find(a, y);
     return Some(i + j);
@@ -69,7 +69,7 @@ i32 fn main() {
         None => { print("not found"); }
     }
     print(find(a, 1).isSome());
-    print(find(a, 1).or(-1));
+    print(find(a, 1).or(99));
     print(findBoth(a, 6, 9).or(0));
     print(findBoth(a, 6, 1).isNone());
     Option<i32> nothing = None;

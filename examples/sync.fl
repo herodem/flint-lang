@@ -55,7 +55,7 @@ void fn main() {
     print(CONFIG.getOrInit(loadConfig).width);
 
     g := own LOG.lock();
-    print("{0} events, {1} in the log", EVENTS, g.length);
+    print("{0} events, {1} in the log", EVENTS, g.len());
     foreach (line in g.slice()) {
         print("  {0}", line);
     }

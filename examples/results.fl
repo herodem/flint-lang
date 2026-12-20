@@ -2,7 +2,7 @@
 // The value inside can only be used after the error is handled.
 
 // `try` passes an error on to the caller.
-own Result<i32, string> fn readAge(string text) {
+Result<i32, string> fn readAge(string text) {
     age := try i32::parse(text);
     if (age < 0) {
         return Err("age cannot be negative");
@@ -26,7 +26,7 @@ void fn main() {
     print(n);                         // 0
 
     // A Result can be kept in a variable (it is a new value: `own`).
-    r := own readAge("-5");
+    r := readAge("-5");
     print(r.isErr());                 // true
     match (r) {
         Ok(age) => { print(age); }

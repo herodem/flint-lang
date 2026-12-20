@@ -456,7 +456,8 @@ impl Checker {
         };
         let env = Self::env_of(&g.params.clone(), &args);
         let fields = self.structs[&template].fields.clone();
-        let fields = fields.into_iter().map(|(n, t)| (n, self.subst_ty(t, &env))).collect();
+        let fields: Vec<(String, Ty)> = fields.into_iter().map(|(n, t)| (n, self.subst_ty(t, &env))).collect();
+        crate::types::set_struct_fields(id, fields.iter().map(|f| f.1.base).collect());
         self.structs.get_mut(&id).unwrap().fields = fields;
     }
 
@@ -895,6 +896,42 @@ impl Checker {
         }
     }
 
+    /// Whether a name (struct, enum or trait) comes from the standard library.
+    fn from_std(&self, name: &str) -> bool {
+        name.starts_with("std::") || self.vis.item_module.get(name).is_some_and(|m| m == "std" || m.starts_with("std::") || m.starts_with("std."))
+    }
+
+    /// Rust's orphan rule with two packages, the standard library and the
+    /// program: outside std an `impl Trait for T` needs the trait, the type or
+    /// a type argument of the trait (`Index<MyRange>`) to be the program's own.
+    fn orphan_ok(&self, imp: &ImplBlock, tr: &str, kind: &str) -> bool {
+        let module = self.vis.files.iter().find(|(r, _, _)| r.contains(&imp.target.1.start)).map(|f| f.1.clone()).unwrap_or_default();
+        if module == "std" || module.starts_with("std.") || module.starts_with("std::") {
+            return true;
+        }
+        if !self.from_std(tr) {
+            return true;
+        }
+        if kind != "builtin" && !self.from_std(&imp.target.0) {
+            return true;
+        }
+        fn names(t: &TypeExpr, out: &mut Vec<String>) {
+            match t {
+                TypeExpr::Named { name, .. } => out.push(name.clone()),
+                TypeExpr::Generic { name, args, .. } => {
+                    out.push(name.clone());
+                    args.iter().for_each(|a| names(&a.0, out));
+                }
+                TypeExpr::Tuple { elems, .. } => elems.iter().for_each(|a| names(&a.0, out)),
+                TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => names(&elem.0, out),
+                TypeExpr::Func { .. } => {}
+            }
+        }
+        let mut used = Vec::new();
+        imp.trait_args.iter().for_each(|a| names(&a.0, &mut used));
+        used.iter().any(|n| (self.struct_ids.contains_key(n) || self.enum_ids.contains_key(n)) && !self.from_std(n))
+    }
+
     fn impl_header(&mut self, imp: &ImplBlock) -> Option<ImplInfo> {
         let (target, tspan) = &imp.target;
         // The target: a struct or an enum, maybe generic (its template and parameters).
@@ -907,6 +944,19 @@ impl Checker {
                 return None;
             }
             (crate::types::ENUM_KEY + eid, self.generic_enums.get(target).map(|g| (g.template, g.params.clone())), "enum")
+        } else if let Some(t) = Type::from_name(target).filter(|t| crate::types::IMPL_BUILTINS.contains(t)) {
+            // `impl Index<Range> for string`: a trait for a built-in type, like
+            // Rust's `impl Trait for str`. Methods of its own (`impl string`) are not allowed.
+            if imp.trait_name.is_none() {
+                self.err(tspan, format!("a built-in type cannot get methods of its own: `impl {target}` is not allowed"))
+                    .help(format!("give it a trait instead: `impl MyTrait for {target} {{ ... }}`"));
+                return None;
+            }
+            if let Some(p) = imp.generics.first() {
+                self.err(&p.name.1, format!("`{target}` has no type parameters, so this `impl` cannot have any"));
+                return None;
+            }
+            (crate::types::type_key(t).unwrap(), None, "builtin")
         } else {
             let e = self.err(tspan, format!("cannot find struct or enum `{target}`"));
             if Type::from_name(target).is_some() {
@@ -929,7 +979,11 @@ impl Checker {
                     return None;
                 }
                 let (params, scope) = self.make_generic_params(&[], &imp.wheres, &[], "impl");
-                let t = if kind == "struct" { Type::Struct(key) } else { Type::Enum(key - crate::types::ENUM_KEY) };
+                let t = match kind {
+                    "struct" => Type::Struct(key),
+                    "builtin" => crate::types::IMPL_BUILTINS[key - crate::types::BUILTIN_KEY],
+                    _ => Type::Enum(key - crate::types::ENUM_KEY),
+                };
                 (params, scope, t)
             }
             Some((template, gparams)) => {
@@ -973,6 +1027,13 @@ impl Checker {
         };
         scope.insert("Self".to_string(), GScope::Type(self_ty));
         if let Some((tr, trspan)) = &imp.trait_name {
+            if !self.orphan_ok(imp, tr, kind) {
+                let t = trspan.clone();
+                self.err(&t, format!("`impl {} for {target}`: both the trait and the type come from the standard library", tr.rsplit("::").next().unwrap_or(tr)))
+                    .label("only the standard library may write this impl")
+                    .help(format!("like Rust's orphan rule, the trait or the type must be your own: declare a trait of yours (`trait MyTrait {{ ... }}` + `impl MyTrait for {target}`), or wrap the value in a struct of yours"));
+                return None;
+            }
             if tr == "std::core::Enum" {
                 self.err(trspan, "`Enum` cannot be implemented with `impl`")
                     .help("every enum whose variants carry no data has it automatically");
@@ -1266,6 +1327,9 @@ impl Checker {
         if sig.ret.is_ref() && !ret.is_ref() {
             self.value_results.insert((span.start, span.end));
         }
+        if !carries_borrow(sig.ret.base) && carries_borrow(ret.base) {
+            self.content_results.insert((span.start, span.end));
+        }
         Some(MethodSig {
             receiver: sig.receiver,
             params: sig.params.iter().map(|p| self.subst_ty(*p, &env)).collect(),
@@ -1367,7 +1431,7 @@ impl Checker {
             return unknown();
         }
         for a in args {
-            let at = self.check_expr(a, Some(Ty::value(Type::I32)), Ctx::Read);
+            let at = self.check_expr(a, Some(Ty::value(Type::Usize)), Ctx::Read);
             self.take_origins();
             if !at.is_unknown() && !at.base.is_int() {
                 self.err(&a.1, format!("`{src}::fromIndex` takes an integer, this is `{at}`"));
@@ -1377,7 +1441,7 @@ impl Checker {
             self.rt_enum_arg(t);
         }
         self.enum_statics.insert((span.start, span.end), (method.0.clone(), src.to_string(), is_param));
-        plain(if method.0 == "count" { Type::I32 } else { t })
+        plain(if method.0 == "count" { Type::Usize } else { t })
     }
 
     /// For a value of a generic struct with `Enum` type parameters: their
@@ -1820,6 +1884,9 @@ impl Checker {
         let ret = self.subst_ty(g.ret, &env);
         if g.ret.is_ref() && !ret.is_ref() {
             self.value_results.insert((span.start, span.end));
+        }
+        if !carries_borrow(g.ret.base) && carries_borrow(ret.base) {
+            self.content_results.insert((span.start, span.end));
         }
         let consts = self.const_args(&g.params, &env);
         if !consts.is_empty() {

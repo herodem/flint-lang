@@ -25,6 +25,10 @@ pub struct Program {
     pub global_asm: Vec<(String, Span)>,
     /// What is `pub`, and which module (file) every part of the program comes from.
     pub vis: Visibility,
+    /// Lifetimes written in front of types (`'a string`), by the place of the
+    /// type. The types themselves are plain: the lifetimes are taken off them
+    /// when the modules are joined, so only the checker needs to know them.
+    pub lifetimes: HashMap<(usize, usize), Spanned<String>>,
 }
 
 /// How an operand of `asm(...)` is used (Rust's `asm!` operands).
@@ -349,7 +353,15 @@ pub enum TypeExpr {
         params: Vec<(Mode, Spanned<TypeExpr>)>,
         c_abi: bool,
     },
+    /// `'a string`, `'a mut Player`, `Option<'src string>` – a type with a
+    /// named lifetime written in front (Rust's `&'a str`). The name is
+    /// declared by its first use; the type itself is `inner`.
+    Lifetime {
+        name: Spanned<String>,
+        inner: Box<Spanned<TypeExpr>>,
+    },
 }
+
 
 /// The first qualifier of a pointer type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,6 +436,7 @@ fn mark_prefix(mark: Mode) -> &'static str {
 impl std::fmt::Display for TypeExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            TypeExpr::Lifetime { name, inner } => write!(f, "'{} {}", name.0, inner.0),
             TypeExpr::Named { name, mark, .. } => write!(f, "{}{name}", mark_prefix(*mark)),
             TypeExpr::Tuple { elems, mark } => {
                 let elems: Vec<String> = elems.iter().map(|e| e.0.to_string()).collect();
@@ -862,6 +875,8 @@ pub enum Expr {
     Float(String),
     Bool(bool),
     Str(String),
+    /// `'A'` – a `char`.
+    Char(char),
     /// Use of a variable (or of a named function as a value).
     Var(String),
     /// `own x` – gives the value of `x` away; `own b.copy()` – a new value.
@@ -991,6 +1006,7 @@ pub enum Expr {
 /// A type as written (for names made from types, e.g. `index[string]`).
 pub fn type_expr_text(t: &TypeExpr) -> String {
     match t {
+        TypeExpr::Lifetime { inner, .. } => type_expr_text(&inner.0),
         TypeExpr::Named { name, .. } => name.clone(),
         TypeExpr::Tuple { elems, .. } => format!("({})", elems.iter().map(|e| type_expr_text(&e.0)).collect::<Vec<_>>().join(", ")),
         TypeExpr::Generic { name, args, .. } => format!("{name}<{}>", args.iter().map(|e| type_expr_text(&e.0)).collect::<Vec<_>>().join(", ")),
@@ -1116,7 +1132,7 @@ fn using_expr(e: &mut Spanned<Expr>, name: &str) {
                 *n = name.to_string();
             }
         }
-        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
         Expr::Own(i)
         | Expr::MutOf(i)
         | Expr::Unary(_, i)

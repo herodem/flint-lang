@@ -39,7 +39,7 @@ impl Shape for Circle {
 
 // A generic function: `T` is any type that has `Comparable`.
 // The result is borrowed from `a` or `b` (a copy for copy types).
-T fn max<T>(T a, T b) where T : Comparable {
+'a T fn max<T>('a T a, 'a T b) where T : Comparable {
     return a > b ? a : b;
 }
 
@@ -70,16 +70,16 @@ impl<A, B> Printable for Pair<A, B> where A : Printable where B : Printable {
 }
 
 // A number parameter: a stack with a fixed capacity, without the heap.
-struct Stack<T, i32 N> where T : Copy {
+struct Stack<T, usize N> where T : Copy {
     T[N] items;
-    i32 count;
+    usize count;
 }
 
-impl<T, i32 N> Stack<T, N> where T : Copy {
+impl<T, usize N> Stack<T, N> where T : Copy {
     own Stack<T, N> fn filled(T zero) {
         return Stack<T, N> { items = [zero; N], count = 0 };
     }
-    i32 fn capacity(this) { return N; }
+    usize fn capacity(this) { return N; }
     void fn push(mut this, T value) {
         this.items[this.count] = value;
         this.count++;
@@ -88,7 +88,7 @@ impl<T, i32 N> Stack<T, N> where T : Copy {
 }
 
 // `N` is found from the argument's length.
-i32 fn sum<i32 N>(i32[N] values) {
+i32 fn sum<usize N>(i32[N] values) {
     mut total := 0;
     foreach (v in values) { total += v; }
     return total;

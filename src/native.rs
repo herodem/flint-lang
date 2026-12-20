@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-38";
+const CODEGEN_VERSION: &str = "flint-native-45";
 
 pub struct Options {
     /// Where the executable goes.
@@ -59,6 +59,8 @@ impl Options {
     /// The clang options for compiling one file.
     fn cflags(&self) -> Vec<String> {
         let mut v: Vec<String> = if self.release { vec!["-O3".into()] } else { vec!["-O0".into(), "-g".into()] };
+        // every function and value in its own section: the linker leaves out the unused ones
+        v.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
         if let Some(t) = &self.target {
             v.push(format!("--target={t}"));
         }
@@ -136,6 +138,8 @@ enum Ty {
     F32,
     F64,
     Bool,
+    /// `char`: a Unicode scalar value as `i32`.
+    Char,
     Void,
     /// A (non-generic) struct, by full name.
     Struct(String),
@@ -174,6 +178,7 @@ fn mangle(t: &Ty) -> String {
         Ty::F32 => "f32".into(),
         Ty::F64 => "f64".into(),
         Ty::Bool => "bool".into(),
+        Ty::Char => "char".into(),
         Ty::Void => "void".into(),
         Ty::Struct(n) => n.clone(),
         Ty::Tuple(ts) => format!("({})", ts.iter().map(mangle).collect::<Vec<_>>().join(",")),
@@ -203,6 +208,7 @@ struct GenFn {
 
 const I32: Ty = Ty::Int(32, true);
 const I64: Ty = Ty::Int(64, true);
+const USIZE: Ty = Ty::Int(64, false);
 
 impl Ty {
     fn prim(name: &str) -> Option<Ty> {
@@ -218,6 +224,7 @@ impl Ty {
             "f32" => Ty::F32,
             "f64" => Ty::F64,
             "bool" => Ty::Bool,
+            "char" => Ty::Char,
             "void" => Ty::Void,
             "string" => Ty::Str,
             _ => return None,
@@ -247,6 +254,8 @@ struct Ctx {
     gfns: HashMap<String, GenFn>,
     /// `Circle::describe` → `Named::describe`: methods that use a trait's default body.
     defaults: HashMap<String, String>,
+    /// Methods of impls for built-in types (`i32::twice`) → the module (file) they are in.
+    builtin_impls: HashMap<String, usize>,
     /// The type parameters of generic traits (`Convert` → `[T]`).
     trait_params: HashMap<String, Vec<String>>,
     /// (type, trait) → the impl's parameters, its target and the trait's arguments
@@ -324,6 +333,7 @@ impl Ctx {
             Ty::F32 => "float".into(),
             Ty::F64 => "double".into(),
             Ty::Bool => "i1".into(),
+            Ty::Char => "i32".into(),
             Ty::Void => "void".into(),
             Ty::Struct(_) if self.heap_kind(t).is_some() => {
                 if self.heap_kind(t).unwrap().0 == H_BOX { "{ ptr }".into() } else { "{ ptr, i64, i64 }".into() }
@@ -584,6 +594,7 @@ fn mark_of(t: &TypeExpr) -> Mode {
     match t {
         TypeExpr::Named { mark, .. } | TypeExpr::Tuple { mark, .. } | TypeExpr::Generic { mark, .. } | TypeExpr::Array { mark, .. } | TypeExpr::Ptr { mark, .. } => *mark,
         TypeExpr::Func { .. } => Mode::Read,
+        TypeExpr::Lifetime { inner, .. } => mark_of(&inner.0),
     }
 }
 
@@ -822,6 +833,8 @@ impl<'a> Gen<'a> {
         let (name, template) = match t {
             Ty::Struct(n) => (n.clone(), self.ctx.insts.borrow().get(n).map(|i| i.0.clone())),
             Ty::Enum(n, a) => (n.clone(), (!a.is_empty()).then(|| n.clone())),
+            // `impl Twice for i32`, `impl Index<Range> for string`.
+            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str => (mangle(t), None),
             _ => return None,
         };
         let plain = format!("{name}::{method}");
@@ -1117,6 +1130,7 @@ impl<'a> Gen<'a> {
         let is_zero = |v: &str| matches!(v, "0" | "false" | "null" | "zeroinitializer" | "0x0000000000000000");
         match (t, &e.0) {
             (Ty::Bool, Expr::Bool(b)) => Some(b.to_string()),
+            (Ty::Char, Expr::Char(c)) => Some((*c as u32).to_string()),
             (Ty::F32 | Ty::F64, Expr::Unary(UnOp::Neg, x)) => Some(Self::float_const(-float(&x.0)?, t)),
             (Ty::F32 | Ty::F64, x) => Some(Self::float_const(float(x)?, t)),
             (Ty::Int(bits, _), x) => const_int(x, &self.ctx.consts).map(|v| Self::int_const(v as u128, *bits)),
@@ -2143,7 +2157,7 @@ impl<'a> Gen<'a> {
         };
         let (tag_ty, vs) = self.ctx.layout(&t);
         if method == "count" {
-            return Ok((vs.len().to_string(), I32));
+            return Ok((vs.len().to_string(), USIZE));
         }
         let (v, vt) = self.expr(&args[0])?;
         let i = self.to_i64(&v, &vt);
@@ -2321,9 +2335,8 @@ impl<'a> Gen<'a> {
         let (bytes, countp) = (self.tmp(), self.tmp());
         self.emit(&format!("{bytes} = getelementptr {tl}, ptr {a}, i32 0, i32 0"));
         self.emit(&format!("{countp} = getelementptr {tl}, ptr {a}, i32 0, i32 1"));
-        let c32 = self.tmp();
-        self.emit(&format!("{c32} = load i32, ptr {countp}"));
-        let count = self.cast(&c32, &I32, &I64);
+        let count = self.tmp();
+        self.emit(&format!("{count} = load i64, ptr {countp}"));
         let (total, bad) = (self.tmp(), self.tmp());
         self.emit(&format!("{total} = add i64 {count}, {l}"));
         self.emit(&format!("{bad} = icmp ugt i64 {total}, {n}"));
@@ -2347,8 +2360,7 @@ impl<'a> Gen<'a> {
         let dst = self.tmp();
         self.emit(&format!("{dst} = getelementptr i8, ptr {bytes}, i64 {count}"));
         self.memmove(&dst, &p, &l);
-        let t32 = self.cast(&total, &I64, &I32);
-        self.emit(&format!("store i32 {t32}, ptr {countp}"));
+        self.emit(&format!("store i64 {total}, ptr {countp}"));
         if let Some(r) = &res {
             self.write_variant(r, &res_t, "Ok", &[]);
         }
@@ -2380,11 +2392,10 @@ impl<'a> Gen<'a> {
         }
         if self.ctx.fixed_string(t).is_some() {
             let tl = self.ll(t);
-            let (c, c32) = (self.tmp(), self.tmp());
+            let c = self.tmp();
             self.emit(&format!("{p} = getelementptr {tl}, ptr {v}, i32 0, i32 0"));
             self.emit(&format!("{c} = getelementptr {tl}, ptr {v}, i32 0, i32 1"));
-            self.emit(&format!("{c32} = load i32, ptr {c}"));
-            self.emit(&format!("{l} = sext i32 {c32} to i64"));
+            self.emit(&format!("{l} = load i64, ptr {c}"));
             return Some((p, l));
         }
         let (pa, la) = (self.tmp(), self.tmp());
@@ -2514,6 +2525,10 @@ impl<'a> Gen<'a> {
             Ty::Bool => {
                 self.rt("declare void @flint_str_bool(ptr, i1)");
                 self.emit(&format!("call void @flint_str_bool(ptr {out}, i1 {v})"));
+            }
+            Ty::Char => {
+                self.rt("declare void @flint_str_char(ptr, i32)");
+                self.emit(&format!("call void @flint_str_char(ptr {out}, i32 {v})"));
             }
             _ if self.is_text(t) => {
                 let (p, l) = self.text_parts(v, t).unwrap();
@@ -3011,7 +3026,7 @@ impl<'a> Gen<'a> {
         let ll = self.ll(&t);
         let (lt, gt, eq) = match &t {
             Ty::Int(_, true) => ("icmp slt", "icmp sgt", "icmp eq"),
-            Ty::Int(_, false) | Ty::Bool => ("icmp ult", "icmp ugt", "icmp eq"),
+            Ty::Int(_, false) | Ty::Bool | Ty::Char => ("icmp ult", "icmp ugt", "icmp eq"),
             Ty::F32 | Ty::F64 => ("fcmp olt", "fcmp ogt", "fcmp oeq"),
             _ => return self.fail(span, "this method"),
         };
@@ -3144,9 +3159,16 @@ impl<'a> Gen<'a> {
                 self.push_bytes(&a, &p, &l);
                 void
             }
-            (H_STRING, "length") | (H_STRING, "capacity") | (H_LIST, "capacity") => {
-                let x = self.load_field(&a, if method == "length" { 1 } else { 2 });
-                Ok((self.cast(&x, &I64, &I32), I32))
+            (H_STRING, "len") | (H_STRING, "capacity") | (H_LIST, "capacity") => {
+                let x = self.load_field(&a, if method == "len" { 1 } else { 2 });
+                Ok((x, USIZE))
+            }
+            (H_STRING, "asStr") => {
+                let (p, l) = (self.load_field(&a, 0), self.load_field(&a, 1));
+                let (r1, r2) = (self.tmp(), self.tmp());
+                self.emit(&format!("{r1} = insertvalue {{ ptr, i64 }} poison, ptr {p}, 0"));
+                self.emit(&format!("{r2} = insertvalue {{ ptr, i64 }} {r1}, i64 {l}, 1"));
+                Ok((r2, Ty::Str))
             }
             (H_STRING, "cText") => {
                 self.rt("declare ptr @flint_str_ctext(ptr)");
@@ -3313,7 +3335,8 @@ impl<'a> Gen<'a> {
         Some(match (kind, method) {
             (_, "new") | (_, "withCapacity") | (H_STRING, "from") | (H_STRING, "fromC") => owner.clone(),
             (H_STRING, "cText") => Ty::Ptr(Box::new(Ty::Int(8, false))),
-            (_, "length") | (_, "capacity") => I32,
+            (H_STRING, "asStr") => Ty::Str,
+            (_, "len") | (_, "capacity") => USIZE,
             (_, "equals") => Ty::Bool,
             (H_LIST, "slice") => Ty::Slice(Box::new(el?)),
             (H_LIST, "pop") => Ty::Enum("Option".into(), vec![el?]),
@@ -3490,6 +3513,48 @@ impl<'a> Gen<'a> {
             }
             _ => self.fail(span, "indexing this value"),
         }
+    }
+
+    /// The body of a text intrinsic of std::core (`textLen`, `textByte`, `textSlice`):
+    /// byte lengths and indexes of UTF-8 text, checked at run time.
+    fn text_intrinsic(&mut self, name: &str, span: &Span) {
+        if name == "textFromBytes" || name == "textBytes" {
+            // A `u8[]` and a `string` are both `{ ptr, i64 }`.
+            self.emit(if name == "textBytes" { "ret { ptr, i64 } %a.text" } else { "ret { ptr, i64 } %a.bytes" });
+            self.terminated = true;
+            return;
+        }
+        let (p, len) = (self.tmp(), self.tmp());
+        self.emit(&format!("{p} = extractvalue {{ ptr, i64 }} %a.text, 0"));
+        self.emit(&format!("{len} = extractvalue {{ ptr, i64 }} %a.text, 1"));
+        let loc = self.loc(span);
+        let s = self.st.string(&loc);
+        match name {
+            "textLen" => {
+                self.emit(&format!("ret i64 {len}"));
+            }
+            "textByte" => {
+                let (bad, a, b) = (self.tmp(), self.tmp(), self.tmp());
+                let i = "%a.i";
+                self.emit(&format!("{bad} = icmp uge i64 {i}, {len}"));
+                self.st.decls.insert("declare void @flint_panic_index(i64, i64, ptr)".into());
+                self.panic_call_if(&bad, &format!("call void @flint_panic_index(i64 {i}, i64 {len}, ptr {s})"));
+                self.emit(&format!("{a} = getelementptr i8, ptr {p}, i64 {i}"));
+                self.emit(&format!("{b} = load i8, ptr {a}"));
+                self.emit(&format!("ret i8 {b}"));
+            }
+            _ => {
+                let (q, n, r1, r2) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
+                let (a, b) = ("%a.start", "%a.end");
+                self.st.decls.insert("declare ptr @flint_text_slice(ptr, i64, i64, i64, ptr)".into());
+                self.emit(&format!("{q} = call ptr @flint_text_slice(ptr {p}, i64 {len}, i64 {a}, i64 {b}, ptr {s})"));
+                self.emit(&format!("{n} = sub i64 {b}, {a}"));
+                self.emit(&format!("{r1} = insertvalue {{ ptr, i64 }} undef, ptr {q}, 0"));
+                self.emit(&format!("{r2} = insertvalue {{ ptr, i64 }} {r1}, i64 {n}, 1"));
+                self.emit(&format!("ret {{ ptr, i64 }} {r2}"));
+            }
+        }
+        self.terminated = true;
     }
 
     /// An integer as i64 (for indexes).
@@ -3687,8 +3752,10 @@ impl<'a> Gen<'a> {
         let Some((fname, sig)) = self.resolve(&k, env) else { return self.fail(&index.1, "this indexer") };
         let Some((km, kt)) = sig.params.get(1).cloned() else { return self.fail(&index.1, "this indexer") };
         let key = self.arg(index, km, &kt)?;
+        // A built-in type (`string`) is passed as its value, not its address.
+        let this = if t.is_mem() { format!("ptr {addr}") } else { format!("{} {}", self.ll(&t), self.load(&addr, &t)) };
         self.want_addr = true;
-        let r = self.emit_call(&fname, &sig, vec![format!("ptr {addr}"), key]);
+        let r = self.emit_call(&fname, &sig, vec![this, key]);
         self.want_addr = false;
         let (v, vt) = r?;
         if vt.is_mem() || sig.how == Ret::Borrow {
@@ -3782,6 +3849,7 @@ impl<'a> Gen<'a> {
                 Ok((Self::float_const(parse_float_literal(text), &t), t))
             }
             Expr::Bool(b) => Ok((if *b { "true" } else { "false" }.into(), Ty::Bool)),
+            Expr::Char(c) => Ok(((*c as u32).to_string(), Ty::Char)),
             Expr::Var(name) => {
                 if let Some((n, t)) = self.info.const_uses.get(&(span.start, span.end)) {
                     // A number parameter `N` of generic code.
@@ -3802,9 +3870,9 @@ impl<'a> Gen<'a> {
                 Ok((self.load(&a, &var.t), var.t))
             }
             Expr::Field { base, field } if self.info.builtins.contains(&(span.start, span.end)) => {
-                // `a.length`
+                // `a.len`
                 let (_, len, _) = if self.deref_steps(&field.1).is_some() {
-                    // `g.length` on a wrapper of a list.
+                    // `b.len` on a wrapper of an array.
                     let (a, t) = self.addr_of(base)?;
                     let (a, t) = self.open_derefs(a, t, &field.1)?;
                     let v = if t.is_mem() { a } else { self.load(&a, &t) };
@@ -3812,7 +3880,7 @@ impl<'a> Gen<'a> {
                 } else {
                     self.view(base)?
                 };
-                Ok((self.cast(&len, &I64, &I32), I32))
+                Ok((len, USIZE))
             }
             Expr::Field { .. } | Expr::Index { .. } => {
                 let (a, t) = self.addr_of(e)?;
@@ -3830,7 +3898,7 @@ impl<'a> Gen<'a> {
             }
             Expr::Dollar => {
                 let Some(last) = self.dollars.last().cloned() else { return self.fail(span, "`$` here") };
-                let t = self.lit_ty(span).unwrap_or(I32);
+                let t = self.lit_ty(span).unwrap_or(USIZE);
                 Ok((self.cast(&last, &I64, &t), t))
             }
             Expr::Unary(UnOp::Not, inner) => {
@@ -4217,6 +4285,7 @@ impl<'a> Gen<'a> {
         let name = match t {
             Ty::Struct(n) => self.ctx.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or(n.clone()),
             Ty::Enum(n, _) => n.clone(),
+            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str => mangle(t),
             _ => return None,
         };
         let prefix = format!("{name}::{method}[");
@@ -4250,6 +4319,7 @@ impl<'a> Gen<'a> {
             Expr::Lambda(f) => signature(self.ctx, f, None, &self.env).ok().map(|s| Self::fn_ty(&s)),
             Expr::Int(_) | Expr::Float(_) => self.lit_ty(&e.1),
             Expr::Bool(_) => Some(Ty::Bool),
+            Expr::Char(_) => Some(Ty::Char),
             Expr::Unary(UnOp::Not, i) => self.static_ty(i),
             Expr::Unary(UnOp::Neg, i) => self.static_ty(i),
             Expr::Cast { ty, .. } => Ty::prim(&ty.0).or_else(|| self.named_ty(&ty.0)),
@@ -4468,10 +4538,10 @@ impl<'a> Gen<'a> {
             for (i, v) in vs.iter().enumerate() {
                 let (c, x) = (self.tmp(), self.tmp());
                 self.emit(&format!("{c} = icmp eq {gl} {tag}, {}", Self::tag_const(&tt, v.tag)));
-                self.emit(&format!("{x} = select i1 {c}, i32 {i}, i32 {r}"));
+                self.emit(&format!("{x} = select i1 {c}, i64 {i}, i64 {r}"));
                 r = x;
             }
-            return Ok((r, I32));
+            return Ok((r, USIZE));
         }
         if self.info.builtins.contains(&(span.start, span.end)) {
             if let (true, Expr::Var(tname)) = (path, &recv.0) {
@@ -4558,7 +4628,11 @@ impl<'a> Gen<'a> {
             // The receiver is lent (or given) without `mut`/`own` written at the call.
             let (a, rt) = self.addr_of(recv)?;
             let (a, _) = self.open_derefs(a, rt, &method.1)?;
-            if m == Mode::Own {
+            if m != Mode::Mut && !t.is_mem() && matches!(t, Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str) {
+                // A built-in type (`impl Twice for i32`) is passed as its value.
+                let v = self.load(&a, &t);
+                vals.push(format!("{} {v}", self.ll(&t)));
+            } else if m == Mode::Own {
                 let c = self.alloca(&t, "arg");
                 self.store(&c, &a, &t);
                 self.part_moved(recv);
@@ -4789,8 +4863,13 @@ impl<'a> Gen<'a> {
         }
         // Functions of the main file have plain names (methods `Type::name`),
         // others `module::name` / `module::Type::name`.
+        if let Some(&m) = self.ctx.builtin_impls.get(name) {
+            return m == self.module;
+        }
         let module = &self.project.files[self.module].module;
-        let item = match name.rsplit_once("::") {
+        // An indexer's name holds its key type: `Row::index[std::core::Range]`.
+        let head = &name[..name.find('[').unwrap_or(name.len())];
+        let item = match head.rsplit_once("::") {
             Some((owner, _)) if self.ctx.has_struct(owner) || self.ctx.enums.contains_key(owner) => owner,
             _ => name,
         };
@@ -4952,6 +5031,10 @@ impl<'a> Gen<'a> {
                 self.emit(&format!("{r} = icmp {} i1 {x}, {y}", cmp(false)));
                 Ok((r, Ty::Bool))
             }
+            Ty::Char if is_cmp => {
+                self.emit(&format!("{r} = icmp {} i32 {x}, {y}", cmp(false)));
+                Ok((r, Ty::Bool))
+            }
             Ty::Int(..) => Ok((self.checked(op, &x, &y, &t, span), t)),
             Ty::F32 | Ty::F64 => {
                 if is_cmp {
@@ -5055,6 +5138,11 @@ impl<'a> Gen<'a> {
                 }
             }
             (Ty::Bool, Ty::Int(..)) => format!("{r} = zext i1 {v} to {tl}"),
+            // `(u8)c` wraps like an integer of 32 bits; `(char)b` from a byte.
+            (Ty::Char, Ty::Int(b, _)) if *b == 32 => return v.to_string(),
+            (Ty::Char, Ty::Int(b, _)) if *b < 32 => format!("{r} = trunc i32 {v} to {tl}"),
+            (Ty::Char, Ty::Int(..)) => format!("{r} = zext i32 {v} to {tl}"),
+            (Ty::Int(..), Ty::Char) => format!("{r} = zext {fl} {v} to i32"),
             // `(usize)p` – the address of a pointer.
             (Ty::Ptr(_), Ty::Int(..)) => format!("{r} = ptrtoint ptr {v} to {tl}"),
             (Ty::Int(_, s), Ty::F32 | Ty::F64) => format!("{r} = {}itofp {fl} {v} to {tl}", if *s { "s" } else { "u" }),
@@ -5257,7 +5345,11 @@ fn emit_fn(
             let _ = writeln!(g.allocas, "  store {ll} {arg}, ptr {slot}");
         }
     }
-    let _ = g.block(&f.body);
+    if f.intrinsic && name.starts_with("std::core::text") {
+        g.text_intrinsic(name.rsplit("::").next().unwrap_or(name), &f.name.1);
+    } else {
+        let _ = g.block(&f.body);
+    }
     g.drop_scopes_from(0);
     if !g.terminated {
         g.body.push_str(if sig.ret == Ty::Void {
@@ -5281,6 +5373,9 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     let mut errs = Vec::new();
     // The globals of this module, and a function that gives them their values (run before `main`).
     let mut globals = String::new();
+    // Exported items and items in a named section stay in the program even when
+    // nothing in it uses them (C, a linker script or the chip may): `@llvm.used`.
+    let mut used: Vec<String> = Vec::new();
     let mine: Vec<usize> = info.global_order.iter().copied().filter(|&i| ctx.globals.get(&program.globals[i].name.0).is_some_and(|g| g.1 == file)).collect();
     // Values known as data (numbers, structs, arrays, ...) go straight into the program
     // image; the rest is set by the module's init function. A program without the C
@@ -5313,6 +5408,9 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
                 let _ = write!(globals, ", section \"{sec}\"");
             }
             globals.push('\n');
+            if decls.get(name.as_str()).is_some_and(|d| d.export || d.section.is_some()) {
+                used.push(symbol(name));
+            }
             if decls.get(name.as_str()).is_some_and(|d| d.export) {
                 let c = name.rsplit("::").next().unwrap_or(name);
                 let _ = writeln!(globals, "@\"{c}\" = alias {}, ptr {}", ctx.ll(t), symbol(name));
@@ -5366,6 +5464,9 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         body.push_str(&text);
         body.push('\n');
         errs.append(&mut e);
+        if f.export || f.section.is_some() {
+            used.push(symbol(&name));
+        }
         if f.export {
             // `#[unsafe(export)] extern "C" ... fn app_main()`: C finds it under its plain name.
             let c = name.rsplit("::").next().unwrap_or(&name);
@@ -5439,6 +5540,10 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     out.push_str(&globals);
     out.push('\n');
     out.push_str(&body);
+    if !used.is_empty() {
+        let list: Vec<String> = used.iter().map(|u| format!("ptr {u}")).collect();
+        let _ = writeln!(out, "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"", used.len(), list.join(", "));
+    }
     Ok(with_comdats(&out))
 }
 
@@ -5521,6 +5626,11 @@ void flint_panic_index(int64_t i, int64_t len, const char *at) { (void)i; (void)
 void flint_panic_slice(int64_t lo, int64_t hi, _Bool inclusive, int64_t len, const char *at) { (void)lo; (void)hi; (void)inclusive; (void)len; panic_at("slice out of bounds", 19, at); }
 void flint_panic_list(const char *method, int64_t i, int64_t len, const char *at) { (void)method; (void)i; (void)len; panic_at("list index out of bounds", 24, at); }
 void flint_panic_text(const char *p, int64_t n, const char *at) { panic_at(p, n, at); }
+char *flint_text_slice(char *p, int64_t len, int64_t a, int64_t b, const char *at) {
+    if (a < 0 || b > len || a > b) panic_at("text slice out of bounds", 24, at);
+    if ((a < len && (p[a] & 0xC0) == 0x80) || (b < len && (p[b] & 0xC0) == 0x80)) panic_at("text slice is not on a character boundary", 41, at);
+    return p + a;
+}
 void flint_runtime_error(const char *p, int64_t n, const char *at) { panic_at(p, n, at); }
 void flint_fixed_full(int32_t from, int64_t add, int64_t count, int64_t n, const char *at) { (void)from; (void)add; (void)count; (void)n; panic_at("string is full", 14, at); }
 
@@ -5616,6 +5726,12 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
         insts: RefCell::new(HashMap::new()),
         gfns: HashMap::new(),
         defaults: info.default_methods.iter().cloned().collect(),
+        builtin_impls: program
+            .impls
+            .iter()
+            .filter(|i| crate::types::Type::from_name(&i.target.0).is_some() && i.target.1.start < i.target.1.end)
+            .flat_map(|i| i.methods.iter().map(move |m| (format!("{}::{}", i.target.0, m.func.name.0), module_of(project, i.target.1.start))))
+            .collect(),
         trait_params: program.traits.iter().filter(|t| !t.generics.is_empty()).map(|t| (t.name.0.clone(), t.generics.iter().map(|g| g.name.0.clone()).collect())).collect(),
         trait_args: program
             .impls
@@ -5726,6 +5842,16 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
                 (Some(m), Some(o)) => match (ctx.has_struct(&o), ctx.enums.get(&o).is_some_and(|e| e.0.generics.is_empty())) {
                     (true, _) => Some((m.0, Ty::Struct(o))),
                     (_, true) => Some((m.0, Ty::Enum(o, Vec::new()))),
+                    // `impl Twice for i32`, `impl Index<Range> for string`.
+                    _ if crate::types::Type::from_name(&o).is_some_and(|t| crate::types::IMPL_BUILTINS.contains(&t)) => {
+                        match ctx.ty_of(&TypeExpr::Named { name: o.clone(), mark: Mode::Read, legacy: None }) {
+                            Some(t) => Some((m.0, t)),
+                            None => {
+                                errs.push(unsupported(f.name.1.clone(), "a method of this type"));
+                                continue;
+                            }
+                        }
+                    }
                     _ => {
                         errs.push(unsupported(f.name.1.clone(), "a method of this type"));
                         continue;
@@ -5904,6 +6030,23 @@ void flint_panic_slice(int64_t lo, int64_t hi, _Bool inclusive, int64_t len, con
     exit(1);
 }
 
+char *flint_text_slice(char *p, int64_t len, int64_t a, int64_t b, const char *at) {
+    if (a < 0 || b > len || a > b) {
+        fflush(stdout);
+        fprintf(stderr, "runtime error: text slice %lld..<%lld is out of bounds: the text has %lld byte%s (at %s)\n",
+                (long long)a, (long long)b, (long long)len, len == 1 ? "" : "s", at);
+        exit(1);
+    }
+    int64_t bad = (a < len && (p[a] & 0xC0) == 0x80) ? a : (b < len && (p[b] & 0xC0) == 0x80) ? b : -1;
+    if (bad >= 0) {
+        fflush(stdout);
+        fprintf(stderr, "runtime error: text slice %lld..<%lld: byte %lld is inside a character, not on its start (at %s)\n",
+                (long long)a, (long long)b, (long long)bad, at);
+        exit(1);
+    }
+    return p + a;
+}
+
 void flint_panic(const char *msg) {
     fflush(stdout);
     fprintf(stderr, "%s\n", msg);
@@ -5960,6 +6103,16 @@ static void push_rep(FlStr *s, char c, int64_t n) { for (int64_t i = 0; i < n; i
 void flint_str_i64(FlStr *s, int64_t v) { char b[32]; snprintf(b, sizeof b, "%lld", (long long)v); push_c(s, b); }
 void flint_str_u64(FlStr *s, uint64_t v) { char b[32]; snprintf(b, sizeof b, "%llu", (unsigned long long)v); push_c(s, b); }
 void flint_str_bool(FlStr *s, _Bool v) { push_c(s, v ? "true" : "false"); }
+/* A `char` as UTF-8. */
+void flint_str_char(FlStr *s, uint32_t c) {
+    char b[4];
+    int n;
+    if (c < 0x80) { b[0] = (char)c; n = 1; }
+    else if (c < 0x800) { b[0] = (char)(0xC0 | (c >> 6)); b[1] = (char)(0x80 | (c & 0x3F)); n = 2; }
+    else if (c < 0x10000) { b[0] = (char)(0xE0 | (c >> 12)); b[1] = (char)(0x80 | ((c >> 6) & 0x3F)); b[2] = (char)(0x80 | (c & 0x3F)); n = 3; }
+    else { b[0] = (char)(0xF0 | (c >> 18)); b[1] = (char)(0x80 | ((c >> 12) & 0x3F)); b[2] = (char)(0x80 | ((c >> 6) & 0x3F)); b[3] = (char)(0x80 | (c & 0x3F)); n = 4; }
+    flint_str_push(s, b, n);
+}
 void flint_str_pushz(FlStr *s, const char *p) { push_c(s, p); }
 void flint_str_f64(FlStr *s, double v, int is_f32) { char b[400]; float_text(b, v, is_f32); push_c(s, b); }
 
@@ -6542,6 +6695,11 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
             args.push("-pthread");
         }
     }
+    // Leave out functions and data nothing uses (each is in its own section).
+    let target = opts.target.clone().unwrap_or_default();
+    let msvc = if opts.target.is_some() { target.contains("windows") && !target.contains("gnu") } else { cfg!(windows) && !cfg!(target_env = "gnu") };
+    let apple = if opts.target.is_some() { target.contains("apple") || target.contains("darwin") } else { cfg!(target_vendor = "apple") };
+    args.push(if msvc { "-Wl,/OPT:REF" } else if apple { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" });
     let out = opts.output.to_string_lossy().to_string();
     args.push("-o");
     args.push(&out);

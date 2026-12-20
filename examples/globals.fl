@@ -3,8 +3,8 @@
 
 // `const`: the value is put in at every place where it is used (like a
 // number written there). Only a `const` can be the length of an array.
-const i32 SIZE = 4;
-const i32 DOUBLE = SIZE * 2;
+const usize SIZE = 4;
+const usize DOUBLE = SIZE * 2;
 
 // `static`: the value is stored once; every use reads that one copy.
 static i32[SIZE] PRIMES = [2, 3, 5, 7];
@@ -14,7 +14,7 @@ static string GREETING = "Hello";
 const i32 fn square(i32 x) {
     return x * x;
 }
-static i32 AREA = square(SIZE);
+static i32 AREA = square((i32)SIZE);
 
 // `static mut`: any function can change it. The starting value is known when compiling.
 // Because it can change at any time (later also from other threads), it can be
@@ -46,7 +46,7 @@ void fn main() {
     }
 
     // A `const` inside a function: also usable as an array length.
-    const i32 HALF = SIZE / 2;
+    const usize HALF = SIZE / 2;
     mut i32[HALF] squares = [0; HALF];
     foreach (i in 0..<HALF) {
         squares[i] = square(PRIMES[i]);

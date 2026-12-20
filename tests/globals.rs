@@ -81,7 +81,7 @@ const i32 B = A * 2;
 const i32 A = 3;
 static i32[A] ROW = [1, 2, 3];
 static i32 LAST = ROW[$];
-static i32 LEN = ROW.length;
+static usize LEN = ROW.len;
 const f64 HALF = (f64)A / 2.0;
 static bool BIG = B > 5;
 static (i32, string) PAIR = (A, "three");
@@ -119,9 +119,9 @@ void fn main() {
     i32[N] a = [1, 2, 3];
     print(sum(a));
     b := [7; N * 2];
-    print(b.length);
+    print(b.len);
     g := own Grid { cells = [0; M, N] };
-    print(g.cells[1].length);
+    print(g.cells[1].len);
 }
 "#,
     );
@@ -263,7 +263,7 @@ void fn main() {
     const i32 N = 3;
     const i32 M = N * 2 - 1;
     i32[M] a = [0; M];
-    print(a.length);
+    print(a.len);
     const i32 T = twice(M);
     print(T);
     const string NAME = "flint";
@@ -272,7 +272,7 @@ void fn main() {
     if (true) {
         const i32 N2 = N * 10;
         i32[N2] b = [1; N2];
-        print(b.length);
+        print(b.len);
     }
 }
 "#,
@@ -346,7 +346,6 @@ fn static_mut_is_never_borrowed() {
         ("foreach (mut x in buf) { x = 1; }", "buf"),
         ("cur.grow();", "cur"),
         ("print(cur.get());", "cur"),
-        ("w := W;", "W"),
     ] {
         check_err(&src(body), &[&format!("cannot borrow the `static mut` `{name}`"), "take a pointer"]);
     }
@@ -355,13 +354,13 @@ fn static_mut_is_never_borrowed() {
 #[test]
 fn globals_cannot_be_given_away() {
     check_err(
-        "static string W = \"w\";\nvoid fn take(own string s) {}\nvoid fn main() { take(own W); }",
+        "struct N { i32 v; }\nstatic N W = N { v = 1 };\nvoid fn take(own N s) {}\nvoid fn main() { take(own W); }",
         &["cannot give away the global `W`", "own W.copy()"],
     );
-    check_err("static string W = \"w\";\nstruct H { string s; }\nvoid fn main() { h := own H { s = W }; }", &["cannot give away the global `W`"]);
-    check_err("static mut string W = \"w\";\nvoid fn main() { unsafe { x := own W; } }", &["cannot give away the global `W`"]);
+    check_err("struct N { i32 v; }\nstatic N W = N { v = 1 };\nstruct H { N s; }\nvoid fn main() { h := own H { s = W }; }", &["cannot give away the global `W`"]);
+    check_err("struct N { i32 v; }\nstatic mut N W = N { v = 1 };\nvoid fn main() { unsafe { x := own W; } }", &["cannot give away the global `W`"]);
     check_err(
-        "static string W = \"w\";\nstring fn get() { return W; }\nvoid fn main() {}",
+        "struct N { i32 v; }\nstatic N W = N { v = 1 };\nN fn get() { return W; }\nvoid fn main() {}",
         &["cannot return a borrow of the global `W`"],
     );
 }
@@ -386,7 +385,7 @@ void fn main() {
 "#,
     );
     assert_eq!(out, "shared\nshared\nfresh\n");
-    check_err("const string F = \"f\";\nvoid fn main() { x := own F; }", &["`own` is not needed: `F` is a `const`"]);
+    check_err("struct N { i32 v; }\nconst N F = N { v = 1 };\nvoid fn main() { x := own F; }", &["`own` is not needed: `F` is a `const`"]);
 }
 
 #[test]

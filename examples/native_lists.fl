@@ -21,7 +21,7 @@ enum Msg {
 own String fn longest(List<String> words) {
     mut best := own String::new();
     foreach (w in words) {
-        if (w.length() > best.length()) {
+        if (w.len() > best.len()) {
             best = own w.copy();
         }
         if (w == "stop") {
@@ -37,7 +37,7 @@ void fn consume(own String s) {
 
 own Option<String> fn find(List<String> words, string start) {
     foreach (w in words) {
-        if (w.length() > 0 && w >= start) {
+        if (w.len() > 0 && w >= start) {
             return Some(own w.copy());
         }
     }

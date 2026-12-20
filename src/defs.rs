@@ -239,7 +239,7 @@ impl Walker<'_> {
                 args.iter().for_each(|a| self.ty(a));
             }
             TypeExpr::Tuple { elems, .. } => elems.iter().for_each(|a| self.ty(a)),
-            TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } => self.ty(elem),
+            TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.ty(elem),
             TypeExpr::Func { ret, params, .. } => {
                 self.ty(ret);
                 params.iter().for_each(|(_, p)| self.ty(p));
@@ -473,7 +473,7 @@ impl Walker<'_> {
 
     fn expr(&mut self, e: &Spanned<Expr>) {
         match &e.0 {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
             Expr::Var(n) => self.name_use(n, &e.1),
             Expr::Own(i) | Expr::MutOf(i) | Expr::Unary(_, i) | Expr::Try(i) | Expr::Deref(i) => self.expr(i),
             Expr::Legacy { inner, .. } | Expr::Cast { inner, .. } | Expr::AddrOf { inner, .. } => self.expr(inner),

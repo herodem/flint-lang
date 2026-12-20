@@ -66,7 +66,7 @@ struct Noisy { string name; }
 impl Drop for Noisy {
     void fn drop(mut this) { print("drop " + this.name); }
 }
-own Noisy fn make(own string n) { return Noisy { name = own n }; }
+own Noisy fn make(string n) { return Noisy { name = n }; }
 void fn eat(own Noisy n) { print("ate " + n.name); }
 "#;
 
@@ -148,7 +148,7 @@ void fn main() {
 #[test]
 fn try_cleans_up_the_function_it_leaves() {
     let out = run_ok(&format!("{NOISY}{}", r#"
-own Result<i32, string> fn twice(string text) {
+Result<i32, string> fn twice(string text) {
     guard := own Noisy { name = "guard" };
     v := try i32::parse(text);
     return Ok(v * 2);
@@ -267,7 +267,7 @@ void fn main() {
     print(l.capacity());
     foreach (i in 1..10) { l.push(i); }
     print(l);
-    print(l.length);
+    print(l.len());
     print(l.capacity());
     print(l[0] + l[$]);
     l[1] = 20;
@@ -326,7 +326,7 @@ void fn main() {
     print(c);
     print(grid.isEmpty());
     print(range(3) == List::of([0, 1, 2]));
-    print(range(4).length);
+    print(range(4).len());
     foreach (x in own range(2)) { print(x); }
 }
 "#);
@@ -358,14 +358,14 @@ void fn main() {
     s.append(" světe");
     show(s);
     print(s);
-    print(s.length());
+    print(s.len());
     print(same(s));
     mut t := own String::new();
     print(t.isEmpty());
     t.append(s);
     print(t == s);
     t.clear();
-    print(t.length());
+    print(t.len());
     print(string::format("<{0}>", s));
 }
 "#);
@@ -381,7 +381,7 @@ void fn main() {
     mut String<8> name = own String::from("Jan");
     name.append("ek");
     show(name);
-    print(name.length());
+    print(name.len());
     print(name.capacity());
     print(name.tryAppend("123456").isErr());
     print(name);
@@ -398,10 +398,14 @@ void fn main() {
 
 #[test]
 fn a_string_is_lent_only_to_read_text() {
-    let err = run_err("use std::heap::String;\nvoid fn main() { s := own String::from(\"a\"); string t = s; }\n");
+    // Deref coercion (`impl Deref for String`): a `String` is lent as `string`, like Rust.
+    let out = run_ok("use std::heap::String;\nvoid fn main() { s := own String::from(\"a\"); string t = s; print(t); }\n");
+    assert_eq!(out, "a\n");
+    let err = run_err("void fn main() { n := 1; string s = own n.toString(); }\n");
     assert!(err.contains("expected `string`, found `String`"), "{err}");
     let err = run_err("use std::heap::String;\nvoid fn f(own string a) { }\nvoid fn main() { s := own String::from(\"a\"); f(own s); }\n");
-    assert!(err.contains("expected `string`, found `String`"), "{err}");
+    assert!(err.contains("`own` is not needed: `string` is copied automatically"), "{err}");
+    assert!(err.contains("`f` only reads this argument"), "{err}");
 }
 
 // ----- the heap: switches -----------------------------------------------------

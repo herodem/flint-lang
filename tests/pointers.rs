@@ -459,7 +459,7 @@ void fn main() {
     const* const i32[3] row = &m[1];
     unsafe {
         print((*row)[2]);
-        print((*row).length);
+        print((*row).len);
     }
     mut a := [1, 2, 3];
     s := mut a[1..2];

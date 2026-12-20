@@ -10,17 +10,17 @@ pub const f64 PI = 3.141592653589793;
 pub const f64 E = 2.718281828459045;
 
 /// The larger of two values (`a` when they are equal).
-pub const T fn max<T>(T a, T b) where T : Comparable {
+pub const 'a T fn max<T>('a T a, 'a T b) where T : Comparable {
     return a < b ? b : a;
 }
 
 /// The smaller of two values (`a` when they are equal).
-pub const T fn min<T>(T a, T b) where T : Comparable {
+pub const 'a T fn min<T>('a T a, 'a T b) where T : Comparable {
     return b < a ? b : a;
 }
 
 /// `x` kept between `lo` and `hi`: `lo` when it is smaller, `hi` when it is larger.
-pub const T fn clamp<T>(T x, T lo, T hi) where T : Comparable {
+pub const 'a T fn clamp<T>('a T x, 'a T lo, 'a T hi) where T : Comparable {
     if (x < lo) { return lo; }
     if (hi < x) { return hi; }
     return x;

@@ -75,6 +75,32 @@ fn mode() -> impl Parser<Token, Option<(Mode, Span)>, Error = PErr> + Clone {
         .or_not()
 }
 
+/// `'a mut Player p`: the `mut` after the lifetime is the parameter's mode
+/// (a borrow for changing). `mut 'a Player p` is an error with a hint.
+fn lifetime_mode(m: Option<(Mode, Span)>, ty: &mut Spanned<TypeExpr>, emit: &mut dyn FnMut(PErr)) -> Option<(Mode, Span)> {
+    let TypeExpr::Lifetime { name, inner } = &mut ty.0 else { return m };
+    if let Some((Mode::Mut, s)) = &m {
+        emit(Simple::custom(
+            s.start..name.1.end,
+            format!("write the lifetime before `mut`, like Rust's `&'a mut T`: `'{} mut {}`", name.0, inner.0),
+        ));
+        return m;
+    }
+    if m.is_none() && take_mark_peek(&inner.0) == Mode::Mut {
+        take_mark(&mut inner.0);
+        return Some((Mode::Mut, inner.1.clone()));
+    }
+    m
+}
+
+fn take_mark_peek(t: &TypeExpr) -> Mode {
+    match t {
+        TypeExpr::Named { mark, .. } | TypeExpr::Tuple { mark, .. } | TypeExpr::Generic { mark, .. } | TypeExpr::Array { mark, .. } | TypeExpr::Ptr { mark, .. } => *mark,
+        TypeExpr::Func { .. } => Mode::Read,
+        TypeExpr::Lifetime { inner, .. } => take_mark_peek(&inner.0),
+    }
+}
+
 /// Joins the `mut` written in front of a variable or parameter with the first
 /// `const*` / `mut*` of a pointer type: `mut* mut u8 p` is a variable that may
 /// change. `mut` in front of a pointer type is an error (it is written `mut*`).
@@ -301,11 +327,30 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 }
                 t
             });
-        let named = old
-            .or(mark)
+        // `'a` in front of a type: its lifetime. It comes before `mut`, like
+        // Rust's `&'a mut T` (`'a mut Player`), and after `own`, because it
+        // belongs to the value (`own 'a Token`).
+        let lifetime = select! { Token::Lifetime(n) => n.clone() }.map_with_span(|n, span: Span| (n, span));
+        let named = lifetime
+            .clone()
             .or_not()
+            .then(old.or(mark).or_not())
+            .then(lifetime.or_not())
             .then(prefix_ptr.or(core))
-            .map_with_span(|(prefix, t), span| {
+            .validate(|(((lt1, prefix), lt2), t), _span, emit| {
+                let mark = prefix.as_ref().map(|p| p.0).unwrap_or(Mode::Read);
+                if let (Some(l), Mode::Own) = (&lt1, mark) {
+                    emit(Simple::custom(l.1.clone(), format!("write the lifetime after `own`: `own '{} {}`", l.0, t.0)));
+                }
+                if let (Some(l), Mode::Mut) = (&lt2, mark) {
+                    emit(Simple::custom(l.1.clone(), format!("write the lifetime before `mut`, like Rust's `&'a mut T`: `'{} mut {}`", l.0, t.0)));
+                }
+                if let (Some(_), Some(l)) = (&lt1, &lt2) {
+                    emit(Simple::custom(l.1.clone(), "a type has only one lifetime in front of it"));
+                }
+                (lt1.or(lt2), prefix, t)
+            })
+            .map_with_span(|(lt, prefix, t), span: Span| {
                 let (mark, legacy) = prefix.unwrap_or((Mode::Read, None));
                 let mut t = t;
                 if let (Some(old), TypeExpr::Named { legacy: l, .. }) = (legacy, &mut t.0) {
@@ -313,7 +358,11 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 }
                 // The mark belongs to the whole type, i.e. the outermost part.
                 set_mark(&mut t.0, mark);
-                (t.0, span)
+                match lt {
+                    // The type keeps its own place, so its lifetime can be found by it.
+                    Some(name) => (TypeExpr::Lifetime { name, inner: Box::new(t) }, span),
+                    None => (t.0, span),
+                }
             });
 
         let param_type = mode().then(ty).validate(|(m, mut t), _span, emit| {
@@ -386,6 +435,7 @@ fn param() -> impl Parser<Token, Param, Error = PErr> + Clone {
         .then(type_expr())
         .then(ident())
         .validate(|((m, mut ty), name), _span, emit| {
+            let m = lifetime_mode(m, &mut ty, &mut |e| emit(e));
             let m = slot_mode(m, &mut ty, &mut |e| emit(e));
             ((m, ty), name)
         })
@@ -537,6 +587,7 @@ fn set_mark(t: &mut TypeExpr, m: Mode) {
         | TypeExpr::Array { mark, .. }
         | TypeExpr::Ptr { mark, .. } => *mark = m,
         TypeExpr::Func { .. } => {}
+        TypeExpr::Lifetime { inner, .. } => set_mark(&mut inner.0, m),
     }
 }
 
@@ -548,6 +599,7 @@ fn take_mark(t: &mut TypeExpr) -> Mode {
             std::mem::replace(mark, Mode::Read)
         }
         TypeExpr::Func { .. } => Mode::Read,
+        TypeExpr::Lifetime { inner, .. } => take_mark(&mut inner.0),
     }
 }
 
@@ -565,6 +617,9 @@ where
         Token::Int(v) => Expr::Int(v.clone()),
         Token::Float(v) => Expr::Float(v.clone()),
         Token::Str(v) => Expr::Str(v.clone()),
+        Token::Char(c) => Expr::Char(c),
+        // `b'A'` is the number 65 of type `u8` (spans are set below).
+        Token::Byte(b) => Expr::Cast { ty: ("u8".to_string(), 0..0), inner: Box::new((Expr::Int(b.to_string()), 0..0)) },
         Token::True => Expr::Bool(true),
         Token::False => Expr::Bool(false),
         Token::Undefined => Expr::Undefined,
@@ -827,6 +882,13 @@ where
                 let at = span.start;
                 return (e, at..at + 1);
             }
+            if let Expr::Cast { ty, inner } = e {
+                if ty.1 == (0..0) {
+                    let inner = Box::new((inner.0, span.clone()));
+                    return (Expr::Cast { ty: (ty.0, span.clone()), inner }, span);
+                }
+                return (Expr::Cast { ty, inner }, span);
+            }
             (e, span)
         })
         // `(x)` groups, `(a, b)` is a tuple.
@@ -845,9 +907,27 @@ where
             }))
         .boxed();
 
-    // Calls: `f(1)`, `make(true)(5)`
+    // Calls: `f(1)`, `make(true)(5)`; an argument may be a range `a..b` /
+    // `a..<b`: a `Range { start, end }` of std::core (`s.get(1..3)`).
+    let arg_range = just(Token::DotDot).to(true).or(just(Token::DotDotLt).to(false));
     let args = expr
         .clone()
+        .then(arg_range.then(expr.clone()).or_not())
+        .map(|(lo, range): (Spanned<Expr>, Option<(bool, Spanned<Expr>)>)| match range {
+            None => lo,
+            Some((inclusive, hi)) => {
+                let at = lo.1.start..hi.1.end;
+                let end = if inclusive {
+                    let s = hi.1.start..hi.1.end + 1;
+                    let one = (Expr::Int("1".to_string()), hi.1.end..hi.1.end);
+                    (Expr::Binary(Box::new(hi), BinOp::Add, Box::new(one)), s)
+                } else {
+                    hi
+                };
+                let fields = vec![(("start".to_string(), at.start..at.start), lo), (("end".to_string(), at.end..at.end), end)];
+                (Expr::StructLit { name: ("std::core::Range".to_string(), at.start..at.start), targs: Vec::new(), fields }, at)
+            }
+        })
         .separated_by(just(Token::Comma))
         .allow_trailing()
         .delimited_by(just(Token::LParen), just(Token::RParen))
@@ -2222,6 +2302,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             globals: Vec::new(),
             global_asm: Vec::new(),
             vis: Visibility::default(),
+            lifetimes: std::collections::HashMap::new(),
         };
         for (is_pub, item) in items {
             if is_pub {

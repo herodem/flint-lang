@@ -168,7 +168,7 @@ fn tuple_errors() {
     check_err("void fn main() { t := (1, 2); print(t.2); }", &["has no element `2`"]);
     check_err("void fn main() { x := 1; a, b := x; }", &["only a tuple can be taken apart"]);
     check_err("void fn main() { print((1, 2) < (1, 3)); }", &["operator `<` cannot be used"]);
-    check_err("copy struct C { (i32, string) t; } void fn main() { }", &["which is not copy"]);
+    check_err("copy struct C { (i32, String) t; } void fn main() { }", &["which is not copy"]);
 }
 
 #[test]
@@ -260,8 +260,8 @@ fn results_example_runs() {
 #[test]
 fn result_value_cannot_be_used_directly() {
     check_err(r#"void fn main() { n := i32::parse("5") + 1; }"#, &["cannot apply `+`"]);
-    check_err(r#"void fn main() { i32 n = own i32::parse("5"); }"#, &["mismatched types", "handle it with `match`"]);
-    check_err(r#"void fn main() { r := own i32::parse("1"); print(r); }"#, &["cannot print a `Result`"]);
+    check_err(r#"void fn main() { i32 n = i32::parse("5"); }"#, &["mismatched types", "handle it with `match`"]);
+    check_err(r#"void fn main() { r := i32::parse("1"); print(r); }"#, &["cannot print a `Result`"]);
 }
 
 #[test]
@@ -299,7 +299,7 @@ fn match_arms_count_for_return_and_moves() {
         &["must return a value of type `i32` on every path"],
     );
     check_err(
-        r#"void fn take(own string s) {}
+        r#"void fn take(own String s) {}
            void fn main() {
                s := own String::from("x");
                match (i32::parse("1")) { Ok(n) => { take(own s); } Err(e) => { } }
@@ -312,8 +312,9 @@ fn match_arms_count_for_return_and_moves() {
 #[test]
 fn match_uses_up_the_result() {
     check_err(
-        r#"void fn main() {
-               r := own i32::parse("1");
+        r#"own Result<i32, String> fn f() { return Err(own String::from("x")); }
+           void fn main() {
+               r := own f();
                match (r) { Ok(n) => { } Err(e) => { } }
                print(r.isOk());
            }"#,
@@ -324,12 +325,12 @@ fn match_uses_up_the_result() {
 #[test]
 fn try_passes_the_error_on() {
     let out = run_ok(r#"
-        own Result<i32, string> fn sum(string a, string b) {
+        Result<i32, 'static string> fn sum(string a, string b) {
             x := try i32::parse(a);
             y := try i32::parse(b);
             return Ok(x + y);
         }
-        own Result<i32, string> fn total(string a, string b, string c) {
+        Result<i32, 'static string> fn total(string a, string b, string c) {
             s := try sum(a, b);
             return Ok(s + try i32::parse(c));
         }
@@ -358,7 +359,7 @@ fn ok_and_err_need_a_known_result_type() {
     check_err("void fn main() { r := Ok(1); }", &["cannot tell which `Result` type"]);
     let out = run_ok(r#"
         void fn main() {
-            Result<i32, string> r = own Err("bad");
+            Result<i32, string> r = Err("bad");
             print(r.or(3));
         }
     "#);
@@ -376,8 +377,8 @@ fn result_with_move_type_inside() {
     "#);
     assert_eq!(out, "a\n");
     check_err(
-        r#"Result<i32, string> fn f() { return Ok(1); } void fn main() { }"#,
-        &["own Result<i32, string> fn"],
+        r#"Result<i32, String> fn f() { return Ok(1); } void fn main() { }"#,
+        &["Result<i32, String> fn"],
     );
 }
 
@@ -385,7 +386,7 @@ fn result_with_move_type_inside() {
 fn lambda_can_return_own_result() {
     let out = run_ok(r#"
         void fn main() {
-            inc := own Result<i32, string> fn(string s) => { v := try i32::parse(s); return Ok(v + 1); };
+            inc := Result<i32, string> fn(string s) => { v := try i32::parse(s); return Ok(v + 1); };
             print(inc("9").or(0));
             print(inc("?").or(0));
         }

@@ -127,7 +127,7 @@ fn generics_still_close_with_two_angle_brackets() {
 use std::heap::List;
 void fn main() {
     List<List<i32>> l = own List<List<i32>>::new();
-    print(l.length);
+    print(l.len());
     print(8 >> 1 > 3);
 }
 "#);

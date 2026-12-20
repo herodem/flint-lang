@@ -90,8 +90,8 @@ use std::heap::{Box, List, String};
 struct Entry { String key; i32 value; List<i32> hist; }
 struct Config { List<Entry> items; }
 impl Config {
-    i32 fn find(this, string key) {
-        for (mut i := 0; i < this.items.length; i++) {
+    usize fn find(this, string key) {
+        for (mut i := 0; i < this.items.len(); i++) {
             if (this.items[i].key == key) { return i; }
         }
         panic("no such key");
@@ -108,9 +108,9 @@ impl IndexMut<string> for Config {
     type Output = Entry;
     mut Entry fn indexMut(mut this, string key) { return this.items[this.find(key)]; }
 }
-impl Index<i32> for Config {
+impl Index<usize> for Config {
     type Output = i32;
-    i32 fn index(this, i32 i) { return this.items[i].value; }
+    i32 fn index(this, usize i) { return this.items[i].value; }
 }
 "#;
 
@@ -128,7 +128,7 @@ void fn main() {
     c["debug"].hist.push(5);
     print(c[0]);
     print(c["debug"].value);
-    print(c["debug"].hist.length);
+    print(c["debug"].hist.len());
     e := c["port"];
     print(e.key);
     k := "debug";
@@ -175,15 +175,15 @@ void fn main() {
 "#));
     assert!(err.contains("has no indexer for a key of type `bool`"), "{err}");
     assert!(err.contains("cannot change `c"), "{err}");
-    assert!(err.contains("has `Index<i32>` but not `IndexMut<i32>`"), "{err}");
+    assert!(err.contains("has `Index<usize>` but not `IndexMut<usize>`"), "{err}");
 }
 
 #[test]
 fn indexer_impl_must_match() {
     let err = check_err(r#"
 struct Bag { i32[3] v; }
-impl Index for Bag { type Output = i32; i32 fn index(this, i32 i) { return this.v[i]; } }
-impl IndexMut<i32> for Bag { type Output = i32[3]; mut i32[3] fn indexMut(mut this, i32 i) { return this.v; } }
+impl Index for Bag { type Output = i32; i32 fn index(this, usize i) { return this.v[i]; } }
+impl IndexMut<usize> for Bag { type Output = i32[3]; mut i32[3] fn indexMut(mut this, usize i) { return this.v; } }
 impl Comparable<i32> for Bag { i32 fn compare(this, Bag o) { return 0; } }
 void fn main() { }
 "#);
@@ -195,20 +195,20 @@ const COUNTS: &str = r#"
 use std::heap::{Box, List, String};
 struct Counts { List<String> keys; List<i32> values; }
 impl Counts {
-    i32 fn find(mut this, string key) {
-        for (mut i := 0; i < this.keys.length; i++) {
+    usize fn find(mut this, string key) {
+        for (mut i := 0; i < this.keys.len(); i++) {
             if (this.keys[i] == key) { return i; }
         }
         this.keys.push(own String::from(key));
         this.values.push(0);
-        return this.keys.length - 1;
+        return this.keys.len() - 1;
     }
-    mut i32 fn at(mut this, i32 i) { return this.values[i]; }
+    mut i32 fn at(mut this, usize i) { return this.values[i]; }
 }
 impl Index<string> for Counts {
     type Output = i32;
     i32 fn index(this, string key) {
-        for (mut i := 0; i < this.keys.length; i++) {
+        for (mut i := 0; i < this.keys.len(); i++) {
             if (this.keys[i] == key) { return this.values[i]; }
         }
         return 0;
@@ -340,20 +340,20 @@ enum Color { Red, Green, Blue }
 type Col = Color;
 struct Counts { List<String> keys; List<Num> values; }
 impl Counts {
-    int fn find(mut this, string key) {
-        for (mut i := 0; i < this.keys.length; i++) {
+    usize fn find(mut this, string key) {
+        for (mut i := 0; i < this.keys.len(); i++) {
             if (this.keys[i] == key) { return i; }
         }
         this.keys.push(own String::from(key));
         this.values.push(0);
-        return this.keys.length - 1;
+        return this.keys.len() - 1;
     }
-    mut Num fn at(mut this, int i) { return this.values[i]; }
+    mut Num fn at(mut this, usize i) { return this.values[i]; }
 }
 impl Index<string> for Counts {
     type Output = int;
     int fn index(this, string key) {
-        for (mut i := 0; i < this.keys.length; i++) {
+        for (mut i := 0; i < this.keys.len(); i++) {
             if (this.keys[i] == key) { return this.values[i]; }
         }
         return 0;

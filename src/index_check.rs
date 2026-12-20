@@ -145,8 +145,8 @@ impl Checker {
         if imp.trait_args.len() > 1 {
             self.err(&imp.trait_args[1].1, format!("`{tr}` takes one type: the type of the key"));
         }
-        if !matches!(info.self_ty, Type::Struct(_)) {
-            self.err(trspan, format!("only a struct can have `{tr}`"));
+        if !matches!(info.self_ty, Type::Struct(_)) && !crate::types::IMPL_BUILTINS.contains(&info.self_ty) {
+            self.err(trspan, format!("only a struct or a built-in type can have `{tr}`"));
             return;
         }
         let base = if tr == "std::core::Index" { "index" } else { "indexMut" };

@@ -32,7 +32,7 @@ pub trait Printable {
 /// Every enum without data has it from the compiler: `e.index()`,
 /// `E::count()`, `E::fromIndex(i)`; it cannot be written with `impl`.
 pub trait Enum {
-    i32 fn index(this);
+    usize fn index(this);
 }
 
 /// Runs when the owner of the value ends.
@@ -63,7 +63,7 @@ pub trait IndexMut<K> {
     mut Output fn indexMut(mut this, K key);
 }
 
-/// `x[a..b]`, `foreach` and `.length` over elements stored in the value.
+/// `x[i]`, `x[a..b]`, `$` and `foreach` over elements stored in the value.
 pub trait Sliceable {
     type Item;
     Item[] fn slice(this);
@@ -188,6 +188,313 @@ pub extern T fn atomicXor<T>(const* mut T p, T value, Ordering order) where T : 
 /// Whether the processor does atomic operations on this value without a
 /// lock (1, 2, 4 or 8 bytes usually are).
 pub extern bool fn atomicIsLockFree<T>(const* const T p) where T : Copy;
+
+// ----- Text: ranges, length, parts ------------------------------------------
+
+/// The range of `x[a..b]` / `x[a..<b]` on a type with `impl Index<Range>`:
+/// from `start` up to `end`, without `end` (`a..b` gives `end = b + 1`).
+pub copy struct Range { pub usize start; pub usize end; }
+
+/// The length of a value: `x.len()`; with an indexer `$` in `x[...]` is `len() - 1`.
+pub trait Len {
+    usize fn len(this);
+}
+
+// Bytes of text (UTF-8). The compiler provides them; anyone can call them
+// inside `unsafe { }`. Text methods are built on them.
+
+/// The number of bytes of the text.
+pub extern usize fn textLen(string text);
+
+/// Byte `i` of the text (panics when `i` is out of the text).
+pub extern u8 fn textByte(string text, usize i);
+
+/// Bytes `start` up to `end` (without it) as text; panics when the range is
+/// out of the text or does not start and end at the start of a character.
+pub extern string fn textSlice(string text, usize start, usize end);
+
+/// The bytes as text, without checking that they are UTF-8 (like Rust's
+/// `str::from_utf8_unchecked`): only inside `unsafe`.
+pub extern string fn textFromBytes(u8[] bytes);
+
+/// The bytes of the text as `u8[]` (they borrow the text).
+pub extern u8[] fn textBytes(string text);
+
+/// `text.len()`: the number of bytes (like Rust's `str::len`).
+impl Len for string {
+    usize fn len(this) { unsafe { return textLen(this); } }
+}
+
+/// `text[2..4]`, `text[2..$]`, `text[0..<n]`: a part of the text (byte indexes).
+impl Index<Range> for string {
+    type Output = string;
+    string fn index(this, Range r) { unsafe { return textSlice(this, r.start, r.end); } }
+}
+
+/// `text[i]`: byte `i` (`u8`), not a character (use `chars()` for those).
+impl Index<usize> for string {
+    type Output = u8;
+    u8 fn index(this, usize i) { unsafe { return textByte(this, i); } }
+}
+
+/// Methods of text (like Rust's `str`). Indexes are byte indexes (UTF-8).
+pub trait TextExt {
+    /// Whether the text has no bytes.
+    bool fn isEmpty(this);
+    /// The bytes of the text (UTF-8).
+    u8[] fn bytes(this);
+    /// Whether byte `i` starts a character (also `i == len()`).
+    bool fn isCharBoundary(this, usize i);
+    /// A part of the text, or `None` when the range is outside the text or
+    /// does not start and end at the start of a character: `s.get(1..3)`.
+    Option<string> fn get(this, Range r);
+    /// The byte index of the first `pattern` in the text, or `None`.
+    Option<usize> fn find(this, string pattern);
+    /// Whether `pattern` is in the text.
+    bool fn contains(this, string pattern);
+    /// Whether the text starts with `prefix`.
+    bool fn startsWith(this, string prefix);
+    /// Whether the text ends with `suffix`.
+    bool fn endsWith(this, string suffix);
+    /// The text without white space (Unicode `White_Space`) at both ends.
+    string fn trim(this);
+    /// The text without white space at the start.
+    string fn trimStart(this);
+    /// The text without white space at the end.
+    string fn trimEnd(this);
+    /// The text cut in two at byte `mid` (`(s[0..<mid], s[mid..$])`); stops
+    /// the program when `mid` is outside the text or inside a character.
+    (string, string) fn splitAt(this, usize mid);
+}
+
+// Whether `code` is Unicode white space (the `White_Space` property, like Rust).
+bool fn isSpaceCode(u32 code) {
+    return (code >= 9 && code <= 13) || code == 32 || code == 0x85 || code == 0xA0 || code == 0x1680
+        || (code >= 0x2000 && code <= 0x200A) || code == 0x2028 || code == 0x2029 || code == 0x202F
+        || code == 0x205F || code == 0x3000;
+}
+
+// The character that starts at byte `i` of `text`: (its code, its byte length).
+(u32, usize) fn charAt(string text, usize i) {
+    b := (u32)text[i];
+    if (b < 0x80) { return (b, 1); }
+    if (b >= 0xF0) {
+        return (((b & 0x07) << 18) | (((u32)text[i + 1] & 0x3F) << 12) | (((u32)text[i + 2] & 0x3F) << 6) | ((u32)text[i + 3] & 0x3F), 4);
+    }
+    if (b >= 0xE0) {
+        return (((b & 0x0F) << 12) | (((u32)text[i + 1] & 0x3F) << 6) | ((u32)text[i + 2] & 0x3F), 3);
+    }
+    return (((b & 0x1F) << 6) | ((u32)text[i + 1] & 0x3F), 2);
+}
+
+// Whether `pattern` is in `text` at byte `at`.
+bool fn bytesAt(string text, usize at, string pattern) {
+    if (pattern.len() > text.len() - at) { return false; }
+    for (mut k := 0; k < pattern.len(); k++) {
+        if (text[at + k] != pattern[k]) { return false; }
+    }
+    return true;
+}
+
+impl TextExt for string {
+    bool fn isEmpty(this) { return this.len() == 0; }
+
+    u8[] fn bytes(this) { unsafe { return textBytes(this); } }
+
+    bool fn isCharBoundary(this, usize i) {
+        if (i == 0 || i == this.len()) { return true; }
+        return i < this.len() && (this[i] & 0xC0) != 0x80;
+    }
+
+    Option<string> fn get(this, Range r) {
+        if (r.start > r.end || r.end > this.len() || !this.isCharBoundary(r.start) || !this.isCharBoundary(r.end)) {
+            return None;
+        }
+        return Some(this[r.start..<r.end]);
+    }
+
+    Option<usize> fn find(this, string pattern) {
+        if (pattern.len() > this.len()) { return None; }
+        foreach (i in 0..this.len() - pattern.len()) {
+            if (bytesAt(this, i, pattern)) { return Some(i); }
+        }
+        return None;
+    }
+
+    bool fn contains(this, string pattern) { return this.find(pattern).isSome(); }
+
+    bool fn startsWith(this, string prefix) { return bytesAt(this, 0, prefix); }
+
+    bool fn endsWith(this, string suffix) {
+        if (suffix.len() > this.len()) { return false; }
+        return bytesAt(this, this.len() - suffix.len(), suffix);
+    }
+
+    string fn trim(this) { return this.trimStart().trimEnd(); }
+
+    string fn trimStart(this) {
+        mut i := 0;
+        while (i < this.len()) {
+            code, size := charAt(this, i);
+            if (!isSpaceCode(code)) { break; }
+            i += size;
+        }
+        return this[i..<this.len()];
+    }
+
+    string fn trimEnd(this) {
+        mut end := this.len();
+        while (end > 0) {
+            mut start := end - 1;
+            while (!this.isCharBoundary(start)) { start--; }
+            code, _ := charAt(this, start);
+            if (!isSpaceCode(code)) { break; }
+            end = start;
+        }
+        return this[0..<end];
+    }
+
+    (string, string) fn splitAt(this, usize mid) {
+        return (this[0..<mid], this[mid..<this.len()]);
+    }
+}
+
+/// Methods of characters (like Rust's `char`).
+pub trait CharExt {
+    /// Whether the character is white space (Unicode `White_Space`).
+    bool fn isWhitespace(this);
+    /// `0` to `9`.
+    bool fn isAsciiDigit(this);
+    /// `a` to `z` or `A` to `Z`.
+    bool fn isAsciiAlphabetic(this);
+    /// `A` to `Z`.
+    bool fn isAsciiUppercase(this);
+    /// `a` to `z`.
+    bool fn isAsciiLowercase(this);
+    /// `a` to `z` made `A` to `Z`; other characters stay.
+    char fn toAsciiUppercase(this);
+    /// `A` to `Z` made `a` to `z`; other characters stay.
+    char fn toAsciiLowercase(this);
+    /// How many bytes the character takes in UTF-8 (1 to 4).
+    usize fn lenUtf8(this);
+}
+
+impl CharExt for char {
+    bool fn isWhitespace(this) { return isSpaceCode((u32)this); }
+    bool fn isAsciiDigit(this) { return this >= '0' && this <= '9'; }
+    bool fn isAsciiAlphabetic(this) { return this.isAsciiUppercase() || this.isAsciiLowercase(); }
+    bool fn isAsciiUppercase(this) { return this >= 'A' && this <= 'Z'; }
+    bool fn isAsciiLowercase(this) { return this >= 'a' && this <= 'z'; }
+    char fn toAsciiUppercase(this) { return this.isAsciiLowercase() ? (char)((u8)this - 32) : this; }
+    char fn toAsciiLowercase(this) { return this.isAsciiUppercase() ? (char)((u8)this + 32) : this; }
+    usize fn lenUtf8(this) {
+        code := (u32)this;
+        return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    }
+}
+
+/// `a.checkedSub(b)`: `a - b`, or `None` when the result does not fit into
+/// the type (below 0 for `usize`), like Rust's `checked_sub`.
+pub trait CheckedSub {
+    Option<Self> fn checkedSub(this, Self other);
+}
+
+/// `a.saturatingSub(b)`: `a - b`, stopped at the smallest or largest value of
+/// the type (`0` for `usize`), like Rust's `saturating_sub`.
+pub trait SaturatingSub {
+    Self fn saturatingSub(this, Self other);
+}
+
+impl CheckedSub for i8 {
+    Option<i8> fn checkedSub(this, i8 other) {
+        if (other < 0 ? this > 127 + other : this < -128 + other) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for i8 {
+    i8 fn saturatingSub(this, i8 other) { return this.checkedSub(other).or(other < 0 ? 127 : -128); }
+}
+impl CheckedSub for i16 {
+    Option<i16> fn checkedSub(this, i16 other) {
+        if (other < 0 ? this > 32767 + other : this < -32768 + other) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for i16 {
+    i16 fn saturatingSub(this, i16 other) { return this.checkedSub(other).or(other < 0 ? 32767 : -32768); }
+}
+impl CheckedSub for i32 {
+    Option<i32> fn checkedSub(this, i32 other) {
+        if (other < 0 ? this > 2147483647 + other : this < -2147483648 + other) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for i32 {
+    i32 fn saturatingSub(this, i32 other) { return this.checkedSub(other).or(other < 0 ? 2147483647 : -2147483648); }
+}
+impl CheckedSub for i64 {
+    Option<i64> fn checkedSub(this, i64 other) {
+        if (other < 0 ? this > 9223372036854775807 + other : this < -9223372036854775808 + other) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for i64 {
+    i64 fn saturatingSub(this, i64 other) { return this.checkedSub(other).or(other < 0 ? 9223372036854775807 : -9223372036854775808); }
+}
+impl CheckedSub for isize {
+    Option<isize> fn checkedSub(this, isize other) {
+        if (other < 0 ? this > 9223372036854775807 + other : this < -9223372036854775808 + other) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for isize {
+    isize fn saturatingSub(this, isize other) { return this.checkedSub(other).or(other < 0 ? 9223372036854775807 : -9223372036854775808); }
+}
+impl CheckedSub for u8 {
+    Option<u8> fn checkedSub(this, u8 other) {
+        if (other > this) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for u8 {
+    u8 fn saturatingSub(this, u8 other) { return other > this ? 0 : this - other; }
+}
+impl CheckedSub for u16 {
+    Option<u16> fn checkedSub(this, u16 other) {
+        if (other > this) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for u16 {
+    u16 fn saturatingSub(this, u16 other) { return other > this ? 0 : this - other; }
+}
+impl CheckedSub for u32 {
+    Option<u32> fn checkedSub(this, u32 other) {
+        if (other > this) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for u32 {
+    u32 fn saturatingSub(this, u32 other) { return other > this ? 0 : this - other; }
+}
+impl CheckedSub for u64 {
+    Option<u64> fn checkedSub(this, u64 other) {
+        if (other > this) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for u64 {
+    u64 fn saturatingSub(this, u64 other) { return other > this ? 0 : this - other; }
+}
+impl CheckedSub for usize {
+    Option<usize> fn checkedSub(this, usize other) {
+        if (other > this) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for usize {
+    usize fn saturatingSub(this, usize other) { return other > this ? 0 : this - other; }
+}
 
 /// An error that can never happen (Rust's `Infallible`): an enum without
 /// variants has no values, so `Result<T, Infallible>` is always `Ok`. A GPIO

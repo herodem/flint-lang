@@ -78,7 +78,7 @@ fn examples_run() {
 fn errors_example_reports_all() {
     let (ok, _, err) = flint("check", &example("errors.fl"));
     assert!(!ok);
-    assert!(err.contains("17 error(s) found"), "{err}");
+    assert!(err.contains("16 error(s) found"), "{err}");
 }
 
 // ----- parameters -------------------------------------------------------------
@@ -89,9 +89,9 @@ fn read_mut_own_parameters() {
         r#"
 void fn show(string s) { print(s); }
 void fn inc(mut i32 x) { x = x + 1; }
-void fn take(own string s) { print("took " + s); }
+void fn take(own String s) { print("took " + s); }
 void fn main() {
-    name := "Flint";
+    name := own String::from("Flint");
     show(name);
     show(name);
     mut c := 0;
@@ -128,7 +128,7 @@ fn missing_mut_at_call() {
 #[test]
 fn needless_markers_at_call() {
     check_err(
-        "void fn show(string s) { print(s); }\nvoid fn main() { n := \"a\"; show(mut n); show(own n); }",
+        "void fn show(string s) { print(s); }\nvoid fn main() { n := own String::from(\"a\"); show(mut n); show(own n); }",
         &["only reads this argument; `mut` is not needed", "it does not take ownership"],
     );
 }
@@ -136,7 +136,7 @@ fn needless_markers_at_call() {
 #[test]
 fn missing_own_at_call() {
     check_err(
-        "void fn take(own string s) {}\nvoid fn main() { n := \"a\"; take(n); }",
+        "void fn take(own String s) {}\nvoid fn main() { n := own String::from(\"a\"); take(n); }",
         &["takes ownership of this argument", "write `own n`"],
     );
 }
@@ -157,7 +157,7 @@ fn read_parameter_cannot_be_assigned() {
 #[test]
 fn use_after_own() {
     check_err(
-        "void fn take(own string s) {}\nvoid fn main() { n := \"a\"; take(own n); print(n); }",
+        "void fn take(own String s) {}\nvoid fn main() { n := own String::from(\"a\"); take(own n); print(n); }",
         &["`n` was given away"],
     );
 }
@@ -183,7 +183,7 @@ void fn main() {
 #[test]
 fn local_read_borrow_blocks_changes() {
     check_err(
-        "void fn main() { mut a := \"x\"; v := a; a = \"y\"; print(v); }",
+        "void fn main() { mut a := own String::from(\"x\"); v := a; a = own String::from(\"y\"); print(v); }",
         &["cannot change `a` because it is borrowed"],
     );
 }
@@ -199,7 +199,7 @@ fn rebinding_needs_mut_on_the_left() {
 #[test]
 fn borrow_cannot_be_given_away() {
     check_err(
-        "void fn take(own string s) {}\nvoid fn main() { s := \"q\"; t := s; take(own t); }",
+        "void fn take(own String s) {}\nvoid fn main() { s := own String::from(\"q\"); t := s; take(own t); }",
         &["cannot give away `t`: it is only borrowed", "t.copy()"],
     );
 }
@@ -271,7 +271,7 @@ void fn main() { p := own P { a = 1, n = "x" }; p.eat(); p.eat(); }
 #[test]
 fn struct_field_needs_owned_value() {
     check_err(
-        "struct P { string n; }\nvoid fn main() { a := \"x\"; p := own P { n = a }; }",
+        "struct P { String n; }\nvoid fn main() { a := own String::from(\"x\"); p := own P { n = a }; }",
         &["storing `a` here would give it away", "own a"],
     );
 }
@@ -282,7 +282,7 @@ fn struct_field_needs_owned_value() {
 fn returning_a_borrow() {
     let out = run_ok(
         r#"
-string fn longer(string a, string b) {
+'a string fn longer('a string a, 'a string b) {
     if (a > b) { return a; }
     return b;
 }
@@ -295,7 +295,7 @@ void fn main() { x := "apple"; y := "pear"; print(longer(x, y)); }
 #[test]
 fn returning_a_borrow_of_a_local() {
     check_err(
-        "string fn bad(string a) { b := \"x\"; return b; }\nvoid fn main() {}",
+        "struct P { i32 x; }\nP fn bad(P a) { b := own P { x = 1 }; return b; }\nvoid fn main() {}",
         &["cannot return a borrow of local variable `b`"],
     );
 }
@@ -303,7 +303,7 @@ fn returning_a_borrow_of_a_local() {
 #[test]
 fn returning_a_borrowed_parameter_as_owned() {
     check_err(
-        "own string fn f(string s) { return s; }\nvoid fn main() {}",
+        "own String fn f(String s) { return s; }\nvoid fn main() {}",
         &["only borrowed", "own s.copy()", "remove `own` from the return type"],
     );
 }
@@ -427,8 +427,8 @@ fn borrow_from_a_mut_borrow_blocks_changes() {
 fn maybe_borrowed_after_branch_cannot_be_given_away() {
     check_err(
         r#"
-void fn take(own string s) {}
-void fn main() { b := "b"; mut c := "c"; if (true) { c = b; } take(own c); }
+void fn take(own String s) {}
+void fn main() { b := own String::from("b"); mut c := own String::from("c"); if (true) { c = b; } take(own c); }
 "#,
         &["cannot give away `c`: it is only borrowed"],
     );
@@ -442,11 +442,11 @@ fn own_functions_and_borrowing_functions() {
         r#"
 struct Player { String name; i32 score; }
 own Player fn create(string name) { return Player { name = own String::from(name), score = 0 }; }
-Player fn best(Player a, Player b) {
+'a Player fn best('a Player a, 'a Player b) {
     if (a.score > b.score) { return a; }
     return b;
 }
-mut Player fn pick(mut Player a, mut Player b, bool first) {
+'a mut Player fn pick('a mut Player a, 'a mut Player b, bool first) {
     if (first) { return a; }
     return b;
 }

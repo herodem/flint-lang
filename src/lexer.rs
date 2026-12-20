@@ -96,7 +96,17 @@ pub enum Token {
     #[regex(r"[0-9][0-9_]*", |lex| lex.slice().to_string())]
     #[regex(r"0x[0-9a-fA-F][0-9a-fA-F_]*", |lex| lex.slice().to_string())]
     #[regex(r"0b[01][01_]*", |lex| lex.slice().to_string())]
+    #[regex(r"0o[0-7][0-7_]*", |lex| lex.slice().to_string())]
     Int(String),
+    /// `'A'`, `'\n'`, `'\u{1F600}'` – one Unicode scalar value.
+    #[regex(r"'([^'\\\n]|\\[^\n]|\\x[0-9a-fA-F]{2}|\\u\{[0-9a-fA-F_]*\})'", |lex| unescape_char(lex.slice()))]
+    Char(char),
+    /// `b'A'`, `b'\xFF'` – one byte (`u8`).
+    #[regex(r"b'([^'\\\n]|\\[^\n]|\\x[0-9a-fA-F]{2})'", |lex| unescape_byte(lex.slice()))]
+    Byte(u8),
+    /// `'a`, `'src` – the name of a lifetime (written in front of a type).
+    #[regex(r"'[A-Za-z_][A-Za-z0-9_]*", |lex| lex.slice()[1..].to_string())]
+    Lifetime(String),
     #[regex(r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9]+)?", |lex| lex.slice().to_string())]
     Float(String),
     #[regex(r#""([^"\\\n]|\\.)*""#, |lex| unescape(lex.slice()))]
@@ -227,29 +237,89 @@ fn block_comment(lex: &mut logos::Lexer<Token>) -> FilterResult<(), ()> {
 fn unescape(raw: &str) -> Option<String> {
     let inner = &raw[1..raw.len() - 1];
     let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
+    let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
             continue;
         }
-        match chars.next()? {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            '0' => out.push('\0'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            _ => return None,
-        }
+        out.push(char::from_u32(escape(&mut chars, false)?)?);
     }
     Some(out)
+}
+
+/// The character after a `\` (already read): `\n`, `\t`, `\r`, `\0`, `\\`,
+/// `\"`, `\'`, `\x41` (at most 7F, or any byte when `byte`), `\u{1F600}`.
+fn escape(chars: &mut std::iter::Peekable<std::str::Chars>, byte: bool) -> Option<u32> {
+    Some(match chars.next()? {
+        'n' => 10,
+        't' => 9,
+        'r' => 13,
+        '0' => 0,
+        '\\' => '\\' as u32,
+        '"' => '"' as u32,
+        '\'' => '\'' as u32,
+        'x' => {
+            let hex: String = [chars.next()?, chars.next()?].iter().collect();
+            let v = u32::from_str_radix(&hex, 16).ok()?;
+            if v > 0x7F && !byte {
+                return None;
+            }
+            v
+        }
+        'u' if !byte => {
+            if chars.next()? != '{' {
+                return None;
+            }
+            let mut hex = String::new();
+            loop {
+                match chars.next()? {
+                    '}' => break,
+                    '_' => {}
+                    h => hex.push(h),
+                }
+            }
+            if hex.is_empty() || hex.len() > 6 {
+                return None;
+            }
+            let v = u32::from_str_radix(&hex, 16).ok()?;
+            char::from_u32(v)?;
+            v
+        }
+        _ => return None,
+    })
+}
+
+/// `'A'` as a character (`None` for a bad escape).
+fn unescape_char(raw: &str) -> Option<char> {
+    let inner = &raw[1..raw.len() - 1];
+    let mut chars = inner.chars().peekable();
+    let c = match chars.next()? {
+        '\\' => char::from_u32(escape(&mut chars, false)?)?,
+        c => c,
+    };
+    chars.next().is_none().then_some(c)
+}
+
+/// `b'A'` as a byte (only ASCII characters or escapes).
+fn unescape_byte(raw: &str) -> Option<u8> {
+    let inner = &raw[2..raw.len() - 1];
+    let mut chars = inner.chars().peekable();
+    let v = match chars.next()? {
+        '\\' => escape(&mut chars, true)?,
+        c if c.is_ascii() => c as u32,
+        _ => return None,
+    };
+    chars.next().is_none().then_some(v as u8)
 }
 
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             Token::BlockComment => "comment",
+            Token::Char(_) => "character literal",
+            Token::Byte(_) => "byte literal",
+            Token::Lifetime(_) => "lifetime",
             Token::If => "`if`",
             Token::Else => "`else`",
             Token::While => "`while`",

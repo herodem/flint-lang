@@ -149,14 +149,14 @@ void fn main() {
     mut player := own P { x = 4, y = 0, hp = 1 };
     using (mut p := mut player) {
         using (mut d := own DATA.lock()) {
-            n := .length;
-            .push(n);
+            n := .len();
+            .push((i32)n);
             .push(p.x);
         }
         .x = 1;
     }
     using (g := own DATA.lock()) {
-        print(.length);
+        print(.len());
         print(g[1]);
     }
     using (mut b := own Box::new(own P { x = 1, y = 2, hp = 3 })) {

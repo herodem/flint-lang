@@ -29,7 +29,7 @@ f64 fn area(Shape s) {
     }
 }
 
-own string fn describe(Color c) {
+string fn describe(Color c) {
     match (c) {
         Color::Red => { return "warm"; }
         Color::Green => { return "natural"; }

@@ -44,7 +44,7 @@ impl Interpreter<'_> {
 fn lock_free(v: &Value) -> bool {
     match v {
         Value::Int(_, t) | Value::UInt(_, t) => int_bits(*t) <= 64,
-        Value::Float(..) | Value::Bool(_) | Value::Ptr(_) => true,
+        Value::Float(..) | Value::Bool(_) | Value::Char(_) | Value::Ptr(_) => true,
         Value::Enum(_, _, data) => data.is_empty(),
         _ => false,
     }

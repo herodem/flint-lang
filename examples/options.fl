@@ -1,22 +1,22 @@
 // Option<T>, generic enums, methods and traits on enums, and default methods in traits.
 
 // `Option<T>` is built in: `Some(value)` or `None` (Flint has no null).
-Option<i32> fn find(i32[5] a, i32 x) {
-    foreach (i in 0..<a.length) {
+Option<usize> fn find(i32[5] a, i32 x) {
+    foreach (i in 0..<a.len) {
         if (a[i] == x) { return Some(i); }
     }
     return None;
 }
 
 // `try` gives the value of `Some`; `None` is returned from the function at once.
-Option<i32> fn findBoth(i32[5] a, i32 x, i32 y) {
+Option<usize> fn findBoth(i32[5] a, i32 x, i32 y) {
     i := try find(a, x);
     j := try find(a, y);
     return Some(i + j);
 }
 
 // An Option of a move type (here `string`) is a move type too, like a Result.
-own Option<string> fn nickname(string name) {
+Option<string> fn nickname(string name) {
     if (name == "Robert") { return Some("Bob"); }
     return None;
 }
@@ -88,7 +88,7 @@ void fn main() {
     i32[5] a = [4, 8, 15, 16, 23];
     print(find(a, 15));                 // Some(2)
     print(find(a, 42));                 // None
-    print(find(a, 42).or(-1));          // -1
+    print(find(a, 42).or(99));          // 99
     print(findBoth(a, 4, 23));          // Some(4)
     print(findBoth(a, 4, 5));           // None
 
@@ -97,7 +97,7 @@ void fn main() {
         None => { print("no 16"); }
     }
 
-    nick := own nickname("Robert");
+    nick := nickname("Robert");
     if (nick.isSome()) {
         print(nick);                    // Some(Bob)
     }

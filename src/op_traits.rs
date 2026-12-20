@@ -33,6 +33,10 @@ pub enum OpUse {
     /// `v.scale(2.0)` where the type has several impls of a generic trait:
     /// the method of the chosen impl (`scale[f64]`).
     Rename(String),
+    /// `text[a..b]` on a type with `impl Index<Range>`: `text[Range { start = a, end = b + 1 }]`.
+    RangeIndex,
+    /// `$` inside `x[...]` of a type with an indexer: `x.len() - 1`.
+    LenDollar,
 }
 
 /// The traits that make a place of the type act on its own.
@@ -490,8 +494,8 @@ fn call(recv: Spanned<Expr>, method: &str, name_span: Span, args: Vec<Spanned<Ex
 }
 
 /// Rewrites the recorded uses to the methods of the operator traits.
-pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>) -> Program {
-    let mut l = Lower { ops };
+pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>, coerce: &HashMap<(usize, usize), (usize, bool)>) -> Program {
+    let mut l = Lower { ops, coerce };
     for f in &mut program.funcs {
         l.block(&mut f.body);
     }
@@ -515,6 +519,7 @@ pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>) -> Prog
 
 struct Lower<'a> {
     ops: &'a HashMap<(usize, usize), OpUse>,
+    coerce: &'a HashMap<(usize, usize), (usize, bool)>,
 }
 
 impl Lower<'_> {
@@ -619,6 +624,32 @@ impl Lower<'_> {
     }
 
     fn expr(&mut self, e: &mut Spanned<Expr>) {
+        // Deref coercion: `greet(name)` -> `greet(*name)`, `heal(mut b)` -> `heal(mut *b)`.
+        if let Some(&(n, mutable)) = self.coerce.get(&(e.1.start, e.1.end)) {
+            let span = e.1.clone();
+            let mut inner = std::mem::replace(e, (Expr::Undefined, 0..0));
+            self.plain_expr(&mut inner);
+            let mut x = match inner.0 {
+                Expr::MutRef(p) if mutable => p.to_expr(),
+                Expr::MutOf(i) if mutable => *i,
+                // `f(own String::from("x"))` lends the temporary: `*String::from("x")`.
+                Expr::Own(i) => *i,
+                other => (other, inner.1),
+            };
+            // Each `*` gets its own span (the checker keeps facts by span).
+            for k in 1..=n {
+                x = (Expr::Deref(Box::new(x)), span.start..span.end + k);
+            }
+            if mutable {
+                x = (Expr::MutOf(Box::new(x)), span.start..span.end + n + 1);
+            }
+            *e = x;
+            return;
+        }
+        self.plain_expr(e);
+    }
+
+    fn plain_expr(&mut self, e: &mut Spanned<Expr>) {
         match self.op(&e.1) {
             Some(OpUse::Get(m)) => {
                 let inner = std::mem::replace(e, (Expr::Undefined, 0..0));
@@ -673,7 +704,7 @@ impl Lower<'_> {
     /// The expressions inside `e`.
     fn sub(&mut self, e: &mut Spanned<Expr>) {
         match &mut e.0 {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Own(i)
             | Expr::MutOf(i)
             | Expr::Unary(_, i)
@@ -706,7 +737,43 @@ impl Lower<'_> {
             }
             Expr::Index { base, index } => {
                 self.expr(base);
+                if self.op(&index.1) == Some(OpUse::LenDollar) {
+                    put_len(index, base);
+                }
                 self.expr(index);
+            }
+            Expr::Slice { base, lo, hi, inclusive, .. } if self.op(&e.1) == Some(OpUse::RangeIndex) => {
+                self.expr(base);
+                // `a..$` ends after the last element: `Range { end = len() }`,
+                // without `len() - 1 + 1` (that would fail on an empty value).
+                let to_end = *inclusive && matches!(hi.0, Expr::Dollar);
+                if to_end {
+                    let d = hi.1.clone();
+                    hi.0 = Expr::MethodCall { recv: Box::new((**base).clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), path: false };
+                }
+                let inclusive = *inclusive && !to_end;
+                put_len(lo, base);
+                put_len(hi, base);
+                self.expr(lo);
+                self.expr(hi);
+                let lo = std::mem::replace(&mut **lo, (Expr::Undefined, 0..0));
+                let hi = std::mem::replace(&mut **hi, (Expr::Undefined, 0..0));
+                let at = lo.1.start..hi.1.end;
+                // `a..b` includes `b`: the range ends after it.
+                let end = if inclusive {
+                    let one = hi.1.end..hi.1.end;
+                    let s = hi.1.start..hi.1.end + 1;
+                    (Expr::Binary(Box::new(hi), BinOp::Add, Box::new((Expr::Int("1".to_string()), one))), s)
+                } else {
+                    hi
+                };
+                let lit = Expr::StructLit {
+                    name: ("std::core::Range".to_string(), at.start..at.start),
+                    targs: Vec::new(),
+                    fields: vec![(("start".to_string(), at.start..at.start), lo), (("end".to_string(), at.end..at.end), end)],
+                };
+                let base = std::mem::replace(&mut **base, (Expr::Undefined, 0..0));
+                e.0 = Expr::Index { base: Box::new(base), index: Box::new((lit, at)) };
             }
             Expr::Slice { base, lo, hi, .. } => {
                 self.expr(base);
@@ -728,5 +795,37 @@ impl Lower<'_> {
                 VariantArgs::Named(fs) => fs.iter_mut().for_each(|(_, v)| self.expr(v)),
             },
         }
+    }
+}
+
+/// Puts `base.len() - 1` in place of every `$` in `e` (not inside an inner `[ ]`).
+fn put_len(e: &mut Spanned<Expr>, base: &Spanned<Expr>) {
+    match &mut e.0 {
+        Expr::Dollar => {
+            let d = e.1.clone();
+            let call = (
+                Expr::MethodCall { recv: Box::new(base.clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), path: false },
+                d.clone(),
+            );
+            let one = (Expr::Int("1".to_string()), d.end..d.end);
+            e.0 = Expr::Binary(Box::new(call), BinOp::Sub, Box::new(one));
+            e.1 = d.start..d.end + 1;
+        }
+        Expr::Binary(a, _, b) => {
+            put_len(a, base);
+            put_len(b, base);
+        }
+        Expr::Unary(_, a) | Expr::Cast { inner: a, .. } => put_len(a, base),
+        Expr::Ternary(a, b, c) => {
+            put_len(a, base);
+            put_len(b, base);
+            put_len(c, base);
+        }
+        Expr::Call(_, args) => args.iter_mut().for_each(|a| put_len(a, base)),
+        Expr::MethodCall { recv, args, .. } => {
+            put_len(recv, base);
+            args.iter_mut().for_each(|a| put_len(a, base));
+        }
+        _ => {}
     }
 }

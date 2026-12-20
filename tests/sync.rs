@@ -202,7 +202,7 @@ static Mutex<List<i32, 8>> DATA = own Mutex::new(own List<i32, 8>::new());
 void fn add(i32 x) {
     mut g := own DATA.lock();
     g.push(x);
-    if (g.length > 2) { return; }
+    if (g.len() > 2) { return; }
     print(DATA.isLocked());
 }
 void fn main() {
@@ -211,7 +211,7 @@ void fn main() {
     add(3);
     print(DATA.isLocked());
     g := own DATA.lock();
-    print(g.length);
+    print(g.len());
     foreach (x in g.slice()) { print(x); }
 }
 "#);
@@ -238,7 +238,7 @@ void fn main() {
     l := own Mutex::new(own List<i32>::new());
     mut h := own l.lock();
     h.push(4);
-    print(h.length);
+    print(h.len());
 }
 "#);
     assert_eq!(out, "2\nb\n1\n");
@@ -374,7 +374,7 @@ void fn main() {
     print(x);
     mut d := own DATA.lock();
     (*d).push(5);
-    print((*d).length);
+    print((*d).len());
 }
 "#);
     assert_eq!(out, "20\n1\n");
@@ -418,7 +418,7 @@ void fn main() {
         g.push(7);
         g.push(8);
     }
-    print(LOG.lock().length);
+    print(LOG.lock().len());
     print(*ANSWER + 1);
 }
 "#);
@@ -464,7 +464,7 @@ void fn main() {
     print(LOG.lock().capacity());
     add(1);
     add(2);
-    print(LOG.lock().length);
+    print(LOG.lock().len());
     {
         mut t := own TEXT.lock();
         t.append("ahoj");

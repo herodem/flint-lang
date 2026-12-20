@@ -58,8 +58,8 @@ fn check_err(src: &str, expected: &[&str]) {
 fn option_some_none_match_or() {
     let out = run_ok(
         r#"
-Option<i32> fn find(i32[5] a, i32 x) {
-    foreach (i in 0..<a.length) {
+Option<usize> fn find(i32[5] a, i32 x) {
+    foreach (i in 0..<a.len) {
         if (a[i] == x) { return Some(i); }
     }
     return None;
@@ -73,7 +73,7 @@ void fn main() {
         Some(i) => { print("at " + i.toString()); }
         None => { print("missing"); }
     }
-    print(find(a, 99).or(-1));
+    print(find(a, 99).or(77));
     print(find(a, 4).isSome());
     print(find(a, 4).isNone());
     Option<i32> e = None;
@@ -89,7 +89,7 @@ void fn main() {
 }
 "#,
     );
-    assert_eq!(out, "Some(2)\nNone\nat 3\n-1\ntrue\nfalse\ntrue\ntrue\ntrue\nSome(2.5)\nNone\nSome(None)\n");
+    assert_eq!(out, "Some(2)\nNone\nat 3\n77\ntrue\nfalse\ntrue\ntrue\ntrue\nSome(2.5)\nNone\nSome(None)\n");
 }
 
 #[test]
@@ -121,7 +121,7 @@ void fn main() {
 fn option_of_a_move_type_is_moved() {
     let out = run_ok(
         r#"
-own Option<string> fn lookup(string key) {
+Option<string> fn lookup(string key) {
     if (key == "a") { return Some("alpha"); }
     return None;
 }
@@ -143,14 +143,14 @@ own Option<T> fn wrap<T>(own T x) {
 }
 
 void fn main() {
-    s := own lookup("a");
+    s := lookup("a");
     print(s);
-    t := own lookup("b");
-    v := own t.or("none");
+    t := lookup("b");
+    v := t.or("none");
     print(v);
     show(User { name = "Ana", email = Some("ana@example.com") });
     show(User { name = "Bob", email = None });
-    w := own wrap(own v);
+    w := wrap(v);
     print(w);
 }
 "#,
@@ -158,14 +158,14 @@ void fn main() {
     assert_eq!(out, "Some(alpha)\nnone\nAna <ana@example.com>\nBob\nSome(none)\n");
     check_err(
         r#"
-own Option<string> fn n() { return Some("a"); }
+own Option<String> fn n() { return Some(own String::from("a")); }
 void fn main() { a := own n(); b := own a; print(a); }
 "#,
         &["`a` was given away"],
     );
     check_err(
         r#"
-own Option<string> fn n() { return Some("a"); }
+own Option<String> fn n() { return Some(own String::from("a")); }
 void fn main() { a := n(); }
 "#,
         &["must be marked `own`"],
@@ -365,7 +365,7 @@ impl Equatable for Money {
     }
 }
 
-T fn biggest<T>(T a, T b) where T : Comparable {
+'a T fn biggest<T>('a T a, 'a T b) where T : Comparable {
     if (a > b) { return a; }
     return b;
 }

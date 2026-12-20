@@ -20,6 +20,8 @@ pub enum Type {
     F32,
     F64,
     Bool,
+    /// `char`: one Unicode scalar value (4 bytes), like Rust's `char`.
+    Char,
     Str,
     Void,
     /// A function type, e.g. `i32 fn(i32, i32)`; the number refers to [`fn_sig`].
@@ -68,6 +70,7 @@ impl Type {
             "f32" => Type::F32,
             "f64" => Type::F64,
             "bool" => Type::Bool,
+            "char" => Type::Char,
             "string" => Type::Str,
             "Writer" => Type::Writer,
             "void" => Type::Void,
@@ -92,6 +95,7 @@ impl Type {
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::Bool => "bool",
+            Type::Char => "char",
             Type::Str => "string",
             Type::Writer => "Writer",
             Type::Void => "void",
@@ -137,7 +141,7 @@ impl Type {
     /// Copy types are copied; all others are borrowed by default and moved with `own`.
     pub fn is_copy(self) -> bool {
         match self {
-            Type::Str | Type::Writer => false,
+            Type::Writer => false,
             Type::Struct(id) => struct_is_copy(id),
             Type::Enum(id) => enum_is_copy(id),
             Type::Tuple(id) => tuple_elems(id).iter().all(|t| t.is_copy()),
@@ -445,7 +449,7 @@ impl Type {
         Some(match self {
             Type::I8 | Type::U8 | Type::Bool => 1,
             Type::I16 | Type::U16 => 2,
-            Type::I32 | Type::U32 | Type::F32 => 4,
+            Type::I32 | Type::U32 | Type::F32 | Type::Char => 4,
             Type::I64 | Type::U64 | Type::F64 | Type::Isize | Type::Usize | Type::Ptr(_) => 8,
             Type::I128 | Type::U128 => 16,
             Type::Array(id) => {
@@ -480,6 +484,19 @@ pub fn struct_name(id: usize) -> String {
 
 pub fn struct_is_copy(id: usize) -> bool {
     STRUCTS.with(|table| table.borrow()[id].1)
+}
+
+thread_local! {
+    /// The types of the fields of every struct (set once they are known).
+    static STRUCT_FIELDS: RefCell<std::collections::HashMap<usize, Vec<Type>>> = RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn set_struct_fields(id: usize, types: Vec<Type>) {
+    STRUCT_FIELDS.with(|t| t.borrow_mut().insert(id, types));
+}
+
+pub fn struct_fields(id: usize) -> Vec<Type> {
+    STRUCT_FIELDS.with(|t| t.borrow().get(&id).cloned().unwrap_or_default())
 }
 
 thread_local! {
@@ -589,13 +606,15 @@ impl fmt::Display for Ty {
     }
 }
 
-/// Parses an integer literal as written in the source (`1_000`, `0xFF`, `0b1010`).
+/// Parses an integer literal as written in the source (`1_000`, `0xFF`, `0b1010`, `0o17`).
 pub fn parse_int_literal(text: &str) -> Option<u128> {
     let clean: String = text.chars().filter(|c| *c != '_').collect();
     if let Some(hex) = clean.strip_prefix("0x") {
         u128::from_str_radix(hex, 16).ok()
     } else if let Some(bin) = clean.strip_prefix("0b") {
         u128::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = clean.strip_prefix("0o") {
+        u128::from_str_radix(oct, 8).ok()
     } else {
         clean.parse().ok()
     }
@@ -629,13 +648,22 @@ thread_local! {
 /// Numbers of enums in keys shared with structs (methods, impls) start here,
 /// so a struct and an enum never get the same key.
 pub const ENUM_KEY: usize = 1 << 48;
+/// Keys of the built-in types that may get trait impls (`impl Index<Range> for string`).
+pub const BUILTIN_KEY: usize = 1 << 49;
+
+/// The built-in types an `impl Trait for ...` may name.
+pub const IMPL_BUILTINS: [Type; 17] = [
+    Type::I8, Type::I16, Type::I32, Type::I64, Type::I128, Type::Isize,
+    Type::U8, Type::U16, Type::U32, Type::U64, Type::U128, Type::Usize,
+    Type::F32, Type::F64, Type::Bool, Type::Char, Type::Str,
+];
 
 /// The key of a struct or an enum (its template) in tables of methods and impls.
 pub fn type_key(t: Type) -> Option<usize> {
     match t {
         Type::Struct(sid) => Some(instance_of(sid).map(|i| i.0).unwrap_or(sid)),
         Type::Enum(eid) => Some(ENUM_KEY + enum_instance_of(eid).map(|i| i.0).unwrap_or(eid)),
-        _ => None,
+        t => IMPL_BUILTINS.iter().position(|b| *b == t).map(|i| BUILTIN_KEY + i),
     }
 }
 
@@ -833,10 +861,11 @@ pub fn implements(t: Type, tr: &str) -> bool {
         Type::Enum(_) if has_impl(t, tr) => true,
         Type::Enum(id) if tr == "std::core::Enum" => enum_payloads(id).is_empty(),
         _ if builtin_op_trait(t, tr) => true,
+        _ if type_key(t).is_some() && has_impl(t, tr) => true,
         _ => match tr {
             "std::core::Printable" => printable(t),
             "std::core::Equatable" => equatable(t),
-            "std::core::Comparable" => t.is_numeric() || t == Type::Str,
+            "std::core::Comparable" => t.is_numeric() || t == Type::Str || t == Type::Char,
             _ => false,
         },
     }

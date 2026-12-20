@@ -129,7 +129,7 @@ void fn main() {
     print(n);
     foreach (mut i in b.items) { i = i * 10; }
     foreach (i in b.items) { print(i); }
-    print(b.items.length);
+    print(b.items.len);
     print(hp(b.get()));
 }
 "#));
@@ -261,7 +261,7 @@ void fn main() {
     print(v);
     (*s).append("c");
     print(*s);
-    print((*s).length());
+    print((*s).len());
     mut bp := own Box::new(own P { x = 1 });
     (*bp).x = 9;
     print((*bp).x);
@@ -352,7 +352,7 @@ void fn main() {
     foreach (x in TABLE) { print(x); }
     s := TABLE[1..2];
     print(s[1]);
-    print(TABLE.length);
+    print(TABLE.len);
     mut g := own LOG.lock();
     g.push(5);
     g.push(6);
@@ -383,4 +383,85 @@ void fn main() {
 }
 "#);
     assert!(err.contains("`Ro` has `Deref` but not `DerefMut`"), "{err}");
+}
+
+// ----- deref coercion -----------------------------------------------------
+
+#[test]
+fn deref_coercion_lends_the_target() {
+    let out = run_ok(
+        r#"
+use std::heap::Box;
+use std::heapless;
+struct Player { String name; i32 hp; }
+void fn heal(mut Player p) { p.hp += 5; }
+void fn show(Player p) { print("{0} {1}", p.name, p.hp); }
+void fn greet(string name) { print("Hello, {0}!", name); }
+string fn nameOf(Player p) { return p.name; }
+void fn main() {
+    s := own String::from("Jan");
+    greet(s);
+    string t = s;
+    print(t);
+    greet(own String::from("temp"));
+    p := own Player { name = own String::from("Ada"), hp = 3 };
+    print(nameOf(p));
+    mut string u = "x";
+    u = p.name;
+    print(u);
+    mut b := own Box::new(own Player { name = own String::from("Bo"), hp = 1 });
+    heal(mut b);
+    show(b);
+    print(nameOf(b));
+    bs := own Box::new(own String::from("Eva"));
+    greet(bs);
+    mut heapless::String<16> h = own heapless::String::new();
+    h.append("Zoe");
+    greet(h);
+}
+"#,
+    );
+    assert_eq!(out, "Hello, Jan!\nJan\nHello, temp!\nAda\nAda\nBo 6\nBo\nHello, Eva!\nHello, Zoe!\n");
+}
+
+#[test]
+fn deref_coercion_follows_the_borrow_rules() {
+    let err = check_err("string fn bad() { s := own String::from(\"x\"); return s; }\nvoid fn main() { print(bad()); }\n");
+    assert!(err.contains("cannot return text borrowed from the local variable `s`"), "{err}");
+    let err = check_err("void fn main() { mut s := own String::from(\"x\"); string t = s; s.append(\"y\"); print(t); }\n");
+    assert!(err.contains("cannot lend `s` for changing because it is borrowed"), "{err}");
+    let err = check_err("void fn main() { n := 1; string s = own n.toString(); }\n");
+    assert!(err.contains("expected `string`, found `String`"), "{err}");
+}
+
+#[test]
+fn own_type_gets_deref_coercion_too() {
+    let out = run_ok(
+        r#"
+struct Name { String text; }
+impl Deref for Name {
+    type Target = string;
+    string fn deref(this) { return this.text; }
+}
+void fn greet(string name) { print("Hello, {0}!", name); }
+void fn main() {
+    n := own Name { text = own String::from("Ida") };
+    greet(n);
+}
+"#,
+    );
+    assert_eq!(out, "Hello, Ida!\n");
+}
+
+/// A borrow of a new value (Rust: "returns a value referencing data owned by
+/// the current function") is an error, not text that is already gone.
+#[test]
+fn borrow_of_a_new_value_cannot_be_kept() {
+    let err = check_err("struct Player { string name; }\nstring fn createName() { return String::from(\"Ales\"); }\nvoid fn main() { mut p := own Player { name = \"Petr\" }; p.name = createName(); print(p.name); }\n");
+    assert!(err.contains("a borrow of a new value cannot be returned"), "{err}");
+    let err = check_err("own String fn make() { return String::from(\"M\"); }\nvoid fn main() { string a = make(); print(a); }\n");
+    assert!(err.contains("a borrow of a new value cannot be kept"), "{err}");
+    // lent to a parameter for the call, it is fine
+    let out = run_ok("own String fn make() { return String::from(\"M\"); }\nvoid fn show(string s) { print(s); }\nvoid fn main() { show(make()); }\n");
+    assert_eq!(out, "M\n");
 }

@@ -221,7 +221,7 @@ pub i32 fn fib(i32 n) {
 }
 "#;
 
-/// Structs with methods, tuples, arrays, slices, `$`, `.length`, foreach,
+/// Structs with methods, tuples, arrays, slices, `$`, `.len`, foreach,
 /// borrows and copies: the same output and exit code as `flint run`.
 #[test]
 fn structs_and_arrays_match_interpreter() {
@@ -247,7 +247,7 @@ fn bad_index_and_slice_stop_the_program() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("index 3 is out of bounds: the array has 3 elements"));
 
-    let dir = project(&[("main.fl", "void fn main() { i32[4] a = [1, 2, 3, 4]; mut k := 3; s := a[k..1]; print(s.length); }")]);
+    let dir = project(&[("main.fl", "void fn main() { i32[4] a = [1, 2, 3, 4]; mut k := 3; s := a[k..1]; print(s.len); }")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -345,7 +345,7 @@ fn panic_stops_the_program() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "use std::heap::List;\nvoid fn main() {\n    mut l := own List<i32>::new();\n    l.push(1);\n    print(l[0]);\n    if (l.length > 0) {\n        panic(\"bad {0}\", l.length);\n    }\n}\n")]);
+    let dir = project(&[("main.fl", "use std::heap::List;\nvoid fn main() {\n    mut l := own List<i32>::new();\n    l.push(1);\n    print(l[0]);\n    if (l.len() > 0) {\n        panic(\"bad {0}\", l.len());\n    }\n}\n")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -366,7 +366,7 @@ fn generic_instances_in_several_modules() {
     }
     let dir = project(&[
         ("main.fl", "use util;\nuse other;\nvoid fn main() { print(util::biggest(3, 9)); print(other::run()); }\n"),
-        ("util.fl", "pub T fn biggest<T>(T a, T b) where T : Comparable { return a > b ? a : b; }\n"),
+        ("util.fl", "pub 'a T fn biggest<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }\n"),
         ("other.fl", "use util;\npub i32 fn run() { return util::biggest(4, 2) + util::biggest(1, 1); }\n"),
     ]);
     let (code, out, err) = build(&dir);
@@ -947,7 +947,7 @@ fn no_std_program_runs_bare() {
         static u32[3] DATA = [10, 20, 30];\n\
         #[unsafe(export)]\n\
         extern \"C\" void fn app_main() {\n\
-            mut u32 i = 0;\n\
+            mut usize i = 0;\n\
             mut u32 sum = 0;\n\
             while (true) {\n\
                 sum = sum + DATA[i];\n\
@@ -1148,4 +1148,29 @@ fn blink_example_builds_for_esp32c3() {
     std::fs::write(dir.join("flint.toml"), std::fs::read_to_string(dir.join("flint.toml")).unwrap().replace(", \"-fno-zero-initialized-in-bss\"", "")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("build").current_dir(&dir).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("the bootloader does not clear"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Unused functions and their data are left out of the program (sections +
+/// `--gc-sections` / `-dead_strip` / `/OPT:REF`); exported ones stay.
+/// (Text literals share one section, so they stay, like in C.)
+#[test]
+fn unused_code_is_left_out() {
+    if !have_clang() {
+        return;
+    }
+    let dir = project(&[(
+        "main.fl",
+        "const u32[4] UNUSED = [0x51A7E001, 0x51A7E002, 0x51A7E003, 0x51A7E004];\n\
+         const u32[4] KEPT = [0x6B9E7001, 0x6B9E7002, 0x6B9E7003, 0x6B9E7004];\n\
+         void fn unused(usize i) { print(UNUSED[i]); }\n\
+         #[unsafe(export)]\npub extern \"C\" void fn keptForC(usize i) { print(KEPT[i]); }\n\
+         void fn main() { print(\"ok\"); }\n",
+    )]);
+    let (code, out, err) = build(&dir);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(run(&dir), (0, "ok\n".to_string()));
+    let bin = std::fs::read(dir.join("app.exe")).unwrap();
+    let has = |n: u32| bin.windows(4).any(|w| w == n.to_le_bytes());
+    assert!(!has(0x51A7E003));
+    assert!(has(0x6B9E7003));
 }

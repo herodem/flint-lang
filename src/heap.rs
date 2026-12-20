@@ -132,6 +132,7 @@ fn size_of(v: &Value) -> u64 {
         Value::Float(_, Type::F32) => 4,
         Value::Float(..) => 8,
         Value::Bool(_) => 1,
+        Value::Char(_) => 4,
         Value::Str(_) | Value::Slice(..) => 16,
         Value::Ref(..) | Value::Ptr(_) | Value::Func(_) => 8,
         Value::Struct(_, items) | Value::Tuple(items) | Value::Array(items) => items.iter().map(size_of).sum::<u64>().max(1),
@@ -161,8 +162,8 @@ fn text_of(v: Value) -> String {
     }
 }
 
-fn i32v(n: usize) -> Value {
-    Value::Int(n as i128, Type::I32)
+fn usizev(n: usize) -> Value {
+    Value::UInt(n as u128, Type::Usize)
 }
 
 impl Interpreter<'_> {
@@ -532,7 +533,7 @@ impl Interpreter<'_> {
                     None => Err(self.out_of_memory(span, cap as u64 * 8)),
                 }
             }
-            (LIST, "capacity") => Ok(i32v(self.block(handle(&this_fields()), span)?.cap)),
+            (LIST, "capacity") => Ok(usizev(self.block(handle(&this_fields()), span)?.cap)),
             (LIST, "slice") => {
                 let b = self.block(handle(&this_fields()), span)?;
                 Ok(Value::Slice(b.data.clone(), Vec::new(), 0, b.len))
@@ -651,8 +652,9 @@ impl Interpreter<'_> {
                 }
                 Ok(if method == "tryAppend" { Value::Result(true, Box::new(Value::Void)) } else { Value::Void })
             }
-            (STRING, "length") => Ok(i32v(self.block(handle(&this_fields()), span)?.len)),
-            (STRING, "capacity") => Ok(i32v(self.block(handle(&this_fields()), span)?.cap)),
+            (STRING, "asStr") => Ok(deref(self.as_text(Value::Struct(Rc::from(STRING), this_fields())))),
+            (STRING, "len") => Ok(usizev(self.block(handle(&this_fields()), span)?.len)),
+            (STRING, "capacity") => Ok(usizev(self.block(handle(&this_fields()), span)?.cap)),
             (STRING, "clear") => {
                 let id = handle(&this_fields());
                 self.block(id, span)?;
@@ -689,7 +691,7 @@ impl Interpreter<'_> {
                 for (i, b) in t.bytes().enumerate() {
                     bytes[i] = Value::UInt(b as u128, Type::U8);
                 }
-                let v = Value::Struct(Rc::from(FIXED_STRING), vec![Value::Array(bytes), i32v(t.len())]);
+                let v = Value::Struct(Rc::from(FIXED_STRING), vec![Value::Array(bytes), usizev(t.len())]);
                 Ok(if method == "tryFrom" { Value::Result(true, Box::new(v)) } else { v })
             }
             (FIXED_STRING, "append") | (FIXED_STRING, "tryAppend") => {
@@ -712,7 +714,7 @@ impl Interpreter<'_> {
                 for (i, b) in add.bytes().enumerate() {
                     bytes[count + i] = Value::UInt(b as u128, Type::U8);
                 }
-                fields[1] = i32v(count + add.len());
+                fields[1] = usizev(count + add.len());
                 Ok(if method == "tryAppend" { Value::Result(true, Box::new(Value::Void)) } else { Value::Void })
             }
             (FIXED_STRING, "toString") => Ok(Value::Str(fixed_text(&this_fields()))),

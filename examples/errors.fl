@@ -1,7 +1,7 @@
 // Flint v0.2 – this file intentionally contains errors.
 // Run `flint check examples/errors.fl` to see the messages.
 
-void fn take(own string s) {
+void fn take(own String s) {
     print(s);
 }
 
@@ -14,11 +14,11 @@ void fn show(string s) {
 }
 
 void fn main() {
-    s := "hello";
+    s := own String::from("hello");
     take(own s);
     print(s);          // `s` was given away
 
-    t := "world";
+    t := own String::from("world");
     take(t);           // needs `own t` (or `own t.copy()`)
 
     mut n := 0;
@@ -34,9 +34,9 @@ void fn main() {
     i32 k = 1;
     i64 m = k;         // no implicit conversions
 
-    mut v := "one";
+    mut v := own String::from("one");
     r := v;
-    v = "two";         // `v` is borrowed by `r`, which is used below
+    v = own String::from("two");  // `v` is borrowed by `r`, which is used below
     print(r);
 
     w := 5;
@@ -45,17 +45,17 @@ void fn main() {
     mut count := 1;
     alias := mut count;  // simple values are always copied, never borrowed
 
-    owner := own Named { name = "x" };
+    owner := own Named { name = own String::from("x") };
     other := own Named { name = owner.name };   // a field cannot be given away
     add_k := i32 fn(i32 q) => q + k;        // a lambda cannot use `k` (no closures yet)
 }
 
 struct Named {
-    string name;
+    String name;
 }
 
 copy struct Broken {
-    string text;                       // a copy struct cannot contain a string
+    String text;                       // a copy struct cannot contain a `String`
 }
 
 string fn dangling(string p) {

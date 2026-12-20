@@ -48,7 +48,7 @@ void fn main() {
     for (mut i := 0; i < 10; i++) {
         list.push(i * i);
     }
-    print(list.length);
+    print(list.len());
     print(list.capacity());
     print(list[3]);
     print(list[$]);
@@ -73,7 +73,7 @@ void fn main() {
     print(names);
     saved := own names.copy();
     names.clear();
-    print(names.length);
+    print(names.len());
     print(saved);
 
     b := own Box::new(41);

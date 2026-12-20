@@ -70,7 +70,7 @@ fn new_text_is_a_string_on_the_heap() {
 void fn main() {
     n := 42;
     t := own n.toString();
-    print(t.length());
+    print(t.len());
     mut s := own String::from("a");
     s += "b";
     s = s + "c" + n.toString();
@@ -111,7 +111,7 @@ void fn main() { print(label(true)); print(sound(Dog { age = 1 })); }
 
 #[test]
 fn a_string_cannot_hold_new_text() {
-    let err = run_err("void fn main() { n := 1; string s = n.toString(); }");
+    let err = run_err("void fn main() { n := 1; string s = own n.toString(); }");
     assert!(err.contains("expected `string`, found `String`"), "{err}");
     assert!(err.contains("declare it as `String`"), "{err}");
     let err = run_err("void fn main() { s := \"a\"; t := own s.copy(); }");
@@ -141,7 +141,7 @@ void fn main() {
     print([p, p]);
     print(Level::High);
     t := own p.toString();
-    print("{0} has {1} letters", t, t.length());
+    print("{0} has {1} letters", t, t.len());
 }
 "#);
     assert_eq!(out, "(1, 2)\n[(1, 2), (1, 2)]\nHIGH\n(1, 2) has 6 letters\n");

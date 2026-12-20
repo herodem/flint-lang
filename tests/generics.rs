@@ -78,7 +78,7 @@ impl Printable for Point {
 #[test]
 fn generic_function_infers_types() {
     let out = run_ok(r#"
-T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 void fn main() {
     print(max(3, 7));
     print(max("pear", "apple"));
@@ -93,7 +93,7 @@ void fn main() {
 #[test]
 fn explicit_type_arguments() {
     let out = run_ok(r#"
-T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 T[N] fn fill<T, i32 N>(T v) where T : Copy { return [v; N]; }
 void fn main() {
     print(max<f64>(1.5, 0.5));
@@ -108,7 +108,7 @@ void fn main() {
 #[test]
 fn comparison_operators_need_comparable() {
     check_err(
-        "T fn max<T>(T a, T b) { return a > b ? a : b; }\nvoid fn main() { }",
+        "'a T fn max<T>('a T a, 'a T b) { return a > b ? a : b; }\nvoid fn main() { }",
         &["operator `>` cannot be used with `T`", "add `where T : Comparable`"],
     );
 }
@@ -133,7 +133,7 @@ fn errors_are_found_at_the_definition() {
 #[test]
 fn struct_traits_enable_operators_and_print() {
     let src = format!("{POINT}{}", r#"
-T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 void fn main() {
     p := Point { x = 1, y = 2 };
     q := Point { x = 5, y = 0 };
@@ -155,7 +155,7 @@ fn missing_trait_is_reported_at_the_call() {
     check_err(
         r#"
 struct Point { i32 x; }
-T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 void fn main() { a := own Point { x = 1 }; b := own Point { x = 2 }; m := max(a, b); }
 "#,
         &["`Point` does not have the trait `Comparable`, which `T` of `max` needs", "impl Comparable for Point"],
@@ -269,8 +269,8 @@ fn generic_struct_errors() {
         &["`Pair` needs its type arguments"],
     );
     check_err(
-        "struct S<T> where T : Copy { T v; }\nvoid fn main() { S<string> s = S { v = \"a\" }; }",
-        &["`string` does not have the trait `Copy`, which `T` of `S` needs"],
+        "struct S<T> where T : Copy { T v; }\nvoid fn main() { S<String> s = own S { v = own String::from(\"a\") }; }",
+        &["`String` does not have the trait `Copy`, which `T` of `S` needs"],
     );
     check_err(
         "struct W<T> { T v; }\nimpl W { }\nvoid fn main() { }",
@@ -314,19 +314,19 @@ void fn main() { print(Box { v = P { x = 1 } }); }
 #[test]
 fn number_parameters() {
     let out = run_ok(r#"
-struct Stack<T, i32 N> where T : Copy { T[N] items; i32 count; }
-impl<T, i32 N> Stack<T, N> where T : Copy {
+struct Stack<T, usize N> where T : Copy { T[N] items; usize count; }
+impl<T, usize N> Stack<T, N> where T : Copy {
     own Stack<T, N> fn filled(T zero) { return Stack<T, N> { items = [zero; N], count = 0 }; }
-    i32 fn capacity(this) { return N; }
+    usize fn capacity(this) { return N; }
     void fn push(mut this, T v) { this.items[this.count] = v; this.count++; }
     T fn top(this) { return this.items[this.count - 1]; }
 }
-i32 fn sum<i32 N>(i32[N] a) {
+i32 fn sum<usize N>(i32[N] a) {
     mut s := 0;
     for (mut i := 0; i < N; i++) { s += a[i]; }
     return s;
 }
-i32 fn total<i32 N>(i32[N] a) { return sum(a) * 100 + N; }
+i32 fn total<usize N>(i32[N] a) { return sum(a) * 100 + (i32)N; }
 void fn main() {
     mut s := own Stack<u8, 3>::filled(0);
     s.push(5);
@@ -339,8 +339,8 @@ void fn main() {
     assert_eq!(out, "6\n3\n1004\n");
     // The capacity is fixed: a fourth push is out of bounds.
     run_err(r#"
-struct Stack<T, i32 N> where T : Copy { T[N] items; i32 count; }
-impl<T, i32 N> Stack<T, N> where T : Copy {
+struct Stack<T, usize N> where T : Copy { T[N] items; usize count; }
+impl<T, usize N> Stack<T, N> where T : Copy {
     void fn push(mut this, T v) { this.items[this.count] = v; this.count++; }
 }
 void fn main() {
@@ -448,7 +448,7 @@ void fn main() {
 #[test]
 fn recursion_and_nested_generic_calls() {
     let out = run_ok(r#"
-T fn max<T>(T a, T b) where T : Comparable { return a > b ? a : b; }
+'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 T fn max3<T>(T a, T b, T c) where T : Comparable, Copy { return max(max(a, b), c); }
 i32 fn depth<T>(T x, i32 n) where T : Printable { if (n == 0) { print(x); return 0; } return 1 + depth(x, n - 1); }
 void fn main() {

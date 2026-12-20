@@ -112,7 +112,7 @@ void fn main() {
 fn colons_everywhere_on_types() {
     let src = "enum Color { Red, Green, }
 enum Shape { Circle(f64), Rect { f64 w, f64 h } }
-i32 fn variants<E>() where E : Enum { return E::count(); }
+usize fn variants<E>() where E : Enum { return E::count(); }
 f64 fn area(Shape s) {
     match (s) {
         Shape::Circle(r) => { return 3.0 * r * r; }
