@@ -85,16 +85,16 @@ fn lengths_and_indexes_are_usize() {
 usize fn count(i32[] s) { return s[0..$].len; }
 void fn main() {
     i32[3] a = [1, 2, 3];
-    println(count(a[0..<0]));
-    println(count(a));
+    println("{0}", count(a[0..<0]));
+    println("{0}", count(a));
     mut sum := 0;
     for (mut i := 0; i < a.len; i++) { sum += a[i]; }
-    println(sum);
-    foreach (i in 0..<a.len) { println(a[a.len - 1 - i]); }
-    println(a[$]);
+    println("{0}", sum);
+    foreach (i in 0..<a.len) { println("{0}", a[a.len - 1 - i]); }
+    println("{0}", a[$]);
     s := "abc";
     usize n = s.len();
-    println(n);
+    println("{0}", n);
 }
 "#,
     );
@@ -116,7 +116,7 @@ void fn main() {
     while (i < a.len) { i++; }
     println("{0} {1} {2} {3}", n, b, i, a[i - 1]);
     j := 1;
-    println(j + 1);
+    println("{0}", j + 1);
 }
 "#,
     );
@@ -130,7 +130,7 @@ fn index_must_be_usize() {
 void fn main() {
     i32[3] a = [1, 2, 3];
     i32 i = 1;
-    println(a[i]);
+    println("{0}", a[i]);
 }
 "#,
         &["an index must be `usize`, this is `i32`", "a[(usize)i]"],
@@ -144,7 +144,7 @@ fn going_below_zero_stops_the_program() {
 void fn main() {
     i32[1] a = [1];
     usize n = a.len - 1;
-    println(n - 1);
+    println("{0}", n - 1);
 }
 "#,
         "overflow",
@@ -157,15 +157,15 @@ fn checked_and_saturating_sub() {
         r#"
 void fn main() {
     usize n = 0;
-    println(n.checkedSub(1));
-    println(n.saturatingSub(1));
-    println(((usize)5).checkedSub(2));
+    println("{0}", n.checkedSub(1));
+    println("{0}", n.saturatingSub(1));
+    println("{0}", ((usize)5).checkedSub(2));
     i8 x = -100;
-    println(x.checkedSub(100));
-    println(x.saturatingSub(100));
-    println(x.saturatingSub(-100));
+    println("{0}", x.checkedSub(100));
+    println("{0}", x.saturatingSub(100));
+    println("{0}", x.saturatingSub(-100));
     i32 big = 2147483647;
-    println(big.saturatingSub(-1));
+    println("{0}", big.saturatingSub(-1));
 }
 "#,
     );
@@ -180,9 +180,9 @@ enum Color { Red, Green, Blue }
 void fn main() {
     string[3] names = ["red", "green", "blue"];
     c := Color::Blue;
-    println(names[c.index()]);
+    println("{0}", names[c.index()]);
     usize n = Color::count();
-    println(n);
+    println("{0}", n);
 }
 "#,
     );

@@ -431,15 +431,20 @@ fn end_semi() -> impl Parser<Token, (), Error = PErr> + Clone {
 
 /// `[mut | own] type name`
 fn param() -> impl Parser<Token, Param, Error = PErr> + Clone {
-    mode()
+    const_kw()
+        .map_with_span(|_, s: Span| s)
+        .or_not()
+        .then(mode())
+        .map(|(c, m)| (m, c))
         .then(type_expr())
+        .then(just(Token::Ellipsis).or_not())
         .then(ident())
-        .validate(|((m, mut ty), name), _span, emit| {
+        .validate(|((((m, c), mut ty), dots), name), _span, emit| {
             let m = lifetime_mode(m, &mut ty, &mut |e| emit(e));
             let m = slot_mode(m, &mut ty, &mut |e| emit(e));
-            ((m, ty), name)
+            ((((m, c), ty), dots.is_some()), name)
         })
-        .map(|((m, mut ty), name)| {
+        .map(|((((m, const_span), mut ty), pack), name)| {
             // `own T fn() f`: a function is always copied, so `own` belongs to
             // what the function returns (a read parameter of type `own T fn()`).
             let m = match m {
@@ -458,6 +463,8 @@ fn param() -> impl Parser<Token, Param, Error = PErr> + Clone {
                 mode_span: m.map(|m| m.1),
                 ty,
                 name,
+                pack,
+                const_span,
             }
         })
 }
@@ -501,9 +508,10 @@ fn params() -> impl Parser<Token, Vec<Param>, Error = PErr> + Clone {
 fn generic_params() -> impl Parser<Token, Vec<GenericParam>, Error = PErr> + Clone {
     ident()
         .then(ident().or_not())
-        .map(|(first, second)| match second {
-            Some(name) => GenericParam { name, const_ty: Some(first) },
-            None => GenericParam { name: first, const_ty: None },
+        .then(just(Token::Ellipsis).or_not())
+        .map(|((first, second), dots)| match second {
+            Some(name) => GenericParam { name, const_ty: Some(first), pack: dots.is_some() },
+            None => GenericParam { name: first, const_ty: None, pack: dots.is_some() },
         })
         .separated_by(just(Token::Comma))
         .at_least(1)
@@ -908,8 +916,18 @@ where
         .boxed();
 
     // Calls: `f(1)`, `make(true)(5)`; an argument may be a range (`s.get(1..3)`).
-    let args = expr
-        .clone()
+    // `args...` – the values of a pack (`Args... args`) given on to another variadic function.
+    let spread = just(Token::Mut)
+        .or_not()
+        .then(ident())
+        .then_ignore(just(Token::Ellipsis))
+        .map_with_span(|(m, (n, _)), span: Span| match m {
+            // `mut args...`: the values lent on for changing.
+            Some(_) => (Expr::MutOf(Box::new((Expr::Spread(n), span.clone()))), span),
+            None => (Expr::Spread(n), span),
+        });
+    let args = spread
+        .or(expr.clone())
         .separated_by(just(Token::Comma))
         .allow_trailing()
         .delimited_by(just(Token::LParen), just(Token::RParen))
@@ -1813,6 +1831,8 @@ where
 
     // `unsafe { ... }`
     let unsafe_stmt = just(Token::Unsafe).ignore_then(block.clone()).map(Stmt::Unsafe);
+    // `const { ... }` – code that runs when the program is compiled (Rust's inline `const`).
+    let const_block = just(Token::Const).ignore_then(block.clone()).map(Stmt::ConstBlock);
     // `{ ... }` – a block of its own.
     let block_stmt = block.clone().map(Stmt::Block);
 
@@ -1827,6 +1847,7 @@ where
         match_stmt,
         return_stmt,
         let_tuple,
+        const_block,
         const_stmt,
         uninit,
         typed_let,
@@ -1938,16 +1959,19 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
 
     // `extern T fn atomicLoad<T>(...) where T : Copy;` – a function the
     // compiler provides (only in the standard library).
-    let intrinsic = just(Token::Extern)
-        .ignore_then(type_expr())
+    // `const extern usize fn textLen(string text);` can also run when compiling.
+    let intrinsic = const_kw()
+        .or_not()
+        .then_ignore(just(Token::Extern))
+        .then(type_expr())
         .then_ignore(just(Token::Fn))
         .then(ident())
         .then(generic_params().or_not())
         .then(params())
         .then(where_clauses())
         .then_ignore(just(Token::Semi).labelled("`;` (an `extern` function has no body)"))
-        .map(|((((ret, name), generics), params), wheres)| Func {
-            is_const: false,
+        .map(|(((((c, ret), name), generics), params), wheres)| Func {
+            is_const: c.is_some(),
             c_abi: false,
             intrinsic: true,
             variadic: false,
@@ -2480,7 +2504,7 @@ pub fn option_decl() -> EnumDecl {
     let at = |n: &str| (n.to_string(), 0..0);
     EnumDecl {
         name: at("Option"),
-        generics: vec![GenericParam { name: at("T"), const_ty: None }],
+        generics: vec![GenericParam { name: at("T"), const_ty: None, pack: false }],
         wheres: Vec::new(),
         copy: None,
         repr: None,

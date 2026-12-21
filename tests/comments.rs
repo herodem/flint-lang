@@ -72,9 +72,9 @@ fn check_json(src: &str) -> String {
 fn block_comment_on_one_line() {
     let out = run_ok(r#"
 void fn main() {
-    println(1 /* inside */ + 2); /* after */
+    println("{0}", 1 /* inside */ + 2); /* after */
     x := 6 /*a*/ / /*b*/ 3;
-    println(x);
+    println("{0}", x);
 }
 "#);
     assert_eq!(out, "3\n2\n");
@@ -89,9 +89,9 @@ fn block_comment_over_lines() {
    * stars inside are fine **
 */
 void fn main() {
-    /* println(1);
-       println(2); */
-    println(3);
+    /* println("{0}", 1);
+       println("{0}", 2); */
+    println("{0}", 3);
 }
 "#);
     assert_eq!(out, "3\n");
@@ -122,25 +122,25 @@ void fn main() {
 fn unterminated_block_comment() {
     check_err(r#"
 void fn main() {
-    println(1);
+    println("{0}", 1);
     /* never closed
-    println(2);
+    println("{0}", 2);
 }
 "#, &["unterminated block comment", "this comment is never closed", ":4:5"]);
 }
 
 #[test]
 fn slash_star_slash_is_not_closed() {
-    check_err("void fn main() { /*/ println(1); }\n", &["unterminated block comment"]);
+    check_err("void fn main() { /*/ println(\"{0}\", 1); }\n", &["unterminated block comment"]);
 }
 
 #[test]
 fn stray_comment_end() {
     check_err(r#"
 void fn main() {
-    println(1); */
+    println("{0}", 1); */
 }
-"#, &["`*/` without a matching `/*`", ":3:17"]);
+"#, &["`*/` without a matching `/*`", ":3:24"]);
 }
 
 #[test]

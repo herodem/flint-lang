@@ -71,9 +71,9 @@ fn tuple_return_and_destructuring() {
         (i32, i32) fn divmod(i32 a, i32 b) { return (a / b, a % b); }
         void fn main() {
             q, r := divmod(7, 2);
-            println(q); println(r);
+            println("{0}", q); println("{0}", r);
             _, x := divmod(9, 4);
-            println(x);
+            println("{0}", x);
         }
     "#);
     assert_eq!(out, "3\n1\n1\n");
@@ -86,7 +86,7 @@ fn tuple_element_access_and_change() {
             mut t := ((1, 2), 3);
             t.0.1 = 9;
             t.1++;
-            println(t.0.1); println(t);
+            println("{0}", t.0.1); println("{0}", t);
         }
     "#);
     assert_eq!(out, "9\n((1, 9), 4)\n");
@@ -99,7 +99,7 @@ fn tuple_of_copy_types_is_copied() {
             t := (1, 2);
             mut w := t;
             w.0 = 5;
-            println(t); println(w);
+            println("{0}", t); println("{0}", w);
         }
     "#);
     assert_eq!(out, "(1, 2)\n(5, 2)\n");
@@ -112,7 +112,7 @@ fn tuple_with_string_follows_ownership() {
         &["storing `s` here would give it away", "own s"],
     );
     check_err(
-        r#"void fn main() { s := own String::from("a"); t := own (own s, 1); println(s); }"#,
+        r#"void fn main() { s := own String::from("a"); t := own (own s, 1); println("{0}", s); }"#,
         &["`s` was given away"],
     );
     check_err(
@@ -123,7 +123,7 @@ fn tuple_with_string_follows_ownership() {
         void fn main() {
             t := own (own String::from("a"), 1);
             name, n := own t;
-            println(name); println(n);
+            println("{0}", name); println("{0}", n);
         }
     "#);
     assert_eq!(out, "a\n1\n");
@@ -132,19 +132,19 @@ fn tuple_with_string_follows_ownership() {
 #[test]
 fn tuple_can_be_borrowed() {
     let out = run_ok(r#"
-        void fn show((String, i32) p) { println(p.0); }
+        void fn show((String, i32) p) { println("{0}", p.0); }
         void fn grow(mut (String, i32) p) { p.1 = p.1 + 1; }
         void fn main() {
             mut p := own (own String::from("Eva"), 20);
             show(p);
             grow(mut p);
             v := p;
-            println(v.1);
+            println("{0}", v.1);
         }
     "#);
     assert_eq!(out, "Eva\n21\n");
     check_err(
-        r#"void fn main() { mut t := own (own String::from("a"), 1); v := mut t; v.1 = 5; println(t.1); println(v.1); }"#,
+        r#"void fn main() { mut t := own (own String::from("a"), 1); v := mut t; v.1 = 5; println("{0}", t.1); println("{0}", v.1); }"#,
         &["cannot use `t` because it is lent for changing"],
     );
 }
@@ -157,7 +157,7 @@ fn tuple_with_move_type_is_returned_with_own() {
     );
     let out = run_ok(r#"
         own (String, i32) fn f() { return (own String::from("a"), 1); }
-        void fn main() { t := own f(); println(t.0); }
+        void fn main() { t := own f(); println("{0}", t.0); }
     "#);
     assert_eq!(out, "a\n");
 }
@@ -165,9 +165,9 @@ fn tuple_with_move_type_is_returned_with_own() {
 #[test]
 fn tuple_errors() {
     check_err("void fn main() { q, r := (1, 2, 3); }", &["the tuple has 3 elements, but 2 names are given"]);
-    check_err("void fn main() { t := (1, 2); println(t.2); }", &["has no element `2`"]);
+    check_err("void fn main() { t := (1, 2); println(\"{0}\", t.2); }", &["has no element `2`"]);
     check_err("void fn main() { x := 1; a, b := x; }", &["only a tuple can be taken apart"]);
-    check_err("void fn main() { println((1, 2) < (1, 3)); }", &["operator `<` cannot be used"]);
+    check_err("void fn main() { println(\"{0}\", (1, 2) < (1, 3)); }", &["operator `<` cannot be used"]);
     check_err("copy struct C { (i32, String) t; } void fn main() { }", &["which is not copy"]);
 }
 
@@ -177,7 +177,7 @@ fn tuple_in_struct_field() {
         struct Line { (i32, i32) from; (i32, i32) to; }
         void fn main() {
             l := own Line { from = (0, 0), to = (3, 4) };
-            println(l.to.0 + l.to.1);
+            println("{0}", l.to.0 + l.to.1);
         }
     "#);
     assert_eq!(out, "7\n");
@@ -191,11 +191,11 @@ fn to_string_on_numbers_and_bool() {
         void fn main() {
             x := 42;
             s := own x.toString();
-            println(s + "!");
-            println(2.5.toString());
-            println(true.toString());
+            println("{0}", s + "!");
+            println("{0}", 2.5.toString());
+            println("{0}", true.toString());
             u8 b = 255;
-            println(b.toString());
+            println("{0}", b.toString());
         }
     "#);
     assert_eq!(out, "42!\n2.5\ntrue\n255\n");
@@ -211,14 +211,14 @@ fn no_implicit_conversion_between_number_and_text() {
 fn parse_gives_result() {
     let out = run_ok(r#"
         void fn main() {
-            println(i32::parse("42").or(0));
-            println(i32::parse(" 7 ").or(0));
-            println(i32::parse("abc").or(-1));
-            println(u8::parse("300").isErr());
-            println(u32::parse("-1").isErr());
-            println(i64::parse("-9223372036854775808").or(0));
-            println(f64::parse("2.5").or(0.0));
-            println(bool::parse("true").or(false));
+            println("{0}", i32::parse("42").or(0));
+            println("{0}", i32::parse(" 7 ").or(0));
+            println("{0}", i32::parse("abc").or(-1));
+            println("{0}", u8::parse("300").isErr());
+            println("{0}", u32::parse("-1").isErr());
+            println("{0}", i64::parse("-9223372036854775808").or(0));
+            println("{0}", f64::parse("2.5").or(0.0));
+            println("{0}", bool::parse("true").or(false));
         }
     "#);
     assert_eq!(out, "42\n7\n-1\ntrue\ntrue\n-9223372036854775808\n2.5\ntrue\n");
@@ -229,12 +229,12 @@ fn parse_error_message() {
     let out = run_ok(r#"
         void fn main() {
             match (i32::parse("abc")) {
-                Ok(n) => { println(n); }
-                Err(e) => { println(e); }
+                Ok(n) => { println("{0}", n); }
+                Err(e) => { println("{0}", e); }
             }
             match (i8::parse("200")) {
-                Ok(n) => { println(n); }
-                Err(e) => { println(e); }
+                Ok(n) => { println("{0}", n); }
+                Err(e) => { println("{0}", e); }
             }
         }
     "#);
@@ -243,8 +243,8 @@ fn parse_error_message() {
 
 #[test]
 fn parse_only_for_numbers_and_bool() {
-    check_err(r#"void fn main() { println(string::parse("1").isOk()); }"#, &["`string` has no function `parse`"]);
-    check_err(r#"void fn main() { println(i32::read("1")); }"#, &["`i32` has no function `read`"]);
+    check_err(r#"void fn main() { println("{0}", string::parse("1").isOk()); }"#, &["`string` has no function `parse`"]);
+    check_err(r#"void fn main() { println("{0}", i32::read("1")); }"#, &["`i32` has no function `read`"]);
 }
 
 // ----- Result ---------------------------------------------------------------
@@ -261,7 +261,7 @@ fn results_example_runs() {
 fn result_value_cannot_be_used_directly() {
     check_err(r#"void fn main() { n := i32::parse("5") + 1; }"#, &["cannot apply `+`"]);
     check_err(r#"void fn main() { i32 n = i32::parse("5"); }"#, &["mismatched types", "handle it with `match`"]);
-    check_err(r#"void fn main() { r := i32::parse("1"); println(r); }"#, &["cannot print a `Result`"]);
+    check_err(r#"void fn main() { r := i32::parse("1"); println("{0}", r); }"#, &["`Result<i32, string>` does not have the trait `Printable`"]);
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn ignored_result_is_an_error() {
 #[test]
 fn match_must_handle_both_cases() {
     check_err(
-        r#"void fn main() { match (i32::parse("1")) { Ok(n) => { println(n); } } }"#,
+        r#"void fn main() { match (i32::parse("1")) { Ok(n) => { println("{0}", n); } } }"#,
         &["must handle both `Ok` and `Err`"],
     );
     check_err(
@@ -291,11 +291,11 @@ fn match_arms_count_for_return_and_moves() {
                 Err(_) => { return 0; }
             }
         }
-        void fn main() { println(sign("-4")); println(sign("x")); }
+        void fn main() { println("{0}", sign("-4")); println("{0}", sign("x")); }
     "#);
     assert_eq!(out, "-1\n0\n");
     check_err(
-        r#"i32 fn f() { match (i32::parse("1")) { Ok(n) => { return n; } Err(e) => { println(e); } } } void fn main() { }"#,
+        r#"i32 fn f() { match (i32::parse("1")) { Ok(n) => { return n; } Err(e) => { println("{0}", e); } } } void fn main() { }"#,
         &["must return a value of type `i32` on every path"],
     );
     check_err(
@@ -303,7 +303,7 @@ fn match_arms_count_for_return_and_moves() {
            void fn main() {
                s := own String::from("x");
                match (i32::parse("1")) { Ok(n) => { take(own s); } Err(e) => { } }
-               println(s);
+               println("{0}", s);
            }"#,
         &["`s` may have been given away"],
     );
@@ -316,7 +316,7 @@ fn match_uses_up_the_result() {
            void fn main() {
                r := own f();
                match (r) { Ok(n) => { } Err(e) => { } }
-               println(r.isOk());
+               println("{0}", r.isOk());
            }"#,
         &["`r` was given away"],
     );
@@ -335,10 +335,10 @@ fn try_passes_the_error_on() {
             return Ok(s + try i32::parse(c));
         }
         void fn main() {
-            println(total("1", "2", "3").or(-1));
+            println("{0}", total("1", "2", "3").or(-1));
             match (total("1", "x", "3")) {
-                Ok(v) => { println(v); }
-                Err(e) => { println(e); }
+                Ok(v) => { println("{0}", v); }
+                Err(e) => { println("{0}", e); }
             }
         }
     "#);
@@ -360,7 +360,7 @@ fn ok_and_err_need_a_known_result_type() {
     let out = run_ok(r#"
         void fn main() {
             Result<i32, string> r = Err("bad");
-            println(r.or(3));
+            println("{0}", r.or(3));
         }
     "#);
     assert_eq!(out, "3\n");
@@ -372,7 +372,7 @@ fn result_with_move_type_inside() {
         void fn main() {
             Result<String, string> r = own Ok(own String::from("a"));
             s := own r.or(own String::from("b"));
-            println(s);
+            println("{0}", s);
         }
     "#);
     assert_eq!(out, "a\n");
@@ -387,8 +387,8 @@ fn lambda_can_return_own_result() {
     let out = run_ok(r#"
         void fn main() {
             inc := Result<i32, string> fn(string s) => { v := try i32::parse(s); return Ok(v + 1); };
-            println(inc("9").or(0));
-            println(inc("?").or(0));
+            println("{0}", inc("9").or(0));
+            println("{0}", inc("?").or(0));
         }
     "#);
     assert_eq!(out, "10\n0\n");

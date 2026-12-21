@@ -11,7 +11,7 @@ trait Shape {
 copy struct Point { i32 x; i32 y; }
 
 // Built-in traits: `Comparable` (enables < > <= >=), `Equatable` (== !=),
-// `Printable` (print, string::format, toString) and `Copy` (copied automatically).
+// `Printable` (print, format, toString) and `Copy` (copied automatically).
 impl Comparable for Point {
     i32 fn compare(this, Point other) {
         return (this.x + this.y) - (other.x + other.y);
@@ -95,27 +95,27 @@ i32 fn sum<usize N>(i32[N] values) {
 }
 
 void fn main() {
-    println(max(3, 7));                  // T = i32 (found from the values)
-    println(max("pear", "apple"));       // T = string
-    println(max<f64>(1.5, 0.5));         // T written out
+    println("{0}", max(3, 7));                  // T = i32 (found from the values)
+    println("{0}", max("pear", "apple"));       // T = string
+    println("{0}", max<f64>(1.5, 0.5));         // T written out
 
     p := Point { x = 1, y = 2 };
     q := Point { x = 5, y = 0 };
-    println(max(p, q));                  // (5, 0) – via `compare`
-    println(p == q);                     // false – via `equals`
-    println(p < q);                      // true
+    println("{0}", max(p, q));                  // (5, 0) – via `compare`
+    println("{0}", p == q);                     // false – via `equals`
+    println("{0}", p < q);                      // true
 
     report("speed", 42);
     describe(Circle { r = 1.0 });
 
     pair := own Pair { first = "age", second = 30 };   // Pair<string, i32>
-    println(pair.getFirst());
-    println(pair);
+    println("{0}", pair.getFirst());
+    println("{0}", pair);
 
     mut s := own Stack<i32, 4>::filled(0);
     s.push(10);
     s.push(20);
     println("top {0}, capacity {1}", s.top(), s.capacity());
 
-    println(sum([1, 2, 3, 4]));          // N = 4
+    println("{0}", sum([1, 2, 3, 4]));          // N = 4
 }

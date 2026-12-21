@@ -87,7 +87,7 @@ fn check_err(src: &str) -> String {
 
 const NOISY: &str = r#"
 struct Noisy { i32 id; }
-impl Drop for Noisy { void fn drop(mut this) { println("drop " + this.id.toString()); } }
+impl Drop for Noisy { void fn drop(mut this) { println("{0}", "drop " + this.id.toString()); } }
 "#;
 
 #[test]
@@ -98,7 +98,7 @@ void fn main() {
     {
         b := own Noisy { id = 2 };
         x := 5;
-        println(x);
+        println("{0}", x);
     }
     println("after");
     for (mut i := 0; i < 3; i++) {
@@ -122,7 +122,7 @@ void fn main() {
     {
         y := 2;
     }
-    println(y);
+    println("{0}", y);
 }
 "#);
     assert!(err.contains("cannot find variable `y`"), "{err}");
@@ -154,15 +154,15 @@ void fn main() {
     {
         mut g := own COUNT.lock();
         *g += 5;
-        println(COUNT.isLocked());
+        println("{0}", COUNT.isLocked());
     }
-    println(COUNT.isLocked());
+    println("{0}", COUNT.isLocked());
     mut g := own COUNT.lock();
     *g += 1;
     drop(own g);
-    println(COUNT.isLocked());
+    println("{0}", COUNT.isLocked());
     h := own COUNT.lock();
-    println(*h);
+    println("{0}", *h);
 }
 "#);
     assert_eq!(out, "true\nfalse\nfalse\n6\n");
@@ -189,7 +189,7 @@ void fn main() {
 #[test]
 fn own_drop_function_wins() {
     let out = run_ok(r#"
-void fn drop(i32 x) { println(x * 2); }
+void fn drop(i32 x) { println("{0}", x * 2); }
 void fn main() {
     drop(4);
 }

@@ -82,13 +82,13 @@ impl Iterator for Countdown {
 }
 
 void fn main() {
-    foreach (x in own Countdown { n = 3 }) { println(x); }
+    foreach (x in own Countdown { n = 3 }) { println("{0}", x); }
     mut c := own Countdown { n = 5 };
     foreach (x in mut c) {
         if (x == 3) { break; }
-        println(x);
+        println("{0}", x);
     }
-    println(c.next());
+    println("{0}", c.next());
 }
 "#,
     );
@@ -122,7 +122,7 @@ void fn main() {
     mut w := own Words { items = own List<String>::new() };
     w.items.push(own String::from("a"));
     w.items.push(own String::from("b"));
-    foreach (i in w) { println(i); }
+    foreach (i in w) { println("{0}", i); }
 }
 "#,
     );
@@ -160,8 +160,8 @@ impl Total for i32[] {
 
 void fn main() {
     i32[4] a = [1, 2, 3, 4];
-    println(a[0..$].total());
-    println(a[1..2].total());
+    println("{0}", a[0..$].total());
+    println("{0}", a[1..2].total());
 }
 "#,
     );
@@ -192,15 +192,15 @@ impl Box2 {
         return this.v > 0 ? a : b;
     }
     own Box2 fn make<T>(T x) where T : Printable {
-        println(x);
+        println("{0}", x);
         return Box2 { v = 1 };
     }
 }
 
 void fn main() {
     b := own Box2::make("hi");
-    println(b.pick(3, 4));
-    println(b.pick("x", "y"));
+    println("{0}", b.pick(3, 4));
+    println("{0}", b.pick("x", "y"));
 }
 "#,
     );
@@ -220,11 +220,11 @@ void fn main() {
     mut l := own List<u8>::new();
     l.push(1);
     u8[3] a = [1, 2, 3];
-    println(size("xyz"));
-    println(size(s));
-    println(size(l));
-    println(size(a[0..$]));
-    println(size(a));
+    println("{0}", size("xyz"));
+    println("{0}", size(s));
+    println("{0}", size(l));
+    println("{0}", size(a[0..$]));
+    println("{0}", size(a));
 }
 "#,
     );
@@ -240,8 +240,8 @@ use std::heap::String;
 void fn main() {
     u8[3] ok = [104, 105, 33];
     u8[3] bad = [104, 255, 33];
-    match (String::fromUtf8(ok[0..$])) { Ok(s) => { println(s); } Err(e) => { println(e); } }
-    match (String::fromUtf8(bad[0..$])) { Ok(s) => { println(s); } Err(e) => { println(e.validUpTo()); } }
+    match (String::fromUtf8(ok[0..$])) { Ok(s) => { println("{0}", s); } Err(e) => { println("{0}", e); } }
+    match (String::fromUtf8(bad[0..$])) { Ok(s) => { println("{0}", s); } Err(e) => { println("{0}", e.validUpTo()); } }
 }
 "#,
     );
@@ -262,10 +262,10 @@ impl<T, usize N> Describe for T[N] where T : Printable {
 
 void fn main() {
     i32[3] a = [7, 8, 9];
-    println(a.describe());
+    println("{0}", a.describe());
     bool[2] b = [true, false];
-    println(b.describe());
-    println(a.asRef().len);
+    println("{0}", b.describe());
+    println("{0}", a.asRef().len);
 }
 "#,
     );
@@ -310,9 +310,9 @@ void fn main() {
     p := own P { x = 3, y = 4 };
     mut s := own Sum { t = 0 };
     p.feed(mut s);
-    println(s.total());
-    println(sumOf(p));
-    println(sumOf((u64)10));
+    println("{0}", s.total());
+    println("{0}", sumOf(p));
+    println("{0}", sumOf((u64)10));
 }
 "#,
     );

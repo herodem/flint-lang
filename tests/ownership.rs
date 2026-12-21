@@ -67,7 +67,7 @@ struct Builder { i32 total; }
 impl Builder {
     mut Builder fn add(mut this, i32 n) { this.total += n; return this; }
     Builder fn view(this) { return this; }
-    void fn show(this) { println(this.total); }
+    void fn show(this) { println(\"{0}\", this.total); }
 }
 ";
 
@@ -94,10 +94,10 @@ fn mut_methods_on_temporaries() {
     runs(
         "
 struct Noisy { i32 id; }
-impl Drop for Noisy { void fn drop(mut this) { println(\"drop \" + this.id.toString()); } }
+impl Drop for Noisy { void fn drop(mut this) { println(\"{0}\", \"drop \" + this.id.toString()); } }
 impl Noisy {
     mut Noisy fn bump(mut this) { this.id += 10; return this; }
-    void fn show(this) { println(this.id); }
+    void fn show(this) { println(\"{0}\", this.id); }
 }
 own Noisy fn make(i32 id) { return Noisy { id = id }; }
 void fn main() {
@@ -118,7 +118,7 @@ impl P { mut P fn inc(mut this) { this.x++; return this; } }
 void fn main() {
     mut p := P { x = 0 };
     p.inc().inc().inc();
-    println(p.x);
+    println(\"{0}\", p.x);
 }",
         "3",
     );
@@ -172,7 +172,7 @@ impl Outer { Inner fn get(this) { return this.inner; } }
 own Outer fn make() { return Outer { inner = Inner { v = 1 } }; }
 void fn main() {
     x := make().get();
-    println(x.v);
+    println(\"{0}\", x.v);
 }",
         &["borrowed by `x`"],
     );
@@ -183,7 +183,7 @@ fn own_this_on_a_borrowed_result_is_an_error() {
     check_err(
         "
 struct Bag { String s; }
-impl Bag { void fn consume(own this) { println(this.s); } }
+impl Bag { void fn consume(own this) { println(\"{0}\", this.s); } }
 struct Two { Bag a; }
 impl Two { Bag fn first(this) { return this.a; } }
 void fn main() {
@@ -201,7 +201,7 @@ fn own_marks_literals_that_get_an_owner() {
     runs(
         "
 struct Player { String name; }
-impl Player { void fn hi(this) { println(this.name); } }
+impl Player { void fn hi(this) { println(\"{0}\", this.name); } }
 copy struct Pt { i32 x; }
 struct Team { Player leader; }
 enum Shape { Circle(f64), Named { String n } }
@@ -224,7 +224,7 @@ void fn main() {
     pt := Pt { x = 1 };
     (Player { name = own String::from(\"tmp\") }).hi();
     p.hi(); q.hi(); t.leader.hi(); arr[0].hi(); tup.0.hi(); make().hi();
-    println(pt.x);
+    println(\"{0}\", pt.x);
 }",
         "d\ne\ntmp\na\nc\ng\nh\ni\nmade\n1",
     );
@@ -256,11 +256,11 @@ fn missing_or_extra_own_on_literals() {
 const HOLDER: &str = "
 struct Bag { String s; }
 impl Bag {
-    void fn consume(own this) { println(\"consumed \" + this.s); }
-    void fn look(this) { println(this.s); }
+    void fn consume(own this) { println(\"{0}\", \"consumed \" + this.s); }
+    void fn look(this) { println(\"{0}\", this.s); }
 }
 struct Holder { Bag a; Bag b; String name; }
-void fn take(own String s) { println(\"took \" + s); }
+void fn take(own String s) { println(\"{0}\", \"took \" + s); }
 own Holder fn holder(string x) {
     return Holder { a = Bag { s = own String::from(x) }, b = Bag { s = own String::from(\"b\") }, name = own String::from(\"n\") };
 }
@@ -281,7 +281,7 @@ void fn main() {{
     g.a = own Bag {{ s = own String::from(\"G2\") }};
     g.a.consume();
     n := own g.name;
-    println(n);
+    println(\"{{0}}\", n);
     for (mut i := 0; i < 3; i++) {{
         k := own holder(\"K\");
         if (i == 1) {{ k.b.consume(); }}

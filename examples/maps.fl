@@ -24,8 +24,8 @@ void fn main() {
     foreach (w in words) {
         println("{0}: {1}", w, counts[w]);
     }
-    println(counts.get("the").or(0));       // a `string` finds a `String` key
-    println(counts.containsKey("fish"));
+    println("{0}", counts.get("the").or(0));       // a `string` finds a `String` key
+    println("{0}", counts.containsKey("fish"));
 
     // A set remembers what was seen.
     mut seen := own HashSet<i32>::new();
@@ -34,5 +34,5 @@ void fn main() {
             println("{0} again", x);
         }
     }
-    println(seen.len());
+    println("{0}", seen.len());
 }

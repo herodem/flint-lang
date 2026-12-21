@@ -70,16 +70,16 @@ fn new_text_is_a_string_on_the_heap() {
 void fn main() {
     n := 42;
     t := own n.toString();
-    println(t.len());
+    println("{0}", t.len());
     mut s := own String::from("a");
     s += "b";
     s = s + "c" + n.toString();
-    println(s);
+    println("{0}", s);
     f := own string::format("{0:F2}", 3.14159);
-    println(f);
-    println(f == "3.14");
-    println(s > "abc");
-    println("a" < s);
+    println("{0}", f);
+    println("{0}", f == "3.14");
+    println("{0}", s > "abc");
+    println("{0}", "a" < s);
 }
 "#);
     assert_eq!(out, "2\nabc42\n3.14\ntrue\ntrue\ntrue\n");
@@ -104,7 +104,7 @@ fn a_string_fn_may_return_a_literal() {
 struct Dog { i32 age; }
 string fn label(bool big) { return big ? "big" : "small"; }
 string fn sound(Dog d) { return "woof"; }
-void fn main() { println(label(true)); println(sound(Dog { age = 1 })); }
+void fn main() { println("{0}", label(true)); println("{0}", sound(Dog { age = 1 })); }
 "#);
     assert_eq!(out, "big\nwoof\n");
 }
@@ -137,9 +137,10 @@ impl Printable for Level {
 }
 void fn main() {
     p := own Point { x = 1, y = 2 };
-    println(p);
-    println([p, p]);
-    println(Level::High);
+    println("{0}", p);
+    ps := own [Point { x = 1, y = 2 }, Point { x = 1, y = 2 }];
+    println("{0}", ps);
+    println("{0}", Level::High);
     t := own p.toString();
     println("{0} has {1} letters", t, t.len());
 }
@@ -187,7 +188,7 @@ fn strings_example_runs() {
 #[test]
 fn no_new_text_while_compiling() {
     let err = run_err("static String S = own string::format(\"a{0}\", 1);\nvoid fn main() { }");
-    assert!(err.contains("makes new text on the heap, which cannot be done in the value of a `static`"), "{err}");
-    let out = run_ok("const string NAME = \"Flint\";\nvoid fn main() { println(NAME); }");
+    assert!(err.contains("`string::format` is not a `const fn`, so it cannot be called in the value of a `static`"), "{err}");
+    let out = run_ok("const string NAME = \"Flint\";\nvoid fn main() { println(\"{0}\", NAME); }");
     assert_eq!(out, "Flint\n");
 }

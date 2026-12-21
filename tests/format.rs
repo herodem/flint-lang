@@ -1,4 +1,4 @@
-//! Tests of `string::format` (C#-style composite formatting).
+//! Tests of `format`, `print`, `println` and `write` (C#-style composite formatting in std::fmt).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -61,7 +61,7 @@ fn run_err(src: &str, expected: &str) {
 }
 
 fn fmt(call: &str) -> String {
-    run_ok(&format!("void fn main() {{ println({call}); }}")).trim_end().to_string()
+    run_ok(&format!("void fn main() {{ println(\"{{0}}\", {call}); }}")).trim_end().to_string()
 }
 
 #[test]
@@ -72,9 +72,9 @@ void fn main() {
     name := "Eva";
     age := 21;
     s := own string::format("{0} is {1}; {1} is the age of {0}", name, age);
-    println(s);
-    println(string::format("{1}{0}", "a", "b"));
-    println(string::format("no holes"));
+    println("{0}", s);
+    println("{0}", string::format("{1}{0}", "a", "b"));
+    println("{0}", string::format("no holes"));
 }
 "#,
     );
@@ -109,7 +109,7 @@ void fn main() {
     i8 a = -1;
     i32 b = -1;
     i64 c = -2;
-    println(string::format("{0:X} {1:X} {2:x}", a, b, c));
+    println("{0}", string::format("{0:X} {1:X} {2:x}", a, b, c));
 }
 "#,
     );
@@ -133,7 +133,7 @@ fn other_values_are_printed_like_print() {
 enum Shape { Circle(f64), Dot }
 void fn main() {
     a := [1, 2, 3];
-    println(string::format("{0}|{1}|{2}|{3}|{4,6}|", true, Shape::Circle(2.5), a, a[1..2], Shape::Dot));
+    println("{0}", string::format("{0}|{1}|{2}|{3}|{4,6}|", true, Shape::Circle(2.5), a, a[1..2], Shape::Dot));
 }
 "#,
     );
@@ -143,8 +143,8 @@ void fn main() {
 #[test]
 fn result_must_be_marked_own() {
     check_err(
-        r#"void fn main() { s := string::format("{0}", 1); println(s); }"#,
-        &["gives a new value", "own string::format"],
+        r#"void fn main() { s := string::format("{0}", 1); println("{0}", s); }"#,
+        &["gives a new value", "own string::format(...)"],
     );
 }
 
@@ -153,7 +153,7 @@ fn works_with_consts() {
     let out = run_ok(
         r#"
 const i32 MAX = 100;
-void fn main() { println(string::format("max {0,5}", MAX)); }
+void fn main() { println("{0}", string::format("max {0,5}", MAX)); }
 "#,
     );
     assert_eq!(out, "max   100\n");
@@ -167,7 +167,7 @@ struct P { string name; }
 void fn main() {
     p := own P { name = "Jan" };
     s := own string::format("{0}!", p.name);
-    println(p.name + " " + s);
+    println("{0}", p.name + " " + s);
 }
 "#,
     );
@@ -176,56 +176,65 @@ void fn main() {
 
 #[test]
 fn literal_errors_at_compile_time() {
-    check_err(r#"void fn main() { println(string::format("{0} {2}", 1, 2)); }"#, &["uses `{2}`", "only 2 arguments"]);
-    check_err(r#"void fn main() { println(string::format("{0}")); }"#, &["uses `{0}`", "no arguments"]);
-    check_err(r#"void fn main() { println(string::format("{0}", 1, 2)); }"#, &["never used", "no `{1}`"]);
-    check_err(r#"void fn main() { println(string::format("{0", 1)); }"#, &["no closing `}`", "{{"]);
-    check_err(r#"void fn main() { println(string::format("a } b")); }"#, &["no opening `{`", "}}"]);
-    check_err(r#"void fn main() { println(string::format("{x}", 1)); }"#, &["needs the number of an argument"]);
-    check_err(r#"void fn main() { println(string::format("{0,x}", 1)); }"#, &["width after `,`"]);
-    check_err(r#"void fn main() { println(string::format("{0:Q}", 1)); }"#, &["unknown format `Q`"]);
-    check_err(r#"void fn main() { println(string::format("{0:G3}", 1)); }"#, &["`G` takes no number"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0} {2}", 1, 2)); }"#, &["uses `{2}`", "only 2 values"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0}")); }"#, &["uses `{0}`", "no values"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0}", 1, 2)); }"#, &["never used", "no `{1}`"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0", 1)); }"#, &["no closing `}`", "{{"]);
+    check_err(r#"void fn main() { println("{0}", string::format("a } b")); }"#, &["no opening `{`", "}}"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{x}", 1)); }"#, &["needs the number of an argument"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0,x}", 1)); }"#, &["width after `,`"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0:Q}", 1)); }"#, &["unknown format `Q`"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0:G3}", 1)); }"#, &["`G` takes no number"]);
 }
 
+/// A format that does not fit the type of the value is found while running
+/// (the check of the text when compiling does not know the types).
 #[test]
 fn specifier_must_fit_the_type() {
-    check_err(r#"void fn main() { println(string::format("{0:D2}", 1.5)); }"#, &["only on whole numbers", "f64"]);
-    check_err(r#"void fn main() { println(string::format("{0:F2}", "x")); }"#, &["only on numbers", "string"]);
-    check_err(r#"void fn main() { println(string::format("{0:X}", true)); }"#, &["only on numbers", "bool"]);
+    run_err(r#"void fn main() { println("{0}", string::format("{0:D2}", 1.5)); }"#, "only on whole numbers");
+    run_err(r#"void fn main() { println("{0}", string::format("{0:F2}", "x")); }"#, "only on numbers");
+    run_err(r#"void fn main() { println("{0}", string::format("{0:X}", true)); }"#, "only on numbers");
 }
 
 #[test]
 fn bad_arguments() {
     check_err(
         r#"struct P { i32 x; }
-void fn main() { p := own P { x = 1 }; println(string::format("{0}", p)); }"#,
-        &["cannot format `P`: it does not have the trait `Printable`"],
+void fn main() { p := own P { x = 1 }; println("{0}", string::format("{0}", p)); }"#,
+        &["`P` does not have the trait `Printable`"],
     );
-    check_err(r#"void fn main() { println(string::format("{0}", i32::parse("1"))); }"#, &["cannot format a `Result`"]);
-    check_err(r#"void fn main() { println(string::format(5)); }"#, &["mismatched types"]);
-    check_err(r#"void fn main() { println(string::format()); }"#, &["needs the format text"]);
-    check_err(r#"void fn main() { println(string::trim("x")); }"#, &["no function `trim`", "string::format"]);
+    check_err(r#"void fn main() { println("{0}", string::format("{0}", i32::parse("1"))); }"#, &["`Result<i32, string>` does not have the trait `Printable`"]);
+    check_err(r#"void fn main() { println("{0}", string::format(5)); }"#, &["takes a format text first"]);
+    check_err(r#"void fn main() { println("{0}", string::format()); }"#, &["needs a format text"]);
+    check_err(r#"void fn main() { println("{0}", string::trim("x")); }"#, &["no function `trim`", "string::format(text, args...)"]);
 }
 
+/// The format text must be known when compiling (like Rust's `format!`): a
+/// literal, a `const` or a `const` parameter.
 #[test]
-fn text_from_a_variable_is_checked_when_running() {
+fn text_must_be_known_when_compiling() {
+    check_err(
+        r#"void fn main() { f := "{0} {1}"; println("{0}", string::format(f, 1)); }"#,
+        &["takes a format text first", "known only when the program runs"],
+    );
     let out = run_ok(
         r#"
+const string F = "{0}-{1}";
+void fn show(const string f, i32 x) { println(f, x); }
 void fn main() {
-    mut f := "{0}-{1}";
-    println(string::format(f, 1, 2));
-    f = "{1:F1}/{0}";
-    println(string::format(f, 1, 2.0));
+    const string G = "{1:F1}/{0}";
+    println("{0}", string::format(F, 1, 2));
+    println("{0}", string::format(G, 1, 2.0));
+    show("<{0}>", 7);
 }
 "#,
     );
-    assert_eq!(out, "1-2\n2.0/1\n");
-    run_err(
-        r#"void fn main() { f := "{0} {1}"; println(string::format(f, 1)); }"#,
-        "uses `{1}`, but only 1 argument was given",
+    assert_eq!(out, "1-2\n2.0/1\n<7>\n");
+    check_err(
+        r#"void fn show(const string f, i32 x) { println(f, x); }
+void fn main() { show("{1}", 7); }"#,
+        &["uses `{1}`"],
     );
-    run_err(r#"void fn main() { f := "{0:D}"; println(string::format(f, 1.5)); }"#, "only on whole numbers");
-    run_err(r#"void fn main() { f := "{0"; println(string::format(f, 1)); }"#, "wrong format text");
 }
 
 /// `print` writes without a line end, `println` with one (like Rust's `print!` / `println!`);
@@ -235,13 +244,13 @@ fn print_and_println() {
     let src = r#"
 void fn main() {
     print("a");
-    print(1);
-    println();
+    print("{0}", 1);
+    println("");
     println("b {0}", 2);
     print("{0}-", 3);
     x := own String::from("s");
-    print(x);
-    println(x);
+    print("{0}", x);
+    println("{0}", x);
     print("end");
 }
 "#;
@@ -251,5 +260,6 @@ void fn main() {
         assert!(ok, "{err}");
         assert_eq!(native, "a1\nb 2\n3-ss\nend");
     }
-    check_err("void fn main() { print(); }", &["`print` needs a value", "`println()` without a value ends the line"]);
+    check_err("void fn main() { println(); }", &["`println` needs a format text", "`println(\"\")`"]);
+    check_err("void fn main() { x := 1; print(x); }", &["takes a format text first", "print(\"{0}\", value)"]);
 }

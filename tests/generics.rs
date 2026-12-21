@@ -80,11 +80,11 @@ fn generic_function_infers_types() {
     let out = run_ok(r#"
 'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 void fn main() {
-    println(max(3, 7));
-    println(max("pear", "apple"));
-    println(max(2.5, 1.5));
+    println("{0}", max(3, 7));
+    println("{0}", max("pear", "apple"));
+    println("{0}", max(2.5, 1.5));
     u8 x = 200;
-    println(max(x, 100));
+    println("{0}", max(x, 100));
 }
 "#);
     assert_eq!(out, "7\npear\n2.5\n200\n");
@@ -96,10 +96,10 @@ fn explicit_type_arguments() {
 'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 T[N] fn fill<T, i32 N>(T v) where T : Copy { return [v; N]; }
 void fn main() {
-    println(max<f64>(1.5, 0.5));
-    println(fill<u8, 3>(7));
+    println("{0}", max<f64>(1.5, 0.5));
+    println("{0}", fill<u8, 3>(7));
     i32[4] a = fill(1);
-    println(a);
+    println("{0}", a);
 }
 "#);
     assert_eq!(out, "1.5\n[7, 7, 7]\n[1, 1, 1, 1]\n");
@@ -117,8 +117,8 @@ fn comparison_operators_need_comparable() {
 fn errors_are_found_at_the_definition() {
     // The body is checked even when the function is never called.
     check_err(
-        "void fn show<T>(T x) { println(x); }\nvoid fn main() { }",
-        &["cannot print `T`", "where T : Printable"],
+        "void fn show<T>(T x) { println(\"{0}\", x); }\nvoid fn main() { }",
+        &["`T` does not have the trait `Printable`", "where T : Printable"],
     );
     check_err(
         "void fn f<T>(T x) { x.go(); }\nvoid fn main() { }",
@@ -137,14 +137,14 @@ fn struct_traits_enable_operators_and_print() {
 void fn main() {
     p := Point { x = 1, y = 2 };
     q := Point { x = 5, y = 0 };
-    println(max(p, q));
-    println(p == q);
-    println(p != q);
-    println(p < q);
-    println(p);
-    println(string::format("{0}!", q));
+    println("{0}", max(p, q));
+    println("{0}", p == q);
+    println("{0}", p != q);
+    println("{0}", p < q);
+    println("{0}", p);
+    println("{0}", string::format("{0}!", q));
     Point[2] ps = [p, q];
-    println(ps);
+    println("{0}", ps);
 }
 "#);
     assert_eq!(run_ok(&src), "(5, 0)\nfalse\ntrue\ntrue\n(1, 2)\n(5, 0)!\n[(1, 2), (5, 0)]\n");
@@ -161,7 +161,7 @@ void fn main() { a := own Point { x = 1 }; b := own Point { x = 2 }; m := max(a,
         &["`Point` does not have the trait `Comparable`, which `T` of `max` needs", "impl Comparable for Point"],
     );
     check_err(
-        "struct P { i32 x; }\nvoid fn main() { p := own P { x = 1 }; println(p == p); }",
+        "struct P { i32 x; }\nvoid fn main() { p := own P { x = 1 }; println(\"{0}\", p == p); }",
         &["operator `==` cannot be used with `P`", "impl Equatable for P"],
     );
 }
@@ -173,8 +173,8 @@ void fn report<K, V>(K key, V value)
     where K : Printable, Equatable
     where V : Printable
 {
-    println(string::format("{0} = {1}", key, value));
-    println(key == key);
+    println("{0}", string::format("{0} = {1}", key, value));
+    println("{0}", key == key);
 }
 void fn main() { report("speed", 42); }
 "#);
@@ -196,13 +196,13 @@ impl Shape for Circle {
 }
 struct C { i32 n; }
 impl Counter for C { void fn inc(mut this) { this.n++; } }
-void fn describe<S>(S s) where S : Shape { println(string::format("{0}: {1}", s.name(), s.area())); }
+void fn describe<S>(S s) where S : Shape { println("{0}", string::format("{0}: {1}", s.name(), s.area())); }
 void fn twice<T>(mut T c) where T : Counter { c.inc(); c.inc(); }
 void fn main() {
     describe(Circle { r = 2.0 });
     mut c := own C { n = 0 };
     twice(mut c);
-    println(c.n);
+    println("{0}", c.n);
 }
 "#);
     assert_eq!(out, "circle: 12\n2\n");
@@ -248,15 +248,15 @@ impl<A, B> Pair<A, B> {
 }
 void fn main() {
     mut p := own Pair { first = own String::from("jan"), second = 3 };
-    println(p.getFirst());
+    println("{0}", p.getFirst());
     p.setSecond(9);
     q := own p.swap();
-    println(q.first);
-    println(q.second);
+    println("{0}", q.first);
+    println("{0}", q.second);
     Pair<i32, bool> r = own Pair { first = 1, second = true };
-    println(r.second);
+    println("{0}", r.second);
     n := own Pair<Pair<i32, i32>, string> { first = Pair { first = 1, second = 2 }, second = "x" };
-    println(n.first.second);
+    println("{0}", n.first.second);
 }
 "#);
     assert_eq!(out, "jan\n9\njan\ntrue\n2\n");
@@ -293,8 +293,8 @@ impl<T> Equatable for Box<T> where T : Equatable {
     bool fn equals(this, Box<T> other) { return this.v == other.v; }
 }
 void fn main() {
-    println(Box { v = 5 });
-    println(Box { v = "a" } == Box { v = "a" });
+    println("{0}", Box { v = 5 });
+    println("{0}", Box { v = "a" } == Box { v = "a" });
 }
 "#);
     assert_eq!(out, "Box(5)\ntrue\n");
@@ -305,9 +305,9 @@ struct Box<T> { T v; }
 impl<T> Printable for Box<T> where T : Printable {
     void fn write(this, mut Writer out) { out.format("Box({0})", this.v); }
 }
-void fn main() { println(Box { v = P { x = 1 } }); }
+void fn main() { println("{0}", Box { v = P { x = 1 } }); }
 "#,
-        &["cannot print `Box<P>`"],
+        &["`Box<P>` does not have the trait `Printable`"],
     );
 }
 
@@ -331,9 +331,9 @@ void fn main() {
     mut s := own Stack<u8, 3>::filled(0);
     s.push(5);
     s.push(6);
-    println(s.top());
-    println(s.capacity());
-    println(total([1, 2, 3, 4]));
+    println("{0}", s.top());
+    println("{0}", s.capacity());
+    println("{0}", total([1, 2, 3, 4]));
 }
 "#);
     assert_eq!(out, "6\n3\n1004\n");
@@ -391,7 +391,7 @@ fn ownership_rules_apply_to_type_parameters() {
     );
     // `own T` moves the argument.
     check_err(
-        "void fn take<T>(own T x) { }\nvoid fn main() { s := own String::from(\"hi\"); take(own s); println(s); }",
+        "void fn take<T>(own T x) { }\nvoid fn main() { s := own String::from(\"hi\"); take(own s); println(\"{0}\", s); }",
         &["`s` was given away"],
     );
     // A borrowed result keeps its source alive.
@@ -400,14 +400,14 @@ fn ownership_rules_apply_to_type_parameters() {
 struct P { i32 x; }
 T fn first<T>(T a, T b) { return a; }
 void fn take(own P p) { }
-void fn main() { a := own P { x = 1 }; b := own P { x = 2 }; f := first(a, b); take(own a); println(f.x); }
+void fn main() { a := own P { x = 1 }; b := own P { x = 2 }; f := first(a, b); take(own a); println("{0}", f.x); }
 "#,
         &["cannot give away `a` because it is borrowed"],
     );
     // With `Copy` values are copied freely.
     let out = run_ok(r#"
 T fn twice<T>(T a) where T : Copy { b := a; c := a; return c; }
-void fn main() { println(twice(4)); }
+void fn main() { println("{0}", twice(4)); }
 "#);
     assert_eq!(out, "4\n");
 }
@@ -422,8 +422,8 @@ void fn main() {
     mut x := p.getFirst();
     p.first = 10;
     x++;
-    println(x);
-    println(p.first);
+    println("{0}", x);
+    println("{0}", p.first);
 }
 "#);
     assert_eq!(out, "2\n10\n");
@@ -435,11 +435,11 @@ fn builtin_trait_methods() {
 bool fn less<T>(T a, T b) where T : Comparable { return a.compare(b) < 0; }
 own String fn text<T>(T x) where T : Printable { return x.toString(); }
 void fn main() {
-    println(3.compare(5));
-    println("b".compare("a"));
-    println("x".equals("x"));
-    println(less(2.5, 3.5));
-    println(text(true));
+    println("{0}", 3.compare(5));
+    println("{0}", "b".compare("a"));
+    println("{0}", "x".equals("x"));
+    println("{0}", less(2.5, 3.5));
+    println("{0}", text(true));
 }
 "#);
     assert_eq!(out, "-1\n1\ntrue\ntrue\ntrue\n");
@@ -450,10 +450,10 @@ fn recursion_and_nested_generic_calls() {
     let out = run_ok(r#"
 'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
 T fn max3<T>(T a, T b, T c) where T : Comparable, Copy { return max(max(a, b), c); }
-i32 fn depth<T>(T x, i32 n) where T : Printable { if (n == 0) { println(x); return 0; } return 1 + depth(x, n - 1); }
+i32 fn depth<T>(T x, i32 n) where T : Printable { if (n == 0) { println("{0}", x); return 0; } return 1 + depth(x, n - 1); }
 void fn main() {
-    println(max3(1, 9, 4));
-    println(depth("hi", 3));
+    println("{0}", max3(1, 9, 4));
+    println("{0}", depth("hi", 3));
 }
 "#);
     assert_eq!(out, "9\nhi\n3\n");

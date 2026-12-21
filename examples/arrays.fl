@@ -30,38 +30,38 @@ void fn main() {
     // A value for every element is required; the length is part of the type.
     i32[3] a = [1, 2, 3];
     mut b := [0; 5];               // i32[5], all zeros
-    println(a.len);               // 3
-    println(a[0]);                   // indexes start at 0
-    println(a[$]);                   // `$` = the last index
+    println("{0}", a.len);               // 3
+    println("{0}", a[0]);                   // indexes start at 0
+    println("{0}", a[$]);                   // `$` = the last index
 
     b[0] = 10;
     b[$] = 50;
     b[2]++;
-    println(b);                      // [10, 0, 1, 0, 50]
+    println("{0}", b);                      // [10, 0, 1, 0, 50]
 
     // Ranges: `..` includes the end, `..<` stops before it.
-    println(sum(b[1..3]));           // 0 + 1 + 0 = 1
-    println(sum(b[0..<2]));          // 10 + 0 = 10
-    println(inner(a));               // [2]
+    println("{0}", sum(b[1..3]));           // 0 + 1 + 0 = 1
+    println("{0}", sum(b[0..<2]));          // 10 + 0 = 10
+    println("{0}", inner(a));               // [2]
 
     doubleAll(mut b[0..1]);        // only the first two elements
-    println(b);                      // [20, 0, 1, 0, 50]
+    println("{0}", b);                      // [20, 0, 1, 0, 50]
 
     // A slice for changing writes into the array.
     part := mut b[3..$];
     part[0] = 7;
-    println(b);                      // [20, 0, 1, 7, 50]
+    println("{0}", b);                      // [20, 0, 1, 7, 50]
 
     // 2D: dimensions in index order – 2 rows of 3.
     mut i32[2][3] grid = [0; 2, 3];
     grid[1][2] = 9;
-    println(grid);                   // [[0, 0, 0], [0, 0, 9]]
-    println(grid[0].len);         // 3
-    println(sum(grid[1]));           // a row is an `i32[]`
+    println("{0}", grid);                   // [[0, 0, 0], [0, 0, 9]]
+    println("{0}", grid[0].len);         // 3
+    println("{0}", sum(grid[1]));           // a row is an `i32[]`
 
     // foreach over numbers
     foreach (i in 1..3) {
-        println(i);
+        println("{0}", i);
     }
 
     // Arrays of structs are listed with commas (a struct is never copied by itself).
@@ -70,6 +70,6 @@ void fn main() {
         p.score += 10;
     }
     foreach (p in team) {
-        println(p.name + " " + p.score.toString());
+        println("{0}", p.name + " " + p.score.toString());
     }
 }

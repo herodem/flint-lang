@@ -1,0 +1,37 @@
+// std::console – printing to the standard output (like Rust's `print!` and
+// `println!`). It needs no heap, so it is in the prelude also with `--no-heap`;
+// a `#![noStd]` program has no standard output and cannot use it.
+//
+//     println("{0} has {1} points", name, points);
+//     print("no line end");
+//     println("");
+
+use std::fmt::{writeFormat, checkFormat};
+
+/// `print("{0} and {1}", a, b)`: writes the text to the standard output (like Rust's `print!`).
+pub void fn print<Args...>(const string fmt, Args... args) where Args : Printable {
+    const { checkFormat(fmt, args.len); }
+    unsafe {
+        mut w := own writerOut();
+        writeFormat(mut w, fmt, args...);
+        writerPrint(own w, false);
+    }
+}
+
+/// `println("{0} and {1}", a, b)`, `println("")`: the text and a line end (like Rust's `println!`).
+/// A line is never mixed with the output of other threads.
+pub void fn println<Args...>(const string fmt, Args... args) where Args : Printable {
+    const { checkFormat(fmt, args.len); }
+    unsafe {
+        mut w := own writerOut();
+        writeFormat(mut w, fmt, args...);
+        writerPrint(own w, true);
+    }
+}
+
+/// A `Writer` for the standard output: the buffer of this thread, kept from
+/// line to line (provided by the compiler; only inside `unsafe { }`).
+pub extern own Writer fn writerOut();
+/// Writes the text of the `Writer` to the standard output (with a line end) and frees it
+/// (provided by the compiler; only inside `unsafe { }`).
+pub extern void fn writerPrint(own Writer w, bool newline);

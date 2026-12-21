@@ -1,0 +1,5 @@
+// The prelude of a program without the heap (`--no-heap`): `std::core` and
+// printing. A `#![noStd]` module sees only `std::core`.
+
+pub use std::core::*;
+pub use std::console::{print, println};

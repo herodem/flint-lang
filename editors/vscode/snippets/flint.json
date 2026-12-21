@@ -120,7 +120,7 @@
       "\t\t$0",
       "\t}",
       "\tErr(${3:e}) => {",
-      "\t\tprint(${3:e});",
+      "\t\tprintln(\"{0}\", ${3:e});",
       "\t}",
       "}"
     ],
@@ -131,7 +131,7 @@
     "body": [
       "${1:s} := own string::format(\"${2:{0\\} is {1\\}}\", ${3:a}, ${4:b});"
     ],
-    "description": "Build text with string::format (C#-style {0}, {1,8}, {0:F2})"
+    "description": "Build text with format (C#-style {0}, {1,8}, {0:F2})"
   },
   "parse": {
     "prefix": "parse",
@@ -406,11 +406,11 @@
     "body": [
       "impl Printable for ${1:Point} {",
       "\tvoid fn write(this, mut Writer out) {",
-      "\t\tout.format(\"$2\", $3);",
+      "\t\twrite(mut out, \"$2\", $3);",
       "\t}",
       "}"
     ],
-    "description": "Make a struct printable (print, string::format)"
+    "description": "Make a struct printable (print, format)"
   },
   "option fn": {
     "prefix": "fnoption",
@@ -586,7 +586,7 @@
     "body": [
       "println(\"${1:{0\\} = {1\\}}\", ${2:a}, ${3:b});$0"
     ],
-    "description": "Print a formatted line (like string::format, no heap needed)"
+    "description": "Print a formatted line (like format, no heap needed)"
   },
   "set": {
     "prefix": "set",
@@ -772,7 +772,7 @@
     "body": [
       "foreach (item in fs::readDir(${1:\".\"}).unwrap()) {",
       "\tentry := own item.unwrap();",
-      "\t$0print(entry.fileName());",
+      "\t$0println(\"{0}\", entry.fileName());",
       "}"
     ],
     "description": "Go through the things in a folder (use std::fs;)"

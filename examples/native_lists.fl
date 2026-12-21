@@ -49,12 +49,12 @@ void fn main() {
     foreach (t in ["pear", "fig", "banana", "stop", "watermelon"]) {
         words.push(own String::from(t));
     }
-    println(longest(words));
+    println("{0}", longest(words));
     words[1] = own String::from("kiwi");
     foreach (mut w in words) {
         w.append("s");
     }
-    println(words);
+    println("{0}", words);
     mut i := 0;
     while (true) {
         tmp := own string::format("round {0}", i);
@@ -65,17 +65,17 @@ void fn main() {
         if (i > 3) {
             break;
         }
-        println(tmp);
+        println("{0}", tmp);
     }
     mut items := own List<Item>::new();
     items.push(own Item { name = own String::from("apple"), count = 3 });
     items.push(own Item { name = own String::from("plum"), count = 5 });
-    println(items);
+    println("{0}", items);
     items[0].count = 7;
     items[0].name = own String::from("APPLE");
-    println(items[0]);
+    println("{0}", items[0]);
     first := own items.remove(0);
-    println(first);
+    println("{0}", first);
     s := own String::from("bye");
     if (i > 0) {
         consume(own s);
@@ -85,11 +85,11 @@ void fn main() {
         Msg::Text(t) => { println("text {0}", t); }
         Msg::Quit => { println("quit"); }
     }
-    println(m);
+    println("{0}", m);
     found := own find(words, "c");
-    println(found);
-    println(find(words, "zzz").isNone());
-    println(found.or(own String::from("none")));
+    println("{0}", found);
+    println("{0}", find(words, "zzz").isNone());
+    println("{0}", found.or(own String::from("none")));
     mut grid := own List<List<i32>>::new();
     for (mut r := 0; r < 3; r++) {
         mut row := own List<i32>::new();
@@ -98,13 +98,14 @@ void fn main() {
         }
         grid.push(own row);
     }
-    println(grid);
-    println(grid[2][1]);
+    println("{0}", grid);
+    println("{0}", grid[2][1]);
     a := own List<i32>::of([1, 2]);
     b := own List<i32>::of([1, 2]);
-    println(a == b);
+    println("{0}", a == b);
     big := own Box::new(own Item { name = own String::from("boxed"), count = 1 });
-    println(big);
-    println(big.get().name);
+    println("{0}", big);
+    item := big.get();
+    println("{0}", item.name);
     println("stop at {0} with {1}", i, words[0]);
 }

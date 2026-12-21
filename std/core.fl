@@ -3,6 +3,7 @@
 // also without the heap (`--no-heap`). `std::prelude` passes it on.
 
 pub use std::mem::drop;
+pub use std::fmt::WriteFormat;
 
 // ----- The traits of the language -------------------------------------------
 // The compiler knows these traits by their path `std::core::...` and gives
@@ -497,14 +498,14 @@ pub trait Len {
 // inside `unsafe { }`. Text methods are built on them.
 
 /// The number of bytes of the text.
-pub extern usize fn textLen(string text);
+pub const extern usize fn textLen(string text);
 
 /// Byte `i` of the text (panics when `i` is out of the text).
-pub extern u8 fn textByte(string text, usize i);
+pub const extern u8 fn textByte(string text, usize i);
 
 /// Bytes `start` up to `end` (without it) as text; panics when the range is
 /// out of the text or does not start and end at the start of a character.
-pub extern string fn textSlice(string text, usize start, usize end);
+pub const extern string fn textSlice(string text, usize start, usize end);
 
 /// The bytes as text, without checking that they are UTF-8 (like Rust's
 /// `str::from_utf8_unchecked`): only inside `unsafe`.

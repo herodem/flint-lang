@@ -101,14 +101,14 @@ f64 fn twice<X>(X x) where X : Convert<f64> { return x.convert() * 2.0; }
 R fn conv<X, R>(X x) where X : Convert<R> where R : Copy { return x.convert(); }
 void fn main() {
     c := Celsius { deg = 100.0 };
-    println(c.convert());
-    println(twice(c));
-    println(c.again());
+    println("{0}", c.convert());
+    println("{0}", twice(c));
+    println("{0}", c.again());
     w := own Wrap<f64> { inner = 2.5 };
-    println(twice(w));
-    println(conv<Celsius, f64>(Celsius { deg = 0.0 }));
+    println("{0}", twice(w));
+    println("{0}", conv<Celsius, f64>(Celsius { deg = 0.0 }));
     n := own Wrap<i32> { inner = 7 };
-    println(n.again());
+    println("{0}", n.again());
 }
 "#);
     assert_eq!(out, "212\n424\n212\n5\n32\n7\n");
@@ -127,7 +127,7 @@ f64 fn three<X>(X x) where X : Convert { return 1.0; }
 f64 fn four<X>(X x) where X : Printable<i32> { return 1.0; }
 void fn main() {
     w := own Wrap<i32> { inner = 2 };
-    println(twice(w));
+    println("{0}", twice(w));
 }
 "#);
     assert!(err.contains("trait `Convert` needs 1 type argument(s): `Convert<T>`"), "{err}");
@@ -149,11 +149,11 @@ impl Make for Color { Color fn make() { return Color::Green; } i32 fn size() { r
 own T fn build<T>() where T : Make { return T::make(); }
 i32 fn sizeOf<T>() where T : Make { return T::size(); }
 void fn main() {
-    println(P::make().x);
+    println("{0}", P::make().x);
     q := build<P>();
-    println(q.x);
-    println(build<Color>());
-    println(sizeOf<P>() + sizeOf<Color>());
+    println("{0}", q.x);
+    println("{0}", build<Color>());
+    println("{0}", sizeOf<P>() + sizeOf<Color>());
 }
 "#);
     assert_eq!(out, "5\n5\nGreen\n3\n");
@@ -180,11 +180,11 @@ impl<T> Plus<T> for W<T> where T : Copy {
 own T::Output fn sum<T>(T a, T b) where T : Plus<T> { return a.plus(b); }
 void fn main() {
     a := V { x = 1 };
-    println(sum(a, a).x);
-    println(a.twice(a).x);
+    println("{0}", sum(a, a).x);
+    println("{0}", a.twice(a).x);
     w := W<f64> { v = 1.5 };
     t := w.plus(2.5);
-    println(t.1);
+    println("{0}", t.1);
 }
 "#);
     assert_eq!(out, "2\n2\n2.5\n");
@@ -222,11 +222,11 @@ copy struct P { i32 n; }
 impl Named for P { type Label = i32; i32 fn label(this) { return this.n; } }
 impl Loud for P { void fn hi(this) { println("hi"); } }
 impl Bump for P { void fn bump(this) { println("bump"); } }
-void fn both<T>(T x) where T : Loud where T::Label : Printable { x.hi(); println(x.label()); }
+void fn both<T>(T x) where T : Loud where T::Label : Printable { x.hi(); println("{0}", x.label()); }
 void fn twice<T>(mut T x) where T : Bump { x.bump(); x.bump(); }
 void fn main() {
     p := P { n = 7 };
-    println(p.shout());
+    println("{0}", p.shout());
     both(p);
     p.bump();
     mut q := P { n = 1 };
@@ -276,10 +276,10 @@ own T::Output fn twice<T>(T v) where T : Scale<f64> { return v.scale(2.0); }
 string fn nm<T>(T v) where T : Name<f64> { return v.name(); }
 void fn main() {
     v := V { x = 1.0, y = 2.0 };
-    println(v.scale(3.0).y);
-    println(v.scale(v));
-    println(twice(v).x);
-    println(nm(v));
+    println("{0}", v.scale(3.0).y);
+    println("{0}", v.scale(v));
+    println("{0}", twice(v).x);
+    println("{0}", nm(v));
 }
 "#);
     assert_eq!(out, "6\n5\n2\nf64\n");
@@ -289,7 +289,7 @@ struct V { i32 x; }
 impl Name<i32> for V { string fn name(this) { return "i32"; } }
 impl Name<f64> for V { string fn name(this) { return "f64"; } }
 impl Name<i32> for V { string fn name(this) { return "again"; } }
-void fn main() { v := own V { x = 1 }; println(v.name()); }
+void fn main() { v := own V { x = 1 }; println("{0}", v.name()); }
 "#);
     assert!(err.contains("already has `impl Name<i32>`"), "{err}");
     assert!(err.contains("has `name` from several impls"), "{err}");

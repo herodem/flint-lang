@@ -461,7 +461,7 @@ impl Walker<'_> {
                 self.expr(target);
                 self.expr(value);
             }
-            Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b),
+            Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => self.block(b),
         }
     }
 
@@ -473,6 +473,7 @@ impl Walker<'_> {
 
     fn expr(&mut self, e: &Spanned<Expr>) {
         match &e.0 {
+            Expr::Spread(n) => self.name_use(n, &e.1),
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
             Expr::Var(n) => self.name_use(n, &e.1),
             Expr::Own(i) | Expr::MutOf(i) | Expr::Unary(_, i) | Expr::Try(i) | Expr::Deref(i) => self.expr(i),

@@ -63,14 +63,14 @@ f64 fn total<T>(T s) where T : Shape {
 }
 void fn main() {
     q := own Sq { side = 2.0 };
-    println(q.twice());
-    println(total(q));
+    println(\"{0}\", q.twice());
+    println(\"{0}\", total(q));
     k := own Kind::Big(LIMIT);
     match (k) {
-        Big(n) => { println(n); }
+        Big(n) => { println(\"{0}\", n); }
         _ => { }
     }
-    println(q.side);
+    println(\"{0}\", q.side);
 }
 ";
 
@@ -120,13 +120,13 @@ fn hover_shows_type_and_declaration() {
 
 #[test]
 fn works_with_type_errors() {
-    let src = PROG.replace("println(q.side);", "i32 bad = \"x\";\n    println(q.side);");
+    let src = PROG.replace("println(\"{0}\", q.side);", "i32 bad = \"x\";\n    println(\"{0}\", q.side);");
     assert_eq!(def_line(&src, "side);", 0), Some(4));
 }
 
 #[test]
 fn works_with_parse_errors_by_text() {
-    let src = PROG.replace("println(q.side);", "println(q.side");
+    let src = PROG.replace("println(\"{0}\", q.side);", "println(q.side");
     assert_eq!(def_line(&src, "total(q)", 0), Some(10));
     assert_eq!(def_line(&src, "q.twice", 0), Some(14));
 }

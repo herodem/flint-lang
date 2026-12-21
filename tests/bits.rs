@@ -91,31 +91,31 @@ fn bit_operators_on_integers() {
 void fn main() {
     a := 12;
     b := 10;
-    println(a & b);
-    println(a | b);
-    println(a ^ b);
-    println(!a);
-    println(1 << 4);
-    println(-16 >> 2);
+    println("{0}", a & b);
+    println("{0}", a | b);
+    println("{0}", a ^ b);
+    println("{0}", !a);
+    println("{0}", 1 << 4);
+    println("{0}", -16 >> 2);
     u8 m = 0xF0;
-    println(!m);
-    println(m >> 4);
-    println(m << 1);
+    println("{0}", !m);
+    println("{0}", m >> 4);
+    println("{0}", m << 1);
     u32 big = 0x80000000;
-    println(big >> 31);
-    println(a & 1 == 0);
+    println("{0}", big >> 31);
+    println("{0}", a & 1 == 0);
     mut x := 5;
     x &= 4;
     x |= 3;
     x ^= 1;
     x <<= 2;
     x >>= 1;
-    println(x);
+    println("{0}", x);
     t := true;
-    println(t ^ true);
-    println(t | false);
+    println("{0}", t ^ true);
+    println("{0}", t | false);
     i64 n = 3;
-    println(1 << n);
+    println("{0}", 1 << n);
 }
 "#);
     assert_eq!(out, "8\n14\n6\n-13\n16\n-4\n15\n15\n224\n1\ntrue\n12\nfalse\ntrue\n8\n");
@@ -127,8 +127,8 @@ fn generics_still_close_with_two_angle_brackets() {
 use std::heap::List;
 void fn main() {
     List<List<i32>> l = own List<List<i32>>::new();
-    println(l.len());
-    println(8 >> 1 > 3);
+    println("{0}", l.len());
+    println("{0}", 8 >> 1 > 3);
 }
 "#);
     assert_eq!(out, "0\ntrue\n");
@@ -136,19 +136,19 @@ void fn main() {
 
 #[test]
 fn shift_too_far_stops_the_program() {
-    let err = run_fails("void fn main() {\n    mut s := 40;\n    println(1 << s);\n}\n");
+    let err = run_fails("void fn main() {\n    mut s := 40;\n    println(\"{0}\", 1 << s);\n}\n");
     assert!(err.contains("shift by 40 bits"), "{err}");
 }
 
 #[test]
 fn bit_operator_errors() {
-    let err = check_err("void fn main() {\n    b := 5;\n    println(~b);\n}\n");
+    let err = check_err("void fn main() {\n    b := 5;\n    println(\"{0}\", ~b);\n}\n");
     assert!(err.contains("no `~` operator") && err.contains("`!x`"), "{err}");
-    let err = check_err("void fn main() {\n    f := 1.5;\n    println(!f);\n}\n");
+    let err = check_err("void fn main() {\n    f := 1.5;\n    println(\"{0}\", !f);\n}\n");
     assert!(err.contains("`!` needs a `bool` or an integer"), "{err}");
-    let err = check_err("void fn main() {\n    f := 1.5;\n    println(f & 1.0);\n}\n");
+    let err = check_err("void fn main() {\n    f := 1.5;\n    println(\"{0}\", f & 1.0);\n}\n");
     assert!(err.contains("operator `&` cannot be used with `f64`"), "{err}");
-    let err = check_err("void fn main() {\n    f := 1.5;\n    println(f << 1);\n}\n");
+    let err = check_err("void fn main() {\n    f := 1.5;\n    println(\"{0}\", f << 1);\n}\n");
     assert!(err.contains("cannot apply `<<`"), "{err}");
 }
 
@@ -162,9 +162,9 @@ void fn main() {
     F |= 0b1010;
     F &= 0b0110;
     F ^= 1;
-    println(F);
+    println("{0}", F);
     B |= true;
-    println(B);
+    println("{0}", B);
 }
 "#);
     assert_eq!(out, "3\ntrue\n");
@@ -182,7 +182,7 @@ void fn main() {
     mut f := own Flags { bits = 1 };
     f |= 4;
     f <<= 1;
-    println(f.bits);
+    println("{0}", f.bits);
 }
 "#);
     assert_eq!(out, "10\n");

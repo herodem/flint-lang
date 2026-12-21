@@ -7,7 +7,7 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 use crate::ast::*;
-use crate::checker::{ConstArg, EnumRt, Info};
+use crate::checker::{ConstArg, ConstCall, EnumRt, Info};
 use crate::error::Diag;
 use crate::types::{parse_float_literal, parse_int_literal, Type};
 
@@ -250,6 +250,10 @@ struct Interpreter<'a> {
     globals: HashMap<String, Slot>,
     /// Values of the constant parameters (`N`) of each running generic function, innermost last.
     genv: Vec<HashMap<String, i128>>,
+    /// For every running call: the name of its pack parameter (`args` of `Args... args`).
+    packs: Vec<Option<String>>,
+    /// And the name of its pack of types (`Args`).
+    pack_type: Vec<Option<String>>,
     /// The constant parameters for the next `call_func` (taken from `this`).
     next_env: Option<HashMap<String, i128>>,
 }
@@ -259,6 +263,24 @@ type Window = (Slot, Vec<usize>, usize, usize);
 
 /// Runs `main` and returns the process exit code (`void fn main()` gives 0).
 pub fn run(program: &Program, info: &Info, options: HeapOptions) -> Result<i32, Diag> {
+    let mut it = interpreter(program, info, options)?;
+    let main = *it.funcs.get("main").expect("checker guarantees `main`");
+    let result = it.call_func(main, None, Vec::new(), &main.name.1);
+    rt::stop_terminal();
+    let code = match result? {
+        Value::Int(code, _) => code as i32,
+        _ => 0,
+    };
+    let mut kept = HashSet::new();
+    for g in it.globals.values() {
+        it.owned_blocks(&g.borrow(), &mut kept);
+    }
+    it.heap.report(&kept);
+    Ok(code)
+}
+
+/// An interpreter for the program, with its globals set.
+fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -> Result<Interpreter<'a>, Diag> {
     let mut funcs: HashMap<String, &Func> = program
         .funcs
         .iter()
@@ -315,7 +337,6 @@ pub fn run(program: &Program, info: &Info, options: HeapOptions) -> Result<i32, 
     for f in funcs.values() {
         collect_lambdas_block(&f.body, &mut lambdas);
     }
-    let main = *funcs.get("main").expect("checker guarantees `main`");
     let mut it = Interpreter {
         funcs,
         lambdas,
@@ -334,6 +355,8 @@ pub fn run(program: &Program, info: &Info, options: HeapOptions) -> Result<i32, 
         dollars: Vec::new(),
         globals: HashMap::new(),
         genv: vec![HashMap::new()],
+        packs: vec![None],
+        pack_type: vec![None],
         next_env: None,
     };
     // The globals get their values (known when compiling) before `main`, each
@@ -346,18 +369,217 @@ pub fn run(program: &Program, info: &Info, options: HeapOptions) -> Result<i32, 
         it.scopes.clear();
         it.globals.insert(g.name.0.clone(), slot(v));
     }
-    let result = it.call_func(main, None, Vec::new(), &main.name.1);
-    rt::stop_terminal();
-    let code = match result? {
-        Value::Int(code, _) => code as i32,
-        _ => 0,
-    };
-    let mut kept = HashSet::new();
-    for g in it.globals.values() {
-        it.owned_blocks(&g.borrow(), &mut kept);
+    Ok(it)
+}
+
+/// The name of a pack of types (`Args` of `Args... args`).
+fn pack_type_name(t: &TypeExpr) -> String {
+    match t {
+        TypeExpr::Named { name, .. } => name.clone(),
+        _ => String::new(),
     }
-    it.heap.report(&kept);
-    Ok(code)
+}
+
+/// Whether the block has a `const { }` block (also inside other statements).
+fn has_const_block(block: &Block) -> bool {
+    block.iter().any(|(s, _)| match s {
+        Stmt::ConstBlock(_) => true,
+        Stmt::If { then_block, else_block, .. } => has_const_block(then_block) || else_block.as_ref().is_some_and(has_const_block),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Foreach { body, .. } | Stmt::Unsafe(body) | Stmt::Block(body) => has_const_block(body),
+        Stmt::For { init, step, body, .. } => has_const_block(init) || has_const_block(step) || has_const_block(body),
+        Stmt::Match { arms, .. } => arms.iter().any(|a| has_const_block(&a.body)),
+        _ => false,
+    })
+}
+
+/// The `const { }` blocks of a block, in order.
+fn const_blocks<'b>(block: &'b Block, out: &mut Vec<&'b Block>) {
+    for (s, _) in block {
+        match s {
+            Stmt::ConstBlock(b) => out.push(b),
+            Stmt::If { then_block, else_block, .. } => {
+                const_blocks(then_block, out);
+                if let Some(b) = else_block {
+                    const_blocks(b, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Foreach { body, .. } | Stmt::Unsafe(body) | Stmt::Block(body) => const_blocks(body, out),
+            Stmt::For { init, step, body, .. } => {
+                const_blocks(init, out);
+                const_blocks(step, out);
+                const_blocks(body, out);
+            }
+            Stmt::Match { arms, .. } => arms.iter().for_each(|a| const_blocks(&a.body, out)),
+            _ => {}
+        }
+    }
+}
+
+/// The `const` declarations of a function body (`const string F = "{0}";`), in order.
+fn local_consts<'b>(block: &'b Block, out: &mut Vec<(&'b str, &'b Spanned<Expr>)>) {
+    for (s, _) in block {
+        match s {
+            Stmt::Const { name, value, .. } => out.push((&name.0, value)),
+            Stmt::If { then_block, else_block, .. } => {
+                local_consts(then_block, out);
+                if let Some(b) = else_block {
+                    local_consts(b, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Foreach { body, .. } | Stmt::Unsafe(body) | Stmt::Block(body) | Stmt::ConstBlock(body) => local_consts(body, out),
+            Stmt::For { init, step, body, .. } => {
+                local_consts(init, out);
+                local_consts(step, out);
+                local_consts(body, out);
+            }
+            Stmt::Match { arms, .. } => arms.iter().for_each(|a| local_consts(&a.body, out)),
+            _ => {}
+        }
+    }
+}
+
+/// Runs the `const { }` blocks when compiling (like Rust's inline `const`):
+/// for every call with the values of its `const` parameters and the number
+/// of values of its pack, also through calls that pass them on. A `panic`
+/// (or another runtime error) in one is a compile error at the call.
+pub fn const_checks(program: &Program, info: &Info) -> Vec<Diag> {
+    let mut errs = Vec::new();
+    let mut it = match interpreter(program, info, HeapOptions::default()) {
+        Ok(it) => it,
+        Err(_) => return errs,
+    };
+    // Which functions have `const { }` blocks, or call (with a const call) one that has.
+    let mut needs: HashSet<String> = it.funcs.iter().filter(|(_, f)| has_const_block(&f.body)).map(|(k, _)| k.clone()).collect();
+    loop {
+        let more: Vec<String> = info.const_calls.iter().filter(|c| needs.contains(&c.callee) && !needs.contains(&c.caller)).map(|c| c.caller.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        needs.extend(more);
+    }
+    let mut seen = HashSet::new();
+    // Functions without `const` parameters and packs: their blocks run once.
+    let mut keys: Vec<String> = needs.iter().cloned().collect();
+    keys.sort();
+    for k in &keys {
+        let f = it.funcs[k.as_str()];
+        if !f.params.iter().any(|p| p.const_span.is_some() || p.pack) {
+            it.visit_consts(k, Vec::new(), 0, None, &mut seen, &mut errs, 0);
+        }
+    }
+    errs
+}
+
+impl Interpreter<'_> {
+    /// Runs the `const { }` blocks of `key` with the values of its `const`
+    /// parameters (`bindings`) and `n` values in its pack, then those of the
+    /// functions it calls with them. Errors are reported at `top` (the call
+    /// in the program) when there is one.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_consts(&mut self, key: &str, bindings: Vec<(String, Value)>, n: usize, top: Option<&Span>, seen: &mut HashSet<String>, errs: &mut Vec<Diag>, depth: usize) {
+        if depth > 64 || !seen.insert(format!("{key}|{n}|{bindings:?}")) {
+            return;
+        }
+        let Some(&f) = self.funcs.get(key) else { return };
+        let pack = f.params.last().filter(|p| p.pack).map(|p| p.name.0.clone());
+        // The function's own `const` declarations can be used in its calls and blocks.
+        let mut bindings = bindings;
+        let mut consts = Vec::new();
+        local_consts(&f.body, &mut consts);
+        for (name, value) in consts {
+            let mut frame = Scope::default();
+            for (n, v) in &bindings {
+                frame.insert(n.clone(), slot(v.clone()));
+            }
+            self.scopes = vec![frame];
+            let v = self.eval(value);
+            self.scopes.clear();
+            match v {
+                Ok(v) => bindings.push((name.to_string(), deref(v))),
+                Err(_) => {}
+            }
+        }
+        let frame = || {
+            let mut frame = Scope::default();
+            for (name, v) in &bindings {
+                frame.insert(name.clone(), slot(v.clone()));
+            }
+            if let Some(p) = &pack {
+                frame.insert(p.clone(), slot(Value::Tuple(vec![Value::Void; n])));
+            }
+            frame
+        };
+        let mut blocks = Vec::new();
+        const_blocks(&f.body, &mut blocks);
+        for b in blocks {
+            self.scopes = vec![frame()];
+            self.packs.push(pack.clone());
+            self.genv.push(HashMap::new());
+            let r = self.exec_block(b);
+            self.genv.pop();
+            self.packs.pop();
+            self.scopes.clear();
+            if let Err(d) = r {
+                let short = if key.starts_with("std::") { key.rsplit("::").next().unwrap_or(key) } else { key };
+                let mut e = Diag::new(top.cloned().unwrap_or(d.span.clone()), format!("a check of `{short}` that runs when compiling fails: {}", d.msg.trim_start_matches("panic: ")));
+                if top.is_some() {
+                    e.label("in this call");
+                    e.note(d.span.clone(), "the check fails here");
+                }
+                errs.push(e);
+                return;
+            }
+        }
+        // The calls in `key` that get its values known when compiling.
+        let calls: Vec<ConstCall> = self.info.const_calls.iter().filter(|c| c.caller == key).cloned().collect();
+        for c in calls {
+            let Some(&g) = self.funcs.get(c.callee.as_str()) else { continue };
+            if !has_const_block(&g.body) && !self.info.const_calls.iter().any(|x| x.caller == c.callee) {
+                continue;
+            }
+            self.scopes = vec![frame()];
+            self.packs.push(pack.clone());
+            let mut vals = Vec::new();
+            let mut ok = true;
+            for (i, p) in g.params.iter().enumerate() {
+                if p.const_span.is_none() {
+                    continue;
+                }
+                let Some(a) = c.args.get(i) else { ok = false; break };
+                // A `const` parameter of a function the values are not known for (yet): later, through its calls.
+                if let Expr::Var(v) = &a.0 {
+                    if f.params.iter().any(|q| q.name.0 == *v && q.const_span.is_some()) && !bindings.iter().any(|(b, _)| b == v) {
+                        ok = false;
+                        break;
+                    }
+                }
+                match self.eval(a) {
+                    Ok(v) => vals.push((p.name.0.clone(), deref(v))),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            self.packs.pop();
+            self.scopes.clear();
+            if !ok {
+                continue;
+            }
+            let fixed = g.params.iter().filter(|p| !p.pack).count();
+            let spread = c.args.iter().any(|a| matches!(&a.0, Expr::Spread(_)) || matches!(&a.0, Expr::MutOf(i) if matches!(i.0, Expr::Spread(_))));
+            if spread && pack.is_none() {
+                continue;
+            }
+            // A pack given on (`inner(args...)`) is known only through the calls of `key`.
+            if spread && top.is_none() && f.params.iter().any(|p| p.pack) {
+                continue;
+            }
+            let m = if spread { n } else { c.args.len().saturating_sub(fixed) };
+            let at = top.cloned().unwrap_or(c.span.clone());
+            self.visit_consts(&c.callee, vals, m, Some(&at), seen, errs, depth + 1);
+        }
+    }
 }
 
 fn collect_lambdas_block<'a>(block: &'a Block, out: &mut HashMap<(usize, usize), &'a Func>) {
@@ -422,7 +644,7 @@ fn collect_lambdas_block<'a>(block: &'a Block, out: &mut HashMap<(usize, usize),
                 collect_lambdas_expr(target, out);
                 collect_lambdas_expr(value, out);
             }
-            Stmt::Unsafe(body) | Stmt::Block(body) => collect_lambdas_block(body, out),
+            Stmt::Unsafe(body) | Stmt::Block(body) | Stmt::ConstBlock(body) => collect_lambdas_block(body, out),
             Stmt::Break | Stmt::Continue | Stmt::Uninit { .. } => {}
         }
     }
@@ -701,6 +923,14 @@ impl<'a> Interpreter<'a> {
             }
         }
         self.genv.push(env);
+        // `Args... args`: the values after the fixed parameters are one tuple.
+        let mut args = args;
+        let pack = f.params.last().filter(|p| p.pack).map(|p| p.name.0.clone());
+        if pack.is_some() {
+            let rest = args.split_off((f.params.len() - 1).min(args.len()));
+            let rest: Vec<Value> = rest.into_iter().map(|v| self.unowned(v)).collect();
+            args.push(Value::Tuple(rest));
+        }
         // A `String` lent to a `string` parameter is read as its text.
         let args: Vec<Value> = f
             .params
@@ -717,7 +947,7 @@ impl<'a> Interpreter<'a> {
             .params
             .iter()
             .zip(args)
-            .map(|(p, v)| if p.mode == Mode::Own { v } else { self.unowned(v) })
+            .map(|(p, v)| if p.mode == Mode::Own || p.pack { v } else { self.unowned(v) })
             .collect();
         let this = match this {
             Some(t) if !self.own_receivers.contains(&(f as *const Func)) => Some(self.unowned(t)),
@@ -752,6 +982,16 @@ impl<'a> Interpreter<'a> {
             if name.starts_with("text") {
                 return self.text_intrinsic(name, args, call_span);
             }
+            if f.name.0 == "std::heap::writerString" {
+                let Some(Value::Str(t)) = args.into_iter().next().map(deref) else { unreachable!("checker guarantees a writer") };
+                return self.new_string(t, call_span);
+            }
+            if f.name.0.starts_with("std::fmt::") || f.name.0.starts_with("std::console::") {
+                return self.fmt_intrinsic(name, args, call_span);
+            }
+            if name == "read" || name == "write" {
+                return self.ptr_intrinsic(name, args, call_span);
+            }
             return self.atomic_intrinsic(name, args, call_span);
         }
         if let Some(name) = self.natives.get(&(f as *const Func)).cloned() {
@@ -761,6 +1001,8 @@ impl<'a> Interpreter<'a> {
             return r;
         }
         let saved = std::mem::take(&mut self.scopes);
+        self.packs.push(pack);
+        self.pack_type.push(f.params.last().filter(|p| p.pack).map(|p| pack_type_name(&p.ty.0)));
         let mut frame = Scope::default();
         if let Some(t) = this {
             frame.insert("this".to_string(), slot(t));
@@ -781,6 +1023,8 @@ impl<'a> Interpreter<'a> {
         }
 
         self.scopes = saved;
+        self.packs.pop();
+        self.pack_type.pop();
         self.genv.pop();
         self.depth -= 1;
         let result = match result {
@@ -908,6 +1152,18 @@ impl<'a> Interpreter<'a> {
         })
     }
 
+    /// Whether `name` is the pack parameter of the running call.
+    fn is_pack(&self, name: &str) -> bool {
+        self.packs.last().is_some_and(|p| p.as_deref() == Some(name))
+    }
+
+    /// The value of a variable as it is stored (a borrow stays a borrow).
+    fn read_var(&self, name: &str) -> Value {
+        let slot = self.find_slot(name).expect("checker guarantees the variable");
+        let v = slot.borrow().clone();
+        v
+    }
+
     fn run_foreach(&mut self, var: &Spanned<String>, iter: &ForeachIter, body: &Block) -> RResult<Flow> {
         match iter {
             ForeachIter::Range { lo, hi, inclusive } => {
@@ -928,6 +1184,21 @@ impl<'a> Interpreter<'a> {
                         return Ok(f);
                     }
                     i += 1;
+                }
+            }
+            ForeachIter::Items((Expr::Var(n), _)) if self.is_pack(n) => {
+                let Value::Tuple(items) = deref(self.read_var(n)) else { unreachable!("a pack is a tuple") };
+                let tname = self.pack_type.last().cloned().flatten();
+                for (k, v) in items.into_iter().enumerate() {
+                    // `Args` stands for the type of this value.
+                    if let Some(t) = &tname {
+                        if let Some(id) = self.genv.last().and_then(|e| e.get(&format!("{t}#{k}"))).copied() {
+                            self.genv.last_mut().unwrap().insert(t.clone(), id);
+                        }
+                    }
+                    if let Some(f) = self.run_round(&var.0, v, body)? {
+                        return Ok(f);
+                    }
                 }
             }
             ForeachIter::Items(e) => {
@@ -1158,6 +1429,8 @@ impl<'a> Interpreter<'a> {
                 self.drop_value(old, &target.1)?;
             }
             Stmt::Unsafe(body) | Stmt::Block(body) => return self.exec_block(body),
+            // Ran when the program was compiled.
+            Stmt::ConstBlock(_) => {}
         }
         Ok(Flow::Normal)
     }
@@ -1408,6 +1681,21 @@ impl<'a> Interpreter<'a> {
                 let v = self.eval(p)?;
                 self.ptr_target(v, span)?
             }
+            // A field of what a call gives (`best(a, b).name`, `l.get(1).unwrap().name`):
+            // a borrow it gives is followed, a new value lives for the statement.
+            Expr::Call(..) | Expr::MethodCall { .. } | Expr::Unary(..) | Expr::Binary(..) => {
+                let v = self.eval(&(e.clone(), span.clone()))?;
+                match v {
+                    Value::Ref(s, path) => (s, path),
+                    v => {
+                        let v = if is_fresh(e) { self.lend_temp(v) } else { v };
+                        match v {
+                            Value::Ref(s, path) => (s, path),
+                            v => (slot(v), Vec::new()),
+                        }
+                    }
+                }
+            }
             _ => unreachable!("checker guarantees a place"),
         })
     }
@@ -1490,7 +1778,8 @@ impl<'a> Interpreter<'a> {
         let key = if is_fresh(&index.0) { self.lend_temp(key) } else { key };
         let name: Rc<str> = match deref(this.clone()) {
             Value::Struct(name, _) => name,
-            v => builtin_name(&v).expect("checker guarantees a struct or a built-in type"),
+            Value::Enum(e, ..) => Rc::from(e.name.as_str()),
+            v => builtin_name(&v).expect("checker guarantees a struct, an enum or a built-in type"),
         };
         let k = format!("{name}::{method}");
         let f = *self.funcs.get(k.as_str()).expect("checker guarantees the indexer");
@@ -1601,6 +1890,7 @@ impl<'a> Interpreter<'a> {
     fn eval(&mut self, e: &Spanned<Expr>) -> RResult<Value> {
         let (expr, span) = e;
         match expr {
+            Expr::Spread(_) => unreachable!("a pack is given on only in a call"),
             Expr::Int(text) => {
                 let t = self.lit_type(span);
                 let v = parse_int_literal(text).expect("checked literal");
@@ -1938,6 +2228,11 @@ impl<'a> Interpreter<'a> {
                 };
                 Ok(Value::UInt(len as u128, Type::Usize))
             }
+            Expr::Field { base, field } if field.0 == "len" && matches!(&base.0, Expr::Var(n) if self.is_pack(n)) => {
+                let Expr::Var(n) = &base.0 else { unreachable!() };
+                let Value::Tuple(items) = deref(self.read_var(n)) else { unreachable!("a pack is a tuple") };
+                Ok(Value::UInt(items.len() as u128, Type::Usize))
+            }
             Expr::Field { .. } if self.is_borrow_site(span) => {
                 let (s, path) = self.expr_ref(e)?;
                 Ok(Value::Ref(s, path))
@@ -2099,37 +2394,11 @@ impl<'a> Interpreter<'a> {
             },
             Expr::Call(callee, args) => {
                 if let Expr::Var(name) = &callee.0 {
-                    // `print` writes without a line end, `println` with one (like Rust).
-                    if (name == "print" || name == "println") && args.is_empty() && self.find_slot(name).is_none() {
-                        println!();
-                        return Ok(Value::Void);
-                    }
-                    if (name == "print" || name == "println" || name == "panic") && args.len() > 1 && self.find_slot(name).is_none() {
+                    if name == "panic" && args.len() > 1 && self.find_slot(name).is_none() {
                         let text = self.format_args(args, span)?;
-                        if name == "print" {
-                            print!("{text}");
-                            return Ok(Value::Void);
-                        }
-                        if name == "println" {
-                            println!("{text}");
-                            return Ok(Value::Void);
-                        }
                         let mut d = runtime_error(span, format!("panic: {text}"));
                         d.label("the program stopped here");
                         return Err(d);
-                    }
-                    if (name == "print" || name == "println") && self.find_slot(name).is_none() {
-                        let v = self.eval(&args[0])?;
-                        let shown = self.show(deref(v.clone()), span)?;
-                        if name == "println" {
-                            println!("{shown}");
-                        } else {
-                            print!("{shown}");
-                        }
-                        if is_fresh(&args[0].0) {
-                            self.drop_value(v, span)?;
-                        }
-                        return Ok(Value::Void);
                     }
                     if name == "panic" && self.find_slot(name).is_none() {
                         let v = self.eval(&args[0])?;
@@ -2173,12 +2442,45 @@ impl<'a> Interpreter<'a> {
                 .get(&(*start, *end))
                 .expect("lambda was collected"),
         };
+        let values = self.eval_args(f, args)?;
+        self.call_func(f, this, values, span)
+    }
+
+    /// The values of the arguments of a call of `f`; `inner(args...)` gives on the
+    /// values of this function's pack (and their types at run time).
+    fn eval_args(&mut self, f: &Func, args: &[Spanned<Expr>]) -> RResult<Vec<Value>> {
         let mut values = Vec::with_capacity(args.len());
-        for (a, p) in args.iter().zip(&f.params) {
+        let variadic = f.params.last().is_some_and(|p| p.pack);
+        for (i, a) in args.iter().enumerate() {
+            let Some(p) = f.params.get(i).or(if variadic { f.params.last() } else { None }) else { break };
+            let spread = match &a.0 {
+                Expr::Spread(n) => Some(n),
+                Expr::MutOf(i) => match &i.0 {
+                    Expr::Spread(n) => Some(n),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(n) = spread {
+                // `inner(args...)`: the values of this function's pack, and their types at run time.
+                let Value::Tuple(items) = deref(self.read_var(n)) else { unreachable!("a pack is a tuple") };
+                let (outer, inner) = (self.pack_type.last().cloned().flatten(), f.params.last().map(|p| pack_type_name(&p.ty.0)));
+                if let (Some(outer), Some(inner)) = (outer, inner) {
+                    let mut env = self.next_env.take().unwrap_or_default();
+                    for k in 0..items.len() {
+                        if let Some(v) = self.genv.last().and_then(|e| e.get(&format!("{outer}#{k}"))).copied() {
+                            env.insert(format!("{inner}#{k}"), v);
+                        }
+                    }
+                    self.next_env = Some(env);
+                }
+                values.extend(items);
+                continue;
+            }
             let v = self.eval(a)?;
             values.push(if is_fresh(&a.0) && p.mode != Mode::Own { self.lend_temp(v) } else { v });
         }
-        self.call_func(f, this, values, span)
+        Ok(values)
     }
 
     fn method_call(
@@ -2200,6 +2502,10 @@ impl<'a> Interpreter<'a> {
                 return Ok(c);
             }
             _ => {}
+        }
+        if let Some(key) = self.info.builtin_statics.get(&(span.start, span.end)).cloned() {
+            // `string::format(...)`: a function from an `impl` for a built-in type.
+            return self.call_value(Value::Func(FnRef::Named(key)), None, args, span);
         }
         if self.info.enum_statics.contains_key(&(span.start, span.end)) {
             return self.enum_static(args, span);
@@ -2381,12 +2687,10 @@ impl<'a> Interpreter<'a> {
             (false, None, Some(v)) => v,
             _ => unreachable!("checker guarantees a valid receiver"),
         };
-        let mut values = Vec::with_capacity(args.len());
-        for (a, p) in args.iter().zip(&f.params) {
-            let v = self.eval(a)?;
-            values.push(if is_fresh(&a.0) && p.mode != Mode::Own { self.lend_temp(v) } else { v });
+        let values = self.eval_args(f, args)?;
+        if let Some(env) = self.env_of_this(&key, &this) {
+            self.next_env.get_or_insert_with(HashMap::new).extend(env);
         }
-        self.next_env = self.env_of_this(&key, &this);
         self.call_func(f, Some(this), values, span)
     }
 
@@ -2884,7 +3188,7 @@ fn binop(a: Value, op: BinOp, b: Value, span: &Span) -> RResult<Value> {
             let eq = values_equal(&a, &b);
             Ok(Value::Bool(if op == Eq { eq } else { !eq }))
         }
-        _ => unreachable!("checker guarantees matching operand types"),
+        (a, b) => unreachable!("checker guarantees matching operand types: {a:?} {op:?} {b:?} at {span:?}"),
     }
 }
 
@@ -3000,6 +3304,75 @@ fn builtin_name(v: &Value) -> Option<Rc<str>> {
 impl Interpreter<'_> {
     /// The text functions of std::core (`textLen`, `textByte`, `textSlice`):
     /// byte lengths and indexes of UTF-8 text, checked at run time.
+    /// The `Writer` functions of `std::fmt` (a `Writer` is a text being built).
+    fn fmt_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
+        let mut args = args.into_iter();
+        if name == "writerNew" || name == "writerOut" {
+            return Ok(Value::Str(String::new()));
+        }
+        let out = args.next().expect("checker guarantees the writer");
+        let text = |v: &Value| match deref(v.clone()) {
+            Value::Str(t) => t,
+            _ => String::new(),
+        };
+        match name {
+            "writerPrint" => {
+                let newline = matches!(args.next().map(deref), Some(Value::Bool(true)));
+                let t = text(&out);
+                if newline {
+                    println!("{t}");
+                } else {
+                    print!("{t}");
+                }
+                Ok(Value::Void)
+            }
+            "writerLen" => Ok(Value::UInt(text(&out).len() as u128, Type::Usize)),
+            "writerAlign" | "writeValue" => {
+                let piece = if name == "writeValue" {
+                    let v = deref(args.next().expect("checker guarantees the value"));
+                    let letter = index_value(deref(args.next().expect("letter"))) as u8;
+                    let digits = index_value(deref(args.next().expect("digits")));
+                    if letter == 0 {
+                        Some(self.show(v, span)?.to_string())
+                    } else {
+                        let sp = crate::format::Spec { letter: letter as char, digits: (digits >= 0).then_some(digits as usize) };
+                        let s = match &v {
+                            Value::Int(n, t) => crate::format::format_int(&crate::format::IntVal { neg: *n < 0, mag: n.unsigned_abs(), bits: int_bits(*t) }, &sp),
+                            Value::UInt(n, t) => crate::format::format_int(&crate::format::IntVal { neg: false, mag: *n, bits: int_bits(*t) }, &sp),
+                            Value::Float(x, t) => {
+                                crate::format::check_spec(&sp, crate::format::Kind::Float, t.name()).map_err(|m| runtime_error(span, m))?;
+                                let x = if *t == Type::F32 { *x as f32 as f64 } else { *x };
+                                crate::format::format_float(x, &sp)
+                            }
+                            _ => {
+                                let m = crate::format::check_spec(&sp, crate::format::Kind::Other, value_kind_name(&v)).err().unwrap_or_default();
+                                return Err(runtime_error(span, m));
+                            }
+                        };
+                        Some(s)
+                    }
+                } else {
+                    None
+                };
+                let Value::Ref(s, path) = out else { unreachable!("a `mut Writer` is lent") };
+                let (s, path) = follow_ref(s, path);
+                if let Value::Str(buf) = at_mut(&mut s.borrow_mut(), &path) {
+                    match piece {
+                        Some(p) => buf.push_str(&p),
+                        None => {
+                            let start = index_value(deref(args.next().expect("start"))) as usize;
+                            let width = index_value(deref(args.next().expect("width"))) as i64;
+                            let tail = buf.split_off(start.min(buf.len()));
+                            buf.push_str(&crate::format::align(tail, width));
+                        }
+                    }
+                }
+                Ok(Value::Void)
+            }
+            _ => Err(runtime_error(span, format!("the interpreter has no `{name}`"))),
+        }
+    }
+
     fn text_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
         if name == "textBytes" {
             let v = deref(self.as_text(args.into_iter().next().expect("checker guarantees the text")));

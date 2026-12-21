@@ -86,35 +86,35 @@ impl Comparable for Level {
 
 void fn main() {
     i32[5] a = [4, 8, 15, 16, 23];
-    println(find(a, 15));                 // Some(2)
-    println(find(a, 42));                 // None
-    println(find(a, 42).or(99));          // 99
-    println(findBoth(a, 4, 23));          // Some(4)
-    println(findBoth(a, 4, 5));           // None
+    println("{0}", find(a, 15));                 // Some(2)
+    println("{0}", find(a, 42));                 // None
+    println("{0}", find(a, 42).or(99));          // 99
+    println("{0}", findBoth(a, 4, 23));          // Some(4)
+    println("{0}", findBoth(a, 4, 5));           // None
 
     match (find(a, 16)) {
-        Some(i) => { println("16 is at " + i.toString()); }
+        Some(i) => { println("{0}", "16 is at " + i.toString()); }
         None => { println("no 16"); }
     }
 
     nick := nickname("Robert");
     if (nick.isSome()) {
-        println(nick);                    // Some(Bob)
+        println("{0}", nick);                    // Some(Bob)
     }
 
     Option<i32> nothing = None;
-    println(nothing == None);             // true
+    println("{0}", nothing == None);             // true
 
     t := own Tree::Leaf(7);
     Tree<string> p = own Tree::Pair("x", "y");
-    println(t.show());
-    println(p.show());
-    println(Tree<f64>::Empty.show());
+    println("{0}", t.show());
+    println("{0}", p.show());
+    println("{0}", Tree<f64>::Empty.show());
 
     s := own Shape::square(2.0);
-    println(s.area());                    // 4
-    println(s.describe());                // this is a square
-    println(Shape::Circle(1.0).describe()); // this is a circle
+    println("{0}", s.area());                    // 4
+    println("{0}", s.describe());                // this is a square
+    println("{0}", Shape::Circle(1.0).describe()); // this is a circle
 
-    println(Level::Low < Level::High);      // true
+    println("{0}", Level::Low < Level::High);      // true
 }

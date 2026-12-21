@@ -1,4 +1,4 @@
-// string::format – C#-style text formatting.
+// format – C#-style text formatting.
 // {0}, {1}, ... = the values after the text (counted from 0, may repeat).
 // {0,8} = width 8 aligned right, {0,-8} = aligned left.
 // {0:F2} = format: F/N/E/P for numbers, D/X for whole numbers.
@@ -13,7 +13,7 @@ void fn main() {
     name := "Eva";
     age := 21;
     greeting := own string::format("{0} is {1} years old. Hello, {0}!", name, age);
-    println(greeting);
+    println("{0}", greeting);
 
     // A small table.
     Item[3] items = own [
@@ -21,12 +21,12 @@ void fn main() {
         Item { name = "melon", count = 2, price = 2.75 },
         Item { name = "kiwi", count = 1250, price = 0.125 },
     ];
-    println(string::format("{0,-8}|{1,7}|{2,8}", "item", "count", "price"));
+    println("{0}", string::format("{0,-8}|{1,7}|{2,8}", "item", "count", "price"));
     foreach (it in items) {
-        println(string::format("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price));
+        println("{0}", string::format("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price));
     }
 
-    println(string::format("hex: {0:X} {0:x4}, padded: {1:D5}", 255, 42));
-    println(string::format("share: {0:P1}, big: {1:E2}", 0.256, 6022.0));
-    println(string::format("braces: {{ {0} }}", "ok"));
+    println("{0}", string::format("hex: {0:X} {0:x4}, padded: {1:D5}", 255, 42));
+    println("{0}", string::format("share: {0:P1}, big: {1:E2}", 0.256, 6022.0));
+    println("{0}", string::format("braces: {{ {0} }}", "ok"));
 }

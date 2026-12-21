@@ -41,9 +41,9 @@ void fn main() {
 
     match (parseScore("32")) {
         Ok(n) => { p.addPoints(n); }
-        Err(e) => { println("error: " + e); }
+        Err(e) => { println("{0}", "error: " + e); }
     }
-    println(string::format("{0} has {1} points", p.name, p.score));
+    println("{0}", string::format("{0} has {1} points", p.name, p.score));
 }
 ```
 

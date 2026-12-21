@@ -78,14 +78,14 @@ u64 fn h<T>(T v) where T : Hash {
 }
 void fn main() {
     mut s := own DefaultHasher::new();
-    println(s.finish());
+    println("{0}", s.finish());
     s.write("hello".bytes());
-    println(s.finish());
-    println(h(1));
-    println(h("abc"));
-    println(h('x'));
+    println("{0}", s.finish());
+    println("{0}", h(1));
+    println("{0}", h("abc"));
+    println("{0}", h('x'));
     i32[3] a = [1, 2, 3];
-    println(h(a));
+    println("{0}", h(a));
 
 }
 "#);
@@ -119,17 +119,17 @@ void fn main() {
     b.items.push(own P { name = own String::from("Ann"), age = 30 });
     b.items.push(own P { name = own String::from("Bob"), age = 40 });
     match (b.find("Bob")) {
-        Some(p) => { println(p.age); }
+        Some(p) => { println("{0}", p.age); }
         None => { println("none"); }
     }
-    println(b.find("X").isNone());
+    println("{0}", b.find("X").isNone());
     x := b.find("Ann");
-    println(x.unwrap().age);
+    println("{0}", x.unwrap().age);
     match (b.findMut("Ann")) {
         Some(p) => { p.age += 1; }
         None => {}
     }
-    println(b.find("Ann").unwrap().age);
+    println("{0}", b.find("Ann").unwrap().age);
 }
 "#);
     assert_eq!(out, "40\ntrue\n30\n31\n");
@@ -166,7 +166,7 @@ void fn main() {
     b.items.push(own P { name = own String::from("Ann"), age = 30 });
     x := b.find("Ann");
     b.items.push(own P { name = own String::from("Bob"), age = 40 });
-    println(x.unwrap().age);
+    println("{0}", x.unwrap().age);
 }
 "#, &["cannot return a borrow of the local variable `q`", "return a new value instead (`own ", "cannot lend `b` for changing because it is borrowed"]);
 }
@@ -182,27 +182,27 @@ void fn main() {
     l.push(own P { name = own String::from("Ann"), age = 30 });
     l.push(own P { name = own String::from("Bob"), age = 40 });
     l.push(own P { name = own String::from("Cyd"), age = 50 });
-    println(l.get(1).unwrap().name);
-    println(l.get(5).isNone());
-    println(l.first().unwrap().name);
-    println(l.last().unwrap().name);
+    println("{0}", l.get(1).unwrap().name);
+    println("{0}", l.get(5).isNone());
+    println("{0}", l.first().unwrap().name);
+    println("{0}", l.last().unwrap().name);
     match (l.getMut(0)) { Some(p) => { p.age = 31; } None => {} }
     match (l.lastMut()) { Some(p) => { p.age += 5; } None => {} }
-    println(l[0].age);
-    println(l[2].age);
+    println("{0}", l[0].age);
+    println("{0}", l[2].age);
     l.reverse();
-    println(l[0].name);
+    println("{0}", l[0].name);
     r := own l.swapRemove(0);
-    println(r.name);
-    println(l[0].name);
+    println("{0}", r.name);
+    println("{0}", l[0].name);
     l.swap(0, 1);
-    println(l[0].name);
+    println("{0}", l[0].name);
     l.truncate(1);
-    println(l.len());
+    println("{0}", l.len());
     mut n := own List<i32>::of([1, 2, 3]);
-    println(n.get(1).unwrap() + 10);
+    println("{0}", n.get(1).unwrap() + 10);
     mut List<i32> e = own List<i32>::new();
-    println(e.last().isNone());
+    println("{0}", e.last().isNone());
 }
 "#);
     assert_eq!(out, "Bob\ntrue\nAnn\nCyd\n31\n55\nCyd\nCyd\nAnn\nBob\n1\n12\ntrue\n");
@@ -215,37 +215,37 @@ fn hash_map_basics() {
 use std::heap::{HashMap, List};
 void fn main() {
     mut m := own HashMap<i32, String>::new();
-    println(m.insert(1, own String::from("one")).isNone());
+    println("{0}", m.insert(1, own String::from("one")).isNone());
     m.insert(2, own String::from("two"));
     m.insert(3, own String::from("three"));
-    println(m.len());
-    println(m.get(2).unwrap());
-    println(m.get(9).isNone());
+    println("{0}", m.len());
+    println("{0}", m.get(2).unwrap());
+    println("{0}", m.get(9).isNone());
     old := own m.insert(2, own String::from("dva"));
-    println(old.unwrap());
-    println(m[2]);
-    println(m.containsKey(3));
-    println(m.remove(1).unwrap());
-    println(m.containsKey(1));
-    println(m.len());
+    println("{0}", old.unwrap());
+    println("{0}", m[2]);
+    println("{0}", m.containsKey(3));
+    println("{0}", m.remove(1).unwrap());
+    println("{0}", m.containsKey(1));
+    println("{0}", m.len());
     mut i := 0;
     while (i < 100) { m.insert(i + 10, own i.toString()); i += 1; }
-    println(m.len());
-    println(m[57]);
+    println("{0}", m.len());
+    println("{0}", m[57]);
     i = 0;
     while (i < 100) { m.remove(i + 10); i += 2; }
-    println(m.len());
-    println(m[57]);
-    println(m.get(58).isNone());
-    foreach (e in m) { if (e.key() < 14) { println(e.value); } }
+    println("{0}", m.len());
+    println("{0}", m[57]);
+    println("{0}", m.get(58).isNone());
+    foreach (e in m) { if (e.key() < 14) { println("{0}", e.value); } }
     mut c := own HashMap<i32, i32>::new();
     mut n := c.get(5).or(0);
     c.insert(5, n + 1);
     n = c.get(5).or(0);
     c.insert(5, n + 1);
-    println(c[5]);
+    println("{0}", c[5]);
     match (m.getMut(3)) { Some(s) => { s.append("!"); } None => {} }
-    println(m[3]);
+    println("{0}", m[3]);
 }
 "#);
     assert_eq!(out, "true\n3\ntwo\ntrue\ntwo\ndva\ntrue\none\nfalse\n2\n102\n47\n52\n47\ntrue\nthree\ndva\n1\n3\n2\nthree!\n");
@@ -260,18 +260,18 @@ void fn main() {
     mut ages := own HashMap<String, i32>::new();
     ages.insert(own String::from("Bob"), 31);
     ages.insert(own String::from("Ann"), 27);
-    println(ages.get("Bob").or(0));
-    println(ages.containsKey("Ann"));
+    println("{0}", ages.get("Bob").or(0));
+    println("{0}", ages.containsKey("Ann"));
     key := own String::from("Ann");
-    println(ages.get(key).or(0));
-    println(ages.containsKey("Cyd"));
-    match (ages.getMut("Bob")) { Some(v) => { println(v); } None => {} }
-    println(ages.remove("Ann").or(0));
-    println(ages.len());
-    println(ages);
+    println("{0}", ages.get(key).or(0));
+    println("{0}", ages.containsKey("Cyd"));
+    match (ages.getMut("Bob")) { Some(v) => { println("{0}", v); } None => {} }
+    println("{0}", ages.remove("Ann").or(0));
+    println("{0}", ages.len());
+    println("{0}", ages);
     mut n := own HashMap<i32, String>::new();
     n.insert(1, own String::from("x"));
-    println(n.get(1).unwrap());
+    println("{0}", n.get(1).unwrap());
 }
 "#);
     assert_eq!(out, "31\ntrue\n27\nfalse\n31\n27\n1\n{Bob: 31}\nx\n");
@@ -284,45 +284,45 @@ fn hash_set_basics() {
 use std::heap::{HashMap, HashSet};
 void fn main() {
     mut s := own HashSet<String>::new();
-    println(s.insert(own String::from("a")));
-    println(s.insert(own String::from("b")));
-    println(s.insert(own String::from("a")));
-    println(s.len());
-    println(s.contains("a"));
-    println(s.contains("z"));
-    println(s.get("b").unwrap());
-    println(s);
-    println(s.remove("a"));
-    println(s.remove("a"));
-    println(s);
+    println("{0}", s.insert(own String::from("a")));
+    println("{0}", s.insert(own String::from("b")));
+    println("{0}", s.insert(own String::from("a")));
+    println("{0}", s.len());
+    println("{0}", s.contains("a"));
+    println("{0}", s.contains("z"));
+    println("{0}", s.get("b").unwrap());
+    println("{0}", s);
+    println("{0}", s.remove("a"));
+    println("{0}", s.remove("a"));
+    println("{0}", s);
     mut n := own HashSet<i32>::new();
     mut i := 0;
     while (i < 1000) { n.insert(i * 7 % 500); i += 1; }
-    println(n.len());
+    println("{0}", n.len());
     i = 0;
     while (i < 500) { n.remove(i); i += 3; }
-    println(n.len());
+    println("{0}", n.len());
     mut sum := 0;
     foreach (x in n) { sum += x; }
-    println(sum);
+    println("{0}", sum);
     mut m := own HashSet<i32>::new();
     i = 0;
     while (i < 500) { if (i % 3 != 0) { m.insert(i); } i += 1; }
-    println(m == n);
+    println("{0}", m == n);
     m.insert(1000);
-    println(m == n);
+    println("{0}", m == n);
     t := n.take(1);
-    println(t.unwrap());
+    println("{0}", t.unwrap());
     mut a := own HashMap<char, i32>::new();
     foreach (c in "hello world".bytes()) { cc := (char)c; v := a.get(cc).or(0); a.insert(cc, v + 1); }
-    println(a['l']);
-    println(a['o']);
+    println("{0}", a['l']);
+    println("{0}", a['o']);
     mut b := own HashMap<char, i32>::new();
     foreach (c in "dlrow olleh".bytes()) { cc := (char)c; v := b.get(cc).or(0); b.insert(cc, v + 1); }
-    println(a == b);
+    println("{0}", a == b);
     mut e := own HashSet<i32>::new();
-    println(e);
-    println(e.isEmpty());
+    println("{0}", e);
+    println("{0}", e.isEmpty());
 }
 "#);
     assert_eq!(out, "true\ntrue\nfalse\n2\ntrue\nfalse\nb\n{a, b}\ntrue\nfalse\n{b}\n500\n333\n83167\ntrue\nfalse\n1\n3\n2\ntrue\n{}\ntrue\n");
@@ -342,13 +342,13 @@ struct P { i32 x; }
 impl Equatable for P { bool fn equals(this, P o) { return this.x == o.x; } }
 void fn main() {
     s := own String::from("ab");
-    println(same(s, "ab"));
-    println(same(5, 5));
-    println(same(s, s));
+    println("{0}", same(s, "ab"));
+    println("{0}", same(5, 5));
+    println("{0}", same(s, s));
     p := own P { x = 1 };
-    println(same(p, p));
-    println(p.look().x);
-    println(s.look() == "ab");
+    println("{0}", same(p, p));
+    println("{0}", p.look().x);
+    println("{0}", s.look() == "ab");
 }
 "#);
     assert_eq!(out, "true\ntrue\ntrue\ntrue\n1\ntrue\n");
@@ -374,11 +374,11 @@ impl<T> Describe for T where T : Printable { void fn describe(this) { println("v
 void fn main() {
     n := own Name { text = own String::from("ab") };
     m := own Name { text = own String::from("ab") };
-    println(same(n, "ab"));
-    println(same(n, m));
-    println(twice(n, "ab"));
-    println(twice(n, m));
-    println(twice(n, "x"));
+    println("{0}", same(n, "ab"));
+    println("{0}", same(n, m));
+    println("{0}", twice(n, "ab"));
+    println("{0}", twice(n, m));
+    println("{0}", twice(n, "x"));
     5.describe();
     "hi".describe();
     x := 2.5;
@@ -395,45 +395,45 @@ fn maps_free_their_memory() {
 use std::heap::{HashMap, HashSet};
 void fn main() {
     mut s := own HashSet<String>::new();
-    println(s.insert(own String::from("a")));
-    println(s.insert(own String::from("b")));
-    println(s.insert(own String::from("a")));
-    println(s.len());
-    println(s.contains("a"));
-    println(s.contains("z"));
-    println(s.get("b").unwrap());
-    println(s);
-    println(s.remove("a"));
-    println(s.remove("a"));
-    println(s);
+    println("{0}", s.insert(own String::from("a")));
+    println("{0}", s.insert(own String::from("b")));
+    println("{0}", s.insert(own String::from("a")));
+    println("{0}", s.len());
+    println("{0}", s.contains("a"));
+    println("{0}", s.contains("z"));
+    println("{0}", s.get("b").unwrap());
+    println("{0}", s);
+    println("{0}", s.remove("a"));
+    println("{0}", s.remove("a"));
+    println("{0}", s);
     mut n := own HashSet<i32>::new();
     mut i := 0;
     while (i < 1000) { n.insert(i * 7 % 500); i += 1; }
-    println(n.len());
+    println("{0}", n.len());
     i = 0;
     while (i < 500) { n.remove(i); i += 3; }
-    println(n.len());
+    println("{0}", n.len());
     mut sum := 0;
     foreach (x in n) { sum += x; }
-    println(sum);
+    println("{0}", sum);
     mut m := own HashSet<i32>::new();
     i = 0;
     while (i < 500) { if (i % 3 != 0) { m.insert(i); } i += 1; }
-    println(m == n);
+    println("{0}", m == n);
     m.insert(1000);
-    println(m == n);
+    println("{0}", m == n);
     t := n.take(1);
-    println(t.unwrap());
+    println("{0}", t.unwrap());
     mut a := own HashMap<char, i32>::new();
     foreach (c in "hello world".bytes()) { cc := (char)c; v := a.get(cc).or(0); a.insert(cc, v + 1); }
-    println(a['l']);
-    println(a['o']);
+    println("{0}", a['l']);
+    println("{0}", a['o']);
     mut b := own HashMap<char, i32>::new();
     foreach (c in "dlrow olleh".bytes()) { cc := (char)c; v := b.get(cc).or(0); b.insert(cc, v + 1); }
-    println(a == b);
+    println("{0}", a == b);
     mut e := own HashSet<i32>::new();
-    println(e);
-    println(e.isEmpty());
+    println("{0}", e);
+    println("{0}", e.isEmpty());
 }
 "#);
     assert!(ok, "{err}");
@@ -448,7 +448,7 @@ fn map_key_must_borrow_as_argument() {
 use std::heap::HashMap;
 void fn main() {
     mut ages := own HashMap<String, i32>::new();
-    println(ages.get(5).or(0));
+    println("{0}", ages.get(5).or(0));
 }
 "#,
         &["`get` needs `String : Borrow<i32>` here"],
@@ -479,10 +479,10 @@ impl<T> Box2<T> {
 }
 void fn main() {
     b := own Box2<String> { v = own String::from("a") };
-    println(b.same("a"));
-    println(b.same("b"));
+    println("{0}", b.same("a"));
+    println("{0}", b.same("b"));
     c := own Box2<i32> { v = 4 };
-    println(c.same(4));
+    println("{0}", c.same(4));
 }
 "#,
     );
@@ -493,7 +493,7 @@ struct Box2<T> { T v; }
 impl<T> Box2<T> {
     bool fn same<Q>(this, Q q) where T : Borrow<Q> where Q : Equatable { return this.v.borrow() == q; }
 }
-void fn main() { c := own Box2<i32> { v = 4 }; println(c.same("x")); }
+void fn main() { c := own Box2<i32> { v = 4 }; println("{0}", c.same("x")); }
 "#,
         &["`same` needs `i32 : Borrow<string>` here"],
     );
@@ -509,14 +509,14 @@ use std::heap::HashMap;
 void fn main() {
     mut ages := own HashMap<String, i32>::new();
     ages.insert(own String::from("Bob"), 31);
-    println(ages["Bob"]);
+    println("{0}", ages["Bob"]);
     k := own String::from("Bob");
-    println(ages[k]);
+    println("{0}", ages[k]);
     mut m := own HashMap<u64, String>::new();
     m.insert(5, own String::from("five"));
-    println(m[5]);
+    println("{0}", m[5]);
     u64 x = 5;
-    println(m[x]);
+    println("{0}", m[x]);
 }
 "#);
     assert_eq!(out, "31\n31\nfive\nfive\n");
@@ -524,14 +524,14 @@ void fn main() {
 struct Bag { i32 x; }
 impl<Q> Index<Q> for Bag where Q : Printable { type Output = i32; i32 fn index(this, Q k) { return this.x; } }
 struct Two<T> { T v; }
-impl<T, U> Index<U> for Two<T> where U : Printable { type Output = T; T fn index(this, U k) { println(k); return this.v; } }
-void fn main() { b := own Bag { x = 3 }; println(b["q"]); t := own Two<i32> { v = 7 }; println(t["a"]); println(t[2.5]); }
+impl<T, U> Index<U> for Two<T> where U : Printable { type Output = T; T fn index(this, U k) { println("{0}", k); return this.v; } }
+void fn main() { b := own Bag { x = 3 }; println("{0}", b["q"]); t := own Two<i32> { v = 7 }; println("{0}", t["a"]); println("{0}", t[2.5]); }
 "#);
     assert_eq!(out, "3\na\n7\n2.5\n7\n");
     check_err(
         r#"
 use std::heap::HashMap;
-void fn main() { mut ages := own HashMap<String, i32>::new(); println(ages[5]); }
+void fn main() { mut ages := own HashMap<String, i32>::new(); println("{0}", ages[5]); }
 "#,
         &["`x[key]` needs `String : Borrow<i32>` here"],
     );
@@ -570,7 +570,7 @@ void fn main() {
     }
     println("{0} {1}", stats["a"].n, stats["c"].n);
     match (stats.entry(own String::from("b"))) {
-        Entry::Occupied(o) => { println("has {0} {1}", o.key(), o.get().n); mut x := own o; old := own x.insert(own Stat { n = 99 }); println(old.n); }
+        Entry::Occupied(o) => { println("has {0} {1}", o.key(), o.get().n); mut x := own o; old := own x.insert(own Stat { n = 99 }); println("{0}", old.n); }
         Entry::Vacant(v) => { println("no"); }
     }
     match (own stats.entry(own String::from("c"))) {
@@ -593,7 +593,7 @@ fn default_trait() {
 void fn main() {
     println("{0} {1} {2} [{3}]", make<i32>(), make<f64>(), make<bool>(), make<string>());
     a := make<u8[3]>();
-    println(a[2]);
+    println("{0}", a[2]);
 }
 "#);
     assert_eq!(out, "0 0 false []\n0\n");
@@ -624,15 +624,15 @@ void fn main() {
     s := own make<String>();
     println("[{0}] {1}", s, s.len());
     l := own make<List<i32>>();
-    println(l.len());
+    println("{0}", l.len());
     m := own make<HashMap<String, i32>>();
-    println(m.len());
+    println("{0}", m.len());
     h := own make<HashSet<u8>>();
-    println(h.len());
+    println("{0}", h.len());
     b := own make<Box<Point>>();
-    println(b.y);
+    println("{0}", b.y);
     p := own Point::default();
-    println(p.x);
+    println("{0}", p.x);
     mut counts := own HashMap<String, i32>::new();
     mut stats := own HashMap<string, Stats>::new();
     words := ["a", "b", "a"];

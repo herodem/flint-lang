@@ -222,7 +222,7 @@
     },
     "calls": {
       "patterns": [
-        { "name": "support.function.builtin.flint", "match": "\\b(println|print|panic|drop)\\b(?=\\s*\\()" },
+        { "name": "support.function.builtin.flint", "match": "\\b(println|print|panic|drop|format|write)\\b(?=\\s*\\()" },
         { "name": "support.function.builtin.result.flint", "match": "\\b(Ok|Err|Some)\\b(?=\\s*\\()" },
         { "name": "constant.language.none.flint", "match": "\\bNone\\b" },
         {

@@ -344,9 +344,16 @@ impl Loader<'_> {
             self.mods[i].uses.push(u);
         }
         // The prelude: every file sees the `pub` names of `std::prelude` (`String`,
-        // `drop`...) as if it had `use std::prelude::*;` (with `--no-heap`: `std::core`).
+        // `drop`...) as if it had `use std::prelude::*;` (with `--no-heap`: `std::preludeNoHeap`,
+        // in a `#![noStd]` module: `std::core`).
         // Its own declarations and its `use` win over them.
-        let prelude = if NO_HEAP.load(std::sync::atomic::Ordering::Relaxed) || self.mods[i].no_std { "core" } else { "prelude" };
+        let prelude = if self.mods[i].no_std {
+            "core"
+        } else if NO_HEAP.load(std::sync::atomic::Ordering::Relaxed) {
+            "preludeNoHeap"
+        } else {
+            "prelude"
+        };
         let module = self.files[self.mods[i].file].module.clone();
         if module != format!("std::{prelude}") {
             if let Some(target) = self.std_module(prelude) {
@@ -1683,13 +1690,14 @@ impl Renamer<'_> {
                 self.expr(target);
                 self.expr(value);
             }
-            Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b),
+            Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => self.block(b),
         }
     }
 
     fn expr(&mut self, e: &mut Spanned<Expr>) {
         let span = e.1.clone();
         match &mut e.0 {
+            Expr::Spread(_) => {}
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
             Expr::Var(n) => self.name(n, &span),
             Expr::Own(x) | Expr::MutOf(x) | Expr::Unary(_, x) | Expr::Try(x) | Expr::Deref(x) => self.expr(x),

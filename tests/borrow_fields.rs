@@ -75,14 +75,14 @@ i32 fn score(View v) { return v.p.score; }
 void fn main() {
     mut pl := own Player { name = own String::from("Ann"), score = 3 };
     v := own View { p = pl };
-    println(score(v));
-    println(v.p.name);
+    println("{0}", score(v));
+    println("{0}", v.p.name);
     mut e := own Edit { p = mut pl };
     e.p.score += 10;
     e.p.name.append("!");
-    println(e.p.score);
-    println(pl.score);
-    println(pl.name);
+    println("{0}", e.p.score);
+    println("{0}", pl.score);
+    println("{0}", pl.name);
 }
 "#);
     assert_eq!(out, "3\nAnn\n13\n13\nAnn!\n");
@@ -107,15 +107,15 @@ void fn main() {
     mut e := own Edit { p = mut pl, step = 2 };
     e.add();
     twice(mut e);
-    println(e.score());
+    println("{0}", e.score());
     q := mut e.release();
     q.score += 100;
-    println(pl.score);
+    println("{0}", pl.score);
     mut n := own String::from("x");
     h := own Holder { item = mut n };
-    println(h.get());
+    println("{0}", h.get());
     w := h.get();
-    println(w.len());
+    println("{0}", w.len());
 }
 "#);
     assert_eq!(out, "9\n109\nx\n1\n");
@@ -132,9 +132,9 @@ void fn main() {
     e.p.score += 10;
     e.p = mut b;
     e.p.score += 100;
-    println(e.p.name);
-    println(a.score);
-    println(b.score);
+    println("{0}", e.p.name);
+    println("{0}", a.score);
+    println("{0}", b.score);
 }
 "#);
     assert_eq!(out, "B\n11\n102\n");
@@ -157,7 +157,7 @@ void fn main() {
     give(mut k);
     mut k2 := own Pick::Right { p = mut a, bonus = 5 };
     give(mut k2);
-    println(a.score);
+    println("{0}", a.score);
 }
 "#);
     assert_eq!(out, "7\n");
@@ -168,17 +168,17 @@ const HEAD: &str = "struct Player { String name; i32 score; }\nstruct View { 'a 
 #[test]
 fn borrow_field_errors() {
     let main = |body: &str| format!("{HEAD}void fn main() {{\n    mut pl := own Player {{ name = own String::from(\"Ann\"), score = 3 }};\n{body}\n}}\n");
-    check_err(&main("    mut v := own View { p = pl };\n    v.p.score = 5;\n    println(v.p.score);"), &["cannot change `v.p.score`: `v.p` is a read borrow"]);
-    check_err(&main("    e := own Edit { p = mut pl };\n    println(pl.score);\n    e.p.name.append(\"x\");"), &["cannot use `pl` because it is lent for changing", "cannot call `append` on `e.p.name` (it changes `this`)"]);
+    check_err(&main("    mut v := own View { p = pl };\n    v.p.score = 5;\n    println(\"{0}\", v.p.score);"), &["cannot change `v.p.score`: `v.p` is a read borrow"]);
+    check_err(&main("    e := own Edit { p = mut pl };\n    println(\"{0}\", pl.score);\n    e.p.name.append(\"x\");"), &["cannot use `pl` because it is lent for changing", "cannot call `append` on `e.p.name` (it changes `this`)"]);
     check_err(&main("    e := own Edit { p = pl };"), &["field `p` keeps a borrow for changing, so the value must be lent with `mut`", "write `p = mut pl`"]);
-    check_err(&main("    v := own View { p = pl };\n    pl.score = 9;\n    println(v.p.score);"), &["cannot change `pl` because it is borrowed"]);
-    check_err(&main("    v := own View { p = Player { name = own String::from(\"B\"), score = 1 } };\n    println(v.p.score);"), &["field `p` keeps a borrow, but this is a new value"]);
+    check_err(&main("    v := own View { p = pl };\n    pl.score = 9;\n    println(\"{0}\", v.p.score);"), &["cannot change `pl` because it is borrowed"]);
+    check_err(&main("    v := own View { p = Player { name = own String::from(\"B\"), score = 1 } };\n    println(\"{0}\", v.p.score);"), &["field `p` keeps a borrow, but this is a new value"]);
     check_err(&main("    e := own Edit { p = mut pl };\n    f := own e.copy();"), &["a `Edit` cannot be copied: it keeps a borrow for changing"]);
-    check_err(&main("    e := own Edit { p = mut pl };\n    f := own Edit { p = mut pl };\n    println(e.p.score);"), &["cannot lend `pl` for changing because it is already lent for changing"]);
+    check_err(&main("    e := own Edit { p = mut pl };\n    f := own Edit { p = mut pl };\n    println(\"{0}\", e.p.score);"), &["cannot lend `pl` for changing because it is already lent for changing"]);
     // Like Rust: `&'a mut` cannot be handed out through `&mut self`.
     check_err(&format!("{HEAD}impl Edit {{ 'a mut Player fn grab(mut this) {{ return this.p; }} }}\nvoid fn main() {{ }}\n"), &["the result cannot borrow for `'a`", "take `own this`"]);
     // The borrow handed out by `own this` keeps `pl` lent.
-    check_err(&main("    e := own Edit { p = mut pl };\n    q := mut e.release();\n    println(pl.score);\n    q.score += 1;").replace("struct Edit { 'a mut Player p; }\n", "struct Edit { 'a mut Player p; }\nimpl Edit { 'a mut Player fn release(own this) { return this.p; } }\n"), &["cannot use `pl` because it is lent for changing"]);
+    check_err(&main("    e := own Edit { p = mut pl };\n    q := mut e.release();\n    println(\"{0}\", pl.score);\n    q.score += 1;").replace("struct Edit { 'a mut Player p; }\n", "struct Edit { 'a mut Player p; }\nimpl Edit { 'a mut Player fn release(own this) { return this.p; } }\n"), &["cannot use `pl` because it is lent for changing"]);
     // Through a value lent for reading, a borrow for changing can only be read.
     check_err(&format!("{HEAD}enum Pick {{ Left('a mut Player) }}\nvoid fn give(Pick k) {{ match (k) {{ Pick::Left(p) => {{ p.score += 1; }} }} }}\nvoid fn main() {{ }}\n"), &["cannot change `p.score`"]);
     check_err(&format!("{HEAD}struct Bad {{ mut Player p; }}\nvoid fn main() {{ }}\n"), &["'a mut Player p;"]);

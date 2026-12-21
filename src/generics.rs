@@ -102,6 +102,11 @@ pub(super) struct ImplInfo {
 }
 
 /// Whether the type written `t` names `name` (as a whole word: `Q` in `List<Q>`).
+pub(super) fn type_mentions(t: &TypeExpr, name: &str) -> bool {
+    mentions_name(t, name)
+}
+
+/// Whether the type written `t` names `name` (as a whole word: `Q` in `List<Q>`).
 fn mentions_name(t: &TypeExpr, name: &str) -> bool {
     type_expr_text(t).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name)
 }
@@ -2214,6 +2219,9 @@ impl Checker {
         what: String,
         key: String,
     ) -> (Ty, Vec<Origin>) {
+        if let Some(&pi) = self.fn_packs.get(&key) {
+            return self.variadic_call(g, pi, explicit, args, span, expected, what, key);
+        }
         let env = match explicit {
             Some(targs) => match self.resolve_gargs(&g.params, targs, span, &what) {
                 Some(gargs) => Self::env_of(&g.params, &gargs),
@@ -2247,6 +2255,160 @@ impl Checker {
         self.const_call(Some(&key), span, &what);
         self.set_call_effects(Some(key));
         self.call_with(ft, args, span, what, Vec::new())
+    }
+
+    /// `log("x =", x, 2.5)` of `void fn log<Args...>(Args... args)`: the
+    /// values after the fixed parameters go to the pack, each with its own
+    /// type, which must have the traits of the pack's `where`. `inner(args...)`
+    /// gives on the values of a pack of the function being checked.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn variadic_sig(
+        &mut self,
+        g: &GenericFn,
+        pi: usize,
+        explicit: Option<&[Spanned<TypeExpr>]>,
+        args: &[Spanned<Expr>],
+        span: &Span,
+        expected: Option<Ty>,
+        what: &str,
+        key: &str,
+    ) -> Option<(Vec<Ty>, Ty, Vec<Spanned<Expr>>)> {
+        let what = what.to_string();
+        let key = key.to_string();
+        let Type::Param(pp) = g.sig[pi].base else {
+            self.check_args_read(args);
+            return None;
+        };
+        let pack_name = g.params.iter().find(|(_, gp)| *gp == GP::Type(pp)).map(|p| p.0.clone()).unwrap_or_default();
+        let fixed: Vec<(String, GP)> = g.params.iter().filter(|(_, gp)| *gp != GP::Type(pp)).cloned().collect();
+        let is_spread = |a: &Spanned<Expr>| matches!(&a.0, Expr::Spread(_)) || matches!(&a.0, Expr::MutOf(i) if matches!(i.0, Expr::Spread(_)));
+        let spreads: Vec<&Spanned<Expr>> = args.iter().filter(|a| is_spread(a)).collect();
+        let plain_args: Vec<Spanned<Expr>> = args.iter().filter(|a| !is_spread(a)).cloned().collect();
+        if args.len() < pi || args[..pi].iter().any(is_spread) {
+            let e = self.err(span, format!("{what} needs at least {pi} argument(s) before the values of `{pack_name}...`"));
+            if args.len() < pi {
+                e.label(format!("{} given", args.len()));
+            }
+            self.check_args_read(&plain_args);
+            return None;
+        }
+        if let Some(t) = explicit {
+            if let Some(a) = t.first() {
+                self.err(&a.1, format!("the types of a variadic function are found from the values; write {what} without `<...>`"));
+            }
+            self.check_args_read(&plain_args);
+            return None;
+        }
+        let rest = &args[pi..];
+        if !spreads.is_empty() && rest.len() != 1 {
+            self.err(&spreads[0].1, "`args...` gives on all values of a pack, so it must be the only value after the fixed arguments");
+            self.check_args_read(&plain_args);
+            return None;
+        }
+        let Some(env) = (if fixed.is_empty() && pi == 0 {
+            Some(Env::default())
+        } else {
+            self.infer_generic_env(&fixed, &g.sig[..pi], g.ret, &args[..pi], span, expected, &what, &key)
+        }) else {
+            self.check_args_read(&plain_args);
+            return None;
+        };
+        let mut params: Vec<Ty> = g.sig[..pi].iter().map(|p| self.subst_ty(*p, &env)).collect();
+        let bounds_of = [(pack_name.clone(), GP::Type(pp))];
+        let spread_name = spreads.first().map(|a| match &a.0 {
+            Expr::MutOf(i) => match &i.0 {
+                Expr::Spread(n) => (n.clone(), true),
+                _ => (String::new(), true),
+            },
+            Expr::Spread(n) => (n.clone(), false),
+            _ => (String::new(), false),
+        });
+        if let Some((n, marked)) = spread_name {
+            let n = &n;
+            let at = &spreads[0].1;
+            let src = self.lookup(n).filter(|id| self.pack_vars.contains(id));
+            let Some(src) = src else {
+                self.err(at, format!("`{n}` is not a pack; `...` gives on the values of a parameter `Args... {n}`"));
+                self.check_args_read(&plain_args);
+                return None;
+            };
+            let smode = self.vars[src].param.unwrap_or(Mode::Read);
+            let want = g.sig[pi];
+            if want.reference == RefKind::Mut && smode != Mode::Mut {
+                self.err(at, format!("{what} changes its values, but `{n}` only reads them"))
+                    .help(format!("declare the parameter `mut ... {n}`"));
+            } else if want.reference == RefKind::Mut && !marked {
+                self.err(at, format!("{what} changes its values, so they are lent with `mut`"))
+                    .help(format!("write `mut {n}...`"));
+            } else if want.reference != RefKind::Mut && marked {
+                self.err(at, format!("{what} only reads its values; remove `mut`"))
+                    .help(format!("write `{n}...`"));
+            }
+            let st = self.vars[src].ty.base;
+            let mut e = env.clone();
+            e.types.insert(pp, st);
+            if !self.check_bounds(&bounds_of, &e, at, &what) {
+                self.check_args_read(&plain_args);
+                return None;
+            }
+            let ret = self.subst_ty(g.ret, &env);
+            if params.iter().any(|p| p.is_unknown()) || ret.is_unknown() {
+                self.check_args_read(&plain_args);
+                return None;
+            }
+            self.note_generic_call(&fixed, &env, span);
+            return Some((params, ret, plain_args));
+        }
+        let mut rt_args = Vec::new();
+        for (i, a) in rest.iter().enumerate() {
+            let t = self.peek_type(&strip_marker(a));
+            self.pack_types.insert((a.1.start, a.1.end), t.base);
+            if t.is_unknown() {
+                self.check_args_read(&plain_args);
+                return None;
+            }
+            let mut e = env.clone();
+            e.types.insert(pp, t.base);
+            if !self.check_bounds(&bounds_of, &e, &a.1, &what) {
+                self.check_args_read(&plain_args);
+                return None;
+            }
+            params.push(self.subst_ty(g.sig[pi], &e));
+            // `Args::default()` in the body: the type of each value at run time (`Args#0`, ...).
+            rt_args.extend(self.const_args(&[(format!("{pack_name}#{i}"), GP::Type(pp))], &e));
+        }
+        let ret = self.subst_ty(g.ret, &env);
+        if params.iter().any(|p| p.is_unknown()) || ret.is_unknown() {
+            self.check_args_read(&plain_args);
+            return None;
+        }
+        self.note_generic_call(&fixed, &env, span);
+        if !rt_args.is_empty() {
+            self.generic_args.entry((span.start, span.end)).or_default().extend(rt_args);
+        }
+        Some((params, ret, args.to_vec()))
+    }
+
+    /// `log("x =", x, 2.5)`: a call of a variadic function (see `variadic_sig`).
+    #[allow(clippy::too_many_arguments)]
+    fn variadic_call(
+        &mut self,
+        g: &GenericFn,
+        pi: usize,
+        explicit: Option<&[Spanned<TypeExpr>]>,
+        args: &[Spanned<Expr>],
+        span: &Span,
+        expected: Option<Ty>,
+        what: String,
+        key: String,
+    ) -> (Ty, Vec<Origin>) {
+        let Some((params, ret, call_args)) = self.variadic_sig(g, pi, explicit, args, span, expected, &what, &key) else {
+            return unknown();
+        };
+        let ft = Ty::value(intern_fn(params, ret));
+        self.const_call(Some(&key), span, &what);
+        self.set_call_effects(Some(key));
+        self.call_with(ft, &call_args, span, what, Vec::new())
     }
 
     /// `m.get(5)` / `m[5]` on a `HashMap<u64, ...>`: a number literal given to a

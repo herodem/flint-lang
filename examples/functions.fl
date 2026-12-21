@@ -20,15 +20,15 @@ Op fn make(bool neg) {
 
 void fn main() {
     i32 fn(i32) f = double;          // a named function as a value
-    println(f(21));                    // 42
+    println("{0}", f(21));                    // 42
 
-    println(apply(negate, 5));         // -5
-    println(make(false)(5));           // 10
+    println("{0}", apply(negate, 5));         // -5
+    println("{0}", make(false)(5));           // 10
 
     // lambdas: short form and block form
     triple := i32 fn(i32 x) => x * 3;
-    println(apply(triple, 5));         // 15
-    println(apply(i32 fn(i32 x) => {
+    println("{0}", apply(triple, 5));         // 15
+    println("{0}", apply(i32 fn(i32 x) => {
         if (x > 0) { return x; }
         return -x;
     }, -7));                         // 7
@@ -38,6 +38,6 @@ void fn main() {
 
     a := 7;
     x := a > 5 ? 1 : 0;              // ternary operator
-    println(x);                        // 1
-    println(a % 2 == 0 ? "sudé" : "liché");
+    println("{0}", x);                        // 1
+    println("{0}", a % 2 == 0 ? "sudé" : "liché");
 }

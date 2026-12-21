@@ -39,27 +39,27 @@ string fn describe(Color c) {
 
 void fn main() {
     c := Color::Blue;
-    println(c);                           // Blue
-    println(describe(c));                 // cold
+    println("{0}", c);                           // Blue
+    println("{0}", describe(c));                 // cold
     if (c == Color::Blue) {
         println("it is blue");
     }
 
     // Enum <-> number
-    println((u8)Status::Error);            // 255
+    println("{0}", (u8)Status::Error);            // 255
     mut u8 code = 2;
-    println((Status)code);                // Warning
+    println("{0}", (Status)code);                // Warning
     code = 42;
-    println((Status)code);                // Unknown (the default)
+    println("{0}", (Status)code);                // Unknown (the default)
 
     // `from` tells whether the number is a variant at all.
     match (Status::from(42)) {
-        Ok(s) => { println(s); }
-        Err(e) => { println(e); }         // 42 is not a value of Status
+        Ok(s) => { println("{0}", s); }
+        Err(e) => { println("{0}", e); }         // 42 is not a value of Status
     }
 
     Shape[3] shapes = own [Shape::Circle(1.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Point(1.0, 2.0)];
     foreach (s in shapes) {
-        println(s.toString() + " has area " + area(s).toString());
+        println("{0}", s.toString() + " has area " + area(s).toString());
     }
 }

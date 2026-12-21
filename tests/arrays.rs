@@ -71,14 +71,14 @@ fn arrays_example_runs() {
 
 #[test]
 fn literal_repeat_index_and_length() {
-    let out = run_ok("void fn main() { i32[3] a = [4, 5, 6]; b := [7; 2]; println(a[1]); println(a[$]); println(a[$ - 1]); println(b); println(a.len); }");
+    let out = run_ok("void fn main() { i32[3] a = [4, 5, 6]; b := [7; 2]; println(\"{0}\", a[1]); println(\"{0}\", a[$]); println(\"{0}\", a[$ - 1]); println(\"{0}\", b); println(\"{0}\", a.len); }");
     assert_eq!(out, "5\n6\n5\n[7, 7]\n3\n");
 }
 
 #[test]
 fn value_is_required() {
     // An array can get its value later, but every element needs one before it is used.
-    check_err("void fn main() { i32[3] a; println(a); }", &["`a` is used before it gets a value"]);
+    check_err("void fn main() { i32[3] a; println(\"{0}\", a); }", &["`a` is used before it gets a value"]);
     check_err("void fn main() { mut i32[3] a; a[0] = 1; }", &["`a` is used before it gets a value"]);
 }
 
@@ -96,50 +96,50 @@ fn repeat_needs_constant_and_copy_value() {
 
 #[test]
 fn constant_index_out_of_bounds_is_compile_error() {
-    check_err("void fn main() { a := [1, 2, 3]; println(a[3]); }", &["index 3 is out of bounds for `i32[3]`"]);
-    check_err("void fn main() { a := [1, 2, 3]; println(a[0..5]); }", &["the slice ends at 5"]);
+    check_err("void fn main() { a := [1, 2, 3]; println(\"{0}\", a[3]); }", &["index 3 is out of bounds for `i32[3]`"]);
+    check_err("void fn main() { a := [1, 2, 3]; println(\"{0}\", a[0..5]); }", &["the slice ends at 5"]);
 }
 
 #[test]
 fn index_out_of_bounds_at_run_time() {
-    let (ok, _, err) = flint("run", "void fn main() { a := [1, 2, 3]; mut i := 2; i++; println(a[i]); }");
+    let (ok, _, err) = flint("run", "void fn main() { a := [1, 2, 3]; mut i := 2; i++; println(\"{0}\", a[i]); }");
     assert!(!ok);
     assert!(err.contains("index 3 is out of bounds: the array has 3 elements"), "{err}");
 }
 
 #[test]
 fn ranges_inclusive_and_exclusive() {
-    let out = run_ok("i32 fn sum(i32[] s) { mut t := 0; foreach (x in s) { t += x; } return t; } void fn main() { a := [1, 2, 3, 4, 5]; println(sum(a[1..3])); println(sum(a[1..<3])); println(sum(a[0..$])); println(sum(a[2..$ - 1])); }");
+    let out = run_ok("i32 fn sum(i32[] s) { mut t := 0; foreach (x in s) { t += x; } return t; } void fn main() { a := [1, 2, 3, 4, 5]; println(\"{0}\", sum(a[1..3])); println(\"{0}\", sum(a[1..<3])); println(\"{0}\", sum(a[0..$])); println(\"{0}\", sum(a[2..$ - 1])); }");
     assert_eq!(out, "9\n5\n15\n7\n");
 }
 
 #[test]
 fn dollar_only_inside_brackets() {
-    check_err("void fn main() { println($); }", &["`$` (the last index) can only be used inside `[ ]`"]);
+    check_err("void fn main() { println(\"{0}\", $); }", &["`$` (the last index) can only be used inside `[ ]`"]);
 }
 
 #[test]
 fn elements_need_mut_array() {
     check_err("void fn main() { a := [1, 2, 3]; a[0] = 5; }", &["because `a` is not `mut`"]);
-    let out = run_ok("void fn main() { mut a := [1, 2, 3]; a[0] = 5; a[1] += 10; a[2]++; println(a); }");
+    let out = run_ok("void fn main() { mut a := [1, 2, 3]; a[0] = 5; a[1] += 10; a[2]++; println(\"{0}\", a); }");
     assert_eq!(out, "[5, 12, 4]\n");
 }
 
 #[test]
 fn arrays_of_copy_elements_are_copied() {
-    let out = run_ok("void fn main() { mut a := [1, 2]; mut b := a; b[0] = 9; println(a); println(b); }");
+    let out = run_ok("void fn main() { mut a := [1, 2]; mut b := a; b[0] = 9; println(\"{0}\", a); println(\"{0}\", b); }");
     assert_eq!(out, "[1, 2]\n[9, 2]\n");
 }
 
 #[test]
 fn slice_parameters_take_any_length() {
-    let out = run_ok("usize fn n(i32[] s) { return s.len; } void fn main() { println(n([1, 2])); println(n([0; 7])); }");
+    let out = run_ok("usize fn n(i32[] s) { return s.len; } void fn main() { println(\"{0}\", n([1, 2])); println(\"{0}\", n([0; 7])); }");
     assert_eq!(out, "2\n7\n");
 }
 
 #[test]
 fn mut_slice_writes_through() {
-    let out = run_ok("void fn zero(mut i32[] s) { foreach (mut x in s) { x = 0; } } void fn main() { mut a := [1, 2, 3, 4]; zero(mut a[1..2]); println(a); m := mut a[0..<1]; m[0] = 8; println(a); }");
+    let out = run_ok("void fn zero(mut i32[] s) { foreach (mut x in s) { x = 0; } } void fn main() { mut a := [1, 2, 3, 4]; zero(mut a[1..2]); println(\"{0}\", a); m := mut a[0..<1]; m[0] = 8; println(\"{0}\", a); }");
     assert_eq!(out, "[1, 0, 0, 4]\n[8, 0, 0, 4]\n");
 }
 
@@ -157,7 +157,7 @@ fn slice_marker_must_match_parameter() {
 #[test]
 fn slice_borrows_the_array() {
     check_err(
-        "void fn main() { mut a := [1, 2, 3]; s := a[0..1]; a[0] = 5; println(s[0]); }",
+        "void fn main() { mut a := [1, 2, 3]; s := a[0..1]; a[0] = 5; println(\"{0}\", s[0]); }",
         &["cannot change `a` because it is borrowed"],
     );
     check_err(
@@ -176,14 +176,14 @@ fn slices_cannot_be_stored() {
 
 #[test]
 fn two_dimensional_arrays() {
-    let out = run_ok("i32 fn total(i32[][3] m) { mut t := 0; foreach (row in m) { foreach (x in row) { t += x; } } return t; } void fn main() { mut i32[2][3] g = [[0; 3]; 2]; g[1][2] = 5; g[0][0] = 1; println(g); println(g.len); println(g[0].len); println(total(g)); i32[2][3] h = [1; 2, 3]; println(total(h)); }");
+    let out = run_ok("i32 fn total(i32[][3] m) { mut t := 0; foreach (row in m) { foreach (x in row) { t += x; } } return t; } void fn main() { mut i32[2][3] g = [[0; 3]; 2]; g[1][2] = 5; g[0][0] = 1; println(\"{0}\", g); println(\"{0}\", g.len); println(\"{0}\", g[0].len); println(\"{0}\", total(g)); i32[2][3] h = [1; 2, 3]; println(\"{0}\", total(h)); }");
     assert_eq!(out, "[[1, 0, 0], [0, 0, 5]]\n2\n3\n6\n6\n");
     check_err("void fn main() { i32[2][3] m = [0; 3, 2]; }", &["written in index order"]);
 }
 
 #[test]
 fn foreach_read_and_mut() {
-    let out = run_ok("void fn main() { mut a := [1, 2, 3]; foreach (mut x in a) { x *= 10; } foreach (x in a) { println(x); } }");
+    let out = run_ok("void fn main() { mut a := [1, 2, 3]; foreach (mut x in a) { x *= 10; } foreach (x in a) { println(\"{0}\", x); } }");
     assert_eq!(out, "10\n20\n30\n");
     check_err("void fn main() { a := [1, 2]; foreach (x in a) { x = 5; } }", &["foreach (mut x in ...)"]);
     check_err("void fn main() { b := [1, 2]; foreach (mut x in b) { x = 1; } }", &["`b` is not `mut`"]);
@@ -191,17 +191,17 @@ fn foreach_read_and_mut() {
 
 #[test]
 fn foreach_over_structs_borrows() {
-    let out = run_ok("struct P { string n; i32 hp; } void fn main() { mut ps := own [P { n = \"a\", hp = 1 }, P { n = \"b\", hp = 2 }]; foreach (mut p in ps) { p.hp += 1; } foreach (p in ps) { println(p.n); println(p.hp); } }");
+    let out = run_ok("struct P { string n; i32 hp; } void fn main() { mut ps := own [P { n = \"a\", hp = 1 }, P { n = \"b\", hp = 2 }]; foreach (mut p in ps) { p.hp += 1; } foreach (p in ps) { println(\"{0}\", p.n); println(\"{0}\", p.hp); } }");
     assert_eq!(out, "a\n2\nb\n3\n");
     check_err(
-        "void fn main() { mut names := own [own String::from(\"a\"), own String::from(\"b\")]; foreach (n in names) { names[0] = own String::from(\"x\"); println(n); } }",
+        "void fn main() { mut names := own [own String::from(\"a\"), own String::from(\"b\")]; foreach (n in names) { names[0] = own String::from(\"x\"); println(\"{0}\", n); } }",
         &["cannot change `names` because it is borrowed"],
     );
 }
 
 #[test]
 fn foreach_ranges_break_continue_return() {
-    let out = run_ok("i32 fn find(i32[] s, i32 v) { foreach (i in 0..<s.len) { if (s[i] == v) { return (i32)i; } } return -1; } void fn main() { foreach (i in 1..5) { if (i == 2) { continue; } if (i == 4) { break; } println(i); } println(find([5, 6, 7], 7)); println(find([5], 1)); }");
+    let out = run_ok("i32 fn find(i32[] s, i32 v) { foreach (i in 0..<s.len) { if (s[i] == v) { return (i32)i; } } return -1; } void fn main() { foreach (i in 1..5) { if (i == 2) { continue; } if (i == 4) { break; } println(\"{0}\", i); } println(\"{0}\", find([5, 6, 7], 7)); println(\"{0}\", find([5], 1)); }");
     assert_eq!(out, "1\n3\n2\n-1\n");
     check_err("void fn main() { foreach (mut i in 0..2) { } }", &["numbers of a range cannot be changed"]);
     check_err("void fn main() { x := 5; foreach (i in x) { } }", &["goes through arrays, slices and iterators"]);
@@ -210,12 +210,12 @@ fn foreach_ranges_break_continue_return() {
 #[test]
 fn elements_of_move_types() {
     check_err("void fn main() { names := own [own String::from(\"a\"), own String::from(\"b\")]; x := own names[0]; }", &["a single element cannot be taken out of an array"]);
-    let out = run_ok("string[2] fn make() { return [\"a\", \"b\"]; } void fn main() { n := make(); x := own String::from(n[1]); println(x); println(n == [\"a\", \"b\"]); }");
+    let out = run_ok("string[2] fn make() { return [\"a\", \"b\"]; } void fn main() { n := make(); x := own String::from(n[1]); println(\"{0}\", x); println(\"{0}\", n == [\"a\", \"b\"]); }");
     assert_eq!(out, "b\ntrue\n");
 }
 
 #[test]
 fn arrays_in_structs_and_methods() {
-    let out = run_ok("struct P { string name; i32[3] s; } impl P { void fn bump(mut this) { this.s[0] += 1; } } void fn main() { mut ps := own [P { name = \"a\", s = [1, 2, 3] }]; ps[0].bump(); ps[0].s[2] = 9; println(ps[0].s); }");
+    let out = run_ok("struct P { string name; i32[3] s; } impl P { void fn bump(mut this) { this.s[0] += 1; } } void fn main() { mut ps := own [P { name = \"a\", s = [1, 2, 3] }]; ps[0].bump(); ps[0].s[2] = 9; println(\"{0}\", ps[0].s); }");
     assert_eq!(out, "[2, 2, 9]\n");
 }

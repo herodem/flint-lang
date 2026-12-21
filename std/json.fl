@@ -1,0 +1,830 @@
+// std::json – JSON values: reading, writing and building them (like Rust's
+// `serde_json::Value`; in Rust that is a separate crate, not part of std).
+//
+//     use std::json;
+//     use std::json::Value;
+//
+//     v := own json::parse("{\"name\": \"Bob\", \"age\": 42, \"tags\": [\"a\", \"b\"]}").unwrap();
+//     println(v["name"].asStr().or("?"));     // Bob
+//     println(v["tags"][1]);                  // "b"
+//     println(v["missing"].isNull());         // true: a missing key or index gives `null`
+//     println(v.toStringPretty());
+//
+// An object keeps its keys in a `HashMap<String, Value>` (`Map`); writing it
+// goes through the keys in the order they were inserted (like serde_json with
+// `preserve_order`).
+
+use std::heap::{List, String, HashMap};
+use std::mem;
+
+/// The keys and values of a JSON object.
+pub type Map = HashMap<String, Value>;
+
+/// A number of JSON: a whole number that fits `u64` or `i64`, or a float
+/// (like `serde_json::Number`).
+pub copy enum Number {
+    /// A whole number of 0 or more.
+    PosInt(u64),
+    /// A whole number below 0.
+    NegInt(i64),
+    Float(f64),
+}
+
+impl Number {
+    /// The number as `i64` when it is whole and fits.
+    pub Option<i64> fn asI64(this) {
+        match (this) {
+            PosInt(n) => { if (n <= (u64)9223372036854775807) { return Some((i64)n); } return None; }
+            NegInt(n) => { return Some(n); }
+            Float(f) => { return None; }
+        }
+    }
+
+    /// The number as `u64` when it is whole and not below 0.
+    pub Option<u64> fn asU64(this) {
+        match (this) {
+            PosInt(n) => { return Some(n); }
+            _ => { return None; }
+        }
+    }
+
+    /// The number as `f64` (a big whole number may lose precision).
+    pub f64 fn asF64(this) {
+        match (this) {
+            PosInt(n) => { return (f64)n; }
+            NegInt(n) => { return (f64)n; }
+            Float(f) => { return f; }
+        }
+    }
+
+    pub bool fn isI64(this) { return this.asI64().isSome(); }
+    pub bool fn isU64(this) { return this.asU64().isSome(); }
+    pub bool fn isF64(this) {
+        match (this) {
+            Float(f) => { return true; }
+            _ => { return false; }
+        }
+    }
+}
+
+impl Printable for Number {
+    void fn write(this, mut Writer out) {
+        match (this) {
+            PosInt(n) => { out.write(n); }
+            NegInt(n) => { out.write(n); }
+            Float(f) => {
+                // Like serde_json (ryu): plain digits when the number has at most
+                // 16 digits before the point and at most 5 zeros after it,
+                // otherwise `1.8446744073709552e19`, `1e-7`.
+                e := own f.toExpString();
+                k := expOf(e);
+                if (k >= -5 && k < 16) {
+                    t := own f.toString();
+                    out.write(t);
+                    if (!t.contains(".")) { out.write(".0"); }
+                } else {
+                    out.write(e);
+                }
+            }
+        }
+    }
+}
+
+/// The exponent of `d.ddde±x` (0 for `inf`, `NaN`).
+i64 fn expOf(string text) {
+    match (text.find("e")) {
+        Some(at) => { return i64::parse(text[at + 1..<text.len()]).or(0); }
+        None => { return 0; }
+    }
+}
+
+impl Equatable for Number {
+    bool fn equals(this, Number other) {
+        match (this) {
+            PosInt(a) => { match (other) { PosInt(b) => { return a == b; } _ => { return false; } } }
+            NegInt(a) => { match (other) { NegInt(b) => { return a == b; } _ => { return false; } } }
+            Float(a) => { match (other) { Float(b) => { return a == b; } _ => { return false; } } }
+        }
+    }
+}
+
+/// A JSON value (like `serde_json::Value`).
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(List<Value>),
+    Object(Map),
+}
+
+/// What `v["missing"]` and `v[99]` give.
+static Value NULL = Value::Null;
+
+impl Value {
+    /// A text value: `Value::text("Bob")`.
+    pub own Value fn text(string text) {
+        return Value::String(own String::from(text));
+    }
+
+    /// A whole number: `Value::int(42)`.
+    pub own Value fn int(i64 n) {
+        if (n < 0) { return Value::Number(Number::NegInt(n)); }
+        return Value::Number(Number::PosInt((u64)n));
+    }
+
+    /// A whole number of 0 or more.
+    pub own Value fn uint(u64 n) {
+        return Value::Number(Number::PosInt(n));
+    }
+
+    /// A float. JSON has no NaN or infinity: those give `null` (like serde_json).
+    pub own Value fn float(f64 f) {
+        if (f != f || f - f != 0.0) { return Value::Null; }
+        return Value::Number(Number::Float(f));
+    }
+
+    /// An empty array; add values with `push`.
+    pub own Value fn array() {
+        return Value::Array(own List::new());
+    }
+
+    /// An empty object; add values with `insert`.
+    pub own Value fn object() {
+        return Value::Object(own HashMap::new());
+    }
+
+    /// Adds a value at the end of an array. Panics when this is not an array.
+    pub void fn push(mut this, own Value value) {
+        match (mut this) {
+            Array(items) => { items.push(own value); }
+            _ => { panic("json: `push` on a value that is not an array"); }
+        }
+    }
+
+    /// Puts a value under a key of an object; gives the value that was there.
+    /// Panics when this is not an object.
+    pub own Option<Value> fn insert(mut this, string key, own Value value) {
+        match (mut this) {
+            Object(map) => { return map.insert(own String::from(key), own value); }
+            _ => { panic("json: `insert` on a value that is not an object"); }
+        }
+    }
+
+    /// Takes the value under a key out of an object.
+    pub own Option<Value> fn remove(mut this, string key) {
+        match (mut this) {
+            Object(map) => { return map.remove(key); }
+            _ => { return None; }
+        }
+    }
+
+    /// The value under a key, for changing.
+    pub mut Option<Value> fn getMut(mut this, string key) {
+        match (mut this) {
+            Object(map) => { return map.getMut(key); }
+            _ => { return None; }
+        }
+    }
+
+    /// The value at an index of an array, for changing.
+    pub mut Option<Value> fn atMut(mut this, usize index) {
+        match (mut this) {
+            Array(items) => { return items.getMut(index); }
+            _ => { return None; }
+        }
+    }
+
+    /// The values of an array, for changing.
+    pub mut Option<List<Value>> fn asArrayMut(mut this) {
+        match (mut this) { Array(a) => { return Some(mut a); } _ => { return None; } }
+    }
+
+    /// The keys and values of an object, for changing.
+    pub mut Option<Map> fn asObjectMut(mut this) {
+        match (mut this) { Object(o) => { return Some(mut o); } _ => { return None; } }
+    }
+
+    /// Gives the value away and leaves `null` in its place (like serde_json's `take`).
+    pub own Value fn take(mut this) {
+        return mem::replace(mut this, Value::Null);
+    }
+
+    /// The value under a key of an object; `None` when this is not an object
+    /// or has no such key.
+    pub Option<Value> fn get(this, string key) {
+        match (this) {
+            Object(map) => { return map.get(key); }
+            _ => { return None; }
+        }
+    }
+
+    /// The value at an index of an array; `None` when this is not an array
+    /// or the index is too big.
+    pub Option<Value> fn at(this, usize index) {
+        match (this) {
+            Array(items) => { return items.get(index); }
+            _ => { return None; }
+        }
+    }
+
+    pub bool fn isNull(this) {
+        match (this) { Null => { return true; } _ => { return false; } }
+    }
+    pub bool fn isBool(this) {
+        match (this) { Bool(b) => { return true; } _ => { return false; } }
+    }
+    pub bool fn isNumber(this) {
+        match (this) { Number(n) => { return true; } _ => { return false; } }
+    }
+    pub bool fn isString(this) {
+        match (this) { String(s) => { return true; } _ => { return false; } }
+    }
+    pub bool fn isArray(this) {
+        match (this) { Array(a) => { return true; } _ => { return false; } }
+    }
+    pub bool fn isObject(this) {
+        match (this) { Object(o) => { return true; } _ => { return false; } }
+    }
+    pub bool fn isI64(this) {
+        return this.asI64().isSome();
+    }
+    pub bool fn isU64(this) {
+        return this.asU64().isSome();
+    }
+    pub bool fn isF64(this) {
+        match (this) { Number(n) => { return n.isF64(); } _ => { return false; } }
+    }
+
+    pub Option<bool> fn asBool(this) {
+        match (this) { Bool(b) => { return Some(b); } _ => { return None; } }
+    }
+
+    /// The number when this is a whole number that fits `i64`.
+    pub Option<i64> fn asI64(this) {
+        match (this) { Number(n) => { return n.asI64(); } _ => { return None; } }
+    }
+
+    /// The number when this is a whole number of 0 or more.
+    pub Option<u64> fn asU64(this) {
+        match (this) { Number(n) => { return n.asU64(); } _ => { return None; } }
+    }
+
+    /// Any number as `f64`.
+    pub Option<f64> fn asF64(this) {
+        match (this) { Number(n) => { return Some(n.asF64()); } _ => { return None; } }
+    }
+
+    /// The number of a number value.
+    pub Option<Number> fn asNumber(this) {
+        match (this) { Number(n) => { return Some(n); } _ => { return None; } }
+    }
+
+    /// The text of a string value (borrowed).
+    pub Option<string> fn asStr(this) {
+        match (this) { String(s) => { return Some(s.asStr()); } _ => { return None; } }
+    }
+
+    /// The values of an array (borrowed).
+    pub Option<List<Value>> fn asArray(this) {
+        match (this) { Array(a) => { return Some(a); } _ => { return None; } }
+    }
+
+    /// The keys and values of an object (borrowed).
+    pub Option<Map> fn asObject(this) {
+        match (this) { Object(o) => { return Some(o); } _ => { return None; } }
+    }
+
+    /// The value as compact JSON text (the same as `toString()`).
+    pub own String fn toJson(this) {
+        mut out := own String::new();
+        writeValue(this, mut out, false, 0);
+        return out;
+    }
+
+    /// The value as JSON text with new lines and two spaces of indentation.
+    pub own String fn toStringPretty(this) {
+        mut out := own String::new();
+        writeValue(this, mut out, true, 0);
+        return out;
+    }
+}
+
+/// `v["key"]`: the value under the key; `null` when this is not an object or
+/// has no such key (like serde_json).
+impl Index<string> for Value {
+    type Output = Value;
+    Value fn index(this, string key) {
+        match (this) {
+            Object(map) => {
+                match (map.get(key)) {
+                    Some(v) => { return v; }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        return NULL;
+    }
+}
+
+/// `v[0]`: the value at the index; `null` when this is not an array or the
+/// index is too big (like serde_json).
+impl Index<usize> for Value {
+    type Output = Value;
+    Value fn index(this, usize i) {
+        match (this) {
+            Array(items) => { if (i < items.len()) { return items[i]; } }
+            _ => {}
+        }
+        return NULL;
+    }
+}
+
+/// `v["key"] = own Value::int(1);`: the value under the key, for changing. A
+/// missing key gets `null` first, and `null` itself becomes an empty object
+/// (like serde_json). Panics when this is another kind of value.
+impl IndexMut<string> for Value {
+    type Output = Value;
+    mut Value fn indexMut(mut this, string key) {
+        if (this.isNull()) {
+            this = own Value::Object(own HashMap::new());
+        }
+        match (mut this) {
+            Object(map) => { return map.entry(own String::from(key)).orInsert(Value::Null); }
+            _ => { panic("json: cannot index into a value that is not an object with a key"); }
+        }
+    }
+}
+
+/// `v[0] = own Value::int(1);`: the value at the index, for changing. Panics
+/// when this is not an array or the index is too big (like serde_json).
+impl IndexMut<usize> for Value {
+    type Output = Value;
+    mut Value fn indexMut(mut this, usize i) {
+        match (mut this) {
+            Array(items) => {
+                if (i >= items.len()) { panic("json: index {0} is out of bounds of an array of {1} values", i, items.len()); }
+                return items[i];
+            }
+            _ => { panic("json: cannot index into a value that is not an array with a number"); }
+        }
+    }
+}
+
+/// Compact JSON text: `println(v)`, `v.toString()`.
+impl Printable for Value {
+    void fn write(this, mut Writer out) {
+        t := own this.toJson();
+        out.write(t);
+    }
+}
+
+impl Equatable for Value {
+    bool fn equals(this, Value other) {
+        match (this) {
+            Null => { return other.isNull(); }
+            Bool(a) => { match (other) { Bool(b) => { return a == b; } _ => { return false; } } }
+            Number(a) => { match (other) { Number(b) => { return a == b; } _ => { return false; } } }
+            String(a) => { match (other) { String(b) => { return a == b; } _ => { return false; } } }
+            Array(a) => {
+                match (other) {
+                    Array(b) => {
+                        if (a.len() != b.len()) { return false; }
+                        for (mut usize i = 0; i < a.len(); i++) {
+                            if (a[i] != b[i]) { return false; }
+                        }
+                        return true;
+                    }
+                    _ => { return false; }
+                }
+            }
+            Object(a) => {
+                match (other) {
+                    Object(b) => {
+                        if (a.len() != b.len()) { return false; }
+                        foreach (e in a) {
+                            match (b.get(e.key())) {
+                                Some(w) => { if (e.value != w) { return false; } }
+                                None => { return false; }
+                            }
+                        }
+                        return true;
+                    }
+                    _ => { return false; }
+                }
+            }
+        }
+    }
+}
+
+impl Default for Value {
+    own Value fn default() { return Value::Null; }
+}
+
+// ---------------------------------------------------------------- writing
+
+void fn newline(mut String out, bool pretty, usize depth) {
+    if (!pretty) { return; }
+    out.append("\n");
+    for (mut usize i = 0; i < depth; i++) {
+        out.append("  ");
+    }
+}
+
+const string HEX = "0123456789abcdef";
+
+/// Writes `text` as a JSON string with quotes and escapes.
+void fn writeText(string text, mut String out) {
+    out.append("\"");
+    b := text.bytes();
+    mut usize start = 0;
+    for (mut usize i = 0; i < b.len; i++) {
+        c := b[i];
+        if (c == b'"' || c == b'\\' || c < 32) {
+            out.append(text[start..<i]);
+            if (c == b'"') { out.append("\\\""); }
+            else if (c == b'\\') { out.append("\\\\"); }
+            else if (c == b'\n') { out.append("\\n"); }
+            else if (c == b'\r') { out.append("\\r"); }
+            else if (c == b'\t') { out.append("\\t"); }
+            else if (c == 8) { out.append("\\b"); }
+            else if (c == 12) { out.append("\\f"); }
+            else {
+                out.append("\\u00");
+                hi := (usize)(c / 16);
+                lo := (usize)(c % 16);
+                out.append(HEX[hi..<hi + 1]);
+                out.append(HEX[lo..<lo + 1]);
+            }
+            start = i + 1;
+        }
+    }
+    out.append(text[start..<b.len]);
+    out.append("\"");
+}
+
+void fn writeValue(Value v, mut String out, bool pretty, usize depth) {
+    match (v) {
+        Null => { out.append("null"); }
+        Bool(b) => { out.append(b ? "true" : "false"); }
+        Number(n) => {
+            t := own n.toString();
+            out.append(t);
+        }
+        String(s) => { writeText(s, mut out); }
+        Array(items) => {
+            if (items.len() == 0) { out.append("[]"); return; }
+            out.append("[");
+            for (mut usize i = 0; i < items.len(); i++) {
+                if (i > 0) { out.append(","); }
+                newline(mut out, pretty, depth + 1);
+                writeValue(items[i], mut out, pretty, depth + 1);
+            }
+            newline(mut out, pretty, depth);
+            out.append("]");
+        }
+        Object(map) => {
+            if (map.len() == 0) { out.append("{}"); return; }
+            out.append("{");
+            mut first := true;
+            foreach (e in map) {
+                if (!first) { out.append(","); }
+                first = false;
+                newline(mut out, pretty, depth + 1);
+                writeText(e.key(), mut out);
+                out.append(pretty ? ": " : ":");
+                writeValue(e.value, mut out, pretty, depth + 1);
+            }
+            newline(mut out, pretty, depth);
+            out.append("}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- reading
+
+/// An error of `parse`: what is wrong and where (line and column from 1,
+/// the column counts bytes like serde_json).
+pub struct Error {
+    String text;
+    usize ln;
+    usize col;
+}
+
+impl Error {
+    /// What is wrong: `expected value`.
+    pub string fn message(this) { return this.text.asStr(); }
+    /// The line, from 1.
+    pub usize fn line(this) { return this.ln; }
+    /// The column, from 1.
+    pub usize fn column(this) { return this.col; }
+}
+
+/// `expected value at line 1 column 5` (like serde_json).
+impl Printable for Error {
+    void fn write(this, mut Writer out) {
+        out.format("{0} at line {1} column {2}", this.text, this.ln, this.col);
+    }
+}
+
+/// Reads JSON text into a value (like `serde_json::from_str`). Only white
+/// space may follow the value.
+pub own Result<Value, Error> fn parse(string text) {
+    mut p := own Parser { text = text, at = 0, line = 1, lineStart = 0 };
+    v := try p.value(0);
+    p.skipSpace();
+    if (p.at < text.len()) {
+        return Err(own p.error("trailing characters"));
+    }
+    return Ok(own v);
+}
+
+/// How deep arrays and objects may be nested (like serde_json's limit).
+const usize MAX_DEPTH = 128;
+
+struct Parser {
+    string text;
+    usize at;
+    usize line;
+    usize lineStart;
+}
+
+impl Parser {
+    own Error fn error(this, string message) {
+        return Error { text = own String::from(message), ln = this.line, col = this.at - this.lineStart + 1 };
+    }
+
+    /// An error at the byte before the current one (the byte just read).
+    own Error fn errorBack(mut this, string message) {
+        if (this.at > this.lineStart) { this.at--; }
+        return this.error(message);
+    }
+
+    bool fn atEnd(this) { return this.at >= this.text.len(); }
+
+    u8 fn peek(this) { return this.text.bytes()[this.at]; }
+
+    void fn skipSpace(mut this) {
+        b := this.text.bytes();
+        while (this.at < b.len) {
+            c := b[this.at];
+            if (c == b'\n') {
+                this.at++;
+                this.line++;
+                this.lineStart = this.at;
+            } else if (c == b' ' || c == b'\t' || c == b'\r') {
+                this.at++;
+            } else {
+                break;
+            }
+        }
+    }
+
+    own Result<Value, Error> fn value(mut this, usize depth) {
+        this.skipSpace();
+        if (this.atEnd()) { return Err(own this.error("EOF while parsing a value")); }
+        c := this.peek();
+        if (c == b'n') { try this.word("null"); return Ok(Value::Null); }
+        if (c == b't') { try this.word("true"); return Ok(Value::Bool(true)); }
+        if (c == b'f') { try this.word("false"); return Ok(Value::Bool(false)); }
+        if (c == b'"') {
+            s := try this.quoted();
+            return Ok(Value::String(own s));
+        }
+        if (c == b'-' || (c >= b'0' && c <= b'9')) { return this.number(); }
+        if (c == b'[' || c == b'{') {
+            if (depth >= MAX_DEPTH) { return Err(own this.error("recursion limit exceeded")); }
+            if (c == b'[') { return this.array(depth + 1); }
+            return this.object(depth + 1);
+        }
+        return Err(own this.error("expected value"));
+    }
+
+    own Result<void, Error> fn word(mut this, string w) {
+        wb := w.bytes();
+        b := this.text.bytes();
+        for (mut usize i = 0; i < wb.len; i++) {
+            if (this.at >= b.len) { return Err(own this.error("EOF while parsing a value")); }
+            if (b[this.at] != wb[i]) { return Err(own this.error("expected ident")); }
+            this.at++;
+        }
+        return Ok();
+    }
+
+    own Result<Value, Error> fn number(mut this) {
+        b := this.text.bytes();
+        start := this.at;
+        mut float := false;
+        if (b[this.at] == b'-') { this.at++; }
+        if (this.at >= b.len) { return Err(own this.error("EOF while parsing a value")); }
+        if (b[this.at] == b'0') {
+            this.at++;
+            if (this.at < b.len && b[this.at] >= b'0' && b[this.at] <= b'9') {
+                return Err(own this.error("invalid number"));
+            }
+        } else if (b[this.at] >= b'1' && b[this.at] <= b'9') {
+            while (this.at < b.len && b[this.at] >= b'0' && b[this.at] <= b'9') { this.at++; }
+        } else {
+            return Err(own this.error("invalid number"));
+        }
+        if (this.at < b.len && b[this.at] == b'.') {
+            float = true;
+            this.at++;
+            if (this.at >= b.len || b[this.at] < b'0' || b[this.at] > b'9') {
+                return Err(own this.error("invalid number"));
+            }
+            while (this.at < b.len && b[this.at] >= b'0' && b[this.at] <= b'9') { this.at++; }
+        }
+        if (this.at < b.len && (b[this.at] == b'e' || b[this.at] == b'E')) {
+            float = true;
+            this.at++;
+            if (this.at < b.len && (b[this.at] == b'+' || b[this.at] == b'-')) { this.at++; }
+            if (this.at >= b.len || b[this.at] < b'0' || b[this.at] > b'9') {
+                return Err(own this.error("invalid number"));
+            }
+            while (this.at < b.len && b[this.at] >= b'0' && b[this.at] <= b'9') { this.at++; }
+        }
+        t := this.text[start..<this.at];
+        if (!float) {
+            if (b[start] == b'-') {
+                match (i64::parse(t)) {
+                    Ok(n) => { return Ok(Value::Number(Number::NegInt(n))); }
+                    Err(e) => {}
+                }
+            } else {
+                match (u64::parse(t)) {
+                    Ok(n) => { return Ok(Value::Number(Number::PosInt(n))); }
+                    Err(e) => {}
+                }
+            }
+        }
+        match (f64::parse(t)) {
+            Ok(f) => {
+                if (f - f != 0.0) {
+                    this.at = start;
+                    return Err(own this.error("number out of range"));
+                }
+                if (!float && f == 0.0) { return Ok(Value::Number(Number::PosInt(0))); }
+                return Ok(Value::Number(Number::Float(f)));
+            }
+            Err(e) => { return Err(own this.error("invalid number")); }
+        }
+    }
+
+    /// Four hex digits of `\uXXXX`.
+    own Result<u32, Error> fn hex4(mut this) {
+        b := this.text.bytes();
+        mut u32 n = 0;
+        for (mut i := 0; i < 4; i++) {
+            if (this.at >= b.len) { return Err(own this.error("EOF while parsing a string")); }
+            c := b[this.at];
+            mut u32 d = 0;
+            if (c >= b'0' && c <= b'9') { d = (u32)(c - b'0'); }
+            else if (c >= b'a' && c <= b'f') { d = (u32)(c - b'a') + 10; }
+            else if (c >= b'A' && c <= b'F') { d = (u32)(c - b'A') + 10; }
+            else { return Err(own this.error("invalid escape")); }
+            n = n * 16 + d;
+            this.at++;
+        }
+        return Ok(n);
+    }
+
+    own Result<String, Error> fn quoted(mut this) {
+        b := this.text.bytes();
+        this.at++;
+        mut out := own String::new();
+        mut usize start = this.at;
+        while (true) {
+            if (this.at >= b.len) { return Err(own this.error("EOF while parsing a string")); }
+            c := b[this.at];
+            if (c == b'"') {
+                out.append(this.text[start..<this.at]);
+                this.at++;
+                return Ok(own out);
+            }
+            if (c < 32) {
+                return Err(own this.error("control character (\\u0000-\\u001F) found while parsing a string"));
+            }
+            if (c != b'\\') {
+                this.at++;
+                continue;
+            }
+            out.append(this.text[start..<this.at]);
+            this.at++;
+            if (this.at >= b.len) { return Err(own this.error("EOF while parsing a string")); }
+            e := b[this.at];
+            this.at++;
+            if (e == b'"') { out.append("\""); }
+            else if (e == b'\\') { out.append("\\"); }
+            else if (e == b'/') { out.append("/"); }
+            else if (e == b'n') { out.append("\n"); }
+            else if (e == b't') { out.append("\t"); }
+            else if (e == b'r') { out.append("\r"); }
+            else if (e == b'b') { out.append("\x08"); }
+            else if (e == b'f') { out.append("\x0c"); }
+            else if (e == b'u') {
+                mut code := try this.hex4();
+                if (code >= 0xDC00 && code <= 0xDFFF) {
+                    return Err(own this.errorBack("lone leading surrogate in hex escape"));
+                }
+                if (code >= 0xD800 && code <= 0xDBFF) {
+                    if (this.at + 1 >= b.len || b[this.at] != b'\\' || b[this.at + 1] != b'u') {
+                        return Err(own this.error("lone leading surrogate in hex escape"));
+                    }
+                    this.at += 2;
+                    low := try this.hex4();
+                    if (low < 0xDC00 || low > 0xDFFF) {
+                        return Err(own this.errorBack("lone leading surrogate in hex escape"));
+                    }
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                }
+                appendUtf8(mut out, code);
+            } else {
+                return Err(own this.errorBack("invalid escape"));
+            }
+            start = this.at;
+        }
+        return Err(own this.error("EOF while parsing a string"));
+    }
+
+    own Result<Value, Error> fn array(mut this, usize depth) {
+        this.at++;
+        mut items := own List<Value>::new();
+        this.skipSpace();
+        if (!this.atEnd() && this.peek() == b']') {
+            this.at++;
+            return Ok(Value::Array(own items));
+        }
+        while (true) {
+            v := try this.value(depth);
+            items.push(own v);
+            this.skipSpace();
+            if (this.atEnd()) { return Err(own this.error("EOF while parsing a list")); }
+            c := this.peek();
+            this.at++;
+            if (c == b']') { return Ok(Value::Array(own items)); }
+            if (c != b',') { return Err(own this.errorBack("expected `,` or `]`")); }
+            this.skipSpace();
+            if (!this.atEnd() && this.peek() == b']') { return Err(own this.error("trailing comma")); }
+        }
+        return Err(own this.error("EOF while parsing a list"));
+    }
+
+    own Result<Value, Error> fn object(mut this, usize depth) {
+        this.at++;
+        mut map := own HashMap<String, Value>::new();
+        this.skipSpace();
+        if (!this.atEnd() && this.peek() == b'}') {
+            this.at++;
+            return Ok(Value::Object(own map));
+        }
+        while (true) {
+            this.skipSpace();
+            if (this.atEnd()) { return Err(own this.error("EOF while parsing an object")); }
+            if (this.peek() != b'"') { return Err(own this.error("key must be a string")); }
+            key := try this.quoted();
+            this.skipSpace();
+            if (this.atEnd()) { return Err(own this.error("EOF while parsing an object")); }
+            if (this.peek() != b':') { return Err(own this.error("expected `:`")); }
+            this.at++;
+            v := try this.value(depth);
+            map.insert(own key, own v);
+            this.skipSpace();
+            if (this.atEnd()) { return Err(own this.error("EOF while parsing an object")); }
+            c := this.peek();
+            this.at++;
+            if (c == b'}') { return Ok(Value::Object(own map)); }
+            if (c != b',') { return Err(own this.errorBack("expected `,` or `}`")); }
+            this.skipSpace();
+            if (!this.atEnd() && this.peek() == b'}') { return Err(own this.error("trailing comma")); }
+        }
+        return Err(own this.error("EOF while parsing an object"));
+    }
+}
+
+/// Adds the UTF-8 bytes of a Unicode scalar value.
+void fn appendUtf8(mut String out, u32 code) {
+    mut u8[4] buf = [0; 4];
+    mut usize n = 0;
+    if (code < 0x80) {
+        buf[0] = (u8)code; n = 1;
+    } else if (code < 0x800) {
+        buf[0] = (u8)(0xC0 | (code >> 6));
+        buf[1] = (u8)(0x80 | (code & 0x3F));
+        n = 2;
+    } else if (code < 0x10000) {
+        buf[0] = (u8)(0xE0 | (code >> 12));
+        buf[1] = (u8)(0x80 | ((code >> 6) & 0x3F));
+        buf[2] = (u8)(0x80 | (code & 0x3F));
+        n = 3;
+    } else {
+        buf[0] = (u8)(0xF0 | (code >> 18));
+        buf[1] = (u8)(0x80 | ((code >> 12) & 0x3F));
+        buf[2] = (u8)(0x80 | ((code >> 6) & 0x3F));
+        buf[3] = (u8)(0x80 | (code & 0x3F));
+        n = 4;
+    }
+    s := own String::fromUtf8(buf[0..<n]).unwrap();
+    out.append(s);
+}

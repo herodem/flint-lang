@@ -12,14 +12,14 @@ use std::math as m;                 // a module under a shorter name
 
 void fn main() {
     c := own shapes::Circle::new(Vec2 { x = 1.0, y = 2.0 }, 3.0);
-    println(string::format("circle at {0}, area {1:F2}", c.center(), c.area()));
+    println("{0}", string::format("circle at {0}, area {1:F2}", c.center(), c.area()));
 
     r := own shapes::Rect { size = Vec2 { x = 4.0, y = 2.5 } };   // all its fields are `pub`
-    println(string::format("rect area {0:F1}", r.area()));
+    println("{0}", string::format("rect area {0:F1}", r.area()));
 
-    println(max(c.area(), r.area()));
-    println(clamp(42, 0, 10));
-    println(string::format("sqrt(2) = {0:F5}, pi = {1:F5}", m::sqrt(2.0), m::PI));
+    println("{0}", max(c.area(), r.area()));
+    println("{0}", clamp(42, 0, 10));
+    println("{0}", string::format("sqrt(2) = {0:F5}, pi = {1:F5}", m::sqrt(2.0), m::PI));
 
     // c.radius        – error: field `radius` of `shapes::Circle` is private
     // shapes::unit()   – error: function `unit` is private in module `shapes`

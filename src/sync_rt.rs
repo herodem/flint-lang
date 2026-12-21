@@ -3,6 +3,20 @@
 use super::*;
 
 impl Interpreter<'_> {
+    /// `ptr::read(p)` / `ptr::write(p, v)` of std::ptr: the value at the place,
+    /// without moving it out; a new value put there without dropping the old one.
+    pub(super) fn ptr_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
+        let mut args = args.into_iter();
+        let p = deref(args.next().expect("checker guarantees the pointer"));
+        let (s, path) = self.ptr_target(p, span)?;
+        if name == "read" {
+            return Ok(deref(at(&s.borrow(), &path).clone()));
+        }
+        let v = args.next().expect("checker guarantees the value");
+        *at_mut(&mut s.borrow_mut(), &path) = v;
+        Ok(Value::Void)
+    }
+
     /// The atomic functions of std::core (`atomicLoad(p, order)`...) on the
     /// value the pointer points to. The interpreter runs one thread, so every
     /// operation is simply done on the value in its place.

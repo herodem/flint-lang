@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-54";
+const CODEGEN_VERSION: &str = "flint-native-55";
 
 pub struct Options {
     /// Where the executable goes.
@@ -788,12 +788,37 @@ fn signature(ctx: &Ctx, f: &Func, receiver: Option<(Mode, Ty)>, env: &[(String, 
     let how = if matches!(&ret, Ty::Enum(n, a) if n == "Option" && matches!(a.first(), Some(Ty::Ptr(_)))) && mark != Mode::Own { Ret::Sret } else { ctx.ret_how(&ret, mark) };
     let mut params: Vec<(Mode, Ty)> = receiver.into_iter().collect();
     for p in &f.params {
+        if p.pack {
+            // `Args... args`: one parameter for each type of the pack (`Args#0`, `Args#1`, ...).
+            for t in pack_types(&p.ty.0, env) {
+                params.push((p.mode, t));
+            }
+            continue;
+        }
         match ctx.ty_in(&p.ty.0, env).filter(|t| *t != Ty::Void) {
             Some(t) => params.push((p.mode, t)),
             None => return Err(unsupported(p.ty.1.clone(), "a parameter of this type")),
         }
     }
     Ok(Sig { ret, how, params, c: f.c_export })
+}
+
+/// The name of a pack of types (`Args` of `Args... args`).
+fn pack_name(t: &TypeExpr) -> &str {
+    match t {
+        TypeExpr::Named { name, .. } => name,
+        _ => "",
+    }
+}
+
+/// The types of the pack `Args` in an instance: `Args#0`, `Args#1`, ... of its type arguments.
+fn pack_types(t: &TypeExpr, env: &[(String, Ty)]) -> Vec<Ty> {
+    let name = pack_name(t);
+    let mut out = Vec::new();
+    while let Some((_, t)) = env.iter().find(|(n, _)| *n == format!("{name}#{}", out.len())) {
+        out.push(t.clone());
+    }
+    out
 }
 
 /// A local variable.
@@ -850,6 +875,9 @@ struct Gen<'a> {
     want_addr: bool,
     /// The type arguments of the generic code being compiled (`T` = `i32`, `N` = 4).
     env: Vec<(String, Ty)>,
+    /// The pack parameter of a variadic function: its name, the name of its
+    /// pack of types and how many values it has in this instance (`args#0`, ...).
+    pack: Option<(String, String, usize)>,
 }
 
 impl<'a> Gen<'a> {
@@ -919,7 +947,7 @@ impl<'a> Gen<'a> {
             Ty::Struct(n) => (n.clone(), self.ctx.insts.borrow().get(n).map(|i| i.0.clone())),
             Ty::Enum(n, a) => (n.clone(), (!a.is_empty()).then(|| n.clone())),
             // `impl Twice for i32`, `impl Index<Range> for string`.
-            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) => (mangle(t), None),
+            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Writer => (mangle(t), None),
             _ => return None,
         };
         let plain = format!("{name}::{method}");
@@ -1268,11 +1296,12 @@ impl<'a> Gen<'a> {
         match &e.0 {
             Expr::MutRef(_) | Expr::MutOf(_) => true,
             Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_) => self.info.borrows.contains(&(e.1.start, e.1.end)),
+            // `m.get(k).unwrap()` of an `Option` that keeps a borrow.
+            Expr::MethodCall { .. } if self.info.kept_borrows.contains(&(e.1.start, e.1.end)) => true,
             Expr::MethodCall { recv, method, path: false, .. } if self.call_sig(e).is_none() => {
                 // `b.get()`, `b.getMut()` of a `Box` lend its value.
                 self.static_ty(recv).and_then(|t| self.ctx.heap_kind(&t)).is_some_and(|k| k.0 == H_BOX && (method.0 == "get" || method.0 == "getMut"))
             }
-            Expr::MethodCall { .. } if self.info.kept_borrows.contains(&(e.1.start, e.1.end)) => true,
             Expr::Call(..) | Expr::MethodCall { .. } => self.call_sig(e).is_some_and(|s| s.how == Ret::Borrow),
             _ => false,
         }
@@ -1723,6 +1752,9 @@ impl<'a> Gen<'a> {
                 self.pop_scope();
                 r?;
             }
+            Stmt::Foreach { var, iter: ForeachIter::Items((Expr::Var(n), _)), body, .. } if self.pack.as_ref().is_some_and(|p| p.0 == *n) => {
+                self.pack_loop(var, body)?;
+            }
             Stmt::Foreach { var, iter: ForeachIter::Items(items), body, mutable } => {
                 self.push_scope();
                 let r = self.items_loop(var, items, *mutable, body);
@@ -1768,6 +1800,8 @@ impl<'a> Gen<'a> {
                 self.expr(e)?;
             }
             Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b)?,
+            // Ran when the program was compiled.
+            Stmt::ConstBlock(_) => {}
             Stmt::Match { value, arms } => self.match_stmt(value, arms, span)?,
             Stmt::DerefAssign { target, value } => {
                 // `*p = v`, `(*p).x = v`: writes where the pointer points.
@@ -1864,6 +1898,32 @@ impl<'a> Gen<'a> {
     }
 
     /// `foreach (x in a)`, `foreach (mut x in a)` over an array or a slice.
+    /// `foreach (a in args)` over a pack: the body once for each value, with
+    /// the pack's type parameter standing for that value's type.
+    fn pack_loop(&mut self, var: &Spanned<String>, body: &Block) -> R<()> {
+        let Some((name, tname, n)) = self.pack.clone() else { return Ok(()) };
+        let end = self.new_label("endpack");
+        let mut r = Ok(());
+        for i in 0..n {
+            let next = self.new_label("packnext");
+            let Some(v) = self.var(&format!("{name}#{i}")) else { return self.fail(&var.1, "this loop") };
+            self.env.insert(0, (tname.clone(), v.t.clone()));
+            self.push_scope();
+            self.scopes.last_mut().unwrap().insert(var.0.clone(), Var { flag: None, ..v });
+            self.loops.push((end.clone(), next.clone(), self.scopes.len(), self.temps.len()));
+            let ri = self.block(body);
+            self.loops.pop();
+            self.pop_scope();
+            self.env.remove(0);
+            self.start(&next);
+            if ri.is_err() {
+                r = ri;
+            }
+        }
+        self.start(&end);
+        r
+    }
+
     fn items_loop(&mut self, var: &Spanned<String>, items: &Spanned<Expr>, mutable: bool, body: &Block) -> R<()> {
         let (p, len, el) = if self.info.iter_calls.contains(&(items.1.start, items.1.end)) {
             // `impl Iterable`: the loop goes through `x.iter()`.
@@ -3037,39 +3097,6 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
-    /// Writes the text at `buf` to the screen and frees it.
-    fn print_text(&mut self, buf: &str, newline: bool) {
-        let (p, l) = (self.load_field(buf, 0), self.load_field(buf, 1));
-        self.rt("declare void @flint_print_text(ptr, i64, i1)");
-        self.emit(&format!("call void @flint_print_text(ptr {p}, i64 {l}, i1 {newline})"));
-        self.free(&p);
-    }
-
-    /// `print(...)` (no line end) and `println(...)` (with one, also alone: `println()`).
-    fn print(&mut self, args: &[Spanned<Expr>], span: &Span, newline: bool) -> R<(String, Ty)> {
-        if args.is_empty() {
-            let s = self.st.string("");
-            self.rt("declare void @flint_print_str(ptr, i1)");
-            self.emit(&format!("call void @flint_print_str(ptr {s}, i1 true)"));
-            return Ok(("0".into(), Ty::Void));
-        }
-        if let [(Expr::Str(text), _)] = args {
-            let s = self.st.string(text);
-            self.rt("declare void @flint_print_str(ptr, i1)");
-            self.emit(&format!("call void @flint_print_str(ptr {s}, i1 {newline})"));
-            return Ok(("0".into(), Ty::Void));
-        }
-        let buf = self.new_text();
-        if args.len() == 1 {
-            let (v, t) = self.expr(&args[0])?;
-            self.write_value(&buf, &v, &t, &args[0].1)?;
-        } else {
-            self.format_into(&buf, args, span)?;
-        }
-        self.print_text(&buf, newline);
-        Ok(("0".into(), Ty::Void))
-    }
-
     /// `panic(text)`, `panic(format, args...)`: stops the program.
     fn panic_call(&mut self, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
         let buf = self.new_text();
@@ -3716,6 +3743,129 @@ impl<'a> Gen<'a> {
 
     /// The body of a text intrinsic of std::core (`textLen`, `textByte`, `textSlice`):
     /// byte lengths and indexes of UTF-8 text, checked at run time.
+    /// `ptr::read(p)` / `ptr::write(p, v)` of std::ptr: a bitwise copy of the
+    /// value, without moving or dropping anything (Rust's `ptr::read` / `ptr::write`).
+    /// The `Writer` functions of `std::fmt` (a `Writer` is a text being built, `{ ptr, i64, i64 }`).
+    fn fmt_intrinsic(&mut self, name: &str, span: &Span) -> R<()> {
+        let var = |n: &str| (Expr::Var(n.to_string()), span.clone());
+        match name {
+            "writerNew" => {
+                self.emit("store { ptr, i64, i64 } zeroinitializer, ptr %ret");
+                self.term("ret void");
+            }
+            "writerOut" => {
+                // The buffer of the standard output of this thread, kept from line to line.
+                self.rt("declare void @flint_out_take(ptr)");
+                self.emit("call void @flint_out_take(ptr %ret)");
+                self.term("ret void");
+            }
+            "writerPrint" => {
+                let (w, _) = self.addr_of(&var("w"))?;
+                self.rt("declare void @flint_out_print(ptr, i1)");
+                self.emit(&format!("call void @flint_out_print(ptr {w}, i1 %a.newline)"));
+                self.term("ret void");
+            }
+            "writerLen" => {
+                let (o, _) = self.addr_of(&var("out"))?;
+                let l = self.load_field(&o, 1);
+                self.term(&format!("ret i64 {l}"));
+            }
+            "writerAlign" => {
+                let (o, _) = self.addr_of(&var("out"))?;
+                self.rt("declare void @flint_str_align(ptr, i64, i64)");
+                self.emit(&format!("call void @flint_str_align(ptr {o}, i64 %a.start, i64 %a.width)"));
+                self.term("ret void");
+            }
+            "writeValue" => {
+                let (o, _) = self.addr_of(&var("out"))?;
+                let (v, t) = self.expr(&var("value"))?;
+                let plain = self.new_label("plain");
+                let spec = self.new_label("spec");
+                let c = self.tmp();
+                self.emit(&format!("{c} = icmp eq i8 %a.letter, 0"));
+                self.term(&format!("br i1 {c}, label %{plain}, label %{spec}"));
+                self.start(&plain);
+                self.write_value(&o, &v, &t, span)?;
+                self.term("ret void");
+                self.start(&spec);
+                let letter = self.tmp();
+                self.emit(&format!("{letter} = zext i8 %a.letter to i32"));
+                match &t {
+                    Ty::Int(bits, signed) => {
+                        let x = self.cast(&v, &t, &if *signed { I64 } else { Ty::Int(64, false) });
+                        self.rt("declare void @flint_str_fmt_int(ptr, i64, i32, i32, i32, i32)");
+                        self.emit(&format!("call void @flint_str_fmt_int(ptr {o}, i64 {x}, i32 {}, i32 {bits}, i32 {letter}, i32 %a.digits)", *signed as i32));
+                    }
+                    Ty::F32 | Ty::F64 => {
+                        // `D` and `X` are for whole numbers only.
+                        let up = self.tmp();
+                        self.emit(&format!("{up} = and i32 {letter}, 223"));
+                        let (d, x) = (self.tmp(), self.tmp());
+                        self.emit(&format!("{d} = icmp eq i32 {up}, 68"));
+                        self.emit(&format!("{x} = icmp eq i32 {up}, 88"));
+                        let bad = self.tmp();
+                        self.emit(&format!("{bad} = or i1 {d}, {x}"));
+                        let (no, yes) = (self.new_label("fmtbad"), self.new_label("fmtok"));
+                        self.term(&format!("br i1 {bad}, label %{no}, label %{yes}"));
+                        self.start(&no);
+                        let msg = format!("format `D`/`X` works only on whole numbers, but the value is `{}`", mangle(&t));
+                        let m = self.st.string(&msg);
+                        let at = self.loc(span);
+                        let at = self.st.string(&at);
+                        self.rt("declare void @flint_panic_text(ptr, i64, ptr)");
+                        self.emit(&format!("call void @flint_panic_text(ptr {m}, i64 {}, ptr {at})", msg.len()));
+                        self.term("unreachable");
+                        self.start(&yes);
+                        let x = self.cast(&v, &t, &Ty::F64);
+                        self.rt("declare void @flint_str_fmt_float(ptr, double, i32, i32)");
+                        self.emit(&format!("call void @flint_str_fmt_float(ptr {o}, double {x}, i32 {letter}, i32 %a.digits)"));
+                    }
+                    _ => {
+                        let msg = format!("formats like `F2` work only on numbers, but the value is `{}`", mangle(&t));
+                        let m = self.st.string(&msg);
+                        let at = self.loc(span);
+                        let at = self.st.string(&at);
+                        self.rt("declare void @flint_panic_text(ptr, i64, ptr)");
+                        self.emit(&format!("call void @flint_panic_text(ptr {m}, i64 {}, ptr {at})", msg.len()));
+                        self.term("unreachable");
+                        return Ok(());
+                    }
+                }
+                self.term("ret void");
+            }
+            _ => return self.fail(span, "this function"),
+        }
+        Ok(())
+    }
+
+    fn ptr_intrinsic(&mut self, name: &str, sig: &Sig) {
+        if name == "read" {
+            let t = sig.ret.clone();
+            if sig.how == Ret::Sret {
+                self.copy_mem("%ret", "%a.p", &t);
+                self.emit("ret void");
+                self.terminated = true;
+            } else if t != Ty::Void {
+                let v = self.load("%a.p", &t);
+                let ll = self.ll(&t);
+                self.emit(&format!("ret {ll} {v}"));
+                self.terminated = true;
+            }
+            return;
+        }
+        let t = sig.params.last().map(|p| p.1.clone()).unwrap_or(Ty::Void);
+        if t.is_mem() {
+            self.copy_mem("%a.p", "%a.value", &t);
+            // The value now lives at `p`: it is not cleaned up here.
+            if let Some(f) = self.var("value").and_then(|v| v.flag) {
+                self.emit(&format!("store i1 false, ptr {f}"));
+            }
+        } else if t != Ty::Void {
+            let ll = self.ll(&t);
+            self.emit(&format!("store {ll} %a.value, ptr %a.p"));
+        }
+    }
+
     fn text_intrinsic(&mut self, name: &str, span: &Span) {
         if name == "textFromBytes" || name == "textBytes" {
             // A `u8[]` and a `string` are both `{ ptr, i64 }`.
@@ -4054,6 +4204,13 @@ impl<'a> Gen<'a> {
     fn expr(&mut self, e: &Spanned<Expr>) -> R<(String, Ty)> {
         let hint = self.hint.take();
         let span = &e.1;
+        if let Expr::Field { base, field } = &e.0 {
+            if let (Expr::Var(n), Some((p, _, count))) = (&base.0, &self.pack) {
+                if p == n && field.0 == "len" {
+                    return Ok((count.to_string(), Ty::Int(64, false)));
+                }
+            }
+        }
         match &e.0 {
             Expr::Int(text) => {
                 let Some(t) = self.lit_ty(span) else { return self.fail(span, "a number of this type") };
@@ -4476,7 +4633,8 @@ impl<'a> Gen<'a> {
             }
             Expr::Path { ty, targs, name } => {
                 let owner = if targs.is_empty() {
-                    self.named_ty(&ty.0)?
+                    // `string::format`: a built-in type with functions from an `impl`.
+                    self.named_ty(&ty.0).or_else(|| Ty::prim(&ty.0))?
                 } else {
                     self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read })?
                 };
@@ -4489,12 +4647,20 @@ impl<'a> Gen<'a> {
             return Some((key, Vec::new()));
         }
         let g = self.ctx.gfns.get(&key)?;
-        for (a, p) in args.iter().zip(&g.func.params) {
+        let pack = g.func.params.last().filter(|p| p.pack).map(|p| (g.func.params.len() - 1, pack_name(&p.ty.0).to_string()));
+        for (a, p) in args.iter().zip(&g.func.params).filter(|(_, p)| !p.pack) {
             if let Some(t) = self.static_ty(a) {
                 unify(self.ctx, &p.ty.0, &t, &g.params, &mut env);
             }
         }
-        g.params.iter().all(|p| env.iter().any(|(n, _)| n == p)).then_some((key, env))
+        if let Some((pi, pname)) = &pack {
+            // `log(1, "a")`: the pack's types are those of the values after the fixed parameters.
+            for (i, a) in args.iter().skip(*pi).enumerate() {
+                let t = self.info.pack_types.get(&(a.1.start, a.1.end)).and_then(|t| Ty::from_type(*t)).or_else(|| self.static_ty(a));
+                env.push((format!("{pname}#{i}"), t?));
+            }
+        }
+        g.params.iter().filter(|p| pack.as_ref().is_none_or(|(_, n)| n != *p)).all(|p| env.iter().any(|(n, _)| n == p)).then_some((key, env))
     }
 
     /// The method `recv.method(...)` calls (or `Type::method(...)` with `path`).
@@ -4507,9 +4673,19 @@ impl<'a> Gen<'a> {
     fn method_args_env(&self, key: String, mut env: Vec<(String, Ty)>, args: &[Spanned<Expr>]) -> (String, Vec<(String, Ty)>) {
         if let Some(g) = self.ctx.gfns.get(&key) {
             if g.params.iter().any(|p| !env.iter().any(|(n, _)| n == p)) {
-                for (a, p) in args.iter().zip(&g.func.params) {
+                for (a, p) in args.iter().zip(&g.func.params).filter(|(_, p)| !p.pack) {
                     if let Some(t) = self.static_ty(a) {
                         unify(self.ctx, &p.ty.0, &t, &g.params, &mut env);
+                    }
+                }
+            }
+            // A variadic method (`out.format("{0}", x)`): the types of the values of its pack.
+            if let Some(p) = g.func.params.last().filter(|p| p.pack) {
+                let (pi, pname) = (g.func.params.len() - 1, pack_name(&p.ty.0).to_string());
+                for (i, a) in args.iter().skip(pi).enumerate() {
+                    let t = self.info.pack_types.get(&(a.1.start, a.1.end)).and_then(|t| Ty::from_type(*t)).or_else(|| self.static_ty(a));
+                    if let Some(t) = t {
+                        env.push((format!("{pname}#{i}"), t));
                     }
                 }
             }
@@ -4589,6 +4765,12 @@ impl<'a> Gen<'a> {
         let (key, env) = match &e.0 {
             Expr::Call(callee, args) if self.call_target(callee, args).is_none() => return self.static_ty(callee).and_then(|t| Self::sig_of(&t)),
             Expr::Call(callee, args) => self.call_target(callee, args)?,
+            Expr::MethodCall { recv, method, args, .. } if self.info.builtin_statics.contains_key(&(e.1.start, e.1.end)) => {
+                // `string::format(...)`: a function from an `impl` for a built-in type.
+                let Expr::Var(tn) = &recv.0 else { return None };
+                let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
+                self.call_target(&callee, args)?
+            }
             Expr::MethodCall { recv, method, path, args } => self.method_target_of(recv, method, *path, args)?,
             _ => return None,
         };
@@ -4623,6 +4805,11 @@ impl<'a> Gen<'a> {
             Expr::Array(items) => Some(Ty::Array(Box::new(self.static_ty(items.first()?)?), items.len() as u64)),
             Expr::Slice { base, .. } => match self.static_ty(base)? {
                 Ty::Array(e, _) | Ty::Slice(e) => Some(Ty::Slice(e)),
+                // A `Sliceable` type (`list[1..$]`): what its `slice` method gives.
+                t if matches!(t, Ty::Struct(_)) && self.method_target(&t, "slice").is_some() => {
+                    let (key, env) = self.method_target(&t, "slice")?;
+                    self.peek_sig(&key, &env).map(|s| s.ret)
+                }
                 t => Some(Ty::Slice(Box::new(self.view_elem_ty(&t)?))),
             },
             Expr::Field { base, field } => match self.derefed_ty(self.static_ty(base)?, &field.1)? {
@@ -4677,7 +4864,11 @@ impl<'a> Gen<'a> {
                 "equals" | "isSome" | "isNone" | "isOk" | "isErr" => Some(Ty::Bool),
                 "unwrap" | "or" => match self.static_ty(recv)? {
                     Ty::Result(a, _) => Some(*a),
-                    Ty::Enum(n, a) if n == "Option" => a.first().cloned(),
+                    Ty::Enum(n, a) if n == "Option" => match a.first().cloned() {
+                        // `m.get(k).unwrap()` of an `Option` that keeps a borrow: the borrowed value.
+                        Some(Ty::Ptr(inner)) if self.info.kept_borrows.contains(&(e.1.start, e.1.end)) => Some(*inner),
+                        t => t,
+                    },
                     _ => None,
                 },
                 _ => None,
@@ -4703,11 +4894,31 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn call(&mut self, callee: &Spanned<Expr>, args: &[Spanned<Expr>], span: &Span, hint: Option<Ty>) -> R<(String, Ty)> {
-        if let Expr::Var(n) = &callee.0 {
-            if (n == "print" || n == "println") && self.var(n).is_none() {
-                return self.print(args, span, n == "println");
+    /// `inner(args...)`: the values of this function's pack, one by one (`None`: no `...`).
+    fn spread_args(&mut self, args: &[Spanned<Expr>], span: &Span) -> R<Option<Vec<Spanned<Expr>>>> {
+        if !args.iter().any(|a| matches!(&a.0, Expr::Spread(_)) || matches!(&a.0, Expr::MutOf(i) if matches!(i.0, Expr::Spread(_)))) {
+            return Ok(None);
+        }
+        let (name, n) = match &self.pack {
+            Some((p, _, n)) => (p.clone(), *n),
+            None => return self.fail(span, "this call"),
+        };
+        let mut list = Vec::new();
+        for a in args {
+            match &a.0 {
+                Expr::Spread(_) => list.extend((0..n).map(|i| (Expr::Var(format!("{name}#{i}")), a.1.clone()))),
+                Expr::MutOf(inner) if matches!(inner.0, Expr::Spread(_)) => {
+                    list.extend((0..n).map(|i| (Expr::MutOf(Box::new((Expr::Var(format!("{name}#{i}")), a.1.clone()))), a.1.clone())))
+                }
+                _ => list.push(a.clone()),
             }
+        }
+        Ok(Some(list))
+    }
+
+    fn call(&mut self, callee: &Spanned<Expr>, args: &[Spanned<Expr>], span: &Span, hint: Option<Ty>) -> R<(String, Ty)> {
+        if let Some(list) = self.spread_args(args, span)? {
+            return self.call(callee, &list, span, hint);
         }
         if matches!(&callee.0, Expr::Var(n) if n == "panic") && self.var("panic").is_none() {
             return self.panic_call(args, span);
@@ -4790,6 +5001,14 @@ impl<'a> Gen<'a> {
     }
 
     fn method_call(&mut self, recv: &Spanned<Expr>, method: &Spanned<String>, args: &[Spanned<Expr>], path: bool, span: &Span) -> R<(String, Ty)> {
+        if let Some(list) = self.spread_args(args, span)? {
+            return self.method_call(recv, method, &list, path, span);
+        }
+        if let (Some(_), Expr::Var(tn)) = (self.info.builtin_statics.get(&(span.start, span.end)), &recv.0) {
+            // `string::format(...)`: a function from an `impl` for a built-in type.
+            let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
+            return self.call(&callee, args, span, None);
+        }
         if method.0 == "copy" && !path && args.is_empty() && !self.info.builtins.contains(&(span.start, span.end)) {
             // `x.copy()`: a new value.
             let (v, t) = self.expr(recv)?;
@@ -5562,6 +5781,7 @@ fn new_gen<'a>(
         recv_override: None,
         want_addr: false,
         env,
+        pack: None,
     }
 }
 
@@ -5633,7 +5853,12 @@ fn emit_fn(
     if has_this {
         names.push("this".into());
     }
-    names.extend(f.params.iter().map(|p| p.name.0.clone()));
+    names.extend(f.params.iter().filter(|p| !p.pack).map(|p| p.name.0.clone()));
+    if let Some(p) = f.params.last().filter(|p| p.pack) {
+        let n = sig.params.len().saturating_sub(names.len());
+        names.extend((0..n).map(|i| format!("{}#{i}", p.name.0)));
+        g.pack = Some((p.name.0.clone(), pack_name(&p.ty.0).to_string(), n));
+    }
     for (pname, (m, t)) in names.iter().zip(&sig.params) {
         let arg = format!("%a.{}", ll_name(pname));
         params.push(format!("{}{} {arg}", Sig::param_ll(ctx, *m, t), if sig.c { c_attr(t) } else { "" }));
@@ -5656,6 +5881,18 @@ fn emit_fn(
     }
     if f.intrinsic && name.starts_with("std::core::text") {
         g.text_intrinsic(name.rsplit("::").next().unwrap_or(name), &f.name.1);
+    } else if f.intrinsic && f.name.0 == "std::heap::writerString" {
+        // A `Writer` and a `String` have the same memory; the capacity is the length.
+        let t = g.string_ty();
+        g.copy_mem("%ret", "%a.w", &t);
+        let l = g.load_field("%ret", 1);
+        let c = g.heap_field("%ret", 2);
+        g.emit(&format!("store i64 {l}, ptr {c}"));
+        g.term("ret void");
+    } else if f.intrinsic && (f.name.0.starts_with("std::fmt::") || f.name.0.starts_with("std::console::")) {
+        let _ = g.fmt_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), &f.name.1);
+    } else if f.intrinsic && name.starts_with("std::ptr::") {
+        g.ptr_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), sig);
     } else {
         let _ = g.block(&f.body);
     }
@@ -6440,8 +6677,17 @@ void flint_str_fromc(FlStr *s, const char *p) {
 }
 static void push_c(FlStr *s, const char *p) { flint_str_push(s, p, (int64_t)strlen(p)); }
 static void push_rep(FlStr *s, char c, int64_t n) { for (int64_t i = 0; i < n; i++) flint_str_push(s, &c, 1); }
-void flint_str_i64(FlStr *s, int64_t v) { char b[32]; snprintf(b, sizeof b, "%lld", (long long)v); push_c(s, b); }
-void flint_str_u64(FlStr *s, uint64_t v) { char b[32]; snprintf(b, sizeof b, "%llu", (unsigned long long)v); push_c(s, b); }
+/* Decimal digits of a whole number, written straight into the text (no `snprintf`). */
+void flint_str_u64(FlStr *s, uint64_t v) {
+    char b[24];
+    int i = 24;
+    do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    flint_str_push(s, b + i, 24 - i);
+}
+void flint_str_i64(FlStr *s, int64_t v) {
+    if (v < 0) { flint_str_push(s, "-", 1); flint_str_u64(s, (uint64_t)0 - (uint64_t)v); return; }
+    flint_str_u64(s, (uint64_t)v);
+}
 void flint_str_bool(FlStr *s, _Bool v) { push_c(s, v ? "true" : "false"); }
 /* A `char` as UTF-8. */
 void flint_str_char(FlStr *s, uint32_t c) {
@@ -6578,6 +6824,28 @@ void flint_str_fmt_int(FlStr *s, int64_t raw, int is_signed, int bits, int lette
 }
 
 void flint_print_text(const char *p, int64_t n, _Bool nl) { FL_OUT_LOCK(); fwrite(p, 1, (size_t)n, stdout); if (nl) fputc('\n', stdout); FL_OUT_UNLOCK(); }
+
+/* `print` / `println` write a line into a buffer of their thread and give it to the
+   standard output at once. The buffer is kept for the next line, so printing
+   allocates memory only for the first line and for longer lines. */
+static _Thread_local FlStr fl_out_pool;
+void flint_out_take(FlStr *w) {
+    *w = fl_out_pool;
+    w->len = 0;
+    fl_out_pool.data = NULL;
+    fl_out_pool.len = fl_out_pool.cap = 0;
+}
+void flint_out_print(FlStr *w, _Bool nl) {
+    if (nl) flint_str_push(w, "\n", 1);
+    FL_OUT_LOCK();
+    fwrite(w->data, 1, (size_t)w->len, stdout);
+    FL_OUT_UNLOCK();
+    /* A `print` inside the `write` of a value had the buffer meanwhile: keep the bigger one. */
+    if (fl_out_pool.data == NULL) { fl_out_pool = *w; }
+    else if (w->cap > fl_out_pool.cap) { free(fl_out_pool.data); fl_out_pool = *w; }
+    else free(w->data);
+    fl_out_pool.len = 0;
+}
 
 void flint_fixed_full(int32_t from, int64_t add, int64_t count, int64_t n, const char *at) {
     fflush(stdout);

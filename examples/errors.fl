@@ -2,7 +2,7 @@
 // Run `flint check examples/errors.fl` to see the messages.
 
 void fn take(own String s) {
-    println(s);
+    println("{0}", s);
 }
 
 void fn increment(mut i32 x) {
@@ -10,13 +10,13 @@ void fn increment(mut i32 x) {
 }
 
 void fn show(string s) {
-    println(s);
+    println("{0}", s);
 }
 
 void fn main() {
     s := own String::from("hello");
     take(own s);
-    println(s);          // `s` was given away
+    println("{0}", s);          // `s` was given away
 
     t := own String::from("world");
     take(t);           // needs `own t` (or `own t.copy()`)
@@ -37,7 +37,7 @@ void fn main() {
     mut v := own String::from("one");
     r := v;
     v = own String::from("two");  // `v` is borrowed by `r`, which is used below
-    println(r);
+    println("{0}", r);
 
     w := 5;
     increment(mut w);  // `w` is not `mut`
@@ -64,5 +64,5 @@ string fn dangling(string p) {
 }
 
 void fn old_style(&string s) {        // the old `&` syntax is explained
-    println(*s);
+    println("{0}", *s);
 }

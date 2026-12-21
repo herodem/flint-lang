@@ -48,44 +48,44 @@ void fn main() {
     for (mut i := 0; i < 10; i++) {
         list.push(i * i);
     }
-    println(list.len());
-    println(list.capacity());
-    println(list[3]);
-    println(list[$]);
-    println(list);
+    println("{0}", list.len());
+    println("{0}", list.capacity());
+    println("{0}", list[3]);
+    println("{0}", list[$]);
+    println("{0}", list);
     mut sum := 0;
     foreach (x in list) {
         sum += x;
     }
-    println(sum);
-    println(list[2..4]);
-    println(list.pop());
+    println("{0}", sum);
+    println("{0}", list[2..4]);
+    println("{0}", list.pop());
     list.insert(0, 100);
-    println(list.remove(1));
-    println(list);
-    println(list.contains(16));
-    println(list.indexOf(49));
+    println("{0}", list.remove(1));
+    println("{0}", list);
+    println("{0}", list.contains(16));
+    println("{0}", list.indexOf(49));
 
     mut names := own List<String>::new();
     names.push(own String::from("Ann"));
     names.push(own String::from("Bob"));
     names.push(own "Cy".toString());
-    println(names);
+    println("{0}", names);
     saved := own names.copy();
     names.clear();
-    println(names.len());
-    println(saved);
+    println("{0}", names.len());
+    println("{0}", saved);
 
     b := own Box::new(41);
-    println(b.get() + 1);
+    println("{0}", b.get() + 1);
     mut bb := own Box::new(own String::from("boxed"));
     bb.set(own String::from("reboxed"));
-    println(bb);
+    println("{0}", bb);
     s := own bb.take();
-    println(s);
+    println("{0}", s);
 
     e := Expr::Add(own Box::new(own Expr::Num(2)), own Box::new(Expr::Add(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
-    println(eval(e));
+    println("{0}", eval(e));
 
     if (true) {
         r := own make("first");
@@ -97,21 +97,21 @@ void fn main() {
     println("end of main");
 
     p := own Person { name = own String::from("Eve"), scores = own List<i32>::of([1, 2, 3]) };
-    println(p.name);
-    println(p.scores);
+    println("{0}", p.name);
+    println("{0}", p.scores);
 
     match (quarter(12)) {
-        Ok(v) => { println(v); }
-        Err(m) => { println(m); }
+        Ok(v) => { println("{0}", v); }
+        Err(m) => { println("{0}", m); }
     }
     match (quarter(6)) {
-        Ok(v) => { println(v); }
-        Err(m) => { println(m); }
+        Ok(v) => { println("{0}", v); }
+        Err(m) => { println("{0}", m); }
     }
     mut text := own String::new();
     for (mut i := 0; i < 5; i++) {
         text.append(i.toString());
         text = text + ",";
     }
-    println(text);
+    println("{0}", text);
 }

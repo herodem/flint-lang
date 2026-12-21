@@ -15,3 +15,14 @@ pub const * mut T fn nullMut<T>() {
         return (* mut T)0;
     }
 }
+
+/// The value at `p`, read without taking it out (Rust's `ptr::read`): the
+/// place still holds the same value, so exactly one of the two may be used
+/// or cleaned up afterwards (write another value there with `ptr::write`, or
+/// forget the copy). Only inside `unsafe`; `p` must point to a live value.
+pub extern own T fn read<T>(const* const T p);
+
+/// Puts `value` at `p` without cleaning up what was there (Rust's
+/// `ptr::write`): the old value is not dropped, so read it out first or the
+/// place must be empty. Only inside `unsafe`.
+pub extern void fn write<T>(const* mut T p, own T value);

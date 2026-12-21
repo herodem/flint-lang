@@ -704,10 +704,10 @@ pub const ARRAY_KEY: usize = 1 << 51;
 pub const BLANKET_KEY: usize = 1 << 52;
 
 /// The built-in types an `impl Trait for ...` may name.
-pub const IMPL_BUILTINS: [Type; 17] = [
+pub const IMPL_BUILTINS: [Type; 18] = [
     Type::I8, Type::I16, Type::I32, Type::I64, Type::I128, Type::Isize,
     Type::U8, Type::U16, Type::U32, Type::U64, Type::U128, Type::Usize,
-    Type::F32, Type::F64, Type::Bool, Type::Char, Type::Str,
+    Type::F32, Type::F64, Type::Bool, Type::Char, Type::Str, Type::Writer,
 ];
 
 /// The key of a struct or an enum (its template) in tables of methods and impls.

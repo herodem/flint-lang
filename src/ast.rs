@@ -163,6 +163,8 @@ pub struct GenericParam {
     pub name: Spanned<String>,
     /// The number type of a constant parameter (`i32` in `i32 N`).
     pub const_ty: Option<Spanned<String>>,
+    /// `<Args...>` – any number of types (a variadic function).
+    pub pack: bool,
 }
 
 /// `where T : Comparable, Printable` – what a type parameter must be able to do.
@@ -532,6 +534,10 @@ pub struct Param {
     pub mode_span: Option<Span>,
     pub ty: Spanned<TypeExpr>,
     pub name: Spanned<String>,
+    /// `Args... args` – takes all the remaining arguments (one per type of the pack `Args`).
+    pub pack: bool,
+    /// `const string fmt` – the argument must be known when the program is compiled.
+    pub const_span: Option<Span>,
 }
 
 /// One step of a place: `.field` / `.0`, or `[index]` (with the span of `[...]`).
@@ -761,6 +767,9 @@ pub enum Stmt {
     },
     /// `unsafe { ... }` – a block where pointers may be dereferenced.
     Unsafe(Block),
+    /// `const { ... }` – runs when the program is compiled (for every call, with
+    /// the values of the `const` parameters); a `panic` in it is a compile error.
+    ConstBlock(Block),
     /// `{ ... }` – a block of its own: its variables end (and are dropped) at `}`.
     Block(Block),
 }
@@ -869,6 +878,8 @@ impl BinOp {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
+    /// `args...` – the values of the pack parameter `args`, given on as arguments of a call.
+    Spread(String),
     /// Integer literal as written (e.g. `1_000`, `0xFF`). Its type is decided by the checker.
     Int(String),
     /// Float literal as written.
@@ -1120,13 +1131,14 @@ fn using_stmt(s: &mut Stmt, name: &str) {
             using_expr(target, name);
             using_expr(value, name);
         }
-        Stmt::Unsafe(b) | Stmt::Block(b) => resolve_using(b, name),
+        Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => resolve_using(b, name),
         Stmt::Uninit { .. } | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
     }
 }
 
 fn using_expr(e: &mut Spanned<Expr>, name: &str) {
     match &mut e.0 {
+        Expr::Spread(_) => {}
         Expr::Var(n) => {
             if n == USING_DOT {
                 *n = name.to_string();

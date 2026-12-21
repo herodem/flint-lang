@@ -61,10 +61,10 @@ fn int_to_float_and_back() {
 void fn main() {
     x := 7;
     f := 2.9;
-    println((f64)x / 2.0);
-    println((i32)f);
-    println((i32)-2.9);
-    println((f32)x);
+    println("{0}", (f64)x / 2.0);
+    println("{0}", (i32)f);
+    println("{0}", (i32)-2.9);
+    println("{0}", (f32)x);
 }
 "#,
     );
@@ -79,11 +79,11 @@ fn cast_binds_tighter_than_binary_operators() {
 void fn main() {
     a := 7;
     b := 2.0;
-    println((f64)a / b);
+    println("{0}", (f64)a / b);
     n := 7;
     m := 2;
-    println((f64)(n / m));
-    println((f64)n / (f64)m);
+    println("{0}", (f64)(n / m));
+    println("{0}", (f64)n / (f64)m);
 }
 "#,
     );
@@ -97,10 +97,10 @@ fn cast_with_unary_and_fields() {
 copy struct P { i32 x; }
 void fn main() {
     p := P { x = 5 };
-    println((f64)p.x * 1.5);
-    println((i64)-p.x);
-    println(-(i64)p.x);
-    println((u8)(i32)-1);
+    println("{0}", (f64)p.x * 1.5);
+    println("{0}", (i64)-p.x);
+    println("{0}", -(i64)p.x);
+    println("{0}", (u8)(i32)-1);
 }
 "#,
     );
@@ -113,13 +113,13 @@ fn int_to_int_wraps() {
         r#"
 void fn main() {
     big := 300;
-    println((u8)big);
+    println("{0}", (u8)big);
     neg := -1;
-    println((u32)neg);
+    println("{0}", (u32)neg);
     u := (u8)200;
-    println((i8)u);
+    println("{0}", (i8)u);
     x := 2147483647;
-    println((i64)x + 1);
+    println("{0}", (i64)x + 1);
 }
 "#,
     );
@@ -132,12 +132,12 @@ fn float_to_int_saturates() {
         r#"
 void fn main() {
     huge := 100000000000000000000.0;
-    println((i32)huge);
-    println((i32)-huge);
-    println((u8)-3.5);
-    println((u8)1000.0);
+    println("{0}", (i32)huge);
+    println("{0}", (i32)-huge);
+    println("{0}", (u8)-3.5);
+    println("{0}", (u8)1000.0);
     zero := 0.0;
-    println((i32)(zero / zero));
+    println("{0}", (i32)(zero / zero));
 }
 "#,
     );
@@ -149,12 +149,12 @@ fn literals_take_the_target_type() {
     let out = run_ok(
         r#"
 void fn main() {
-    println((i64)5000000000);
+    println("{0}", (i64)5000000000);
     f := (f32)0.5;
     g := f * 2.0;
-    println(g);
-    println((u8)true);
-    println((i32)false);
+    println("{0}", g);
+    println("{0}", (u8)true);
+    println("{0}", (i32)false);
 }
 "#,
     );
@@ -164,7 +164,7 @@ void fn main() {
 #[test]
 fn literal_out_of_range_for_cast_is_an_error() {
     check_err(
-        "void fn main() { println((u8)300); }",
+        "void fn main() { println(\"{0}\", (u8)300); }",
         &["literal `300` does not fit into `u8`"],
     );
 }
@@ -176,11 +176,11 @@ fn parentheses_and_tuples_still_work() {
 void fn main() {
     a := 2;
     b := (a) * (a + 1);
-    println(b);
+    println("{0}", b);
     t := (a, 3);
-    println(t.1);
+    println("{0}", t.1);
     f := i32 fn(i32 x) => x * 2;
-    println((f)(4));
+    println("{0}", (f)(4));
 }
 "#,
     );
@@ -195,9 +195,9 @@ f64 fn avg(i32 total, i32 count) {
     return (f64)total / (f64)count;
 }
 void fn main() {
-    println(avg(7, 2));
+    println("{0}", avg(7, 2));
     i64 big = (i64)avg(9, 2);
-    println(big);
+    println("{0}", big);
 }
 "#,
     );

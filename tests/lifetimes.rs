@@ -78,14 +78,14 @@ string fn get() { return W; }
 void fn main() {
     a := "x";
     b := a;
-    println(a + b);
+    println("{0}", a + b);
     t := Tok { text = "t", n = 1 };
     u := t;
-    println(t.text + u.text);
+    println("{0}", t.text + u.text);
     p := (1, "pair");
     q := p;
-    println(p.1 + q.1);
-    println(get());
+    println("{0}", p.1 + q.1);
+    println("{0}", get());
 }
 "#,
     );
@@ -108,7 +108,7 @@ string fn view(string s) { return s; }
 void fn main() {
     s := own String::from("ahoj");
     t := view(s);
-    println(t);
+    println("{0}", t);
     drop(own s);
 }
 "#,
@@ -121,7 +121,7 @@ void fn main() {
     s := own String::from("ahoj");
     t := view(s);
     drop(own s);
-    println(t);
+    println("{0}", t);
 }
 "#,
         &["cannot give away `s` because it is borrowed"],
@@ -133,7 +133,7 @@ void fn main() {
     mut s := own String::from("ahoj");
     t := view(s);
     s.append("!");
-    println(t);
+    println("{0}", t);
 }
 "#,
         &["because it is borrowed"],
@@ -150,7 +150,7 @@ void fn main() {
     mut d := own Doc { text = own String::from("a") };
     t := d.title(" ");
     d.text = own String::from("b");
-    println(t);
+    println("{0}", t);
 }
 "#,
         &["because it is borrowed"],
@@ -198,7 +198,7 @@ void fn main() {
         s := own String::from("ahoj");
         t = view(s);
     }
-    println(t);
+    println("{0}", t);
 }
 "#,
         &["`t` borrows `s`, which no longer exists"],
@@ -216,7 +216,7 @@ own Tok fn mk(string s) { return Tok { text = s, n = 1 }; }
 void fn main() {
     s := own String::from("ahoj");
     t := own mk(s);
-    println(t.text);
+    println("{0}", t.text);
 }
 "#,
     );
@@ -231,7 +231,7 @@ void fn main() {
         s := own String::from("ahoj");
         t = own mk(s);
     }
-    println(t.text);
+    println("{0}", t.text);
 }
 "#,
         &["`t` borrows `s`, which no longer exists"],
@@ -250,8 +250,8 @@ void fn main() {
     mut l := own List<Tok>::new();
     l.push(own Tok { text = view(s) });
     t := own l.remove(0);
-    println(l.len());
-    println(t.text);
+    println("{0}", l.len());
+    println("{0}", t.text);
 }
 "#,
     );
@@ -267,7 +267,7 @@ void fn main() {
         s := own String::from("ahoj");
         l.push(own Tok { text = view(s) });
     }
-    println(l.len());
+    println("{0}", l.len());
 }
 "#,
         &["`l` borrows `s`, which no longer exists"],
@@ -287,7 +287,7 @@ void fn main() {
     t := pick(s, sep);
     sep.append("x");
     drop(own sep);
-    println(t);
+    println("{0}", t);
 }
 "#,
     );
@@ -299,7 +299,7 @@ void fn main() {
     s := own String::from("ahoj");
     t := pick(s, ",");
     drop(own s);
-    println(t);
+    println("{0}", t);
 }
 "#,
         &["cannot give away `s` because it is borrowed"],
@@ -318,7 +318,7 @@ void fn main() {
     r := mut first(mut p, mut q);
     q.x = 5;
     r.x = 3;
-    println(p.x);
+    println("{0}", p.x);
 }
 "#,
     );
@@ -344,8 +344,8 @@ void fn main() {{
     mut lx := own Lexer {{ text = view(src), pos = 0 }};
     a := lx.next();
     b := lx.next();
-    println(a);
-    println(b);
+    println("{{0}}", a);
+    println("{{0}}", b);
 }}
 "#
         )
@@ -384,8 +384,8 @@ Result<i32, 'static string> fn sum(string a, string b) {
     return Ok(1);
 }
 void fn main() {
-    println(sum("", "x").or(-1));
-    println(sum("a", "x").or(-1));
+    println("{0}", sum("", "x").or(-1));
+    println("{0}", sum("a", "x").or(-1));
 }
 "#,
     );
@@ -395,7 +395,7 @@ void fn main() {
         &["the result of this function cannot borrow from `a`"],
     );
     // A result that borrows nothing needs no lifetime.
-    run_ok("bool fn same(string a, string b) { return a == b; }\nvoid fn main() { println(same(\"a\", \"a\")); }");
+    run_ok("bool fn same(string a, string b) { return a == b; }\nvoid fn main() { println(\"{0}\", same(\"a\", \"a\")); }");
 }
 
 #[test]
@@ -406,6 +406,6 @@ fn lifetime_mistakes() {
     check_err("struct Pt { i32 x; }\nvoid fn f(mut 'a Pt p) { }\nvoid fn main() { }", &["write the lifetime before `mut`", "`'a mut Pt`"]);
     check_err("struct Pt { string s; }\n'a own Pt fn g('a string s) { return Pt { s = s }; }\nvoid fn main() { }", &["write the lifetime after `own`: `own 'a Pt`"]);
     // A local may name a lifetime too; `'a'` stays a character.
-    let out = run_ok("void fn main() { mut 'a string s = \"x\"; c := 'a'; println(s); println(c); }");
+    let out = run_ok("void fn main() { mut 'a string s = \"x\"; c := 'a'; println(\"{0}\", s); println(\"{0}\", c); }");
     assert_eq!(out, "x\na\n");
 }

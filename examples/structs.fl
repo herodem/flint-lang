@@ -60,31 +60,31 @@ void fn rename(mut Person p, string new_name) {
 void fn main() {
     mut p := Point::origin();
     p.shift(5);                 // lent for changing automatically, p must be `mut`
-    println(p.sum());             // 5
+    println("{0}", p.sum());             // 5
     p.y = 3;
-    println(p.y);                 // 3
+    println("{0}", p.y);                 // 3
 
     p.x = 10;
     q := p;                     // Point is a copy struct: always copied, never borrowed
     p.shift(1);
-    println(p.x);                 // 11
-    println(q.x);                 // 10
+    println("{0}", p.x);                 // 11
+    println("{0}", q.x);                 // 10
 
     mut jan := own Person { name = own String::from("Jan"), age = 29 };
     r := mut jan;               // a borrow for changing
     r.age = 30;                 // fields through a borrow: plain `.`
     r.birthday();               // methods too
-    println(jan.age);             // 31
+    println("{0}", jan.age);             // 31
     rename(mut jan, "Honza");
-    println(jan.get_name());      // Honza
+    println("{0}", jan.get_name());      // Honza
 
     mut line := Line { a = p, b = Point::origin() };
     line.a.x = 99;
-    println(line.a.x);            // 99
+    println("{0}", line.a.x);            // 99
 
     button := own Button { on_click = void fn() => { println("klik"); } };
     button.on_click();          // a field holding a function
 
     age := jan.retire();        // takes `own this`: jan is given away
-    println(age);                 // 31
+    println("{0}", age);                 // 31
 }

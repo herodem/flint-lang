@@ -72,37 +72,37 @@ i32 fn sum<usize N>(i32[N] values) {
 }
 
 i32 fn main() {
-    println(max(3, 7));
-    println(max<f64>(1.5, 0.5));
+    println("{0}", max(3, 7));
+    println("{0}", max<f64>(1.5, 0.5));
     p := Point { x = 1, y = 2 };
     q := Point { x = 5, y = 0 };
     m := max(p, q);
-    println(m.x);
-    println(p == q);
-    println(p != q);
-    println(p < q);
+    println("{0}", m.x);
+    println("{0}", p == q);
+    println("{0}", p != q);
+    println("{0}", p < q);
 
     c := own Circle { r = 1.0 };
-    println(c.doubled());
-    println(Square { side = 2.0 }.doubled());
-    println(totalArea(c, Circle { r = 2.0 }));
+    println("{0}", c.doubled());
+    println("{0}", Square { side = 2.0 }.doubled());
+    println("{0}", totalArea(c, Circle { r = 2.0 }));
 
     pair := own Pair { first = 7, second = 2.5 };
-    println(pair.getFirst());
-    println(pair.getSecond());
+    println("{0}", pair.getFirst());
+    println("{0}", pair.getSecond());
     Pair<bool, i64> other = own Pair<bool, i64> { first = true, second = 9 };
-    println(other.getFirst());
+    println("{0}", other.getFirst());
 
     mut s := own Stack<i32, 4>::filled(0);
     s.push(10);
     s.push(20);
-    println(s.top());
-    println(s.capacity());
+    println("{0}", s.top());
+    println("{0}", s.capacity());
     mut t := own Stack<f64, 2>::filled(0.0);
     t.push(1.5);
-    println(t.top());
+    println("{0}", t.top());
 
-    println(sum([1, 2, 3, 4]));
-    println(sum([5, 5]));
+    println("{0}", sum([1, 2, 3, 4]));
+    println("{0}", sum([5, 5]));
     return 6;
 }

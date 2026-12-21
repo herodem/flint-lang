@@ -75,22 +75,22 @@ RangeInclusive<i32> fn digits() { return 0..9; }
 
 void fn main() {
     r := 1..3;
-    println(r);
-    println(0..<3);
-    println(2..);
-    println(..<4);
-    println(..4);
-    println(..);
+    println("{0}", r);
+    println("{0}", 0..<3);
+    println("{0}", 2..);
+    println("{0}", ..<4);
+    println("{0}", ..4);
+    println("{0}", ..);
     mut n := 0;
     foreach (i in digits()) { n += i; }
-    println(n);
+    println("{0}", n);
     sp := own Span { r = 2..<4 };
-    println(sp.r.start);
-    println((1..5).contains(5));
-    println((1..<5).contains(5));
+    println("{0}", sp.r.start);
+    println("{0}", (1..5).contains(5));
+    println("{0}", (1..<5).contains(5));
     e := 3..<3;
-    println(e.isEmpty());
-    println(r == (1..3));
+    println("{0}", e.isEmpty());
+    println("{0}", r == (1..3));
 }
 "#,
     );
@@ -103,17 +103,17 @@ fn ranges_give_new_iterators() {
         r#"
 void fn main() {
     r := 0..<3;
-    foreach (i in r) { println(i); }
-    foreach (i in r) { println(i); }
+    foreach (i in r) { println("{0}", i); }
+    foreach (i in r) { println("{0}", i); }
     mut it := own r.iter();
-    println(it.next());
-    foreach (i in mut it) { println(i); }
+    println("{0}", it.next());
+    foreach (i in mut it) { println("{0}", i); }
     mut usize n = 0;
     foreach (b in RangeInclusive<u8> { start = 250, end = 255 }) { n += 1; }
-    println(n);
+    println("{0}", n);
     foreach (c in 5..) {
         if (c > 6) { break; }
-        println(c);
+        println("{0}", c);
     }
 }
 "#,
@@ -132,19 +132,19 @@ fn text_and_arrays_with_ranges() {
         r#"
 void fn main() {
     s := "Ahoj světe";
-    println(s[0..3]);
-    println(s[5..]);
-    println(s[..<4]);
-    println(s[..]);
+    println("{0}", s[0..3]);
+    println("{0}", s[5..]);
+    println("{0}", s[..<4]);
+    println("{0}", s[..]);
     Range<usize> part = 2..<4;
-    println(s[part]);
-    println(s.get(5..));
-    println(s.get(0..<40));
+    println("{0}", s[part]);
+    println("{0}", s.get(5..));
+    println("{0}", s.get(0..<40));
     i32[5] a = [1, 2, 3, 4, 5];
-    println(a[2..]);
-    println(a[..<2]);
-    println(a[..1]);
-    println(a[..]);
+    println("{0}", a[2..]);
+    println("{0}", a[..<2]);
+    println("{0}", a[..1]);
+    println("{0}", a[..]);
 }
 "#,
     );
@@ -166,8 +166,8 @@ usize fn width<R>(R r) where R : Copy { return 0; }
 
 void fn main() {
     row := own Row { cells = [1, 2, 3, 4, 5] };
-    println(row[1..3]);
-    println(width(1..<2));
+    println("{0}", row[1..3]);
+    println("{0}", width(1..<2));
 }
 "#,
     );
@@ -180,19 +180,19 @@ fn range_literals_take_their_type_from_use() {
         r#"void fn main() {
     s := "abcdef";
     r := 1..3;
-    println(s[r]);
+    println("{0}", s[r]);
     t := 2..;
-    println(s[t]);
+    println("{0}", s[t]);
     u := ..<2;
-    println(s[u]);
+    println("{0}", s[u]);
     v := 2..<4;
-    println(s[v]);
+    println("{0}", s[v]);
     d := 1..<3;
     i32 x = d.start;
-    println(x);
+    println("{0}", x);
     mut n := 0;
     foreach (i in d) { n += i; }
-    println(n);
+    println("{0}", n);
 }
 "#,
     );
@@ -203,17 +203,17 @@ fn range_literals_take_their_type_from_use() {
 fn char_ranges_skip_surrogates() {
     let out = run_both(
         r#"void fn main() {
-    foreach (c in 'a'..'e') { println(c); }
+    foreach (c in 'a'..'e') { println("{0}", c); }
     r := 'x'..<'z';
-    foreach (c in r) { println(c); }
-    println(r.contains('y'));
+    foreach (c in r) { println("{0}", c); }
+    println("{0}", r.contains('y'));
     a := '\u{D7FE}';
     b := '\u{E001}';
-    foreach (c in a..b) { println((u32)c); }
-    println('\u{10FFFF}'.forward().isNone());
-    println('\0'.backward().isNone());
-    println('\u{E000}'.backward().unwrap() == '\u{D7FF}');
-    foreach (c in 'x'..<'x') { println(c); }
+    foreach (c in a..b) { println("{0}", (u32)c); }
+    println("{0}", '\u{10FFFF}'.forward().isNone());
+    println("{0}", '\0'.backward().isNone());
+    println("{0}", '\u{E000}'.backward().unwrap() == '\u{D7FF}');
+    foreach (c in 'x'..<'x') { println("{0}", c); }
 }
 "#,
     );
@@ -226,12 +226,12 @@ fn methods_on_temporary_values() {
         r#"struct Pair<T> { T a; T b; }
 impl<T> Pair<T> where T : Copy, Comparable { T fn max(this) { return this.a < this.b ? this.b : this.a; } }
 void fn main() {
-    println(Pair { a = 3, b = 9 }.max());
-    println(Pair { a = 2.5, b = 1.0 }.max());
-    println((1..).contains(3));
-    println((..<4).contains(4));
-    println(('a'..'z').contains('q'));
-    println((3..<3).isEmpty());
+    println("{0}", Pair { a = 3, b = 9 }.max());
+    println("{0}", Pair { a = 2.5, b = 1.0 }.max());
+    println("{0}", (1..).contains(3));
+    println("{0}", (..<4).contains(4));
+    println("{0}", ('a'..'z').contains('q'));
+    println("{0}", (3..<3).isEmpty());
 }
 "#,
     );
@@ -246,9 +246,9 @@ fn number_bits_read_as_another_type() {
     i32 m = -1;
     f32 f = 1.0;
     unsafe {
-        println(*(* const char)&n);
-        println(*(* const u32)&m);
-        println(*(* const u32)&f);
+        println("{0}", *(* const char)&n);
+        println("{0}", *(* const u32)&m);
+        println("{0}", *(* const u32)&f);
     }
 }
 "#,
@@ -260,7 +260,7 @@ fn number_bits_read_as_another_type() {
         "run --interp",
         r#"void fn main() {
     u32 n = 0xD800;
-    unsafe { println(*(* const char)&n); }
+    unsafe { println("{0}", *(* const char)&n); }
 }
 "#,
     );

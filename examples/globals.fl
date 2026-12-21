@@ -27,22 +27,22 @@ void fn tick() {
 }
 
 void fn main() {
-    println(GREETING);
-    println(PRIMES[SIZE - 1]);
-    println(DOUBLE);
-    println(AREA);
+    println("{0}", GREETING);
+    println("{0}", PRIMES[SIZE - 1]);
+    println("{0}", DOUBLE);
+    println("{0}", AREA);
 
     tick();
     tick();
     unsafe {
-        println(counter);
+        println("{0}", counter);
         // A `static mut` is never borrowed: elements are written directly
         // (a function that needs a borrow gets a pointer: `&mut buffer`).
         foreach (i in 0..<DOUBLE) {
             buffer[i] = 1;
         }
         buffer[0] = 42;
-        println(buffer);
+        println("{0}", buffer);
     }
 
     // A `const` inside a function: also usable as an array length.
@@ -51,7 +51,7 @@ void fn main() {
     foreach (i in 0..<HALF) {
         squares[i] = square(PRIMES[i]);
     }
-    println(squares);
+    println("{0}", squares);
 
     // A variable without `mut` can get its value later – exactly once.
     // The compiler checks that it is set before it is read.
@@ -61,6 +61,6 @@ void fn main() {
     } else {
         title = own String::from(GREETING);
     }
-    println(title);
+    println("{0}", title);
     // title = "again";   // error: `title` already has a value
 }

@@ -154,7 +154,7 @@ impl Checker {
             if let Expr::Index { index, .. } = e {
                 // `cfg["a"].push(1)`: the element of an indexer.
                 if let Some(p) = self.expr_place(&base.0) {
-                    if matches!(p.ty.base, Type::Struct(_)) && !self.index_calls.contains_key(&(index.1.start, index.1.end)) {
+                    if matches!(p.ty.base, Type::Struct(_) | Type::Enum(_)) && !self.index_calls.contains_key(&(index.1.start, index.1.end)) {
                         self.pick_indexer(p.ty.base, index, false);
                     }
                 }

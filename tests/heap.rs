@@ -64,10 +64,10 @@ fn run_err(src: &str) -> String {
 const NOISY: &str = r#"
 struct Noisy { string name; }
 impl Drop for Noisy {
-    void fn drop(mut this) { println("drop " + this.name); }
+    void fn drop(mut this) { println("{0}", "drop " + this.name); }
 }
 own Noisy fn make(string n) { return Noisy { name = n }; }
-void fn eat(own Noisy n) { println("ate " + n.name); }
+void fn eat(own Noisy n) { println("{0}", "ate " + n.name); }
 "#;
 
 #[test]
@@ -134,7 +134,7 @@ fn temporaries_and_loops_and_returns() {
 i32 fn len(Noisy n) { return n.name == "temp" ? 4 : 0; }
 own Noisy fn pass(own Noisy n) { return n; }
 void fn main() {
-    println(len(make("temp")));
+    println("{0}", len(make("temp")));
     foreach (i in 0..<2) {
         t := own Noisy { name = i == 0 ? "loop0" : "loop1" };
     }
@@ -154,8 +154,8 @@ Result<i32, string> fn twice(string text) {
     return Ok(v * 2);
 }
 void fn main() {
-    println(twice("x").isErr());
-    println(twice("21").or(0));
+    println("{0}", twice("x").isErr());
+    println("{0}", twice("21").or(0));
 }
 "#));
     assert_eq!(out, "drop guard\ntrue\ndrop guard\n42\n");
@@ -166,7 +166,7 @@ fn fields_are_dropped_after_the_struct() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 struct Pair { Noisy a; Noisy b; }
 impl Drop for Pair {
-    void fn drop(mut this) { println("drop pair of " + this.a.name); }
+    void fn drop(mut this) { println("{0}", "drop pair of " + this.a.name); }
 }
 void fn main() {
     p := own Pair { a = Noisy { name = "x" }, b = Noisy { name = "y" } };
@@ -197,18 +197,18 @@ use std::heap::Box;
 struct P { i32 x; }
 void fn main() {
     mut b := own Box<P>::new(own P { x = 1 });
-    println(b.get().x);
+    println("{0}", b.get().x);
     m := mut b.getMut();
     m.x = 7;
-    println(b.get().x);
+    println("{0}", b.get().x);
     b.set(own P { x = 8 });
     c := own b.copy();
     p := own b.take();
-    println(p.x);
-    println(c.get().x);
+    println("{0}", p.x);
+    println("{0}", c.get().x);
     n := own Box<i32>::new(5);
-    println(n);
-    println(n == Box::new(5));
+    println("{0}", n);
+    println("{0}", n == Box::new(5));
 }
 "#);
     assert_eq!(out, "1\n7\n8\n8\n5\ntrue\n");
@@ -236,10 +236,10 @@ own Expr fn tree(i32 depth) {
 }
 void fn main() {
     e := Expr::Add(own Box::new(own Expr::Num(2)), own Box::new(Expr::Mul(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
-    println(eval(e));
-    println(eval(tree(5)));
+    println("{0}", eval(e));
+    println("{0}", eval(tree(5)));
     match (tree(1)) {
-        Expr::Add(a, b) => { println(eval(a.get())); }
+        Expr::Add(a, b) => { println("{0}", eval(a.get())); }
         _ => { println("?"); }
     }
 }
@@ -249,7 +249,7 @@ void fn main() {
 
 #[test]
 fn box_borrow_is_checked() {
-    let err = run_err("use std::heap::Box;\nstruct P { i32 x; }\nvoid fn main() { mut b := own Box<P>::new(own P { x = 1 }); v := b.get(); b.set(own P { x = 2 }); println(v.x); }\n");
+    let err = run_err("use std::heap::Box;\nstruct P { i32 x; }\nvoid fn main() { mut b := own Box<P>::new(own P { x = 1 }); v := b.get(); b.set(own P { x = 2 }); println(\"{0}\", v.x); }\n");
     assert!(err.contains("cannot lend `b` for changing because it is borrowed"), "{err}");
     let err = run_err("use std::heap::Box;\nvoid fn main() { b := Box<i32>::new(1); }\n");
     assert!(err.contains("must be marked `own`"), "{err}");
@@ -264,25 +264,25 @@ use std::heap::List;
 i32 fn sum(i32[] s) { mut t := 0; foreach (x in s) { t += x; } return t; }
 void fn main() {
     mut l := own List<i32>::new();
-    println(l.capacity());
+    println("{0}", l.capacity());
     foreach (i in 1..10) { l.push(i); }
-    println(l);
-    println(l.len());
-    println(l.capacity());
-    println(l[0] + l[$]);
+    println("{0}", l);
+    println("{0}", l.len());
+    println("{0}", l.capacity());
+    println("{0}", l[0] + l[$]);
     l[1] = 20;
     foreach (mut x in l) { x *= 2; }
-    println(l[0..2]);
-    println(sum(l));
-    println(l.pop());
+    println("{0}", l[0..2]);
+    println("{0}", sum(l));
+    println("{0}", l.pop());
     l.insert(0, 100);
-    println(l.remove(1));
-    println(l.contains(100));
-    println(l.indexOf(6));
+    println("{0}", l.remove(1));
+    println("{0}", l.contains(100));
+    println("{0}", l.indexOf(6));
     l.clear();
-    println(l.isEmpty());
+    println("{0}", l.isEmpty());
     w := own List<string>::withCapacity(3);
-    println(w.capacity());
+    println("{0}", w.capacity());
 }
 "#);
     assert_eq!(out, "0\n[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n10\n16\n11\n[2, 40, 6]\n146\nSome(20)\n2\ntrue\nSome(2)\ntrue\n3\n");
@@ -298,7 +298,7 @@ void fn main() {
     l.push(own Noisy { name = "2" });
     l.push(own Noisy { name = "3" });
     x := own l.remove(0);
-    println("removed " + x.name);
+    println("{0}", "removed " + x.name);
     l.pop();
     println("end");
 }
@@ -323,11 +323,11 @@ void fn main() {
     row.push(6);
     c := own grid.copy();
     grid.clear();
-    println(c);
-    println(grid.isEmpty());
-    println(range(3) == List::of([0, 1, 2]));
-    println(range(4).len());
-    foreach (x in own range(2)) { println(x); }
+    println("{0}", c);
+    println("{0}", grid.isEmpty());
+    println("{0}", range(3) == List::of([0, 1, 2]));
+    println("{0}", range(4).len());
+    foreach (x in own range(2)) { println("{0}", x); }
 }
 "#);
     assert_eq!(out, "[[0, 1], [5, 6]]\ntrue\ntrue\n4\n0\n1\n");
@@ -335,13 +335,13 @@ void fn main() {
 
 #[test]
 fn list_errors() {
-    let err = run_err("use std::heap::List;\nvoid fn main() { mut l := own List<i32>::of([1, 2]); s := l[0..1]; l.push(3); println(s); }\n");
+    let err = run_err("use std::heap::List;\nvoid fn main() { mut l := own List<i32>::of([1, 2]); s := l[0..1]; l.push(3); println(\"{0}\", s); }\n");
     assert!(err.contains("cannot lend `l` for changing because it is borrowed"), "{err}");
-    let err = run_err("use std::heap::List;\nvoid fn main() { l := own List<i32>::of([1, 2]); println(l[2]); }\n");
+    let err = run_err("use std::heap::List;\nvoid fn main() { l := own List<i32>::of([1, 2]); println(\"{0}\", l[2]); }\n");
     assert!(err.contains("index 2 is out of bounds"), "{err}");
     let err = run_err("use std::heap::List;\nvoid fn main() { mut l := own List<i32>::new(); l.remove(0); }\n");
     assert!(err.contains("List::remove: index 0 is out of bounds (length 0)"), "{err}");
-    let err = run_err("use std::heap::List;\nvoid fn main() { l := own List<i32>::new(); println(l.block); }\n");
+    let err = run_err("use std::heap::List;\nvoid fn main() { l := own List<i32>::new(); println(\"{0}\", l.block); }\n");
     assert!(err.contains("private"), "{err}");
 }
 
@@ -351,22 +351,22 @@ fn list_errors() {
 fn heap_string() {
     let out = run_ok(r#"
 use std::heap::String;
-void fn show(string s) { println("[" + s + "]"); }
+void fn show(string s) { println("{0}", "[" + s + "]"); }
 string fn same(string s) { return s; }
 void fn main() {
     mut s := own String::from("Ahoj");
     s.append(" světe");
     show(s);
-    println(s);
-    println(s.len());
-    println(same(s));
+    println("{0}", s);
+    println("{0}", s.len());
+    println("{0}", same(s));
     mut t := own String::new();
-    println(t.isEmpty());
+    println("{0}", t.isEmpty());
     t.append(s);
-    println(t == s);
+    println("{0}", t == s);
     t.clear();
-    println(t.len());
-    println(string::format("<{0}>", s));
+    println("{0}", t.len());
+    println("{0}", string::format("<{0}>", s));
 }
 "#);
     assert_eq!(out, "[Ahoj světe]\nAhoj světe\n11\nAhoj světe\ntrue\ntrue\n0\n<Ahoj světe>\n");
@@ -381,14 +381,14 @@ void fn main() {
     mut String<8> name = own String::from("Jan");
     name.append("ek");
     show(name);
-    println(name.len());
-    println(name.capacity());
-    println(name.tryAppend("123456").isErr());
-    println(name);
-    println(name == String::from("Janek"));
+    println("{0}", name.len());
+    println("{0}", name.capacity());
+    println("{0}", name.tryAppend("123456").isErr());
+    println("{0}", name);
+    println("{0}", name == String::from("Janek"));
     name.clear();
-    println(name.isEmpty());
-    println(String<2>::tryFrom("abc").isErr());
+    println("{0}", name.isEmpty());
+    println("{0}", String<2>::tryFrom("abc").isErr());
 }
 "#);
     assert_eq!(out, "[Janek]\n5\n8\ntrue\nJanek\ntrue\ntrue\ntrue\n");
@@ -399,7 +399,7 @@ void fn main() {
 #[test]
 fn a_string_is_lent_only_to_read_text() {
     // Deref coercion (`impl Deref for String`): a `String` is lent as `string`, like Rust.
-    let out = run_ok("use std::heap::String;\nvoid fn main() { s := own String::from(\"a\"); string t = s; println(t); }\n");
+    let out = run_ok("use std::heap::String;\nvoid fn main() { s := own String::from(\"a\"); string t = s; println(\"{0}\", t); }\n");
     assert_eq!(out, "a\n");
     let err = run_err("void fn main() { n := 1; string s = own n.toString(); }\n");
     assert!(err.contains("expected `string`, found `String`"), "{err}");
@@ -427,10 +427,10 @@ void fn main() {
     while (true) {
         match (l.tryPush((i64)n)) {
             Ok(_) => { n++; }
-            Err(v) => { println(string::format("full after {0}, {1} came back", n, v)); break; }
+            Err(v) => { println("{0}", string::format("full after {0}, {1} came back", n, v)); break; }
         }
     }
-    println(Box<i64[32]>::tryNew([0; 32]).isErr());
+    println("{0}", Box<i64[32]>::tryNew([0; 32]).isErr());
 }
 "#,
         &["--heap-limit", "200"],
@@ -455,7 +455,7 @@ fn no_heap_switch() {
     let (ok, _, err) = run_with("use std::heap::List;\nvoid fn main() { }\n", &["--no-heap"]);
     assert!(!ok);
     assert!(err.contains("the heap is turned off (`--no-heap`), so `std::heap` cannot be used"), "{err}");
-    let (ok, out, err) = run_with("use std::heapless::List;\nvoid fn main() { mut l := own List<i32, 4>::new(); l.push(1); println(l); }\n", &["--no-heap"]);
+    let (ok, out, err) = run_with("use std::heapless::List;\nvoid fn main() { mut l := own List<i32, 4>::new(); l.push(1); println(\"{0}\", l); }\n", &["--no-heap"]);
     assert!(ok, "{err}");
     assert_eq!(out, "[1]\n");
 }

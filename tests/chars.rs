@@ -73,12 +73,12 @@ fn char_literals_and_escapes() {
 void fn main() {
     c := 'A';
     char smile = '\u{1F600}';
-    println(c);
-    println(smile);
-    println('\'');
-    println('\\');
-    println((u32)'\n');
-    println((u32)'\x41');
+    println("{0}", c);
+    println("{0}", smile);
+    println("{0}", '\'');
+    println("{0}", '\\');
+    println("{0}", (u32)'\n');
+    println("{0}", (u32)'\x41');
     println("{0}{1}{2}", 'a', 'b', 'č');
     println("it\'s \u{263A} \x41");
 }
@@ -101,22 +101,22 @@ void fn main() {
     mut c := 'a';
     d := c;
     c = 'b';
-    println(d);
-    println(c == 'b');
-    println('a' < 'b');
-    println(later('x', 'q'));
-    println((char)65);
+    println("{0}", d);
+    println("{0}", c == 'b');
+    println("{0}", 'a' < 'b');
+    println("{0}", later('x', 'q'));
+    println("{0}", (char)65);
     b := (u8)200;
-    println((u32)(char)b);
-    println((u8)'\u{1F600}');
-    println((i64)'č');
+    println("{0}", (u32)(char)b);
+    println("{0}", (u8)'\u{1F600}');
+    println("{0}", (i64)'č');
     k := Key { c = 'z', code = 1 };
     k2 := k;
-    println(k2.c);
-    println('a'.toString());
-    println('a'.compare('b'));
+    println("{0}", k2.c);
+    println("{0}", 'a'.toString());
+    println("{0}", 'a'.compare('b'));
     letters := ['x', 'y', 'z'];
-    println(letters.len);
+    println("{0}", letters.len);
 }
 "#,
     );
@@ -130,14 +130,14 @@ fn byte_literals_and_octal_numbers() {
 void fn main() {
     b := b'A';
     u8 nl = b'\n';
-    println(b);
-    println(nl);
-    println(b'\xFF');
-    println(b + 1);
-    println(0o17);
-    println(0o7_7);
+    println("{0}", b);
+    println("{0}", nl);
+    println("{0}", b'\xFF');
+    println("{0}", b + 1);
+    println("{0}", 0o17);
+    println("{0}", 0o7_7);
     u8 m = 0o377;
-    println(m);
+    println("{0}", m);
 }
 "#,
     );
@@ -202,7 +202,7 @@ fn length_is_now_len() {
         r#"
 void fn main() {
     a := [1, 2, 3];
-    println(a.length);
+    println("{0}", a.length);
 }
 "#,
         &["`.length` is now called `.len`", "write `a.len`"],
@@ -211,7 +211,7 @@ void fn main() {
         r#"
 void fn main() {
     s := own String::from("ahoj");
-    println(s.length());
+    println("{0}", s.length());
 }
 "#,
         &["has no method `length`"],
@@ -221,7 +221,7 @@ void fn main() {
 use std::heap::List;
 void fn main() {
     l := own List<i32>::of([1, 2]);
-    println(l.len);
+    println("{0}", l.len);
 }
 "#,
         &["`len` is a method: write `len()`"],
@@ -232,14 +232,14 @@ use std::heap::List;
 use std::heapless;
 void fn main() {
     a := [1, 2, 3];
-    println(a.len);
-    println(a[0..1].len);
+    println("{0}", a.len);
+    println("{0}", a[0..1].len);
     l := own List<i32>::of([1, 2]);
-    println(l.len());
+    println("{0}", l.len());
     s := own String::from("ahoj");
-    println(s.len());
+    println("{0}", s.len());
     mut h := own heapless::String<8>::from("abc");
-    println(h.len());
+    println("{0}", h.len());
 }
 "#,
     );

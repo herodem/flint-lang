@@ -28,6 +28,6 @@ void fn main() {
             flint_thread_join(hs[i]);
         }
     }
-    println(HITS.load(Ordering::SeqCst));
-    println(slots);
+    println("{0}", HITS.load(Ordering::SeqCst));
+    println("{0}", slots);
 }

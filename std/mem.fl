@@ -2,8 +2,38 @@
 // Working with values themselves (like Rust's `std::mem`).
 // `drop` is in the prelude (`std::core`, `std::prelude`), so it needs no `use`.
 
+use std::ptr;
+
 /// Ends the value now: it is taken over (`own`), so its `Drop` runs here
 /// (a `MutexGuard` unlocks, a `Box` frees its memory) and the variable cannot
 /// be used any more. `drop(own g);`
 pub void fn drop<T>(own T value) {
+}
+
+/// Exchanges the values of two places: `mem::swap(mut a, mut b);`
+pub void fn swap<T>(mut T a, mut T b) {
+    unsafe {
+        pa := &mut a;
+        pb := &mut b;
+        tmp := own ptr::read(pa);
+        ptr::write(pa, own ptr::read(pb));
+        ptr::write(pb, own tmp);
+    }
+}
+
+/// Puts `value` in the place and gives back the value that was there:
+/// `old := own mem::replace(mut v, own String::from("new"));`
+pub own T fn replace<T>(mut T dest, own T value) {
+    unsafe {
+        p := &mut dest;
+        old := own ptr::read(p);
+        ptr::write(p, own value);
+        return old;
+    }
+}
+
+/// Takes the value out of the place and leaves `T::default()` there:
+/// `items := own mem::take(mut this.items);`
+pub own T fn take<T>(mut T dest) where T : Default {
+    return replace(mut dest, own T::default());
 }

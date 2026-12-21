@@ -1,6 +1,8 @@
 // The prelude: every file sees these names without `use`, as if it started
 // with `use std::prelude::*;`. A file's own declarations and its `use` win.
-// With `--no-heap` the prelude is `std::core` instead.
+// With `--no-heap` the prelude is `std::preludeNoHeap` instead, in a
+// `#![noStd]` module `std::core`.
 
 pub use std::core::*;
-pub use std::heap::String;
+pub use std::heap::{String, Format};
+pub use std::console::{print, println};

@@ -103,15 +103,15 @@ fn box_fields_and_methods_without_get() {
     let out = run_ok(&format!("{PLAYER}{}", r#"
 void fn main() {
     mut b := own Box::new(own make("Jan"));
-    println(b.hp);
-    println(b.name);
+    println("{0}", b.hp);
+    println("{0}", b.name);
     b.hp = 20;
     b.hp += 1;
     b.hp++;
     b.heal(5);
-    println(b.health());
+    println("{0}", b.health());
     b.pos.x = 7;
-    println(b.pos.x + b.pos.y);
+    println("{0}", b.pos.x + b.pos.y);
 }
 "#));
     assert_eq!(out, "10\nJan\n27\n9\n");
@@ -126,11 +126,11 @@ void fn main() {
     mut b := own Box::new(own make("Eva"));
     bump(mut b.hp);
     n := b.name;
-    println(n);
+    println("{0}", n);
     foreach (mut i in b.items) { i = i * 10; }
-    foreach (i in b.items) { println(i); }
-    println(b.items.len);
-    println(hp(b.get()));
+    foreach (i in b.items) { println("{0}", i); }
+    println("{0}", b.items.len);
+    println("{0}", hp(b.get()));
 }
 "#));
     assert_eq!(out, "Eva\n10\n20\n30\n3\n11\n");
@@ -144,11 +144,11 @@ copy struct Pos { i32 x; i32 y; }
 void fn main() {
     mut bb := own Box::new(own Box::new(Pos { x = 5, y = 6 }));
     bb.x = 9;
-    println(bb.x + bb.y);
+    println("{0}", bb.x + bb.y);
     mut b := own Box::new(Pos { x = 1, y = 2 });
     v := mut b.getMut();
     v.x = 3;
-    println(b.x);
+    println("{0}", b.x);
 }
 "#);
     assert_eq!(out, "15\n3\n");
@@ -164,10 +164,10 @@ impl Deref for Wrap { type Target = Inner; Inner fn deref(this) { return this.in
 impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return this.inner; } }
 void fn main() {
     mut w := own Wrap { inner = Inner { n = 4 }, reads = 0 };
-    println(w.twice());
+    println("{0}", w.twice());
     w.n = 5;
-    println(w.n);
-    println(w.reads);
+    println("{0}", w.n);
+    println("{0}", w.reads);
 }
 "#);
     assert_eq!(out, "8\n5\n0\n");
@@ -182,7 +182,7 @@ struct Ro { P p; }
 impl Deref for Ro { type Target = P; P fn deref(this) { return this.p; } }
 void fn main() {
     mut r := own Ro { p = P { hp = 1 } };
-    println(r.hp);
+    println("{0}", r.hp);
     r.hp = 5;
     r.heal();
 }
@@ -230,8 +230,8 @@ impl Wrap { i32 fn name(this) { return 2; } }
 impl Deref for Wrap { type Target = Inner; Inner fn deref(this) { return this.inner; } }
 void fn main() {
     w := own Wrap { inner = Inner { n = 10 }, n = 20 };
-    println(w.n);
-    println(w.name());
+    println("{0}", w.n);
+    println("{0}", w.name());
 }
 "#);
     assert_eq!(out, "20\n2\n");
@@ -253,23 +253,23 @@ void fn main() {
     *b += 1;
     (*b)++;
     x := *b;
-    println(x);
+    println("{0}", x);
     bump(mut b);
-    println(*b);
+    println("{0}", *b);
     mut s := own Box::new(own String::from("ab"));
     v := *s;
-    println(v);
+    println("{0}", v);
     (*s).append("c");
-    println(*s);
-    println((*s).len());
+    println("{0}", *s);
+    println("{0}", (*s).len());
     mut bp := own Box::new(own P { x = 1 });
     (*bp).x = 9;
-    println((*bp).x);
+    println("{0}", (*bp).x);
     mut bb := own Box::new(own Box::new(3));
     **bb = 4;
-    println(**bb);
+    println("{0}", **bb);
     *bb = own Box::new(7);
-    println(**bb);
+    println("{0}", **bb);
 }
 "#);
     assert_eq!(out, "8\n18\nab\nabc\n3\n9\n4\n7\n");
@@ -285,9 +285,9 @@ impl DerefMut for Wrap { mut Inner fn derefMut(mut this) { return this.inner; } 
 void fn main() {
     mut w := own Wrap { inner = Inner { n = 4 } };
     (*w).n = 5;
-    println((*w).n);
+    println("{0}", (*w).n);
     *w = Inner { n = 6 };
-    println(w.n);
+    println("{0}", w.n);
 }
 "#);
     assert_eq!(out, "5\n6\n");
@@ -302,7 +302,7 @@ struct Ro { P p; }
 impl Deref for Ro { type Target = P; P fn deref(this) { return this.p; } }
 void fn main() {
     mut r := own Ro { p = P { hp = 1 } };
-    println((*r).hp);
+    println("{0}", (*r).hp);
     *r = P { hp = 2 };
     b := own Box::new(1);
     *b = 2;
@@ -319,7 +319,7 @@ use std::heap::{Box, String};
 void fn main() {
     b := own Box::new(own String::from("x"));
     mut String s = own *b;
-    println(s);
+    println("{0}", s);
 }
 "#);
     assert!(err.contains("cannot take the `String` out of its wrapper"), "{err}");
@@ -348,24 +348,24 @@ i32[4] fn squares() { return [0, 1, 4, 9]; }
 static LazyLock<i32[4]> TABLE = own LazyLock::new(squares);
 static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());
 void fn main() {
-    println(TABLE[3]);
-    foreach (x in TABLE) { println(x); }
+    println("{0}", TABLE[3]);
+    foreach (x in TABLE) { println("{0}", x); }
     s := TABLE[1..2];
-    println(s[1]);
-    println(TABLE.len);
+    println("{0}", s[1]);
+    println("{0}", TABLE.len);
     mut g := own LOG.lock();
     g.push(5);
     g.push(6);
     g[0] = 50;
     g[1] += 1;
-    println(g[0]);
-    println(g[1]);
+    println("{0}", g[0]);
+    println("{0}", g[1]);
     foreach (mut v in g) { v++; }
-    println(g[$]);
+    println("{0}", g[$]);
     mut b := own Box::new([1, 2, 3]);
     b[2] = 30;
     b[0]++;
-    println(b[0] + b[2]);
+    println("{0}", b[0] + b[2]);
 }
 "#);
     assert_eq!(out, "9\n0\n1\n4\n9\n4\n4\n50\n7\n8\n32\n");
@@ -378,7 +378,7 @@ struct Ro { i32[3] v; }
 impl Deref for Ro { type Target = i32[3]; i32[3] fn deref(this) { return this.v; } }
 void fn main() {
     mut r := own Ro { v = [1, 2, 3] };
-    println(r[0]);
+    println("{0}", r[0]);
     r[1] = 5;
 }
 "#);
@@ -402,17 +402,17 @@ void fn main() {
     s := own String::from("Jan");
     greet(s);
     string t = s;
-    println(t);
+    println("{0}", t);
     greet(own String::from("temp"));
     p := own Player { name = own String::from("Ada"), hp = 3 };
-    println(nameOf(p));
+    println("{0}", nameOf(p));
     mut string u = "x";
     u = p.name;
-    println(u);
+    println("{0}", u);
     mut b := own Box::new(own Player { name = own String::from("Bo"), hp = 1 });
     heal(mut b);
     show(b);
-    println(nameOf(b));
+    println("{0}", nameOf(b));
     bs := own Box::new(own String::from("Eva"));
     greet(bs);
     mut heapless::String<16> h = own heapless::String::new();
@@ -426,9 +426,9 @@ void fn main() {
 
 #[test]
 fn deref_coercion_follows_the_borrow_rules() {
-    let err = check_err("string fn bad() { s := own String::from(\"x\"); return s; }\nvoid fn main() { println(bad()); }\n");
+    let err = check_err("string fn bad() { s := own String::from(\"x\"); return s; }\nvoid fn main() { println(\"{0}\", bad()); }\n");
     assert!(err.contains("cannot return text borrowed from the local variable `s`"), "{err}");
-    let err = check_err("void fn main() { mut s := own String::from(\"x\"); string t = s; s.append(\"y\"); println(t); }\n");
+    let err = check_err("void fn main() { mut s := own String::from(\"x\"); string t = s; s.append(\"y\"); println(\"{0}\", t); }\n");
     assert!(err.contains("cannot lend `s` for changing because it is borrowed"), "{err}");
     let err = check_err("void fn main() { n := 1; string s = own n.toString(); }\n");
     assert!(err.contains("expected `string`, found `String`"), "{err}");
@@ -457,11 +457,11 @@ void fn main() {
 /// the current function") is an error, not text that is already gone.
 #[test]
 fn borrow_of_a_new_value_cannot_be_kept() {
-    let err = check_err("struct Player { string name; }\nstring fn createName() { return String::from(\"Ales\"); }\nvoid fn main() { mut p := own Player { name = \"Petr\" }; p.name = createName(); println(p.name); }\n");
+    let err = check_err("struct Player { string name; }\nstring fn createName() { return String::from(\"Ales\"); }\nvoid fn main() { mut p := own Player { name = \"Petr\" }; p.name = createName(); println(\"{0}\", p.name); }\n");
     assert!(err.contains("a borrow of a new value cannot be returned"), "{err}");
-    let err = check_err("own String fn make() { return String::from(\"M\"); }\nvoid fn main() { string a = make(); println(a); }\n");
+    let err = check_err("own String fn make() { return String::from(\"M\"); }\nvoid fn main() { string a = make(); println(\"{0}\", a); }\n");
     assert!(err.contains("a borrow of a new value cannot be kept"), "{err}");
     // lent to a parameter for the call, it is fine
-    let out = run_ok("own String fn make() { return String::from(\"M\"); }\nvoid fn show(string s) { println(s); }\nvoid fn main() { show(make()); }\n");
+    let out = run_ok("own String fn make() { return String::from(\"M\"); }\nvoid fn show(string s) { println(\"{0}\", s); }\nvoid fn main() { show(make()); }\n");
     assert_eq!(out, "M\n");
 }

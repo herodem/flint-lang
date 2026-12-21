@@ -15,5 +15,5 @@ void fn main() {
     b := own thread::spawn(worker);
     a.join();
     b.join();
-    println(HITS.load(Ordering::SeqCst));
+    println("{0}", HITS.load(Ordering::SeqCst));
 }

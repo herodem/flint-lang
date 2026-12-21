@@ -52,7 +52,7 @@ void fn main() {
     log(200);
     c := CONFIG.getOrInit(loadConfig);
     println("{0}: {1} columns", c.title, c.width);
-    println(CONFIG.getOrInit(loadConfig).width);
+    println("{0}", CONFIG.getOrInit(loadConfig).width);
 
     g := own LOG.lock();
     println("{0} events, {1} in the log", EVENTS, g.len());

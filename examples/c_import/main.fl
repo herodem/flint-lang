@@ -20,11 +20,11 @@ void fn main() {
         area := shapes::canvas_area(c);
         println("area {0:F3}, square root {1:F3}", area, math::sqrt(area));
         text := own String::fromC(shapes::canvas_describe(c));
-        println(text);
+        println("{0}", text);
         shapes::canvas_free(c);
         mut f := own String::from("printf from C: %d shapes, %.1f\n");
         stdio::printf(f.cText(), 2, area);
         stdio::fflush(ptr::nullMut());
-        println(ptr::null<u8>().isNull());
+        println("{0}", ptr::null<u8>().isNull());
     }
 }

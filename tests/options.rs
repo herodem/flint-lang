@@ -67,25 +67,25 @@ Option<usize> fn find(i32[5] a, i32 x) {
 
 void fn main() {
     i32[5] a = [4, 8, 15, 16, 23];
-    println(find(a, 15));
-    println(find(a, 99));
+    println("{0}", find(a, 15));
+    println("{0}", find(a, 99));
     match (find(a, 16)) {
-        Some(i) => { println("at " + i.toString()); }
+        Some(i) => { println("{0}", "at " + i.toString()); }
         None => { println("missing"); }
     }
-    println(find(a, 99).or(77));
-    println(find(a, 4).isSome());
-    println(find(a, 4).isNone());
+    println("{0}", find(a, 99).or(77));
+    println("{0}", find(a, 4).isSome());
+    println("{0}", find(a, 4).isNone());
     Option<i32> e = None;
-    println(e == None);
-    println(None == e);
-    println(e != Some(3));
+    println("{0}", e == None);
+    println("{0}", None == e);
+    println("{0}", e != Some(3));
     mut Option<f64> m = None;
     m = Some(2.5);
-    println(m);
-    println(Option<u8>::None);
+    println("{0}", m);
+    println("{0}", Option<u8>::None);
     Option<Option<i32>> nested = Some(None);
-    println(nested);
+    println("{0}", nested);
 }
 "#,
     );
@@ -108,9 +108,9 @@ Option<i32> fn quarter(i32 x) {
 }
 
 void fn main() {
-    println(quarter(12));
-    println(quarter(6));
-    println(quarter(7));
+    println("{0}", quarter(12));
+    println("{0}", quarter(6));
+    println("{0}", quarter(7));
 }
 "#,
     );
@@ -133,8 +133,8 @@ struct User {
 
 void fn show(User u) {
     match (u.email) {
-        Some(e) => { println(u.name + " <" + e + ">"); }
-        None => { println(u.name); }
+        Some(e) => { println("{0}", u.name + " <" + e + ">"); }
+        None => { println("{0}", u.name); }
     }
 }
 
@@ -144,14 +144,14 @@ own Option<T> fn wrap<T>(own T x) {
 
 void fn main() {
     s := lookup("a");
-    println(s);
+    println("{0}", s);
     t := lookup("b");
     v := t.or("none");
-    println(v);
+    println("{0}", v);
     show(User { name = "Ana", email = Some("ana@example.com") });
     show(User { name = "Bob", email = None });
     w := wrap(v);
-    println(w);
+    println("{0}", w);
 }
 "#,
     );
@@ -159,7 +159,7 @@ void fn main() {
     check_err(
         r#"
 own Option<String> fn n() { return Some(own String::from("a")); }
-void fn main() { a := own n(); b := own a; println(a); }
+void fn main() { a := own n(); b := own a; println("{0}", a); }
 "#,
         &["`a` was given away"],
     );
@@ -183,9 +183,9 @@ void fn main() {
         Some(ptr) => { unsafe { *ptr = 9; } }
         None => {}
     }
-    println(buf);
+    println("{0}", buf);
     Option<* const u8> q = None;
-    println(q.isNone());
+    println("{0}", q.isNone());
 }
 "#,
     );
@@ -196,7 +196,7 @@ void fn main() {
 fn option_errors() {
     check_err("void fn main() { x := None; }", &["cannot tell what `T` is in this `Option`", "Option<i32> x = None;"]);
     check_err(
-        "void fn main() { Option<i32> x = Some(1); match (x) { Some(v) => { println(v); } } }",
+        "void fn main() { Option<i32> x = Some(1); match (x) { Some(v) => { println(\"{0}\", v); } } }",
         &["missing: `None`", "add `None => { ... }`"],
     );
     check_err(
@@ -207,7 +207,7 @@ fn option_errors() {
         "Result<i32, string> fn f() { Option<i32> x = None; v := try x; return Ok(v); } void fn main() {}",
         &["needs a function that returns an `Option`"],
     );
-    check_err("void fn main() { Option<i32> x = Some(1); println(x.isOk()); }", &["`Option` has no method `isOk`", "not a `Result`"]);
+    check_err("void fn main() { Option<i32> x = Some(1); println(\"{0}\", x.isOk()); }", &["`Option` has no method `isOk`", "not a `Result`"]);
     check_err("void fn main() { Option<i32> x = Some(1); i32 y = x; }", &["mismatched types"]);
     check_err("void fn main() { Option x = Some(1); }", &["`Option` needs its type arguments"]);
     check_err("enum Option { A } void fn main() {}", &["`Option` is a built-in type"]);
@@ -238,13 +238,13 @@ own String fn describe<T>(Tree<T> t) where T : Printable {
 
 void fn main() {
     t := own Tree::Leaf(3);
-    println(describe(t));
+    println("{0}", describe(t));
     Tree<string> p = own Tree::Pair("a", "b");
-    println(describe(p));
-    println(describe(Tree::Node { value = 2.5, depth = 1 }));
-    println(describe(Tree<bool>::Empty));
-    println(t);
-    println(t == Tree::Leaf(3));
+    println("{0}", describe(p));
+    println("{0}", describe(Tree::Node { value = 2.5, depth = 1 }));
+    println("{0}", describe(Tree<bool>::Empty));
+    println("{0}", t);
+    println("{0}", t == Tree::Leaf(3));
 }
 "#,
     );
@@ -304,15 +304,15 @@ impl Dir {
 
 void fn main() {
     s := own Shape::Circle(1.0);
-    println(s.area());
+    println("{0}", s.area());
     mut u := own Shape::unit();
-    println(u.area());
+    println("{0}", u.area());
     u.grow();
-    println(u);
+    println("{0}", u);
     d := Dir::start();
-    println(d.flip());
+    println("{0}", d.flip());
     f := Dir::start;
-    println(f().flip().flip());
+    println("{0}", f().flip().flip());
 }
 "#,
     );
@@ -326,11 +326,11 @@ void fn main() {
         &["`area` takes `this`; call it on a value"],
     );
     check_err(
-        "enum Shape { Circle(f64) } void fn main() { s := own Shape::Circle(1.0); println(s.area()); }",
+        "enum Shape { Circle(f64) } void fn main() { s := own Shape::Circle(1.0); println(\"{0}\", s.area()); }",
         &["`Shape` has no method `area`", "impl Shape"],
     );
     check_err(
-        "enum Shape { Circle(f64) } void fn main() { s := own Shape::Circle(1.0); println(s < s); }",
+        "enum Shape { Circle(f64) } void fn main() { s := own Shape::Circle(1.0); println(\"{0}\", s < s); }",
         &["operator `<` cannot be used with `Shape`", "impl Comparable for Shape"],
     );
 }
@@ -382,14 +382,14 @@ impl<T> Printable for Pair<T> where T : Printable {
 }
 
 void fn main() {
-    println(Level::Low < Level::High);
-    println(Level::High <= Level::Mid);
-    println(biggest(Level::Mid, Level::Low));
-    println(Level::High);
-    println(Some(Level::Mid));
-    println(Money::Cents(1) == Money::Cents(2));
-    println(Pair::Two(1, 2));
-    println(Some(Pair::One("x")));
+    println("{0}", Level::Low < Level::High);
+    println("{0}", Level::High <= Level::Mid);
+    println("{0}", biggest(Level::Mid, Level::Low));
+    println("{0}", Level::High);
+    println("{0}", Some(Level::Mid));
+    println("{0}", Money::Cents(1) == Money::Cents(2));
+    println("{0}", Pair::Two(1, 2));
+    println("{0}", Some(Pair::One("x")));
 }
 "#,
     );
@@ -427,16 +427,16 @@ impl Describe for Dog {
 }
 
 void fn hello<T>(T x) where T : Describe {
-    println(x.loud());
+    println("{0}", x.loud());
 }
 
 void fn main() {
-    println(Dir::Up.twice());
-    println(Dir::Down.loud());
-    println(Dir::Up.same(Dir::Up));
-    println(Dir::Up.same(Dir::Down));
+    println("{0}", Dir::Up.twice());
+    println("{0}", Dir::Down.loud());
+    println("{0}", Dir::Up.same(Dir::Up));
+    println("{0}", Dir::Up.same(Dir::Down));
     d := own Dog { age = 3 };
-    println(d.twice());
+    println("{0}", d.twice());
     hello(d);
     hello(Dir::Up);
 }

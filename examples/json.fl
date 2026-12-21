@@ -1,0 +1,31 @@
+// JSON with std::json (like Rust's serde_json::Value).
+use std::json;
+use std::json::Value;
+
+void fn main() {
+    text := "{\"name\": \"Bob\", \"age\": 42, \"tags\": [\"a\"]}";
+    mut v := own json::parse(text).unwrap();
+    println("{0}", v["name"].asStr().or("?"));      // Bob
+    println("{0}", v["age"].asI64().or(0) + 1);     // 43
+    println("{0}", v["missing"].isNull());          // true
+    v["tags"].push(own Value::text("b"));
+    v["city"] = own Value::text("Brno");
+    println("{0}", v);
+    println("{0}", v.toStringPretty());
+
+    // Errors say where.
+    match (json::parse("{\"a\": 1,\n \"b\": }")) {
+        Ok(x) => { println("{0}", x); }
+        Err(e) => { println("error: {0}", e); }
+    }
+
+    // Building a value.
+    mut list := own Value::array();
+    for (mut i64 i = 1; i <= 3; i++) {
+        list.push(own Value::int(i * 10));
+    }
+    mut o := own Value::object();
+    o.insert("numbers", own list);
+    o.insert("pi", own Value::float(3.14));
+    println("{0}", o);
+}

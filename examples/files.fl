@@ -18,14 +18,14 @@ void fn main() {
     mut f := own File::options().append(true).open(notes).unwrap();
     f.writeAll("write a compiler\n".bytes()).unwrap();
 
-    println(fs::readToString(notes).unwrap());
+    println("{0}", fs::readToString(notes).unwrap());
 
     // read part of a file
     mut g := own File::open(notes).unwrap();
     g.seek(SeekFrom::Start(4)).unwrap();
     mut u8[4] word = [0; 4];
     g.readExact(mut word).unwrap();
-    println(word);    // [109, 105, 108, 107] = "milk"
+    println("{0}", word);    // [109, 105, 108, 107] = "milk"
 
     // what is in the folder
     foreach (item in fs::readDir(dir).unwrap()) {
@@ -40,10 +40,10 @@ void fn main() {
 
     // errors say what happened
     match (fs::readToString(dir.join("missing.txt"))) {
-        Ok(text) => { println(text); }
+        Ok(text) => { println("{0}", text); }
         Err(e) => { println("cannot read: {0} ({1})", e, e.kind()); }
     }
 
     fs::removeDirAll(dir).unwrap();
-    println(dir.exists());
+    println("{0}", dir.exists());
 }

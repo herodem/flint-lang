@@ -24,16 +24,16 @@ void fn main() {
     temps.push(21);
     temps.push(23);
     temps.push(19);
-    println(temps);                                   // [21, 23, 19]
-    println(string::format("{0} of {1}", temps.len(), temps.capacity()));
+    println("{0}", temps);                                   // [21, 23, 19]
+    println("{0}", string::format("{0} of {1}", temps.len(), temps.capacity()));
 
     // Used like an array: index (checked against the length), `$`, slices, foreach.
     temps[0] = 22;
     temps[$] += 1;
-    println(temps[1..$]);                             // [23, 20]
-    println(total(temps));                            // 65
+    println("{0}", temps[1..$]);                             // [23, 20]
+    println("{0}", total(temps));                            // 65
     foreach (mut t in temps) { t -= 20; }
-    println(temps);                                   // [2, 3, 0]
+    println("{0}", temps);                                   // [2, 3, 0]
 
     // `tryPush` gives the value back when the list is full (`push` would stop the program).
     mut List<i32, 2> small = own List::new();
@@ -41,34 +41,34 @@ void fn main() {
     small.push(2);
     match (small.tryPush(3)) {
         Ok(_) => { println("added"); }
-        Err(v) => { println(string::format("full, {0} was not added", v)); }
+        Err(v) => { println("{0}", string::format("full, {0} was not added", v)); }
     }
-    println(small.pop());                             // Some(2)
+    println("{0}", small.pop());                             // Some(2)
     small.insert(0, 7);
-    println(small);                                   // [7, 1]
+    println("{0}", small);                                   // [7, 1]
 
     // A list of structs.
     mut todo := own List<Task, 4>::new();
     todo.push(own Task { name = "shop", minutes = 30 });
     todo.push(own Task { name = "cook", minutes = 45 });
     todo[1].minutes = 40;
-    foreach (t in todo) { println(string::format("{0}: {1} min", t.name, t.minutes)); }
+    foreach (t in todo) { println("{0}", string::format("{0}: {1} min", t.name, t.minutes)); }
     done := own todo.remove(0);
-    println(done.name + " done, " + todo.len().toString() + " left");
+    println("{0}", done.name + " done, " + todo.len().toString() + " left");
 
     // A set of enum variants, stored as bits.
     weekend := Set::of([Day::Sat, Day::Sun]);
     work := weekend.complement();
-    println(work);                                    // {Mon, Tue, Wed, Thu, Fri}
-    println(weekend.has(Day::Sun));                    // true
+    println("{0}", work);                                    // {Mon, Tue, Wed, Thu, Fri}
+    println("{0}", weekend.has(Day::Sun));                    // true
 
     mut Set<Day> gym = Set::new();
     gym.add(Day::Mon);
     gym.add(Day::Thu);
     gym.add(Day::Sat);
-    println(gym.intersect(weekend));                  // {Sat}
+    println("{0}", gym.intersect(weekend));                  // {Sat}
     foreach (d in gym.without(weekend)) {
-        println(string::format("gym on {0} (day {1})", d, d.index() + 1));
+        println("{0}", string::format("gym on {0} (day {1})", d, d.index() + 1));
     }
-    println(Day::count());                             // 7
+    println("{0}", Day::count());                             // 7
 }

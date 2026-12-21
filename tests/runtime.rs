@@ -17,11 +17,11 @@ void fn main() {
         d := random::between(1, 6);
         if (d < 1 || d > 6) { ok = false; }
     }
-    println(ok);
-    println(random::below(1000));
+    println("{0}", ok);
+    println("{0}", random::below(1000));
     t0 := time::now();
     time::sleep(20);
-    println(time::now() - t0 >= 20);
+    println("{0}", time::now() - t0 >= 20);
     term::color(Color::Red, Color::BrightBlue);
     term::write("red");
     term::resetColor();

@@ -701,7 +701,7 @@ impl Lower<'_> {
                 self.expr(target);
                 self.expr(value);
             }
-            Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b),
+            Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => self.block(b),
             Stmt::Uninit { .. } | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
         }
     }
@@ -787,6 +787,7 @@ impl Lower<'_> {
     /// The expressions inside `e`.
     fn sub(&mut self, e: &mut Spanned<Expr>) {
         match &mut e.0 {
+            Expr::Spread(_) => {}
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Own(i)
             | Expr::MutOf(i)

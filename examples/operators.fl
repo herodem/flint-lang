@@ -14,34 +14,34 @@ void fn main() {
     a := i++;          // a = 5, i = 6 (returns the old value)
     b := ++i;          // b = 7, i = 7 (returns the new value)
     c := i++ + i;      // evaluated left to right: 7 + 8
-    println(a);          // 5
-    println(b);          // 7
-    println(c);          // 15
-    println(i);          // 8
+    println("{0}", a);          // 5
+    println("{0}", b);          // 7
+    println("{0}", c);          // 15
+    println("{0}", i);          // 8
 
     mut total := 100;
     total -= 30;
     total *= 2;
     total /= 7;
     total %= 6;
-    println(total);      // 2
+    println("{0}", total);      // 2
 
     mut counter := Counter { value = 0 };
     counter.value += 5;
     counter.value++;
-    println(counter.value);   // 6
+    println("{0}", counter.value);   // 6
 
     mut n := 1;
     bump(mut n);
-    println(n);          // 12
+    println("{0}", n);          // 12
 
     mut text := own String::from("Flint");
     text += "!";
-    println(text);       // Flint!
+    println("{0}", text);       // Flint!
 
     mut steps := 0;
     while (steps < 3) {
-        println(steps);
+        println("{0}", steps);
         steps++;
     }
 }

@@ -403,6 +403,76 @@ impl Deref for String {
     }
 }
 
+/// A float in scientific notation with the fewest digits that read back as
+/// the same number, like Rust's `format!("{:e}", x)`: `1.8446744073709552e19`,
+/// `1.5e-7`, `1e0`, `-2.5e3`. (`{0:E2}` in a format text gives a fixed number
+/// of digits instead, like C#.)
+pub trait ToExpString {
+    own String fn toExpString(this);
+}
+
+impl ToExpString for f64 {
+    own String fn toExpString(this) {
+        t := own this.toString();
+        return expFromDecimal(t);
+    }
+}
+
+impl ToExpString for f32 {
+    own String fn toExpString(this) {
+        t := own this.toString();
+        return expFromDecimal(t);
+    }
+}
+
+/// The shortest decimal text of a float (`toString()`, digits without an
+/// exponent) turned into `d.ddde±x`.
+own String fn expFromDecimal(string text) {
+    b := text.bytes();
+    mut out := own String::new();
+    mut usize start = 0;
+    if (b.len > 0 && b[0] == b'-') {
+        out.append("-");
+        start = 1;
+    }
+    // `inf`, `NaN`: as they are.
+    if (start < b.len && (b[start] < b'0' || b[start] > b'9')) {
+        out.append(text[start..<b.len]);
+        return out;
+    }
+    mut digits := own List<u8>::new();
+    mut usize intLen = 0;
+    mut seenDot := false;
+    for (mut usize i = start; i < b.len; i++) {
+        if (b[i] == b'.') {
+            seenDot = true;
+        } else {
+            digits.push(b[i]);
+            if (!seenDot) { intLen++; }
+        }
+    }
+    mut usize first = 0;
+    while (first < digits.len() && digits[first] == b'0') { first++; }
+    if (first == digits.len()) {
+        out.append("0e0");
+        return out;
+    }
+    mut usize end = digits.len();
+    while (end > first + 1 && digits[end - 1] == b'0') { end--; }
+    unsafe {
+        out.append(textFromBytes(digits.slice()[first..<first + 1]));
+        if (end > first + 1) {
+            out.append(".");
+            out.append(textFromBytes(digits.slice()[first + 1..<end]));
+        }
+    }
+    out.append("e");
+    exp := (i64)intLen - (i64)first - 1;
+    e := own exp.toString();
+    out.append(e);
+    return out;
+}
+
 /// Text with ASCII letters changed (like Rust's `str::to_ascii_uppercase`);
 /// other characters stay as they are. The result is a new `String`.
 pub trait AsciiCase {
@@ -1123,3 +1193,25 @@ impl<K, V> Default for HashMap<K, V> where K : Hash, Equatable {
 impl<T> Default for HashSet<T> where T : Hash, Equatable {
     own HashSet<T> fn default() { return HashSet<T>::new(); }
 }
+
+use std::fmt::{checkFormat, writeFormat, writerNew};
+
+/// `string::format("{0} and {1}", a, b)`: the formatted text as a new `String`
+/// (like C#'s `string.Format` and Rust's `format!`; the text is checked when compiling).
+pub trait Format {
+    own String fn format<Args...>(const string fmt, Args... args) where Args : Printable;
+}
+
+impl Format for string {
+    own String fn format<Args...>(const string fmt, Args... args) where Args : Printable {
+        const { checkFormat(fmt, args.len); }
+        unsafe {
+            mut w := own writerNew();
+            writeFormat(mut w, fmt, args...);
+            return writerString(own w);
+        }
+    }
+}
+
+/// The text of a `Writer` as a `String` (provided by the compiler).
+pub extern own String fn writerString(own Writer w);

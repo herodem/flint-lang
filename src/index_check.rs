@@ -120,6 +120,7 @@ impl Checker {
             self.note_generic_call(&gp, &env, &span);
         }
         let Some(kt) = sig.params.first().copied() else { return Some(None) };
+        self.index_keys.insert((span.start, span.end), kt.base);
         self.check_expr_expect(index, Ty::value(kt.base), Ctx::Read);
         self.take_origins();
         // `c["a"] += 1` reads and writes the same `c["a"]`: `indexMut` stays.
@@ -175,8 +176,8 @@ impl Checker {
         if imp.trait_args.len() > 1 {
             self.err(&imp.trait_args[1].1, format!("`{tr}` takes one type: the type of the key"));
         }
-        if !matches!(info.self_ty, Type::Struct(_)) && !crate::types::IMPL_BUILTINS.contains(&info.self_ty) {
-            self.err(trspan, format!("only a struct or a built-in type can have `{tr}`"));
+        if !matches!(info.self_ty, Type::Struct(_) | Type::Enum(_)) && !crate::types::IMPL_BUILTINS.contains(&info.self_ty) {
+            self.err(trspan, format!("only a struct, an enum or a built-in type can have `{tr}`"));
             return;
         }
         let base = if tr == "std::core::Index" { "index" } else { "indexMut" };
