@@ -1256,8 +1256,13 @@ fn merge_paths(tokens: Vec<(Token, Span)>, aliases: &HashMap<String, (String, Sp
     while i < tokens.len() {
         if let (Token::Ident(a), span) = &tokens[i] {
             let after_dot = matches!(out.last(), Some((Token::Dot | Token::ColonColon, _)));
+            // `fs::copy`: a function may be called `copy`, though it is a keyword
+            let next = match tokens.get(i + 2) {
+                Some((Token::Copy, s)) => Some((Token::Ident("copy".to_string()), s.clone())),
+                other => other.cloned(),
+            };
             if let (Some((module, _)), false, Some((sep @ (Token::Dot | Token::ColonColon), sep_span)), Some((Token::Ident(b), bspan))) =
-                (aliases.get(a), after_dot, tokens.get(i + 1), tokens.get(i + 2))
+                (aliases.get(a), after_dot, tokens.get(i + 1), next.as_ref())
             {
                 if *sep == Token::Dot {
                     let mut d = Diag::new(sep_span.clone(), "Flint uses `::` between modules (`.` is for values)");
@@ -1422,21 +1427,38 @@ impl Renamer<'_> {
             if let Some(t) = &mut imp.trait_name {
                 self.name(&mut t.0, &t.1);
             }
-            self.name(&mut imp.target.0, &imp.target.1);
+            if let Some((elem, len)) = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')).filter(|(_, l)| !l.is_empty()) {
+                // `impl<T, usize N> ... for T[N]`: the element may be a type of the program too.
+                let (mut e, len) = (elem.to_string(), len.to_string());
+                self.name(&mut e, &imp.target.1);
+                imp.target.0 = format!("{e}[{len}]");
+            } else if let Some(elem) = imp.target.0.strip_suffix("[]") {
+                // `impl MyTrait for Point[]`: the element's full name.
+                let mut e = elem.to_string();
+                self.name(&mut e, &imp.target.1);
+                imp.target.0 = format!("{e}[]");
+            } else {
+                self.name(&mut imp.target.0, &imp.target.1);
+            }
             for a in &mut imp.target_args {
                 self.ty(a);
             }
             for a in &mut imp.trait_args {
                 self.ty(a);
             }
-            // `index[Range]` is named after the key type: with its full name now.
+            // `index[Range]`, `add[Duration]`: methods of an impl of a generic
+            // trait are named after its arguments, with their full names now.
             if let (Some(t), Some(key)) = (&imp.trait_name, imp.trait_args.first()) {
-                if t.0 == "std::core::Index" || t.0 == "std::core::IndexMut" {
-                    for m in &mut imp.methods {
-                        let base = crate::ast::base_method_name(&m.func.name.0).to_string();
-                        if (base == "index" || base == "indexMut") && m.func.name.0.contains('[') {
-                            m.func.name.0 = crate::ast::indexer_name(&base, &key.0);
-                        }
+                let indexer = t.0 == "std::core::Index" || t.0 == "std::core::IndexMut";
+                for m in &mut imp.methods {
+                    let base = crate::ast::base_method_name(&m.func.name.0).to_string();
+                    if !m.func.name.0.contains('[') {
+                        continue;
+                    }
+                    if indexer && (base == "index" || base == "indexMut") {
+                        m.func.name.0 = crate::ast::indexer_name(&base, &key.0);
+                    } else if !indexer {
+                        m.func.name.0 = crate::ast::variant_name(&base, &imp.trait_args);
                     }
                 }
             }

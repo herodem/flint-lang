@@ -175,7 +175,9 @@ i32 fn sum(i32[] s) { ... }           // takes an array of any length, a slice o
 void fn clear(mut i32[] s) { ... }    // may change the elements: clear(mut b), clear(mut b[2..$])
 ```
 
-- **Ranges**: `lo..hi` **includes** `hi`, `lo..<hi` stops before it. `a[2..1]` is empty. A range outside the array is a run-time error (a constant one a compile error).
+- **Ranges**: `lo..hi` **includes** `hi`, `lo..<hi` stops before it; `a[2..]` (to the end), `a[..<2]`, `a[..2]` (from the start), `a[..]` (all). `a[2..1]` is empty. A range outside the array is a run-time error (a constant one a compile error).
+- **Ranges are values (like Rust's `core::range`).** `a..b` anywhere (a variable, a return value, a field, an argument) is a copy struct of std::core, the compiler only writes the syntax as it: `a..<b` = `Range<T> { start, end }` (Rust's `a..b`), `a..b` = `RangeInclusive<T>` (Rust's `a..=b`), `a..` = `RangeFrom<T>`, `..<b` = `RangeTo<T>`, `..b` = `RangeToInclusive<T>`, `..` = `RangeFull`. `..` binds weaker than `||` (`r == (1..3)` needs the parentheses, like Rust). They have `contains(x)`, `isEmpty()`, `print` (`1..3`), `==`. **A range is not an iterator** (like Rust's new ranges, RFC 3550): it never changes, so it can be used again; `foreach (i in r)` asks it for a new iterator (`Iterable::iter()` → `RangeIter<T>` …, through the trait `Step` of the number types and `char`), and `r.next()` is an error – step by step with `mut it := own r.iter(); it.next();`. `foreach (i in 1..10)` written directly stays the plain counting loop; with other ends (`foreach (c in 'a'..'z')`) it goes through the range's iterator. Characters step like Rust: `'\u{D7FF}'` is followed by `'\u{E000}'` (the surrogates are no characters). Numbers in a range literal take their type from where it goes (`Range<usize> r = 2..<4;`, `s[1..3]`); like other number literals (§5), a variable with a range literal takes the type from its first use (`r := 2..<4; s[r]` makes it `Range<usize>`), and is `Range<i32>` when nothing says otherwise.
+- Any type can be indexed with ranges: `impl Index<Range<usize>> for Row`, `impl Index<RangeInclusive<usize>> for Row` …; std::core does it for `string` (all six kinds).
 - A slice follows the borrowing rules of section 7: while a slice is used, its array cannot be changed (a `mut` slice: not even read); two `mut` slices of one array cannot be used at the same time.
 - A parameter `i32[] s` reads, `mut i32[] s` changes the caller's elements, the call is marked as usual: `sum(a)`, `clear(mut a)`. An array of copy elements is borrowed (not copied) when it is passed as a slice. A function may return a part of a parameter: `i32[] fn inner(i32[] s) { return s[1..$ - 1]; }`.
 - `T[]` exists only as a borrow: not as a struct field, tuple element, `own` parameter or `own` return type. In 2D only the first dimension can be open: `i32[][3]` is a slice of rows of 3.
@@ -208,8 +210,8 @@ string fn size(i32 n) { return n > 10 ? "big" : "small"; }   // a literal can be
 - **`string` is copied, like Rust's `&str`**: `b := a`, passing it and storing it never need `own` or `.copy()` (`own` on it is an error with a hint). A `copy struct` or a tuple may hold `string` fields. Copying a `string` copies only the view, not the text; the copy borrows the same text (§7.8).
 - A function returning `string` may return a parameter (or a part of it) or a literal / `const` / `static` (it lives as long as the program).
 - `==`, `!=`, `<`, `>` compare any two texts (`s == "abc"`); `print` and `string::format` show them.
-- **Parts and bytes, like Rust:** `s.len()` is the length in **bytes** of UTF-8 (`"světe".len()` is 6). `s[a..b]`, `s[a..<b]` and `s[a..$]` give a part of the text (a `string` borrowing the same text); `s[i]` gives the byte as `u8`. Indexes count bytes. A part that starts or ends inside a character (`"světe"[0..2]` cuts `ě` in half) stops the program with *"byte 3 is inside a character"*, an index outside the text with *"out of bounds"*. None of this is built into the compiler: std::core writes `impl Len for string`, `impl Index<Range> for string` and `impl Index<i32> for string` as ordinary code. `a..b` / `a..<b` inside `[ ]` of a type without slices becomes the struct `Range { start, end }` (std::core, `end` excluded), so any type can be cut with `impl Index<Range>`. The error points into std/core.fl (Flint has no `#[track_caller]` yet).
-- **Methods of text** (like Rust's `str`), written in std as traits for `string` (they work on `String` and `String<N>` too, through `Deref`): trait `TextExt` of std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)` (`Option<string>`: `None` outside the text or inside a character, no panic), `find(p)` (`Option<usize>`, a byte index), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (Unicode white space, like Rust), `splitAt(i)` (`(string, string)`, panics inside a character). Trait `AsciiCase` of std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` give a new `String` (only ASCII letters change, like Rust's `to_ascii_uppercase`). Characters: trait `CharExt` of std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` and `chars()` come with iterators. A range can be written as an argument of a call: `s.get(1..3)` passes `Range { start = 1, end = 4 }`.
+- **Parts and bytes, like Rust:** `s.len()` is the length in **bytes** of UTF-8 (`"světe".len()` is 6). `s[a..b]`, `s[a..<b]` and `s[a..$]` give a part of the text (a `string` borrowing the same text); `s[i]` gives the byte as `u8`. Indexes count bytes. A part that starts or ends inside a character (`"světe"[0..2]` cuts `ě` in half) stops the program with *"byte 3 is inside a character"*, an index outside the text with *"out of bounds"*. None of this is built into the compiler: std::core writes `impl Len for string`, `impl Index<Range<usize>> for string` (and the other ranges) and `impl Index<usize> for string` as ordinary code; `s[a..b]` is `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` is `s[Range { start = a, end = s.len() }]`. The error points into std/core.fl (Flint has no `#[track_caller]` yet).
+- **Methods of text** (like Rust's `str`), written in std as traits for `string` (they work on `String` and `String<N>` too, through `Deref`): trait `TextExt` of std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, one impl per kind of range; `Option<string>`: `None` outside the text or inside a character, no panic), `find(p)` (`Option<usize>`, a byte index), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (Unicode white space, like Rust), `splitAt(i)` (`(string, string)`, panics inside a character). Trait `AsciiCase` of std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` give a new `String` (only ASCII letters change, like Rust's `to_ascii_uppercase`). Characters: trait `CharExt` of std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` and `chars()` come with iterators.
 - `String` is **in the prelude** (§17.2, no `use` needed), except with `--no-heap`; a file that declares or imports its own `String` (e.g. `use std::heapless::String;`) uses that one. Messages call it just `String`.
 - **Without the heap** (`--no-heap`) `toString()`, `string::format` and `+` on text are errors (they need the heap); print values directly with `print("{0} and {1}", a, b)` or use `String<N>`. A `const`/`static` value cannot make new text either (there is no heap while compiling); it can hold a literal: `const string NAME = "Flint";`.
 
@@ -1044,9 +1046,12 @@ foreach (i in 1..10) { ... }              // numbers 1 to 10
 foreach (i in 0..<a.len) { ... }       // 0 to a.len - 1
 foreach (x in list) { ... }               // a struct with `Sliceable`, e.g. `List<T, N>`
 foreach (c in colors) { ... }             // a struct with `Iterable`, e.g. `Set<E>`
+foreach (e in fs::readDir(".").unwrap()) { ... }   // an `Iterator`
+foreach (x in mut it) { ... }             // an `Iterator` kept in a variable, borrowed
 ```
 
-- `foreach` goes through arrays, slices, ranges and values whose type has the trait `Sliceable` (its `slice()`, also with `mut`) or `Iterable` (what its `iter()` returns, only for reading) – §16.7.
+- `foreach` goes through arrays, slices, ranges and values whose type has the trait `Sliceable` (its `slice()`, also with `mut`), `Iterable` (what its `iter()` returns, only for reading) or `Iterator` – §16.7.
+- **Iterators (like Rust).** A value with `Iterator` gives its items one by one: `foreach (x in it)` is the same as `{ mut __it := own it; while (true) { match (__it.next()) { Some(x) => { ... } None => { break; } } } }`. The iterator is taken (`own`; a new value, e.g. a call, needs nothing), or borrowed with `foreach (x in mut it)`, so it can go on after `break`. `Iterable::iter()` may return an iterator too (like Rust's `IntoIterator`). `foreach (mut x in it)` is an error (an iterator gives values, not places).
 
 - Elements of copy types are copied into `x` (taken when the loop starts); other elements are borrowed for reading. `foreach (mut x in a)` borrows every element for changing: `x = v`, `x += v`, `x.field = v` change the array.
 - The array is borrowed while `x` is used, as with any borrow: changing `a` inside the body is an error until the last use of `x` in that round.
@@ -1214,7 +1219,7 @@ unsafe {
 - `(* T)p` – another type pointed to (any type, also `void`); the address stays. Reading through it is in `unsafe` as always; reading a value as another type than the one stored is the programmer's responsibility (as in Rust).
 - Dropping rights (`mut` → `const`) is always allowed. **Adding `mut` at any level** (`(* mut i32)p` of a `* const i32`, `(* const* mut i32)pp`) makes read-only data writable, so it is allowed **only inside `unsafe`** (Rust allows it anywhere), and **only for data inside a type with `InnerMut`** (§16.7): the pointer is made from a place that passes through such a value (`(* mut T)&this.value` in a method of the type, `(* mut M)this.mutex` where `M` has it), or points to such a value. Other read-only data never becomes writable, also not in `unsafe` (in Rust writing it is undefined behaviour). Outside `unsafe` and for other data it is an error with a hint.
 - `(usize)p` (any integer type) gives the address; with a smaller type it is cut like other integer casts. An integer becomes a pointer as in 15.5. A pointer cannot be cast to a float or `bool`.
-- In the interpreter (no real memory): a cast pointer can be stored, compared and cast back to the real type; reading or moving it as another type, and `(usize)` of a pointer to a variable, stop with a runtime error (they work in a compiled program). Pointers made from numbers keep their number.
+- In the interpreter (no real memory): a cast pointer can be stored, compared and cast back to the real type; reading a number (or `char`, `bool`) as another of the same size gives the same bits as in a compiled program (`*(* const char)&n`; a `char` or `bool` that is not valid stops with a runtime error), reading other values or moving the pointer as another type, and `(usize)` of a pointer to a variable, stop with a runtime error (they work in a compiled program). Pointers made from numbers keep their number.
 
 ### 15.6 Limits of the interpreter
 
@@ -1259,7 +1264,7 @@ print(max<f64>(1.5, 2.0)); // T written out
 
 - Type parameters are written in `<...>` right after the name. Usual names are single capitals (`T`, `K`, `V`); they cannot be names of types or traits.
 - **Type arguments are found** from the arguments of the call (values that are not bare literals decide first: `max(x, 1)` with a `u8` x gives `T = u8`), and then from the expected type (`i32[4] a = fill(0);`). When they cannot be found, write them: `max<i32>(...)`. Only names of generic functions and structs take `<...>` in expressions, so `a < b` stays a comparison.
-- A generic function cannot be used as a value (`f := max;` is an error) and a method cannot have its own type parameters (yet).
+- A generic function cannot be used as a value (`f := max;` is an error).
 
 ### 16.2 Constraints: `where`
 
@@ -1303,6 +1308,21 @@ q := own Pair<i32, bool> { first = 1, second = true };           // or written o
 - `Self` inside `impl` is the type of `this` (`Pair<A, B>`).
 - A function without `this` is called `Pair::make(1, 2)` (arguments found) or `List<u8, 16>::empty()`.
 - `copy struct Pair<A, B> where A : Copy where B : Copy` – every field must be copy, so the parameters need `Copy`.
+
+**Generic methods (like Rust).** A method (or a function of a type without `this`) may have its own type parameters after its name, also in an `impl` of a non-generic type, with its own `where`:
+
+```
+impl File {
+    pub own Result<File, Error> fn open<P>(P path) where P : AsRef<Path> { ... }
+}
+impl Path {
+    pub own PathBuf fn join<P>(this, P path) where P : AsRef<Path> { ... }
+}
+f := own File::open("a.txt");          // P = string
+g := own File::open(dir.join("b.txt"));   // P = PathBuf
+```
+
+The arguments are found from the values (`x.pick<i32>(...)` written out is not supported yet). Trait methods may have them too (Rust's `fn hash<H: Hasher>(&self, state: &mut H)`): `void fn feed<S>(this, mut S s) where S : Sink;` in the trait, and every impl writes the same parameters with the same bounds (else an error); such a method cannot have a default body yet.
 
 ### 16.5 Number parameters
 
@@ -1349,7 +1369,7 @@ void fn describe<S>(S s) where S : Shape { print(s.area()); }
 - Enums get traits the same way (section 9.5).
 - Trait methods take `this`/`mut this`/`own this`.
 
-**Traits for built-in types.** Any code may implement a trait for a number type, `bool`, `char` or `string`, like Rust: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, then `5.twice()`, `x.twice()`. `impl string { ... }` without a trait is an error (Rust has no inherent impls on `str` outside core either; std writes text methods as traits in std::core too). **Orphan rule, like Rust:** the trait or the type must come from your own code. `impl Equatable for string` is an error (both from the standard library); `impl Index<MyKey> for string` is fine (a type in the trait's arguments is yours). "Your own code" means everything outside `std` (Flint has no packages yet).
+**Traits for built-in types.** Any code may implement a trait for a number type, `bool`, `char`, `string`, a slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; the impl is for every slice of that element type) or every fixed array (`impl<T, usize N> AsRef<T[]> for T[N]`, like Rust's `impl<T, const N: usize> ... for [T; N]`: always for every element type and length, bounds in `where`; `N` is the length inside the methods), like Rust: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, then `5.twice()`, `x.twice()`. `impl string { ... }` without a trait is an error (Rust has no inherent impls on `str` outside core either; std writes text methods as traits in std::core too). **Orphan rule, like Rust:** the trait or the type must come from your own code. `impl Equatable for string` is an error (both from the standard library); `impl Index<MyKey> for string` is fine (a type in the trait's arguments is yours); `impl Printable for Point[]` is fine when `Point` is yours. "Your own code" means everything outside `std` (Flint has no packages yet).
 
 **Default bodies.** A trait method may have a body. An `impl` that leaves the method out gets this default; an `impl` that writes it replaces it:
 
@@ -1412,7 +1432,9 @@ Known exceptions (to be revised): `Copy` and `Enum` are given by the compiler (`
 | `Printable` | `void fn write(this, mut Writer out)` | `print`, `string::format`, `toString()` | numbers, `bool`, text, enums, tuples and arrays of printable values |
 | `Copy` | – | implicit copies | copy types (section 6.1); declared with `copy struct`, never with `impl` |
 | `Sliceable` | `T[] fn slice(this)` | `x[i]`, `x[$]`, `x[a..b]`, `foreach` (also `mut`), passing `x` where `T[]` / `mut T[]` is expected | – (arrays and slices behave so already) |
-| `Iterable` | `X fn iter(this)` (`X` = an array, a slice or a `Sliceable` type) | `foreach (v in x)` goes through `x.iter()` (read only) | – |
+| `Iterable` | `X fn iter(this)` (`X` = an array, a slice, a `Sliceable` type or an `Iterator`) | `foreach (v in x)` goes through `x.iter()` (read only) | – |
+| `Iterator` | `own Option<Item> fn next(mut this)` (`type Item = T;`) | `foreach (v in it)`: `next()` until `None` (§13.2) | `fs::ReadDir` |
+| `AsRef<T>` | `T fn asRef(this)` (a cheap borrow as `T`) | nothing in the language: functions take `P path where P : AsRef<Path>` or `C data where C : AsRef<u8[]>` (like Rust) | `string` and `u8[]` as `u8[]`, every array `T[N]` as `T[]`, `string` as `string`; in std also `String`, `List<T>` (as `T[]`), `Path`, `PathBuf` |
 | `Enum` | `usize fn index(this)` (`E::count()` is `usize` too), and `E::count()`, `E::fromIndex(i)` | position of a variant (§9.4) | every enum without data; never with `impl`. Includes `Copy`, `Equatable`, `Printable` |
 | `Drop` | `void fn drop(mut this)` | runs automatically when the owner of the value ends | `Box`, `List`, `String` of `std::heap`, `MutexGuard` |
 | `Deref` | `T fn deref(this)` (a borrow of the value inside) | `.field` / `.method()` reach the value inside (automatic dereference), `*b` is the value | `Box`, `MutexGuard` |
@@ -1663,7 +1685,7 @@ All functions of `std::math` are `const fn`, so they can be used in `const` and 
 | Module | Functions |
 |---|---|
 | `std::term` | `start()` (keys without Enter and without echo, cursor hidden; on Windows ANSI colors and UTF-8 on), `stop()` (also done when the program ends, after an error or Ctrl+C), `readKey()` → `Key` (never waits: `Key::None`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Escape`, `Space`, `Backspace`, `Tab`, `Char(u8)`), `clear()`, `moveTo(col, row)` (from 0), `write(text)` (no new line), `flush()`, `color(fg, bg)` with `Color::Default`, `Black` … `White`, `Gray`, `BrightRed` … `BrightWhite`, `resetColor()`, `showCursor(bool)` |
-| `std::time` | `sleep(ms)`, `now()` → `i64` milliseconds of a clock that never goes back |
+| `std::time` | `sleep(ms)`, `now()` → `i64` milliseconds of a clock that never goes back; `Duration`, `SystemTime`, `UNIX_EPOCH` (§17.12) |
 | `std::random` | `below(n)` → `0 .. n-1`, `between(lo, hi)` (both included), `chance()` → `bool`, `seed(i64)` (the same numbers every run; without it the numbers start from the clock). Park–Miller, written in Flint; not for cryptography |
 
 `std::term` and `std::time` are thin Flint functions over **runtime functions**: the standard library declares them as `extern "C" … fn flint_term_…;` and calls them in `unsafe`, so user code needs no `unsafe`. Native programs get them from the C runtime (`flint_rt.c`: termios on Linux/macOS, `_kbhit`/`_getch`/`Sleep` and VT mode on Windows), the interpreter has the same functions in Rust. Only C functions declared in `std` may take `string` (C gets `const char *p, int64_t n`).
@@ -1798,7 +1820,7 @@ Fields and methods of the value can be used directly on the `Box` (automatic der
 
 **`List<T>`** – a list that grows on the heap (Rust's `Vec`). It has the methods of the heapless `List<T, N>` (§17.6) – `push` and `insert` only stop the program when the heap is full – plus `withCapacity(n)`; `capacity()` grows (4, 8, 16, ...). `new()` allocates nothing until the first value; it is a `const fn`, so `static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());` works (also in the interpreter). While a part of the list is borrowed (`s := l[0..1]`), the list cannot be changed – growing would move its values.
 
-**`String`** – text that grows on the heap (Rust's `String`): `String::new()` (allocates nothing, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bytes), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`.
+**`String`** – text that grows on the heap (Rust's `String`): `String::new()` (allocates nothing, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bytes), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`. `String::fromUtf8(bytes)` → `Result<String, Utf8Error>` checks UTF-8 (`e.validUpTo()`, like Rust).
 
 **`string` and `String`** (§4.5). The built-in `string` is text that is only read (literals, borrowed text), `String` is own text. A `String` can be passed to every **read-only** `string` parameter (`void fn greet(string name)` takes `"Eva"`, a `String` and a `String<16>`), so functions should take `string`. New text (`toString()`, `string::format`, `+`) is always a `String`.
 
@@ -1942,6 +1964,64 @@ void fn main() {
 ### 17.10 Checking files in an editor
 
 `flint check` of a file inside a project (a folder with `main.fl` above it) checks the whole program, so a module is checked with the names it uses. A file with `pub` items and no `main` can also be checked on its own. For editors, `flint check --json --path file.fl -` reads the text of the file from stdin; an error in another file is shown at the `use` that leads to it.
+
+### 17.11 Files and folders: `std::fs`, `std::io`, `std::path`
+
+Like Rust's modules of the same names, written in Flint over runtime functions `flint_fs_*` (§17.5; POSIX on Linux/macOS, the `…W` functions with UTF-16 paths on Windows; in the interpreter Rust's `std::fs`). They need the heap and an operating system (`--no-heap` gives an error at `use std::fs`).
+
+```
+use std::fs;
+use std::fs::File;
+use std::io::{Read, Write, Seek, SeekFrom};
+
+void fn main() {
+    fs::createDirAll("out/logs").unwrap();
+    fs::write("out/a.txt", "first line\n").unwrap();            // string, String, u8[], List<u8>
+    text := own fs::readToString("out/a.txt").unwrap();
+
+    mut f := own File::options().append(true).open("out/a.txt").unwrap();
+    f.writeAll("second line\n".bytes()).unwrap();
+
+    foreach (item in fs::readDir("out").unwrap()) {
+        entry := own item.unwrap();
+        print("{0} {1}", entry.fileName(), entry.fileType().isDir());
+    }
+    match (fs::readToString("missing.txt")) {
+        Ok(t) => { print(t); }
+        Err(e) => { print("{0} ({1})", e, e.kind()); }   // No such file or directory (os error 2) (NotFound)
+    }
+}
+```
+
+**`std::io`**: `Error` (a move type like Rust's, so functions return `own Result<T, Error>`: `kind()` → `ErrorKind`, `rawOsError()` → `Option<i32>`, `message()` → `Option<string>`; made by `Error::from(kind)`, `Error::new(kind, text)`, `Error::other(text)` (text = `string` or `String`, anything with `AsRef<string>`) or `Error::fromRawOsError(n)`; printed as its own text, or the system's text and `(os error n)`. Difference from Rust: `Error::new` takes only text, not any error value (Rust's `Box<dyn Error>`; Flint has no `dyn` yet)), `ErrorKind` (`NotFound`, `PermissionDenied`, `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`, `ReadOnlyFilesystem`, `StorageFull`, `InvalidInput`, `InvalidData`, `UnexpectedEof`, `WriteZero`, `Interrupted`, `Unsupported`, `Other`), and the traits anyone can implement:
+
+| Trait | Must write | Gets |
+|---|---|---|
+| `Read` | `own Result<usize, Error> fn read(mut this, mut u8[] buf)` (0 = the end) | `readExact(mut buf)`, `readToEnd(mut List<u8>)`, `readToString(mut String)` (`InvalidData` for bad UTF-8) |
+| `Write` | `write(mut this, u8[] buf)` → `own Result<usize, Error>`, `flush(mut this)` | `writeAll(buf)` |
+| `Seek` | `seek(mut this, SeekFrom pos)` → `own Result<u64, Error>` (`SeekFrom::Start(u64)`, `End(i64)`, `Current(i64)`) | `rewind()`, `streamPosition()` |
+
+**`std::fs`**:
+
+| | |
+|---|---|
+| `File::open(p)`, `File::create(p)`, `File::createNew(p)` | open for reading / create or empty for writing / create, `AlreadyExists` when it exists; `own Result<File, Error>` |
+| `File::options()` = `OpenOptions::new()` | `.read(b)`, `.write(b)`, `.append(b)`, `.truncate(b)`, `.create(b)`, `.createNew(b)`, `.open(p)`; options that do not fit together (nothing to read or write, `truncate` without `write`, `create` without writing) give `InvalidInput`, like Rust |
+| `File` | `Read`, `Write`, `Seek`, `metadata()`, `setLen(n)`, `syncAll()`, `syncData()`; closes itself (`Drop`) |
+| `read(p)` → `List<u8>`, `readToString(p)` → `String`, `write(p, data)` | whole files |
+| `copy(from, to)` → `u64`, `rename(from, to)`, `removeFile(p)` | |
+| `createDir(p)`, `createDirAll(p)`, `removeDir(p)`, `removeDirAll(p)` | `removeDirAll` deletes a link, not what it points to |
+| `readDir(p)` → `ReadDir` | an `Iterator` of `Result<DirEntry, Error>` without `.` and `..`; `DirEntry`: `path()`, `fileName()`, `fileType()`, `metadata()` |
+| `metadata(p)`, `symlinkMetadata(p)` → `Metadata` | `isFile()`, `isDir()`, `isSymlink()`, `len()`, `modified()` → `SystemTime`, `permissions().readonly()`, `fileType()` |
+| `exists(p)` → `Result<bool, Error>` | `Ok(false)` when nothing is there |
+
+Every path parameter is generic, `P path where P : AsRef<Path>`, so a `string`, `String`, `Path` or `PathBuf` fits; `write` takes `C data where C : AsRef<u8[]>` (also a fixed array `u8[4]`). A function may be called `copy` although `copy` is a keyword (`fs::copy`, any module).
+
+**`std::path`**: `Path` (a copy struct that borrows its text, like `&Path`) and `PathBuf` (owns it; lends itself as `Path` through `Deref`). `Path::new(text)`, `asStr()`, `parent()`, `fileName()`, `fileStem()`, `extension()` (all `Option`), `join(p)`, `withFileName(n)`, `withExtension(e)`, `isAbsolute()`, `isRelative()`, `hasRoot()`, `exists()`, `isFile()`, `isDir()`; `PathBuf::new()`, `PathBuf::from(text)`, `push(p)` (an absolute `p` replaces the path), `pop()`, `setFileName(n)`, `setExtension(e)`, `asPath()`. Parts are separated by `/`, on Windows also by `\` (`C:` starts a drive); `mainSeparator()`. Paths are UTF-8 text (a name in a folder that is not UTF-8 gives `InvalidData`).
+
+### 17.12 Time: `Duration`, `SystemTime`
+
+`std::time` has, like Rust: `Duration` (copy; `Duration::new(secs, nanos)`, `fromSecs`, `fromMillis`, `fromMicros`, `fromNanos`, `fromSecsF64`; `asSecs()`, `asMillis()`, `asMicros()`, `asNanos()`, `asSecsF64()`, `subsecMillis()` …, `isZero()`, `checkedAdd`, `checkedSub`, `saturatingSub`; `+`, `-`, `==`, `<`; printed as `1.5s`) and `SystemTime` (the calendar clock: `SystemTime::now()`, `durationSince(earlier)` → `Result<Duration, SystemTimeError>`, `elapsed()`, `checkedAdd`, `checkedSub`, `+`/`-` a `Duration`, comparing; `UNIX_EPOCH`). `Metadata::modified()` gives a `SystemTime`.
 
 ---
 
@@ -2143,7 +2223,7 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 - String interpolation `$"Score: {x}"` (proposed, not confirmed)
 - More of the standard library in `std/` (text functions; a queue / ring buffer and a map with a fixed capacity); `Set<E>` for enums with more than 64 variants; a lazy `iter()` instead of a temporary list
 - Closures (lambdas that capture variables)
-- Generics: methods with their own type parameters, generic functions as values, number parameters of enums
+- Generics: generic functions as values, number parameters of enums
 - Heap: `Rc` (shared ownership), a map and a set on the heap, `drop(x)` and plain blocks `{ }` to end a value earlier, calling `mut` methods on elements (`list[0].push(1)`)
 - Several patterns in one `match` arm, `match` as an expression; short forms for `Option` (`T?`, `?.`, `??`) are possible later
 - More precise field borrows

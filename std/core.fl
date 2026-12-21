@@ -69,10 +69,43 @@ pub trait Sliceable {
     Item[] fn slice(this);
 }
 
-/// `foreach (v in x)` over what `iter` gives.
+/// `foreach (v in x)` over what `iter` gives: an array, a slice, a value
+/// with `Sliceable`, or an `Iterator` (like Rust's `IntoIterator`).
 pub trait Iterable {
     type Iter;
     own Iter fn iter(this);
+}
+
+/// Gives values one by one (like Rust's `Iterator`): `next()` returns the
+/// next one, `None` at the end. `foreach (x in it)` calls `next()` until `None`.
+/// The loop takes the iterator over (`foreach (x in mut it)` only borrows it).
+pub trait Iterator {
+    type Item;
+    own Option<Item> fn next(mut this);
+}
+
+/// A cheap borrow of the value as another type (like Rust's `AsRef`):
+/// `fs::write(path, data)` takes anything with `AsRef<u8[]>` as its data,
+/// `File::open(path)` anything with `AsRef<Path>`.
+pub trait AsRef<T> {
+    T fn asRef(this);
+}
+
+impl AsRef<u8[]> for string {
+    u8[] fn asRef(this) { return this.bytes(); }
+}
+
+/// Every array lends itself as a slice: `fs::write(path, bytes)` with `u8[4] bytes`.
+impl<T, usize N> AsRef<T[]> for T[N] {
+    T[] fn asRef(this) { return this[0..$]; }
+}
+
+impl AsRef<u8[]> for u8[] {
+    u8[] fn asRef(this) { return this; }
+}
+
+impl AsRef<string> for string {
+    string fn asRef(this) { return this; }
 }
 
 /// The place read as a value: `x := c`, `print(c)`.
@@ -191,9 +224,232 @@ pub extern bool fn atomicIsLockFree<T>(const* const T p) where T : Copy;
 
 // ----- Text: ranges, length, parts ------------------------------------------
 
-/// The range of `x[a..b]` / `x[a..<b]` on a type with `impl Index<Range>`:
-/// from `start` up to `end`, without `end` (`a..b` gives `end = b + 1`).
-pub copy struct Range { pub usize start; pub usize end; }
+// Ranges (like Rust's `std::ops` ranges). Flint's `..` includes its end and
+// `..<` does not: `a..<b` is `Range` (Rust's `a..b`), `a..b` is
+// `RangeInclusive` (Rust's `a..=b`). They are plain structs: the compiler only
+// writes `a..b` as `RangeInclusive { start = a, end = b }`.
+
+/// `a..<b`: from `start` up to `end`, without `end`.
+pub copy struct Range<T> where T : Copy { pub T start; pub T end; }
+
+/// `a..b`: from `start` to `end`, with `end`.
+pub copy struct RangeInclusive<T> where T : Copy { pub T start; pub T end; }
+
+/// `a..`: from `start` on, without an end.
+pub copy struct RangeFrom<T> where T : Copy { pub T start; }
+
+/// `..<b`: up to `end`, without it.
+pub copy struct RangeTo<T> where T : Copy { pub T end; }
+
+/// `..b`: up to `end`, with it.
+pub copy struct RangeToInclusive<T> where T : Copy { pub T end; }
+
+/// `..`: everything.
+pub copy struct RangeFull { }
+
+impl<T> Printable for Range<T> where T : Copy, Printable {
+    void fn write(this, mut Writer out) { out.format("{0}..<{1}", this.start, this.end); }
+}
+
+impl<T> Printable for RangeInclusive<T> where T : Copy, Printable {
+    void fn write(this, mut Writer out) { out.format("{0}..{1}", this.start, this.end); }
+}
+
+impl<T> Printable for RangeFrom<T> where T : Copy, Printable {
+    void fn write(this, mut Writer out) { out.format("{0}..", this.start); }
+}
+
+impl<T> Printable for RangeTo<T> where T : Copy, Printable {
+    void fn write(this, mut Writer out) { out.format("..<{0}", this.end); }
+}
+
+impl<T> Printable for RangeToInclusive<T> where T : Copy, Printable {
+    void fn write(this, mut Writer out) { out.format("..{0}", this.end); }
+}
+
+impl Printable for RangeFull {
+    void fn write(this, mut Writer out) { out.write(".."); }
+}
+
+impl<T> Equatable for Range<T> where T : Copy, Equatable {
+    bool fn equals(this, Range<T> o) { return this.start == o.start && this.end == o.end; }
+}
+
+impl<T> Equatable for RangeInclusive<T> where T : Copy, Equatable {
+    bool fn equals(this, RangeInclusive<T> o) { return this.start == o.start && this.end == o.end; }
+}
+
+/// Values that have a next and a previous one (like Rust's `Step`): what
+/// ranges go through. `None` past the largest / smallest value.
+pub trait Step {
+    Option<Self> fn forward(this);
+    Option<Self> fn backward(this);
+}
+
+impl<T> Range<T> where T : Copy, Comparable {
+    /// Whether `x` is in the range.
+    pub bool fn contains(this, T x) { return x >= this.start && x < this.end; }
+    /// Whether the range has no values.
+    pub bool fn isEmpty(this) { return !(this.start < this.end); }
+}
+
+impl<T> RangeInclusive<T> where T : Copy, Comparable {
+    pub bool fn contains(this, T x) { return x >= this.start && x <= this.end; }
+    pub bool fn isEmpty(this) { return this.start > this.end; }
+}
+
+impl<T> RangeFrom<T> where T : Copy, Comparable {
+    pub bool fn contains(this, T x) { return x >= this.start; }
+}
+
+impl<T> RangeTo<T> where T : Copy, Comparable {
+    pub bool fn contains(this, T x) { return x < this.end; }
+}
+
+impl<T> RangeToInclusive<T> where T : Copy, Comparable {
+    pub bool fn contains(this, T x) { return x <= this.end; }
+}
+
+// A range is a copy value that never changes (like Rust's new `core::range`
+// types, RFC 3550): `foreach (i in r)` asks it for a new iterator through
+// `Iterable`, so `r` can be used again. Moving step by step needs the iterator
+// itself: `mut it := own r.iter(); it.next();`.
+
+/// The iterator of `a..<b`.
+pub struct RangeIter<T> where T : Copy { T cur; T end; }
+
+/// The iterator of `a..b`.
+pub struct RangeInclusiveIter<T> where T : Copy { T cur; T end; bool done; }
+
+/// The iterator of `a..` (panics past the largest value, like Rust).
+pub struct RangeFromIter<T> where T : Copy { T cur; }
+
+impl<T> Iterator for RangeIter<T> where T : Copy, Comparable, Step {
+    type Item = T;
+    Option<T> fn next(mut this) {
+        if (!(this.cur < this.end)) { return None; }
+        v := this.cur;
+        match (v.forward()) {
+            Some(n) => { this.cur = n; }
+            None => { }
+        }
+        return Some(v);
+    }
+}
+
+impl<T> Iterator for RangeInclusiveIter<T> where T : Copy, Comparable, Step {
+    type Item = T;
+    Option<T> fn next(mut this) {
+        if (this.done) { return None; }
+        v := this.cur;
+        if (v < this.end) {
+            match (v.forward()) {
+                Some(n) => { this.cur = n; }
+                None => { this.done = true; }
+            }
+        } else {
+            this.done = true;
+        }
+        return Some(v);
+    }
+}
+
+impl<T> Iterator for RangeFromIter<T> where T : Copy, Step {
+    type Item = T;
+    Option<T> fn next(mut this) {
+        v := this.cur;
+        match (v.forward()) {
+            Some(n) => { this.cur = n; }
+            None => { panic("the range `a..` went past the largest value"); }
+        }
+        return Some(v);
+    }
+}
+
+impl<T> Iterable for Range<T> where T : Copy, Comparable, Step {
+    type Iter = RangeIter<T>;
+    own RangeIter<T> fn iter(this) { return RangeIter { cur = this.start, end = this.end }; }
+}
+
+impl<T> Iterable for RangeInclusive<T> where T : Copy, Comparable, Step {
+    type Iter = RangeInclusiveIter<T>;
+    own RangeInclusiveIter<T> fn iter(this) {
+        return RangeInclusiveIter { cur = this.start, end = this.end, done = this.start > this.end };
+    }
+}
+
+impl<T> Iterable for RangeFrom<T> where T : Copy, Step {
+    type Iter = RangeFromIter<T>;
+    own RangeFromIter<T> fn iter(this) { return RangeFromIter { cur = this.start }; }
+}
+
+
+impl Step for i8 {
+    Option<i8> fn forward(this) { if (this == 127) { return None; } return Some(this + 1); }
+    Option<i8> fn backward(this) { if (this == -128) { return None; } return Some(this - 1); }
+}
+
+impl Step for i16 {
+    Option<i16> fn forward(this) { if (this == 32767) { return None; } return Some(this + 1); }
+    Option<i16> fn backward(this) { if (this == -32768) { return None; } return Some(this - 1); }
+}
+
+impl Step for i32 {
+    Option<i32> fn forward(this) { if (this == 2147483647) { return None; } return Some(this + 1); }
+    Option<i32> fn backward(this) { if (this == -2147483648) { return None; } return Some(this - 1); }
+}
+
+impl Step for i64 {
+    Option<i64> fn forward(this) { if (this == 9223372036854775807) { return None; } return Some(this + 1); }
+    Option<i64> fn backward(this) { if (this == -9223372036854775808) { return None; } return Some(this - 1); }
+}
+
+impl Step for isize {
+    Option<isize> fn forward(this) { if (this == 9223372036854775807) { return None; } return Some(this + 1); }
+    Option<isize> fn backward(this) { if (this == -9223372036854775808) { return None; } return Some(this - 1); }
+}
+
+impl Step for u8 {
+    Option<u8> fn forward(this) { if (this == 255) { return None; } return Some(this + 1); }
+    Option<u8> fn backward(this) { if (this == 0) { return None; } return Some(this - 1); }
+}
+
+impl Step for u16 {
+    Option<u16> fn forward(this) { if (this == 65535) { return None; } return Some(this + 1); }
+    Option<u16> fn backward(this) { if (this == 0) { return None; } return Some(this - 1); }
+}
+
+impl Step for u32 {
+    Option<u32> fn forward(this) { if (this == 4294967295) { return None; } return Some(this + 1); }
+    Option<u32> fn backward(this) { if (this == 0) { return None; } return Some(this - 1); }
+}
+
+impl Step for u64 {
+    Option<u64> fn forward(this) { if (this == 18446744073709551615) { return None; } return Some(this + 1); }
+    Option<u64> fn backward(this) { if (this == 0) { return None; } return Some(this - 1); }
+}
+
+// `'a'..'z'`: the next and the previous character, skipping the surrogates
+// 0xD800 to 0xDFFF, which are no characters (like Rust).
+impl Step for char {
+    Option<char> fn forward(this) {
+        mut u32 n = (u32)this + 1;
+        if (n == 0xD800) { n = 0xE000; }
+        if (n > 0x10FFFF) { return None; }
+        unsafe { return Some(*(* const char)&n); }
+    }
+    Option<char> fn backward(this) {
+        if (this == '\0') { return None; }
+        mut u32 n = (u32)this - 1;
+        if (n == 0xDFFF) { n = 0xD7FF; }
+        unsafe { return Some(*(* const char)&n); }
+    }
+}
+
+impl Step for usize {
+    Option<usize> fn forward(this) { if (this == 18446744073709551615) { return None; } return Some(this + 1); }
+    Option<usize> fn backward(this) { if (this == 0) { return None; } return Some(this - 1); }
+}
 
 /// The length of a value: `x.len()`; with an indexer `$` in `x[...]` is `len() - 1`.
 pub trait Len {
@@ -225,10 +481,43 @@ impl Len for string {
     usize fn len(this) { unsafe { return textLen(this); } }
 }
 
-/// `text[2..4]`, `text[2..$]`, `text[0..<n]`: a part of the text (byte indexes).
-impl Index<Range> for string {
+/// `text[2..<4]`: a part of the text (byte indexes), without the end.
+impl Index<Range<usize>> for string {
     type Output = string;
-    string fn index(this, Range r) { unsafe { return textSlice(this, r.start, r.end); } }
+    string fn index(this, Range<usize> r) { unsafe { return textSlice(this, r.start, r.end); } }
+}
+
+/// `text[2..4]`: a part of the text, with the end.
+impl Index<RangeInclusive<usize>> for string {
+    type Output = string;
+    string fn index(this, RangeInclusive<usize> r) {
+        if (r.end == 18446744073709551615) { panic("the range of the text ends past the largest `usize`"); }
+        unsafe { return textSlice(this, r.start, r.end + 1); }
+    }
+}
+
+/// `text[2..]`: from a byte to the end.
+impl Index<RangeFrom<usize>> for string {
+    type Output = string;
+    string fn index(this, RangeFrom<usize> r) { unsafe { return textSlice(this, r.start, textLen(this)); } }
+}
+
+/// `text[..<2]`: from the start, without the end.
+impl Index<RangeTo<usize>> for string {
+    type Output = string;
+    string fn index(this, RangeTo<usize> r) { unsafe { return textSlice(this, 0, r.end); } }
+}
+
+/// `text[..2]`: from the start, with the end.
+impl Index<RangeToInclusive<usize>> for string {
+    type Output = string;
+    string fn index(this, RangeToInclusive<usize> r) { return this[RangeInclusive { start = 0, end = r.end }]; }
+}
+
+/// `text[..]`: all of it.
+impl Index<RangeFull> for string {
+    type Output = string;
+    string fn index(this, RangeFull r) { return this; }
 }
 
 /// `text[i]`: byte `i` (`u8`), not a character (use `chars()` for those).
@@ -245,9 +534,6 @@ pub trait TextExt {
     u8[] fn bytes(this);
     /// Whether byte `i` starts a character (also `i == len()`).
     bool fn isCharBoundary(this, usize i);
-    /// A part of the text, or `None` when the range is outside the text or
-    /// does not start and end at the start of a character: `s.get(1..3)`.
-    Option<string> fn get(this, Range r);
     /// The byte index of the first `pattern` in the text, or `None`.
     Option<usize> fn find(this, string pattern);
     /// Whether `pattern` is in the text.
@@ -306,13 +592,6 @@ impl TextExt for string {
         return i < this.len() && (this[i] & 0xC0) != 0x80;
     }
 
-    Option<string> fn get(this, Range r) {
-        if (r.start > r.end || r.end > this.len() || !this.isCharBoundary(r.start) || !this.isCharBoundary(r.end)) {
-            return None;
-        }
-        return Some(this[r.start..<r.end]);
-    }
-
     Option<usize> fn find(this, string pattern) {
         if (pattern.len() > this.len()) { return None; }
         foreach (i in 0..this.len() - pattern.len()) {
@@ -357,6 +636,51 @@ impl TextExt for string {
     (string, string) fn splitAt(this, usize mid) {
         return (this[0..<mid], this[mid..<this.len()]);
     }
+}
+
+/// A part of the text, or `None` when the range is outside the text or does
+/// not start and end at the start of a character: `s.get(1..3)`, `s.get(2..)`
+/// (like Rust's `str::get`; one impl for each kind of range).
+pub trait TextGet<R> {
+    Option<string> fn get(this, R range);
+}
+
+/// Bytes `a` up to `b` (without it) of the text, when they make whole characters.
+Option<string> fn textPart(string t, usize a, usize b) {
+    if (a > b || b > t.len() || !t.isCharBoundary(a) || !t.isCharBoundary(b)) {
+        return None;
+    }
+    unsafe { return Some(textSlice(t, a, b)); }
+}
+
+impl TextGet<Range<usize>> for string {
+    Option<string> fn get(this, Range<usize> r) { return textPart(this, r.start, r.end); }
+}
+
+impl TextGet<RangeInclusive<usize>> for string {
+    Option<string> fn get(this, RangeInclusive<usize> r) {
+        if (r.end >= this.len()) { return None; }
+        return textPart(this, r.start, r.end + 1);
+    }
+}
+
+impl TextGet<RangeFrom<usize>> for string {
+    Option<string> fn get(this, RangeFrom<usize> r) { return textPart(this, r.start, this.len()); }
+}
+
+impl TextGet<RangeTo<usize>> for string {
+    Option<string> fn get(this, RangeTo<usize> r) { return textPart(this, 0, r.end); }
+}
+
+impl TextGet<RangeToInclusive<usize>> for string {
+    Option<string> fn get(this, RangeToInclusive<usize> r) {
+        if (r.end >= this.len()) { return None; }
+        return textPart(this, 0, r.end + 1);
+    }
+}
+
+impl TextGet<RangeFull> for string {
+    Option<string> fn get(this, RangeFull r) { return Some(this); }
 }
 
 /// Methods of characters (like Rust's `char`).

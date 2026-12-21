@@ -211,7 +211,7 @@
         {
           "comment": "built-in traits and Self",
           "name": "support.type.trait.flint",
-          "match": "\\b(Comparable|Equatable|Printable|Copy|Sliceable|Iterable|Enum|Drop|Deref|DerefMut|Index|IndexMut|Self)\\b"
+          "match": "\\b(Comparable|Equatable|Printable|Copy|Sliceable|Iterable|Iterator|AsRef|Step|Enum|Drop|Deref|DerefMut|Index|IndexMut|Self)\\b"
         },
         {
           "comment": "user types start with a capital letter by convention",

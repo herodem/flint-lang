@@ -37,6 +37,78 @@ pub enum OpUse {
     RangeIndex,
     /// `$` inside `x[...]` of a type with an indexer: `x.len() - 1`.
     LenDollar,
+    /// `foreach (x in it)` over an `Iterator` (`true`: through `Iterable::iter()`),
+    /// recorded under `iter_key` of the expression after `in`; see `iter_loop`.
+    IterLoop(bool, bool),
+}
+
+/// The key of `OpUse::IterLoop`: the span of the expression after `in` turned
+/// around, so it never meets the key of the expression itself.
+/// `a..b` / `a..<b` of `foreach (x in a..b)` as the range value
+/// (`RangeInclusive { start, end }` / `Range { start, end }`).
+pub fn range_items(lo: &Spanned<Expr>, hi: &Spanned<Expr>, inclusive: bool) -> Spanned<Expr> {
+    let at = lo.1.start..hi.1.end;
+    let kind = if inclusive { "RangeInclusive" } else { "Range" };
+    let fields = vec![(("start".to_string(), at.start..at.start), lo.clone()), (("end".to_string(), at.end..at.end), hi.clone())];
+    (Expr::StructLit { name: (format!("std::core::{kind}"), at.start..at.start), targs: Vec::new(), fields }, at)
+}
+
+pub fn iter_key(e: &Span) -> (usize, usize) {
+    (e.end, e.start)
+}
+
+/// `foreach (x in it) { body }` over an `Iterator`, as Flint without `foreach`:
+///
+/// ```text
+/// {
+///     mut it := own it;              // `mut it` with `foreach (x in mut it)`; `own it.iter()` through `Iterable`
+///     while (true) {
+///         match (it.next()) { Some(x) => { body } None => { break; } }
+///     }
+/// }
+/// ```
+///
+/// `copy` is set when the iterator is a copy value (no `own`). The parts the
+/// loop adds get spans just after the expression, so facts kept by span stay apart.
+pub fn iter_loop(var: &Spanned<String>, iter: &Spanned<Expr>, body: &Block, via_iter: bool, copy: bool, span: &Span) -> Stmt {
+    let e = iter.1.end;
+    let at = |k: usize| e..e + k;
+    let name = format!("__it{}", iter.1.start);
+    let mut value = iter.clone();
+    let borrowed = matches!(value.0, Expr::MutRef(_) | Expr::MutOf(_)) && !via_iter;
+    // `foreach (i in Range<u8> { ... })`: a struct literal is kept in a variable first,
+    // so `iter()` is called on a place.
+    let mut first = Vec::new();
+    if via_iter && matches!(value.0, Expr::StructLit { .. }) {
+        let tmp = format!("__rg{}", iter.1.start);
+        first.push((Stmt::Let { mutable: false, ty: None, name: (tmp.clone(), at(13)), value: value.clone(), colon_eq_with_type: None }, at(14)));
+        value = (Expr::Var(tmp), at(15));
+    }
+    if via_iter {
+        value = (
+            Expr::MethodCall { recv: Box::new(value), method: ("iter".to_string(), at(11)), args: Vec::new(), path: false },
+            iter.1.start..e + 11,
+        );
+    }
+    // `try f()` is already a new value (it takes no `own`)
+    // `x.iter()` always gives a new value; otherwise a copy iterator is copied.
+    if via_iter || (!borrowed && !copy && !matches!(value.0, Expr::Own(_) | Expr::Try(_))) {
+        value = (Expr::Own(Box::new(value)), iter.1.start..e + 12);
+    }
+    let next = (
+        Expr::MethodCall { recv: Box::new((Expr::Var(name.clone()), at(4))), method: ("next".to_string(), at(5)), args: Vec::new(), path: false },
+        at(3),
+    );
+    let arms = vec![
+        MatchArm { enum_name: None, pattern: ("Some".to_string(), var.1.clone()), bindings: PatBinds::Tuple(vec![var.clone()]), body: body.clone() },
+        MatchArm { enum_name: None, pattern: ("None".to_string(), at(10)), bindings: PatBinds::None, body: vec![(Stmt::Break, at(9))] },
+    ];
+    let looped = Stmt::While { cond: (Expr::Bool(true), at(2)), body: vec![(Stmt::Match { value: next, arms }, at(8))] };
+    let decl = Stmt::Let { mutable: !borrowed, ty: None, name: (name, at(1)), value, colon_eq_with_type: None };
+    let _ = span;
+    first.push((decl, at(6)));
+    first.push((looped, at(7)));
+    Stmt::Block(first)
 }
 
 /// The traits that make a place of the type act on its own.
@@ -564,6 +636,17 @@ impl Lower<'_> {
                 return;
             }
         }
+        if let Stmt::Foreach { iter: iter @ ForeachIter::Range { .. }, .. } = &mut s.0 {
+            let ForeachIter::Range { lo, hi, inclusive } = &*iter else { unreachable!() };
+            if self.ops.contains_key(&iter_key(&(lo.1.start..hi.1.end))) {
+                *iter = ForeachIter::Items(range_items(lo, hi, *inclusive));
+            }
+        }
+        if let Stmt::Foreach { var, iter: ForeachIter::Items(e), body, .. } = &s.0 {
+            if let Some(&OpUse::IterLoop(via, copy)) = self.ops.get(&iter_key(&e.1)) {
+                s.0 = iter_loop(var, e, body, via, copy, &s.1);
+            }
+        }
         match &mut s.0 {
             Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Const { value, .. } => self.expr(value),
             Stmt::Match { value, arms } => {
@@ -759,18 +842,12 @@ impl Lower<'_> {
                 let lo = std::mem::replace(&mut **lo, (Expr::Undefined, 0..0));
                 let hi = std::mem::replace(&mut **hi, (Expr::Undefined, 0..0));
                 let at = lo.1.start..hi.1.end;
-                // `a..b` includes `b`: the range ends after it.
-                let end = if inclusive {
-                    let one = hi.1.end..hi.1.end;
-                    let s = hi.1.start..hi.1.end + 1;
-                    (Expr::Binary(Box::new(hi), BinOp::Add, Box::new((Expr::Int("1".to_string()), one))), s)
-                } else {
-                    hi
-                };
+                // `a..b` includes `b` (`RangeInclusive`), `a..<b` does not (`Range`).
+                let name = if inclusive { "std::core::RangeInclusive" } else { "std::core::Range" };
                 let lit = Expr::StructLit {
-                    name: ("std::core::Range".to_string(), at.start..at.start),
+                    name: (name.to_string(), at.start..at.start),
                     targs: Vec::new(),
-                    fields: vec![(("start".to_string(), at.start..at.start), lo), (("end".to_string(), at.end..at.end), end)],
+                    fields: vec![(("start".to_string(), at.start..at.start), lo), (("end".to_string(), at.end..at.end), hi)],
                 };
                 let base = std::mem::replace(&mut **base, (Expr::Undefined, 0..0));
                 e.0 = Expr::Index { base: Box::new(base), index: Box::new((lit, at)) };

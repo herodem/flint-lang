@@ -1,19 +1,17 @@
+use std::fs;
+use std::fs::File;
+use std::io::{Read, Write, Seek, SeekFrom};
+use std::path::Path;
 
 
-struct Player
-{
-    string name;
-}
-
-string fn createName()
-{
-    return String::from("Ales");
-}
 
 void fn main() {
-    mut p := own Player { name = "Petr"};
-    p.name = createName();
+    mut g := own File::open("dir1/data.txt").unwrap();
+    g.seek(SeekFrom::Start(0)).unwrap();
+    mut u8[17] word = [0; 17];
+    g.readExact(mut word).unwrap();
+    print(word);
 
-    print(p.name);
-
+    s := own String::fromUtf8(word).unwrap();
+    print(s);
 }

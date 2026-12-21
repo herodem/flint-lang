@@ -175,7 +175,9 @@ i32 fn sum(i32[] s) { ... }           // vezme pole libovolné délky, slice neb
 void fn clear(mut i32[] s) { ... }    // smí měnit prvky: clear(mut b), clear(mut b[2..$])
 ```
 
-- **Rozsahy**: `lo..hi` **včetně** `hi`, `lo..<hi` končí před ním. `a[2..1]` je prázdný. Rozsah mimo pole je chyba za běhu (konstantní chyba při překladu).
+- **Rozsahy**: `lo..hi` **včetně** `hi`, `lo..<hi` končí před ním; `a[2..]` (do konce), `a[..<2]`, `a[..2]` (od začátku), `a[..]` (vše). `a[2..1]` je prázdný. Rozsah mimo pole je chyba za běhu (konstantní chyba při překladu).
+- **Rozsahy jsou hodnoty (jako Rustí `core::range`).** `a..b` kdekoli (proměnná, návratová hodnota, pole struktury, argument) je kopírovací struktura ze std::core, překladač jen přepíše zápis: `a..<b` = `Range<T> { start, end }` (Rustí `a..b`), `a..b` = `RangeInclusive<T>` (Rustí `a..=b`), `a..` = `RangeFrom<T>`, `..<b` = `RangeTo<T>`, `..b` = `RangeToInclusive<T>`, `..` = `RangeFull`. `..` váže slaběji než `||` (`r == (1..3)` potřebuje závorky, jako v Rustu). Mají `contains(x)`, `isEmpty()`, `print` (`1..3`), `==`. **Rozsah není iterátor** (jako nové rozsahy Rustu, RFC 3550): nikdy se nemění, takže jde použít znovu; `foreach (i in r)` si od něj vezme nový iterátor (`Iterable::iter()` → `RangeIter<T>` …, přes trait `Step` číselných typů a `char`) a `r.next()` je chyba – po krocích přes `mut it := own r.iter(); it.next();`. Přímo napsané `foreach (i in 1..10)` zůstává obyčejným počítacím cyklem; s jinými konci (`foreach (c in 'a'..'z')`) jde přes iterátor rozsahu. Znaky jdou po krocích jako v Rustu: po `'\u{D7FF}'` následuje `'\u{E000}'` (surrogáty nejsou znaky). Čísla v rozsahu berou typ podle místa, kam jde (`Range<usize> r = 2..<4;`, `s[1..3]`); stejně jako u jiných číselných literálů vezme proměnná s rozsahem typ z prvního použití (`r := 2..<4; s[r]` z ní udělá `Range<usize>`), a když nic jiného neříká, je `Range<i32>`.
+- Rozsahy smí indexovat jakýkoli typ: `impl Index<Range<usize>> for Row`, `impl Index<RangeInclusive<usize>> for Row` …; std::core to dělá pro `string` (všech šest druhů).
 - Slice dodržuje pravidla výpůjček z kapitoly 7: dokud se slice používá, pole nejde měnit (u `mut` slicu ani číst); dva `mut` slicy jednoho pole nejde používat současně.
 - Parametr `i32[] s` čte, `mut i32[] s` mění prvky volajícího; volání se značí jako obvykle: `sum(a)`, `clear(mut a)`. Pole kopírovacích prvků se při předání jako slice půjčí (nekopíruje). Funkce smí vrátit část parametru: `i32[] fn inner(i32[] s) { return s[1..$ - 1]; }`.
 - `T[]` existuje jen jako výpůjčka: ne jako pole struktury, prvek n-tice, `own` parametr ani `own` návratový typ. Ve 2D smí být otevřený jen první rozměr: `i32[][3]` je slice řádků po 3.
@@ -208,8 +210,8 @@ string fn size(i32 n) { return n > 10 ? "velký" : "malý"; }   // literál jde 
 - `string` nemůže držet nový text: `string t = n.toString();` je chyba s radou deklarovat `String`, a `s.copy()` na `string` je chyba (napište `own String::from(s)`). `String` se půjčí jako `string` všude, kde se `string` čeká: parametr, `string t = s;`, `t = p.name;`, `return p.name;` (deref coercion, níže a §16.7); platí pravidla výpůjček jako u každé výpůjčky (`t` si půjčuje `s`).
 - Funkce vracející `string` smí vrátit parametr (nebo jeho část) nebo literál / `const` (žije po celou dobu běhu programu).
 - `==`, `!=`, `<`, `>` porovnají libovolné dva texty (`s == "abc"`); `print` a `string::format` je vypíšou.
-- **Části a bajty, jako v Rustu:** `s.len()` je délka v **bajtech** UTF-8 (`"světe".len()` je 6). `s[a..b]`, `s[a..<b]` a `s[a..$]` dají část textu (`string`, který si půjčuje stejný text); `s[i]` dá bajt jako `u8`. Indexy počítají bajty. Část, která začíná nebo končí uprostřed znaku (`"světe"[0..2]` rozpůlí `ě`), ukončí program chybou *„byte 3 is inside a character"*, index mimo text chybou *„out of bounds"*. Nic z toho není zabudované v překladači: std::core píše `impl Len for string`, `impl Index<Range> for string` a `impl Index<i32> for string` jako obyčejný kód. `a..b` / `a..<b` uvnitř `[ ]` u typu bez řezů se stane strukturou `Range { start, end }` (std::core, `end` se nepočítá), takže řezat jde jakýkoli typ s `impl Index<Range>`. Chyba ukazuje do std/core.fl (Flint zatím nemá `#[track_caller]`).
-- **Metody textu** (jako `str` v Rustu), napsané ve std jako traity pro `string` (fungují i na `String` a `String<N>` přes `Deref`): trait `TextExt` ze std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)` (`Option<string>`: `None` mimo text nebo uprostřed znaku, bez pádu), `find(p)` (`Option<usize>`, index bajtu), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (bílé znaky Unicode, jako Rust), `splitAt(i)` (`(string, string)`, uprostřed znaku spadne). Trait `AsciiCase` ze std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` dají nový `String` (mění se jen písmena ASCII, jako `to_ascii_uppercase` v Rustu). Znaky: trait `CharExt` ze std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` a `chars()` přijdou s iterátory. Rozsah jde napsat jako argument volání: `s.get(1..3)` předá `Range { start = 1, end = 4 }`.
+- **Části a bajty, jako v Rustu:** `s.len()` je délka v **bajtech** UTF-8 (`"světe".len()` je 6). `s[a..b]`, `s[a..<b]` a `s[a..$]` dají část textu (`string`, který si půjčuje stejný text); `s[i]` dá bajt jako `u8`. Indexy počítají bajty. Část, která začíná nebo končí uprostřed znaku (`"světe"[0..2]` rozpůlí `ě`), ukončí program chybou *„byte 3 is inside a character"*, index mimo text chybou *„out of bounds"*. Nic z toho není zabudované v překladači: std::core píše `impl Len for string`, `impl Index<Range<usize>> for string` (a ostatní rozsahy) a `impl Index<usize> for string` jako obyčejný kód; `s[a..b]` je `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` je `s[Range { start = a, end = s.len() }]`. Chyba ukazuje do std/core.fl (Flint zatím nemá `#[track_caller]`).
+- **Metody textu** (jako `str` v Rustu), napsané ve std jako traity pro `string` (fungují i na `String` a `String<N>` přes `Deref`): trait `TextExt` ze std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, jeden impl pro každý druh rozsahu; `Option<string>`: `None` mimo text nebo uprostřed znaku, bez pádu), `find(p)` (`Option<usize>`, index bajtu), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (bílé znaky Unicode, jako Rust), `splitAt(i)` (`(string, string)`, uprostřed znaku spadne). Trait `AsciiCase` ze std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` dají nový `String` (mění se jen písmena ASCII, jako `to_ascii_uppercase` v Rustu). Znaky: trait `CharExt` ze std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` a `chars()` přijdou s iterátory.
 - `String` je **v prelude** (§17.2, bez `use`), kromě `--no-heap`; soubor, který deklaruje nebo importuje vlastní `String` (např. `use std::heapless::String;`), používá ten svůj. Hlášky ho nazývají jen `String`.
 - **Bez haldy** (`--no-heap`) jsou `toString()`, `string::format` a `+` na textu chyby (potřebují haldu); hodnoty vypište přímo přes `print("{0} a {1}", a, b)` nebo použijte `String<N>`. Ani hodnota `const`/`static` nemůže vytvořit nový text (při překladu žádná halda není); může držet literál: `const string NAME = "Flint";`.
 
@@ -1044,9 +1046,12 @@ foreach (i in 1..10) { ... }              // čísla 1 až 10
 foreach (i in 0..<a.len) { ... }       // 0 až a.len - 1
 foreach (x in list) { ... }               // struktura se `Sliceable`, např. `List<T, N>`
 foreach (c in colors) { ... }             // struktura s `Iterable`, např. `Set<E>`
+foreach (e in fs::readDir(".").unwrap()) { ... }   // `Iterator`
+foreach (x in mut it) { ... }             // `Iterator` v proměnné, vypůjčený
 ```
 
-- `foreach` prochází pole, slicy, rozsahy a hodnoty, jejichž typ má trait `Sliceable` (jeho `slice()`, i s `mut`) nebo `Iterable` (to, co vrátí jeho `iter()`, jen pro čtení) – §16.7.
+- `foreach` prochází pole, slicy, rozsahy a hodnoty, jejichž typ má trait `Sliceable` (jeho `slice()`, i s `mut`), `Iterable` (to, co vrátí jeho `iter()`, jen pro čtení) nebo `Iterator` – §16.7.
+- **Iterátory (jako v Rustu).** Hodnota s `Iterator` dává své položky jednu po druhé: `foreach (x in it)` je totéž co `{ mut __it := own it; while (true) { match (__it.next()) { Some(x) => { ... } None => { break; } } } }`. Iterátor se převezme (`own`; nová hodnota, např. volání, nepotřebuje nic), nebo vypůjčí přes `foreach (x in mut it)`, takže po `break` může pokračovat. `Iterable::iter()` smí vracet i iterátor (jako Rustí `IntoIterator`). `foreach (mut x in it)` je chyba (iterátor dává hodnoty, ne místa).
 
 - Prvky kopírovacích typů se do `x` kopírují (vezmou se na začátku cyklu); ostatní prvky se půjčí ke čtení. `foreach (mut x in a)` půjčí každý prvek k měnění: `x = v`, `x += v`, `x.pole = v` mění pole.
 - Pole je vypůjčené, dokud se `x` používá, jako u každé výpůjčky: změnit `a` uvnitř těla je chyba až do posledního použití `x` v daném kole.
@@ -1214,7 +1219,7 @@ unsafe {
 - `(* T)p` – jiný typ, na který se ukazuje (jakýkoli, i `void`); adresa zůstává. Čtení přes něj je jako vždy v `unsafe`; číst hodnotu jako jiný typ, než jaký je uložený, je odpovědnost programátora (jako v Rustu).
 - Ubrat práva (`mut` → `const`) jde vždy. **Přidat `mut` na kterékoli úrovni** (`(* mut i32)p` z `* const i32`, `(* const* mut i32)pp`) udělá z dat jen pro čtení data pro zápis, proto je to dovolené **jen uvnitř `unsafe`** (Rust to dovolí kdekoli) a **jen pro data uvnitř typu s `InnerMut`** (§16.7): ukazatel vznikl z místa, které prochází takovou hodnotou (`(* mut T)&this.value` v metodě toho typu, `(* mut M)this.mutex`, kde ho má `M`), nebo na takovou hodnotu ukazuje. Jiná data jen pro čtení se nikdy nestanou zapisovatelnými, ani v `unsafe` (v Rustu je zápis do nich nedefinované chování). Mimo `unsafe` a pro jiná data je to chyba s nápovědou.
 - `(usize)p` (jakýkoli celočíselný typ) dá adresu; s menším typem se ořízne jako jiná přetypování celých čísel. Celé číslo se stane ukazatelem jako v 15.5. Ukazatel nejde přetypovat na desetinné číslo ani `bool`.
-- V interpretu (nemá skutečnou paměť): přetypovaný ukazatel jde uložit, porovnat a přetypovat zpět na skutečný typ; čtení nebo posun jako jiný typ a `(usize)` ukazatele na proměnnou zastaví program chybou za běhu (v kompilovaném programu fungují). Ukazatele vyrobené z čísel si číslo drží.
+- V interpretu (nemá skutečnou paměť): přetypovaný ukazatel jde uložit, porovnat a přetypovat zpět na skutečný typ; čtení čísla (nebo `char`, `bool`) jako jiného stejně velkého dá stejné bity jako v kompilovaném programu (`*(* const char)&n`; neplatný `char` nebo `bool` zastaví program chybou za běhu), čtení jiných hodnot nebo posun jako jiný typ a `(usize)` ukazatele na proměnnou zastaví program chybou za běhu (v kompilovaném programu fungují). Ukazatele vyrobené z čísel si číslo drží.
 
 ### 15.6 Omezení interpretu
 
@@ -1259,7 +1264,7 @@ print(max<f64>(1.5, 2.0)); // T napsané ručně
 
 - Typové parametry se píšou do `<...>` hned za jméno. Obvyklá jména jsou velká písmena (`T`, `K`, `V`); nesmí to být jména typů ani traitů.
 - **Typové argumenty se zjistí** z argumentů volání (nejdřív rozhodují hodnoty, které nejsou holé literály: `max(x, 1)` s `x` typu `u8` dá `T = u8`), potom z očekávaného typu (`i32[4] a = fill(0);`). Když je zjistit nejde, napíšou se: `max<i32>(...)`. Ve výrazech berou `<...>` jen jména generických funkcí a struktur, takže `a < b` zůstává porovnání.
-- Generickou funkci nejde použít jako hodnotu (`f := max;` je chyba) a metoda nemůže mít vlastní typové parametry (zatím).
+- Generickou funkci nejde použít jako hodnotu (`f := max;` je chyba).
 
 ### 16.2 Omezení: `where`
 
@@ -1303,6 +1308,21 @@ q := own Pair<i32, bool> { first = 1, second = true };           // nebo napsan�
 - `Self` uvnitř `impl` je typ `this` (`Pair<A, B>`).
 - Funkce bez `this` se volá `Pair::make(1, 2)` (argumenty se zjistí) nebo `List<u8, 16>::empty()`.
 - `copy struct Pair<A, B> where A : Copy where B : Copy` – každé pole musí být kopírovací, takže parametry potřebují `Copy`.
+
+**Generické metody (jako v Rustu).** Metoda (nebo funkce typu bez `this`) smí mít vlastní typové parametry za svým jménem, i v `impl` negenerického typu, s vlastním `where`:
+
+```
+impl File {
+    pub own Result<File, Error> fn open<P>(P path) where P : AsRef<Path> { ... }
+}
+impl Path {
+    pub own PathBuf fn join<P>(this, P path) where P : AsRef<Path> { ... }
+}
+f := own File::open("a.txt");          // P = string
+g := own File::open(dir.join("b.txt"));   // P = PathBuf
+```
+
+Argumenty se najdou z hodnot (vypsané `x.pick<i32>(...)` zatím nejde). Mohou je mít i metody traitů (Rustí `fn hash<H: Hasher>(&self, state: &mut H)`): `void fn feed<S>(this, mut S s) where S : Sink;` v traitu a každý impl napíše stejné parametry se stejnými omezeními (jinak chyba); taková metoda zatím nemůže mít výchozí tělo.
 
 ### 16.5 Číselné parametry
 
@@ -1349,7 +1369,7 @@ void fn describe<S>(S s) where S : Shape { print(s.area()); }
 - Enumy dostávají traity stejně (kapitola 9.5).
 - Metody traitu berou `this`/`mut this`/`own this`.
 
-**Traity pro vestavěné typy.** Jakýkoli kód smí implementovat trait pro číselný typ, `bool`, `char` nebo `string`, jako v Rustu: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, pak `5.twice()`, `x.twice()`. `impl string { ... }` bez traitu je chyba (Rust nemá vlastní impl na `str` mimo core; std píše metody textu taky jako traity ve std::core). **Pravidlo sirotka, jako v Rustu:** trait nebo typ musí být z vašeho kódu. `impl Equatable for string` je chyba (obojí je ze standardní knihovny); `impl Index<MyKey> for string` je v pořádku (typ v argumentech traitu je váš). „Váš kód" znamená vše mimo `std` (Flint zatím nemá balíčky).
+**Traity pro vestavěné typy.** Jakýkoli kód smí implementovat trait pro číselný typ, `bool`, `char`, `string`, slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; impl platí pro každý slice toho typu prvků) nebo každé pevné pole (`impl<T, usize N> AsRef<T[]> for T[N]`, jako Rustí `impl<T, const N: usize> ... for [T; N]`: vždy pro každý typ prvků a délku, omezení ve `where`; `N` je uvnitř metod délka), jako v Rustu: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, pak `5.twice()`, `x.twice()`. `impl string { ... }` bez traitu je chyba (Rust nemá vlastní impl na `str` mimo core; std píše metody textu taky jako traity ve std::core). **Pravidlo sirotka, jako v Rustu:** trait nebo typ musí být z vašeho kódu. `impl Equatable for string` je chyba (obojí je ze standardní knihovny); `impl Index<MyKey> for string` je v pořádku (typ v argumentech traitu je váš); `impl Printable for Point[]` je v pořádku, když je `Point` váš. „Váš kód" znamená vše mimo `std` (Flint zatím nemá balíčky).
 
 **Výchozí těla.** Metoda traitu může mít tělo. `impl`, který metodu vynechá, dostane toto výchozí tělo; `impl`, který ji napíše, ho nahradí:
 
@@ -1412,7 +1432,9 @@ Známé výjimky (k revizi): `Copy` a `Enum` přiděluje kompilátor (`copy stru
 | `Printable` | `void fn write(this, mut Writer out)` | `print`, `string::format`, `toString()` | čísla, `bool`, text, enumy, n-tice a pole tisknutelných hodnot |
 | `Copy` | – | automatické kopie | kopírovací typy (kapitola 6.1); deklaruje se `copy struct`, nikdy přes `impl` |
 | `Sliceable` | `T[] fn slice(this)` | `x[i]`, `x[$]`, `x[a..b]`, `foreach` (i `mut`), předání `x` tam, kde se čeká `T[]` / `mut T[]` | – (pole a slicy se tak chovají samy) |
-| `Iterable` | `X fn iter(this)` (`X` = pole, slice nebo typ se `Sliceable`) | `foreach (v in x)` prochází `x.iter()` (jen čtení) | – |
+| `Iterable` | `X fn iter(this)` (`X` = pole, slice, typ se `Sliceable` nebo `Iterator`) | `foreach (v in x)` prochází `x.iter()` (jen čtení) | – |
+| `Iterator` | `own Option<Item> fn next(mut this)` (`type Item = T;`) | `foreach (v in it)`: `next()` až do `None` (§13.2) | `fs::ReadDir` |
+| `AsRef<T>` | `T fn asRef(this)` (levná výpůjčka jako `T`) | jazyk nic: funkce berou `P path where P : AsRef<Path>` nebo `C data where C : AsRef<u8[]>` (jako Rust) | `string` a `u8[]` jako `u8[]`, každé pole `T[N]` jako `T[]`, `string` jako `string`; ve std i `String`, `List<T>` (jako `T[]`), `Path`, `PathBuf` |
 | `Enum` | `usize fn index(this)` (`E::count()` je taky `usize`) a `E::count()`, `E::fromIndex(i)` | pořadí varianty (§9.4) | každý enum bez dat; nikdy přes `impl`. Zahrnuje `Copy`, `Equatable`, `Printable` |
 | `Drop` | `void fn drop(mut this)` | spustí se samo, když vlastník hodnoty skončí | `Box`, `List`, `String` z `std::heap`, `MutexGuard` |
 | `Deref` | `T fn deref(this)` (výpůjčka hodnoty uvnitř) | `.pole` / `.metoda()` dosáhnou na hodnotu uvnitř (automatická dereference), `*b` je ta hodnota | `Box`, `MutexGuard` |
@@ -1663,7 +1685,7 @@ Všechny funkce `std::math` jsou `const fn`, takže je jde použít v hodnotách
 | Modul | Funkce |
 |---|---|
 | `std::term` | `start()` (klávesy bez Enteru a bez vypisování, skrytý kurzor; na Windows zapne ANSI barvy a UTF-8), `stop()` (stane se i samo na konci programu, po chybě nebo Ctrl+C), `readKey()` → `Key` (nikdy nečeká: `Key::None`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Escape`, `Space`, `Backspace`, `Tab`, `Char(u8)`), `clear()`, `moveTo(col, row)` (od 0), `write(text)` (bez nového řádku), `flush()`, `color(fg, bg)` s `Color::Default`, `Black` … `White`, `Gray`, `BrightRed` … `BrightWhite`, `resetColor()`, `showCursor(bool)` |
-| `std::time` | `sleep(ms)`, `now()` → `i64` milisekundy hodin, které nikdy nejdou zpět |
+| `std::time` | `sleep(ms)`, `now()` → `i64` milisekundy hodin, které nikdy nejdou zpět; `Duration`, `SystemTime`, `UNIX_EPOCH` (§17.12) |
 | `std::random` | `below(n)` → `0 .. n-1`, `between(lo, hi)` (obě včetně), `chance()` → `bool`, `seed(i64)` (pokaždé stejná čísla; bez něj se začíná od hodin). Park–Miller, napsaný ve Flintu; ne pro kryptografii |
 
 `std::term` a `std::time` jsou tenké funkce ve Flintu nad **funkcemi runtime**: standardní knihovna je deklaruje jako `extern "C" … fn flint_term_…;` a volá je v `unsafe`, takže uživatelský kód `unsafe` nepotřebuje. Nativní programy je mají z C runtime (`flint_rt.c`: termios na Linuxu/macOS, `_kbhit`/`_getch`/`Sleep` a režim VT na Windows), interpret má stejné funkce v Rustu. Jen C funkce deklarované v `std` smějí brát `string` (C dostane `const char *p, int64_t n`).
@@ -1798,7 +1820,7 @@ Pole a metody hodnoty jde používat přímo na `Box` (automatická dereference,
 
 **`List<T>`** – seznam, který roste na haldě (Rustí `Vec`). Má metody seznamu bez haldy `List<T, N>` (§17.6) – `push` a `insert` zastaví program jen při plné haldě – a navíc `withCapacity(n)`; `capacity()` roste (4, 8, 16, ...). `new()` nic nealokuje až do první hodnoty; je to `const fn`, takže funguje `static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());` (i v interpretu). Dokud je část seznamu půjčená (`s := l[0..1]`), seznam se nedá měnit – růst by jeho hodnoty přesunul.
 
-**`String`** – text, který roste na haldě (Rustí `String`): `String::new()` (nic nealokuje, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bajty), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`.
+**`String`** – text, který roste na haldě (Rustí `String`): `String::new()` (nic nealokuje, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bajty), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`. `String::fromUtf8(bytes)` → `Result<String, Utf8Error>` zkontroluje UTF-8 (`e.validUpTo()`, jako Rust).
 
 **`string` a `String`** (§4.5). Vestavěný `string` je text, který se jen čte (literály, půjčený text), `String` je vlastní text. `String` jde předat každému parametru `string`, který **jen čte** (`void fn greet(string name)` vezme `"Eva"`, `String` i `String<16>`), takže funkce mají brát `string`. Nový text (`toString()`, `string::format`, `+`) je vždy `String`.
 
@@ -1942,6 +1964,64 @@ void fn main() {
 ### 17.10 Kontrola souborů v editoru
 
 `flint check` souboru uvnitř projektu (nad ním je složka s `main.fl`) zkontroluje celý program, takže modul se kontroluje se jmény, která používá. Soubor s `pub` věcmi a bez `main` jde zkontrolovat i samostatně. Pro editory čte `flint check --json --path soubor.fl -` text souboru ze stdin; chyba v jiném souboru se ukáže u `use`, které k němu vede.
+
+### 17.11 Soubory a složky: `std::fs`, `std::io`, `std::path`
+
+Jako stejnojmenné moduly Rustu, napsané ve Flintu nad běhovými funkcemi `flint_fs_*` (§17.5; POSIX na Linuxu/macOS, funkce `…W` s cestami v UTF-16 na Windows; v interpretu Rustí `std::fs`). Potřebují haldu a operační systém (`--no-heap` hlásí chybu u `use std::fs`).
+
+```
+use std::fs;
+use std::fs::File;
+use std::io::{Read, Write, Seek, SeekFrom};
+
+void fn main() {
+    fs::createDirAll("out/logs").unwrap();
+    fs::write("out/a.txt", "první řádek\n").unwrap();            // string, String, u8[], List<u8>
+    text := own fs::readToString("out/a.txt").unwrap();
+
+    mut f := own File::options().append(true).open("out/a.txt").unwrap();
+    f.writeAll("druhý řádek\n".bytes()).unwrap();
+
+    foreach (item in fs::readDir("out").unwrap()) {
+        entry := own item.unwrap();
+        print("{0} {1}", entry.fileName(), entry.fileType().isDir());
+    }
+    match (fs::readToString("chybi.txt")) {
+        Ok(t) => { print(t); }
+        Err(e) => { print("{0} ({1})", e, e.kind()); }   // No such file or directory (os error 2) (NotFound)
+    }
+}
+```
+
+**`std::io`**: `Error` (přesouvaný typ jako v Rustu, takže funkce vracejí `own Result<T, Error>`: `kind()` → `ErrorKind`, `rawOsError()` → `Option<i32>`, `message()` → `Option<string>`; vzniká přes `Error::from(kind)`, `Error::new(kind, text)`, `Error::other(text)` (text = `string` nebo `String`, cokoli s `AsRef<string>`) nebo `Error::fromRawOsError(n)`; tiskne se jako vlastní text, nebo text systému a `(os error n)`. Rozdíl od Rustu: `Error::new` bere jen text, ne libovolnou chybu (Rustí `Box<dyn Error>`; Flint zatím nemá `dyn`)), `ErrorKind` (`NotFound`, `PermissionDenied`, `AlreadyExists`, `NotADirectory`, `IsADirectory`, `DirectoryNotEmpty`, `ReadOnlyFilesystem`, `StorageFull`, `InvalidInput`, `InvalidData`, `UnexpectedEof`, `WriteZero`, `Interrupted`, `Unsupported`, `Other`) a traity, které může implementovat kdokoli:
+
+| Trait | Musí napsat | Dostane |
+|---|---|---|
+| `Read` | `own Result<usize, Error> fn read(mut this, mut u8[] buf)` (0 = konec) | `readExact(mut buf)`, `readToEnd(mut List<u8>)`, `readToString(mut String)` (`InvalidData` při špatném UTF-8) |
+| `Write` | `write(mut this, u8[] buf)` → `own Result<usize, Error>`, `flush(mut this)` | `writeAll(buf)` |
+| `Seek` | `seek(mut this, SeekFrom pos)` → `own Result<u64, Error>` (`SeekFrom::Start(u64)`, `End(i64)`, `Current(i64)`) | `rewind()`, `streamPosition()` |
+
+**`std::fs`**:
+
+| | |
+|---|---|
+| `File::open(p)`, `File::create(p)`, `File::createNew(p)` | otevře pro čtení / vytvoří nebo vyprázdní pro zápis / vytvoří, `AlreadyExists`, když existuje; `own Result<File, Error>` |
+| `File::options()` = `OpenOptions::new()` | `.read(b)`, `.write(b)`, `.append(b)`, `.truncate(b)`, `.create(b)`, `.createNew(b)`, `.open(p)`; volby, které k sobě nesedí (nic ke čtení ani zápisu, `truncate` bez `write`, `create` bez zápisu), dají `InvalidInput`, jako v Rustu |
+| `File` | `Read`, `Write`, `Seek`, `metadata()`, `setLen(n)`, `syncAll()`, `syncData()`; sám se zavře (`Drop`) |
+| `read(p)` → `List<u8>`, `readToString(p)` → `String`, `write(p, data)` | celé soubory |
+| `copy(from, to)` → `u64`, `rename(from, to)`, `removeFile(p)` | |
+| `createDir(p)`, `createDirAll(p)`, `removeDir(p)`, `removeDirAll(p)` | `removeDirAll` smaže odkaz, ne to, kam vede |
+| `readDir(p)` → `ReadDir` | `Iterator` hodnot `Result<DirEntry, Error>` bez `.` a `..`; `DirEntry`: `path()`, `fileName()`, `fileType()`, `metadata()` |
+| `metadata(p)`, `symlinkMetadata(p)` → `Metadata` | `isFile()`, `isDir()`, `isSymlink()`, `len()`, `modified()` → `SystemTime`, `permissions().readonly()`, `fileType()` |
+| `exists(p)` → `Result<bool, Error>` | `Ok(false)`, když tam nic není |
+
+Každý parametr s cestou je generický, `P path where P : AsRef<Path>`, takže sedí `string`, `String`, `Path` i `PathBuf`; `write` bere `C data where C : AsRef<u8[]>` (i pevné pole `u8[4]`). Funkce se smí jmenovat `copy`, i když je `copy` klíčové slovo (`fs::copy`, v každém modulu).
+
+**`std::path`**: `Path` (kopírovací struktura, která si půjčuje text, jako `&Path`) a `PathBuf` (text vlastní; půjčuje se jako `Path` přes `Deref`). `Path::new(text)`, `asStr()`, `parent()`, `fileName()`, `fileStem()`, `extension()` (vše `Option`), `join(p)`, `withFileName(n)`, `withExtension(e)`, `isAbsolute()`, `isRelative()`, `hasRoot()`, `exists()`, `isFile()`, `isDir()`; `PathBuf::new()`, `PathBuf::from(text)`, `push(p)` (absolutní `p` nahradí celou cestu), `pop()`, `setFileName(n)`, `setExtension(e)`, `asPath()`. Části odděluje `/`, na Windows i `\` (`C:` začíná disk); `mainSeparator()`. Cesty jsou text v UTF-8 (jméno ve složce, které není UTF-8, dá `InvalidData`).
+
+### 17.12 Čas: `Duration`, `SystemTime`
+
+`std::time` má jako Rust: `Duration` (kopírovací; `Duration::new(secs, nanos)`, `fromSecs`, `fromMillis`, `fromMicros`, `fromNanos`, `fromSecsF64`; `asSecs()`, `asMillis()`, `asMicros()`, `asNanos()`, `asSecsF64()`, `subsecMillis()` …, `isZero()`, `checkedAdd`, `checkedSub`, `saturatingSub`; `+`, `-`, `==`, `<`; tiskne se jako `1.5s`) a `SystemTime` (kalendářní hodiny: `SystemTime::now()`, `durationSince(earlier)` → `Result<Duration, SystemTimeError>`, `elapsed()`, `checkedAdd`, `checkedSub`, `+`/`-` `Duration`, porovnání; `UNIX_EPOCH`). `Metadata::modified()` vrací `SystemTime`.
 
 ---
 
@@ -2143,7 +2223,7 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 - Interpolace řetězců `$"Skóre: {x}"` (navrženo, nepotvrzeno)
 - Další části standardní knihovny v `std/` (funkce pro text; fronta / kruhový buffer a mapa s pevnou kapacitou); `Set<E>` pro enumy s víc než 64 variantami; líné `iter()` místo dočasného seznamu
 - Closure (lambdy, které zachycují proměnné)
-- Generika: metody s vlastními typovými parametry, generické funkce jako hodnoty, číselné parametry enumů
+- Generika: generické funkce jako hodnoty, číselné parametry enumů
 - Halda: `Rc` (sdílené vlastnictví), mapa a množina na haldě, `drop(x)` a samostatné bloky `{ }` pro dřívější úklid, volání `mut` metod na prvcích (`list[0].push(1)`)
 - Více vzorů v jedné větvi `match`, `match` jako výraz; později možné zkratky pro `Option` (`T?`, `?.`, `??`)
 - Přesnější výpůjčky polí

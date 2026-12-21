@@ -736,5 +736,52 @@
       "}"
     ],
     "description": "Automatic dereference: .field and .method() reach the value inside"
+  },
+  "impl iterator": {
+    "prefix": "impliter",
+    "body": [
+      "impl Iterator for ${1:Counter} {",
+      "\ttype Item = ${2:i32};",
+      "\tOption<${2:i32}> fn next(mut this) {",
+      "\t\t$0",
+      "\t\treturn None;",
+      "\t}",
+      "}"
+    ],
+    "description": "Iterator: foreach (x in it) calls next() until None"
+  },
+  "read file": {
+    "prefix": "readfile",
+    "body": [
+      "match (fs::readToString(${1:\"file.txt\"})) {",
+      "\tOk(${2:text}) => { $0 }",
+      "\tErr(e) => { print(\"{0}\", e); }",
+      "}"
+    ],
+    "description": "Read a whole text file (use std::fs;)"
+  },
+  "write file": {
+    "prefix": "writefile",
+    "body": [
+      "fs::write(${1:\"file.txt\"}, ${2:text}).unwrap();"
+    ],
+    "description": "Write a whole file (use std::fs;)"
+  },
+  "read dir": {
+    "prefix": "readdir",
+    "body": [
+      "foreach (item in fs::readDir(${1:\".\"}).unwrap()) {",
+      "\tentry := own item.unwrap();",
+      "\t$0print(entry.fileName());",
+      "}"
+    ],
+    "description": "Go through the things in a folder (use std::fs;)"
+  },
+  "open file": {
+    "prefix": "openfile",
+    "body": [
+      "mut ${1:f} := own File::options().${2|read,write,append|}(true).open(${3:\"file.txt\"}).unwrap();"
+    ],
+    "description": "Open a file with options (use std::fs::File;)"
   }
 }

@@ -907,27 +907,9 @@ where
             }))
         .boxed();
 
-    // Calls: `f(1)`, `make(true)(5)`; an argument may be a range `a..b` /
-    // `a..<b`: a `Range { start, end }` of std::core (`s.get(1..3)`).
-    let arg_range = just(Token::DotDot).to(true).or(just(Token::DotDotLt).to(false));
+    // Calls: `f(1)`, `make(true)(5)`; an argument may be a range (`s.get(1..3)`).
     let args = expr
         .clone()
-        .then(arg_range.then(expr.clone()).or_not())
-        .map(|(lo, range): (Spanned<Expr>, Option<(bool, Spanned<Expr>)>)| match range {
-            None => lo,
-            Some((inclusive, hi)) => {
-                let at = lo.1.start..hi.1.end;
-                let end = if inclusive {
-                    let s = hi.1.start..hi.1.end + 1;
-                    let one = (Expr::Int("1".to_string()), hi.1.end..hi.1.end);
-                    (Expr::Binary(Box::new(hi), BinOp::Add, Box::new(one)), s)
-                } else {
-                    hi
-                };
-                let fields = vec![(("start".to_string(), at.start..at.start), lo), (("end".to_string(), at.end..at.end), end)];
-                (Expr::StructLit { name: ("std::core::Range".to_string(), at.start..at.start), targs: Vec::new(), fields }, at)
-            }
-        })
         .separated_by(just(Token::Comma))
         .allow_trailing()
         .delimited_by(just(Token::LParen), just(Token::RParen))
@@ -1047,6 +1029,20 @@ where
                 return (legacy("`::` goes only after the name of a type or a module", help, (e, start..end)), start..end);
             }
             let (e, span) = match suffix {
+                // `a[1..3]`, `a[2..]`, `a[..<n]`, `a[..]`: a slice (or a type's `Index` of a range).
+                Suffix::Bracket(index, None, span) if range_parts(&index).is_some() => {
+                    let (lo, hi, inclusive, _) = range_parts(&index).unwrap();
+                    return (
+                        Expr::Slice {
+                            base: Box::new(base),
+                            lo: Box::new(lo),
+                            hi: Box::new(hi),
+                            inclusive,
+                            mutable: false,
+                        },
+                        start..span.end,
+                    );
+                }
                 Suffix::Bracket(index, None, span) => {
                     return (
                         Expr::Index {
@@ -1334,6 +1330,40 @@ where
         .foldl(bin)
         .boxed();
 
+    // Ranges (like Rust's, lower than `||`): `a..b` (with `b`), `a..<b`, `a..`,
+    // `..b`, `..<b`, `..` – structs of std::core (`RangeInclusive { start = a, end = b }`).
+    let range_op = just(Token::DotDot).to(true).or(just(Token::DotDotLt).to(false));
+    let prefix_range = range_op
+        .clone()
+        .map_with_span(|inclusive, span: Span| (inclusive, span))
+        .then(or.clone().or_not())
+        .map(|((inclusive, op), hi)| match hi {
+            None if inclusive => range_lit("RangeFull", None, None, op),
+            None => range_lit("RangeTo", None, None, op),
+            Some(hi) => {
+                let at = op.start..hi.1.end;
+                range_lit(if inclusive { "RangeToInclusive" } else { "RangeTo" }, None, Some(hi), at)
+            }
+        });
+    let or_hi = or.clone();
+    let or = prefix_range
+        .or(or
+            .then(range_op.map_with_span(|inclusive, span: Span| (inclusive, span)).then(or_hi.or_not()).or_not())
+            .map(|(lo, range)| match range {
+                None => lo,
+                Some(((inclusive, op), hi)) => match hi {
+                    None => {
+                        let at = lo.1.start..op.end;
+                        range_lit("RangeFrom", Some(lo), None, at)
+                    }
+                    Some(hi) => {
+                        let at = lo.1.start..hi.1.end;
+                        range_lit(if inclusive { "RangeInclusive" } else { "Range" }, Some(lo), Some(hi), at)
+                    }
+                },
+            }))
+        .boxed();
+
     // `cond ? a : b` – lowest precedence, right-associative
     or.then(
         just(Token::Question)
@@ -1350,6 +1380,42 @@ where
         }
     })
     .boxed()
+}
+
+/// A range literal: `RangeInclusive { start = a, end = b }` of std::core. Its name
+/// has an empty span (`range_parts` knows it by that).
+fn range_lit(kind: &str, lo: Option<Spanned<Expr>>, hi: Option<Spanned<Expr>>, at: Span) -> Spanned<Expr> {
+    let mut fields = Vec::new();
+    if let Some(lo) = lo {
+        fields.push((("start".to_string(), at.start..at.start), lo));
+    }
+    if let Some(hi) = hi {
+        fields.push((("end".to_string(), at.end..at.end), hi));
+    }
+    (Expr::StructLit { name: (format!("std::core::{kind}"), at.start..at.start), targs: Vec::new(), fields }, at)
+}
+
+/// The parts of a range literal written with `..` (`a..b`, `a..`, `..<b`, `..`):
+/// start, end, whether the end is included, and whether it has a start and an
+/// end written. `$` stands for a missing end, `0` for a missing start.
+pub(crate) fn range_parts(e: &Spanned<Expr>) -> Option<(Spanned<Expr>, Spanned<Expr>, bool, bool)> {
+    let Expr::StructLit { name, targs, fields } = &e.0 else { return None };
+    if !targs.is_empty() || name.1 != (e.1.start..e.1.start) {
+        return None;
+    }
+    let kind = name.0.strip_prefix("std::core::")?;
+    let field = |n: &str| fields.iter().find(|f| f.0 .0 == n).map(|f| f.1.clone());
+    let zero = (Expr::Int("0".to_string()), e.1.start..e.1.start);
+    let dollar = (Expr::Dollar, e.1.end..e.1.end);
+    Some(match kind {
+        "Range" => (field("start")?, field("end")?, false, true),
+        "RangeInclusive" => (field("start")?, field("end")?, true, true),
+        "RangeFrom" => (field("start")?, dollar, true, false),
+        "RangeTo" => (zero, field("end")?, false, false),
+        "RangeToInclusive" => (zero, field("end")?, true, false),
+        "RangeFull" => (zero, dollar, true, false),
+        _ => return None,
+    })
 }
 
 fn stmt_parser<S, E, B>(stmt: S, expr: E, block: B) -> impl Parser<Token, Spanned<Stmt>, Error = PErr> + Clone
@@ -1631,7 +1697,11 @@ where
             mutable: m.is_some(),
             var,
             iter: match range {
-                None => ForeachIter::Items(first),
+                // `foreach (i in 1..10)`: the loop over numbers (other ranges are iterators).
+                None => match range_parts(&first) {
+                    Some((lo, hi, inclusive, true)) => ForeachIter::Range { lo, hi, inclusive },
+                    _ => ForeachIter::Items(first),
+                },
                 Some((inclusive, hi)) => ForeachIter::Range {
                     lo: first,
                     hi,
@@ -1793,7 +1863,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .or_not()
         .then(type_expr())
         .then_ignore(just(Token::Fn))
-        .then(ident())
+        // a function may be called `copy` (`fs::copy`), though `copy` is a keyword
+        .then(ident().or(just(Token::Copy).map_with_span(|_, span| ("copy".to_string(), span))))
         .then(generic_params().or_not())
         .then(params())
         .then(where_clauses())
@@ -2016,7 +2087,22 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             },
         });
     // `impl Name`, `impl<T> Pair<T>`, `impl Trait for Name`, `impl<T> Trait for Pair<T>`
-    let impl_target = ident().then(type_args().or_not());
+    // `impl AsBytes for u8[]`: a slice is named `u8[]`.
+    // `impl<T, usize N> AsRef<T[]> for T[N]`: every array, named `T[N]`.
+    let impl_target = ident()
+        .then(
+            just(Token::LBracket)
+                .ignore_then(ident().or_not())
+                .then_ignore(just(Token::RBracket))
+                .map_with_span(|len, s: Span| (len, s))
+                .or_not(),
+        )
+        .map(|((name, span), slice)| match slice {
+            Some((None, s)) => (format!("{name}[]"), span.start..s.end),
+            Some((Some((len, _)), s)) => (format!("{name}[{len}]"), span.start..s.end),
+            None => (name, span),
+        })
+        .then(type_args().or_not());
     let impl_block = just(Token::Impl)
         .ignore_then(generic_params().or_not())
         .then(

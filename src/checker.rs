@@ -94,6 +94,9 @@ pub struct Info {
     /// `foreach` over a value with `impl Iterable`: the loop goes through `x.iter()`
     /// (by the span of the expression after `in`).
     pub iter_calls: HashSet<(usize, usize)>,
+    /// Calls of trait methods of a slice type (`bytes.asBytes()` with `impl AsBytes for u8[]`):
+    /// the slice type's name in the impl (`u8[]`), by the span of the method name.
+    pub slice_methods: HashMap<(usize, usize), String>,
     /// Enums whose type is passed at run time (trait `Enum`), by number.
     pub rt_enums: Vec<String>,
     /// `Color::count()`, `E::fromIndex(i)` by span: the function, the enum (or
@@ -647,6 +650,9 @@ struct Checker {
     // ----- generics -----
     /// Names of type and constant parameters in the code being checked, innermost last.
     generic_scope: Vec<HashMap<String, GScope>>,
+    /// Methods with type parameters of their own (`File::open<P>(P path)`):
+    /// the parameters and their scope, by the method's key.
+    method_generics: HashMap<(usize, String), (Vec<(String, GP)>, HashMap<String, GScope>)>,
     generic_fns: HashMap<String, GenericFn>,
     generic_structs: HashMap<String, GenericStruct>,
     /// Name of every declared struct by its number (for a generic struct: of its template).
@@ -716,6 +722,9 @@ struct Checker {
     /// Set while a place is looked up to be changed (automatic dereference then needs `DerefMut`).
     deref_write: bool,
     iter_calls: HashSet<(usize, usize)>,
+    slice_methods: HashMap<(usize, usize), String>,
+    /// For a method of an `impl<T, usize N> ... for T[N]`: the impl's target (`T[N]`).
+    array_owners: Vec<(String, String)>,
     rt_enums: Vec<String>,
     enum_statics: HashMap<(usize, usize), (String, String, bool)>,
     trait_statics: HashMap<(usize, usize), String>,
@@ -875,6 +884,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         ptr_sizes: HashMap::new(),
         ptr_retypes: HashMap::new(),
         generic_scope: Vec::new(),
+        method_generics: HashMap::new(),
         generic_fns: HashMap::new(),
         generic_structs: HashMap::new(),
         struct_names: HashMap::new(),
@@ -914,6 +924,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         index_out: HashMap::new(),
         deref_write: false,
         iter_calls: HashSet::new(),
+        slice_methods: HashMap::new(),
+        array_owners: Vec::new(),
         rt_enums: Vec::new(),
         enum_statics: HashMap::new(),
         trait_statics: HashMap::new(),
@@ -997,6 +1009,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             value_results: c.value_results,
             default_methods: c.default_methods,
             iter_calls: c.iter_calls,
+            slice_methods: c.slice_methods,
             rt_enums: c.rt_enums,
             enum_statics: c.enum_statics,
             trait_statics: c.trait_statics,
@@ -1381,6 +1394,16 @@ fn is_int_literal(e: &Expr) -> bool {
     match e {
         Expr::Int(_) => true,
         Expr::Unary(UnOp::Neg, inner) => matches!(inner.0, Expr::Int(_)),
+        _ => false,
+    }
+}
+
+/// `2..<4` with bare integer literals: its type (`Range<i32>`) comes from the use too.
+fn is_range_literal(e: &Expr) -> bool {
+    match e {
+        Expr::StructLit { name, targs, fields } => {
+            targs.is_empty() && name.0.starts_with("std::core::Range") && name.1.start == name.1.end && fields.iter().all(|f| is_int_literal(&f.1 .0))
+        }
         _ => false,
     }
 }
@@ -2604,12 +2627,15 @@ impl Checker {
             self.generic_scope.push(info.scope.clone());
             for m in &imp.methods {
                 let (name, span) = &m.func.name;
-                if let Some(g) = m.func.generics.first() {
-                    self.err(&g.name.1, "a method cannot have its own type parameters (yet)")
-                        .help("use a generic function instead: `T fn name<T>(...)`");
-                    continue;
-                }
-                if let Some(w) = m.func.wheres.first() {
+                // `own Result<File, Error> fn open<P>(P path) where P : AsRef<Path>`:
+                // type parameters of the method itself, with its own `where`.
+                let own_generics = if m.func.generics.is_empty() {
+                    None
+                } else {
+                    let (gparams, scope) = self.make_generic_params(&m.func.generics, &m.func.wheres, &[], "method");
+                    Some((gparams, scope))
+                };
+                if let (None, Some(w)) = (&own_generics, m.func.wheres.first()) {
                     self.err(&w.param.1, "`where` belongs after the header of the `impl`, not after a method")
                         .help(format!("write `impl<...> {target}<...> where {} : ... {{ ... }}`", w.param.0));
                 }
@@ -2635,7 +2661,13 @@ impl Checker {
                         .help("a method and a field cannot have the same name");
                     continue;
                 }
+                if let Some((_, scope)) = &own_generics {
+                    self.generic_scope.push(scope.clone());
+                }
                 let (params, ret) = self.resolve_signature(&m.func);
+                if own_generics.is_some() {
+                    self.generic_scope.pop();
+                }
                 let receiver = m.receiver.as_ref().map(|r| r.0);
                 let lends = params.iter().any(|p| p.is_ref())
                     || matches!(receiver, Some(Mode::Read | Mode::Mut));
@@ -2646,7 +2678,7 @@ impl Checker {
                 if receiver.is_none() {
                     // A function of a generic struct needs its type arguments: it is not a plain value.
                     // (Of an enum it is reached as `Shape::name`; the parser sees a variant.)
-                    let t = if generic { Ty::unknown() } else { Self::fn_value_type(&params, ret) };
+                    let t = if generic || own_generics.is_some() { Ty::unknown() } else { Self::fn_value_type(&params, ret) };
                     self.fn_types.insert(format!("{target}::{name}"), t);
                 } else if generic {
                     // The values of number parameters come from the lengths of `this`'s fields.
@@ -2675,6 +2707,9 @@ impl Checker {
                             self.method_consts.insert(format!("{target}::{name}"), consts);
                         }
                     }
+                }
+                if let Some(g) = own_generics {
+                    self.method_generics.insert((sid, name.clone()), g);
                 }
                 self.method_impl.insert((sid, name.clone()), i);
                 self.methods.insert(
@@ -2851,7 +2886,14 @@ impl Checker {
                 .as_ref()
                 .map(|(mode, span)| (*mode, info.self_ty, span.clone()));
             self.const_ctx = m.func.is_const.then_some("a `const fn`");
+            let own_scope = self.method_generics.get(&key).map(|g| g.1.clone());
+            if let Some(scope) = &own_scope {
+                self.generic_scope.push(scope.clone());
+            }
             self.run_body(&m.func, this, params, ret);
+            if own_scope.is_some() {
+                self.generic_scope.pop();
+            }
             self.const_ctx = None;
         }
         self.generic_scope.pop();
@@ -4051,7 +4093,18 @@ impl Checker {
                     },
                     None => {
                         let hint = self.lit_hints.get(&(name.1.start, name.1.end)).map(|&t| Ty::value(t));
-                        let t = self.check_expr(value, hint, Ctx::Bind);
+                        let t = match hint {
+                            // `r := 2..<4;` used as `Range<usize>`: the literal gets that type.
+                            Some(h) if is_range_literal(&value.0) => {
+                                let Expr::StructLit { name: rn, .. } = &value.0 else { unreachable!() };
+                                let ranged = self.generic_structs.get(&rn.0).map(|g| g.template).and_then(|t| self.instantiate(t, vec![crate::types::GArg::Type(h.base)]));
+                                match ranged {
+                                    Some(sid) => self.check_expr_expect(value, Ty::value(Type::Struct(sid)), Ctx::Bind),
+                                    None => self.check_expr(value, None, Ctx::Bind),
+                                }
+                            }
+                            _ => self.check_expr(value, hint, Ctx::Bind),
+                        };
                         let origins = self.take_origins();
                         if t.base == Type::Void {
                             self.err(&value.1, "a `void` function call has no value to store");
@@ -4071,7 +4124,7 @@ impl Checker {
                     origins.extend(self.carried(value));
                 }
                 let id = self.declare(name, var_ty, *mutable);
-                self.vars[id].lit = ty.is_none() && is_int_literal(&value.0) && !self.lit_hints.contains_key(&(name.1.start, name.1.end));
+                self.vars[id].lit = ty.is_none() && (is_int_literal(&value.0) || is_range_literal(&value.0)) && !self.lit_hints.contains_key(&(name.1.start, name.1.end));
                 self.hold(id, origins);
                 false
             }
@@ -4151,6 +4204,16 @@ impl Checker {
                 iter,
                 body,
             } => match iter {
+                ForeachIter::Items(e) if self.foreach_iterator(e).is_some() => {
+                    let (via, copy) = self.foreach_iterator(e).unwrap();
+                    if *mutable {
+                        self.err(&var.1, "the values of an iterator are new values, `foreach (mut ...)` cannot change them")
+                            .help(format!("remove `mut`: `foreach ({} in ...)`, and keep a value in a `mut` variable if it must change", var.0));
+                    }
+                    self.op_uses.insert(op_traits::iter_key(&e.1), OpUse::IterLoop(via, copy));
+                    let lowered = op_traits::iter_loop(var, e, body, via, copy, span);
+                    self.check_stmt(&lowered, span)
+                }
                 ForeachIter::Items(e) => {
                     let each = EachVar::Items {
                         mutable: *mutable,
@@ -4158,6 +4221,13 @@ impl Checker {
                         iter: e,
                     };
                     self.check_loop(None, body, &[], false, Some(each))
+                }
+                ForeachIter::Range { lo, hi, inclusive } if self.range_of_other_type(lo, hi) => {
+                    // `foreach (c in 'a'..'z')`: not a number, so through the range's iterator
+                    // (`Iterable` of `RangeInclusive<char>`, its `Step`).
+                    let items = op_traits::range_items(lo, hi, *inclusive);
+                    let each = Stmt::Foreach { mutable: *mutable, var: var.clone(), iter: ForeachIter::Items(items), body: body.clone() };
+                    self.check_stmt(&each, span)
                 }
                 ForeachIter::Range { lo, hi, .. } => {
                     // The ends are computed once, before the loop.
@@ -4886,15 +4956,27 @@ impl Checker {
         self.hold(id, origins);
     }
 
+    /// `foreach` over an `Iterator` (also through `Iterable::iter()`): whether
+    /// `iter()` is called and whether the iterator is a copy value.
+    fn foreach_iterator(&mut self, e: &Spanned<Expr>) -> Option<(bool, bool)> {
+        let t = match &e.0 {
+            Expr::MutRef(p) => self.peek_type(&p.to_expr()),
+            Expr::MutOf(i) | Expr::Own(i) => self.peek_type(i),
+            _ => self.peek_type(e),
+        };
+        let (_, via) = self.loop_iterator(t.base)?;
+        Some((via, Ty::value(t.base).is_copy()))
+    }
+
     fn not_iterable(&mut self, t: Ty, iter: &Spanned<Expr>) {
         if t.is_unknown() {
             return;
         }
-        let e = self.err(&iter.1, format!("`foreach` goes through arrays and slices, this is `{t}`"));
+        let e = self.err(&iter.1, format!("`foreach` goes through arrays, slices and iterators, this is `{t}`"));
         if t.base.is_int() {
             e.help("for numbers use a range: `foreach (i in 0..<n)`");
         } else if matches!(t.base, Type::Struct(_) | Type::Enum(_)) {
-            e.help(format!("give `{t}` the trait `Sliceable` (its elements are a slice) or `Iterable` (`iter()` gives something to go through)"));
+            e.help(format!("give `{t}` the trait `Iterator` (`next()` gives the values), `Sliceable` (its elements are a slice) or `Iterable` (`iter()` gives something to go through)"));
         }
     }
 
@@ -5969,15 +6051,24 @@ impl Checker {
 
     /// `e` is a variable declared from a bare integer literal and a use needs
     /// the integer type `want`: noted, so the next check gives it that type.
-    fn note_lit(&mut self, e: &Spanned<Expr>, want: Type) {
-        if !want.is_int() {
+    pub(super) fn note_lit(&mut self, e: &Spanned<Expr>, want: Type) {
+        if !want.is_int() && !matches!(want, Type::Struct(_)) {
             return;
         }
         if let Expr::Var(n) = &e.0 {
             if let Some(id) = self.lookup(n) {
                 let v = &self.vars[id];
-                if v.lit && v.ty.base != want && v.ty.base.is_int() {
+                // a number, or a range of numbers (`r := 2..<4;` used as `Range<usize>`)
+                if v.lit && v.ty.base != want && v.ty.base.is_int() && want.is_int() {
                     self.lit_found.push(((v.decl.start, v.decl.end), want));
+                }
+                // a range of numbers (`r := 2..<4;` used as `Range<usize>`): noted is the type of its numbers
+                if v.lit && v.ty.base != want && generics::same_template(v.ty.base, want) {
+                    if let Some((_, args)) = match want { Type::Struct(s) => crate::types::instance_of(s), _ => None } {
+                        if let Some(crate::types::GArg::Type(t)) = args.first() {
+                            self.lit_found.push(((v.decl.start, v.decl.end), t.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -7986,7 +8077,8 @@ impl Checker {
         let mut recv_ty = recv_ty;
         let mut b = recv_ty.base;
         // A method of the program's own (`impl`) wins over a built-in one.
-        let mut own_method = type_key(b).is_some_and(|k| self.methods.contains_key(&(k, method.0.clone())));
+        // (also a method of a generic trait, named after the impl's arguments: `asRef[u8[]]`)
+        let mut own_method = type_key(b).is_some_and(|k| self.methods.contains_key(&(k, method.0.clone()))) || !self.method_variants(b, &method.0).is_empty();
         // A method of the value inside a wrapper (`b.heal(5)` on a `Box<Player>`).
         if !own_method && matches!(b, Type::Struct(_)) && !self.direct_member(b, &method.0) {
             if let Some(inner) = self.deref_for_method(b, method) {
@@ -8052,6 +8144,20 @@ impl Checker {
             Type::Param(_) => None,
             // A trait method of a built-in type (`impl Twice for i32`).
             t if own_method && crate::types::IMPL_BUILTINS.contains(&t) => Some(t),
+            // A trait method of a slice type (`impl AsBytes for u8[]`).
+            // A trait method of every array (`impl<T, usize N> AsRef<T[]> for T[N]`).
+            Type::Array(_) if own_method => {
+                let owner = self.array_owners.iter().find(|(tr, _)| self.traits.get(tr).is_some_and(|t| t.methods.iter().any(|m| m.0 == method.0.split('[').next().unwrap_or_default())));
+                if let Some((_, o)) = owner {
+                    self.slice_methods.insert((method.1.start, method.1.end), o.clone());
+                }
+                Some(recv_ty.base)
+            }
+            Type::Slice(id) if own_method => {
+                let name = format!("{}[]", self.base_type_name(crate::types::slice_elem(id)));
+                self.slice_methods.insert((method.1.start, method.1.end), name);
+                Some(recv_ty.base)
+            }
             _ => {
                 if !recv_ty.is_unknown() {
                     let help = if b.is_numeric() || b == Type::Bool {
@@ -8140,6 +8246,26 @@ impl Checker {
             self.check_args_read(args);
             return unknown();
         };
+        // A method with type parameters of its own: they come from the arguments.
+        let mut sig = sig;
+        let own_gp = match (sid, b) {
+            (Some(t), _) => type_key(t).and_then(|k| self.method_generics.get(&(k, method.0.clone())).map(|g| g.0.clone())),
+            (None, Type::Param(p)) => self.param_method_generics(p, &method.0),
+            _ => None,
+        };
+        if let Some(gp) = own_gp {
+            let what = format!("method `{}`", method.0);
+            let Some(env) = self.infer_generic_env(&gp, &sig.params, sig.ret, args, span, None, &what, &method.0) else {
+                self.check_args_read(args);
+                return unknown();
+            };
+            sig = MethodSig {
+                receiver: sig.receiver,
+                params: sig.params.iter().map(|p| self.subst_ty(*p, &env)).collect(),
+                ret: self.subst_ty(sig.ret, &env),
+            };
+            self.note_generic_call(&gp, &env, span);
+        }
         let receiver = sig.receiver;
         let params = sig.params.clone();
         let ret = sig.ret;
@@ -8511,6 +8637,17 @@ impl Checker {
         }
     }
 
+    /// `foreach (x in a..b)` written directly with ends that are not numbers
+    /// (`'a'..'z'`): such a loop goes through the range value and its iterator.
+    fn range_of_other_type(&mut self, lo: &Spanned<Expr>, hi: &Spanned<Expr>) -> bool {
+        if is_untyped_literal(&lo.0) {
+            return false;
+        }
+        let t = self.peek_type_in(lo, Ctx::Read);
+        let _ = hi;
+        !t.is_unknown() && !t.base.is_int() && crate::types::implements(t.base, "std::core::Step")
+    }
+
     /// `i32::parse(text)`, `f64::parse(text)`, `bool::parse(text)` – gives `Result<T, string>`.
     fn type_function(&mut self, t: Type, method: &Spanned<String>, args: &[Spanned<Expr>], span: &Span) -> (Ty, Vec<Origin>) {
         if t == Type::Str && method.0 == "format" {
@@ -8765,6 +8902,21 @@ impl Checker {
             Expr::Path { ty, targs, name } if self.generic_structs.contains_key(&ty.0) => {
                 self.check_method_vis(&ty.0, name);
                 return self.generic_static_call(ty, targs, name, args, span, expected);
+            }
+            Expr::Path { ty, name, .. } if self.struct_ids.get(&ty.0).is_some_and(|sid| self.method_generics.contains_key(&(*sid, name.0.clone()))) => {
+                self.check_method_vis(&ty.0, name);
+                let sid = self.struct_ids[&ty.0];
+                let key = (sid, name.0.clone());
+                let (gp, scope) = self.method_generics[&key].clone();
+                let sig = self.methods[&key].clone();
+                if sig.receiver.is_some() {
+                    self.err(&name.1, format!("`{}` takes `this`; call it on a value", name.0))
+                        .help(format!("e.g. `value.{}(...)`", name.0));
+                    self.check_args_read(args);
+                    return unknown();
+                }
+                let g = GenericFn { params: gp, scope, sig: sig.params, ret: sig.ret };
+                return self.generic_call(&g, None, args, span, expected, format!("`{}::{}`", ty.0, name.0), format!("{}::{}", ty.0, name.0));
             }
             _ => {}
         }
@@ -10076,10 +10228,10 @@ impl Checker {
         if t == Type::Unknown || is_array_like(t) || t.elem().is_some() {
             return None;
         }
-        let range = *self.struct_ids.get("std::core::Range")?;
+        let ranges = [self.struct_ids.get("std::core::Range").copied(), self.struct_ids.get("std::core::RangeInclusive").copied()];
         for n in self.indexers_of(t) {
             let sig = self.methods.get(&(type_key(t)?, n.clone()))?.clone();
-            if sig.params.first().is_some_and(|p| p.base == Type::Struct(range)) {
+            if sig.params.first().is_some_and(|p| matches!(p.base, Type::Struct(s) if ranges.contains(&Some(crate::types::instance_of(s).map(|i| i.0).unwrap_or(s))))) {
                 return Some(sig.ret);
             }
         }

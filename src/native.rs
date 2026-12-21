@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-45";
+const CODEGEN_VERSION: &str = "flint-native-47";
 
 pub struct Options {
     /// Where the executable goes.
@@ -830,11 +830,25 @@ impl<'a> Gen<'a> {
     /// What `recv.method(...)` / `Type::method(...)` calls for a value of type `t`:
     /// a plain function, or generic code with its type arguments.
     fn method_target(&self, t: &Ty, method: &str) -> Option<(String, Vec<(String, Ty)>)> {
+        if let Ty::Array(..) = t {
+            // `impl<T, usize N> ... for T[N]`: one generic impl for every array.
+            let key = self.ctx.gfns.keys().find(|k| {
+                k.rsplit_once("]::").is_some_and(|(o, m)| {
+                    o.contains('[') && !o.ends_with('[') && (m == method || m.strip_prefix(method).is_some_and(|r| r.starts_with('[')))
+                })
+            })?;
+            let g = &self.ctx.gfns[key];
+            let mut env = Vec::new();
+            if let Some(o) = &g.owner {
+                unify(self.ctx, o, t, &g.params, &mut env);
+            }
+            return Some((key.clone(), env));
+        }
         let (name, template) = match t {
             Ty::Struct(n) => (n.clone(), self.ctx.insts.borrow().get(n).map(|i| i.0.clone())),
             Ty::Enum(n, a) => (n.clone(), (!a.is_empty()).then(|| n.clone())),
             // `impl Twice for i32`, `impl Index<Range> for string`.
-            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str => (mangle(t), None),
+            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) => (mangle(t), None),
             _ => return None,
         };
         let plain = format!("{name}::{method}");
@@ -2082,7 +2096,9 @@ impl<'a> Gen<'a> {
     /// `Result`, they take it: it is cleaned up where the arm ends).
     fn match_stmt(&mut self, value: &Spanned<Expr>, arms: &[MatchArm], span: &Span) -> R<()> {
         let (addr, t) = self.addr_of(value)?;
-        let owned = matches!(t, Ty::Result(..)) && self.consume(value, &addr, &t);
+        // A `Result` is used up; so is a temporary (`match (it.next())`): its
+        // data belongs to the names of the arm, the rest is cleaned up there.
+        let owned = (matches!(t, Ty::Result(..)) || self.is_temp(&addr)) && self.consume(value, &addr, &t);
         let Some((tag_ty, vs)) = self.variants_of(&t) else { return self.fail(span, "`match` on this value") };
         let (tag, _) = self.load_tag(&addr, &t);
         let end = self.new_label("endmatch");
@@ -2109,6 +2125,16 @@ impl<'a> Gen<'a> {
                     PatBinds::Tuple(names) => names.iter().enumerate().collect(),
                     PatBinds::Named(names) => names.iter().filter_map(|n| v.fields.iter().position(|(f, _)| f.as_deref() == Some(n.0.as_str())).map(|i| (i, n))).collect(),
                 };
+                if owned {
+                    // Data the arm does not take is cleaned up here.
+                    for i in 0..v.fields.len() {
+                        if binds.iter().any(|(k, n)| *k == i && n.0 != "_") {
+                            continue;
+                        }
+                        let (a, ft) = self.variant_field(&addr, &t, &v.name, i);
+                        self.drop_at(&a, &ft);
+                    }
+                }
                 for (i, name) in binds {
                     if name.0 == "_" {
                         continue;
@@ -2126,6 +2152,9 @@ impl<'a> Gen<'a> {
                         self.store(&slot, &x, &ft);
                     }
                 }
+            }
+            else if owned {
+                self.drop_at(&addr, &t);
             }
             if self.block(&arm.body).is_err() {
                 ok = Err(());
@@ -4246,7 +4275,8 @@ impl<'a> Gen<'a> {
                 } else {
                     self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read })?
                 };
-                return self.method_target(&owner, &name.0);
+                let (key, env) = self.method_target(&owner, &name.0)?;
+                return Some(self.method_args_env(key, env, args));
             }
             _ => return None,
         };
@@ -4263,7 +4293,26 @@ impl<'a> Gen<'a> {
     }
 
     /// The method `recv.method(...)` calls (or `Type::method(...)` with `path`).
-    fn method_target_of(&self, recv: &Spanned<Expr>, method: &Spanned<String>, path: bool) -> Option<(String, Vec<(String, Ty)>)> {
+    fn method_target_of(&self, recv: &Spanned<Expr>, method: &Spanned<String>, path: bool, args: &[Spanned<Expr>]) -> Option<(String, Vec<(String, Ty)>)> {
+        let (key, env) = self.method_target_of_type(recv, method, path)?;
+        Some(self.method_args_env(key, env, args))
+    }
+
+    /// The type parameters of a method of its own (`File::open<P>(P path)`), from the arguments.
+    fn method_args_env(&self, key: String, mut env: Vec<(String, Ty)>, args: &[Spanned<Expr>]) -> (String, Vec<(String, Ty)>) {
+        if let Some(g) = self.ctx.gfns.get(&key) {
+            if g.params.iter().any(|p| !env.iter().any(|(n, _)| n == p)) {
+                for (a, p) in args.iter().zip(&g.func.params) {
+                    if let Some(t) = self.static_ty(a) {
+                        unify(self.ctx, &p.ty.0, &t, &g.params, &mut env);
+                    }
+                }
+            }
+        }
+        (key, env)
+    }
+
+    fn method_target_of_type(&self, recv: &Spanned<Expr>, method: &Spanned<String>, path: bool) -> Option<(String, Vec<(String, Ty)>)> {
         let t = if path {
             match &recv.0 {
                 Expr::Var(t) => self.named_ty(t)?,
@@ -4285,7 +4334,7 @@ impl<'a> Gen<'a> {
         let name = match t {
             Ty::Struct(n) => self.ctx.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or(n.clone()),
             Ty::Enum(n, _) => n.clone(),
-            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str => mangle(t),
+            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) => mangle(t),
             _ => return None,
         };
         let prefix = format!("{name}::{method}[");
@@ -4306,7 +4355,7 @@ impl<'a> Gen<'a> {
         let (key, env) = match &e.0 {
             Expr::Call(callee, args) if self.call_target(callee, args).is_none() => return self.static_ty(callee).and_then(|t| Self::sig_of(&t)),
             Expr::Call(callee, args) => self.call_target(callee, args)?,
-            Expr::MethodCall { recv, method, path, .. } => self.method_target_of(recv, method, *path)?,
+            Expr::MethodCall { recv, method, path, args } => self.method_target_of(recv, method, *path, args)?,
             _ => return None,
         };
         self.peek_sig(&key, &env)
@@ -4358,6 +4407,23 @@ impl<'a> Gen<'a> {
                 }
                 None => self.view_elem_ty(&self.static_ty(base)?),
             },
+            Expr::StructLit { name, targs, fields } if self.ctx.gstructs.contains_key(&name.0) => {
+                // A generic struct written without a type: its type arguments from the values
+                // (`(3..<3).isEmpty()` is a `Range<i32>`).
+                if !targs.is_empty() {
+                    return self.ty_of(&TypeExpr::Generic { name: name.0.clone(), args: targs.clone(), mark: Mode::Read });
+                }
+                let g = self.ctx.gstructs[&name.0].clone();
+                let params: Vec<String> = g.generics.iter().map(|p| p.name.0.clone()).collect();
+                let mut env = Vec::new();
+                for (f, v) in fields {
+                    if let (Some(fd), Some(vt)) = (g.fields.iter().find(|fd| fd.name.0 == f.0), self.static_ty(v)) {
+                        unify(self.ctx, &fd.ty.0, &vt, &params, &mut env);
+                    }
+                }
+                let args: Option<Vec<Ty>> = params.iter().map(|p| env.iter().find(|(n, _)| n == p).map(|(_, t)| t.clone())).collect();
+                self.ctx.instance(&name.0, args?)
+            }
             Expr::StructLit { name, .. } => Some(Ty::Struct(name.0.clone())),
             Expr::Variant { ty, targs, .. } if targs.is_empty() => self.named_ty(&ty.0),
             Expr::Variant { ty, targs, .. } => self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read }),
@@ -4614,12 +4680,12 @@ impl<'a> Gen<'a> {
                 }
             }
             if let Some(owner) = self.static_ty(recv).filter(|t| self.ctx.heap_kind(t).is_some()) {
-                if self.method_target(&owner, &method.0).is_none() {
+                if self.method_target(&owner, &method.0).is_none() && self.method_variant(&owner, &method.0, &method.1).is_none() {
                     return self.heap_method(&owner, recv, &method.0, args, span);
                 }
             }
         }
-        let Some((key, env)) = self.method_target_of(recv, method, path) else { return self.fail(span, "this method call") };
+        let Some((key, env)) = self.method_target_of(recv, method, path, args) else { return self.fail(span, "this method call") };
         let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this method call") };
         let mut vals = Vec::new();
         let mut params = sig.params.iter();
@@ -4628,7 +4694,7 @@ impl<'a> Gen<'a> {
             // The receiver is lent (or given) without `mut`/`own` written at the call.
             let (a, rt) = self.addr_of(recv)?;
             let (a, _) = self.open_derefs(a, rt, &method.1)?;
-            if m != Mode::Mut && !t.is_mem() && matches!(t, Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str) {
+            if m != Mode::Mut && !t.is_mem() && matches!(t, Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_)) {
                 // A built-in type (`impl Twice for i32`) is passed as its value.
                 let v = self.load(&a, &t);
                 vals.push(format!("{} {v}", self.ll(&t)));
@@ -5729,7 +5795,9 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
         builtin_impls: program
             .impls
             .iter()
-            .filter(|i| crate::types::Type::from_name(&i.target.0).is_some() && i.target.1.start < i.target.1.end)
+            // Every impl: a trait impl may be in another module than its type
+            // (`impl MyTrait for String` in the main file).
+            .filter(|i| i.target.1.start < i.target.1.end)
             .flat_map(|i| i.methods.iter().map(move |m| (format!("{}::{}", i.target.0, m.func.name.0), module_of(project, i.target.1.start))))
             .collect(),
         trait_params: program.traits.iter().filter(|t| !t.generics.is_empty()).map(|t| (t.name.0.clone(), t.generics.iter().map(|g| g.name.0.clone()).collect())).collect(),
@@ -5843,8 +5911,17 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
                     (true, _) => Some((m.0, Ty::Struct(o))),
                     (_, true) => Some((m.0, Ty::Enum(o, Vec::new()))),
                     // `impl Twice for i32`, `impl Index<Range> for string`.
-                    _ if crate::types::Type::from_name(&o).is_some_and(|t| crate::types::IMPL_BUILTINS.contains(&t)) => {
-                        match ctx.ty_of(&TypeExpr::Named { name: o.clone(), mark: Mode::Read, legacy: None }) {
+                    _ if crate::types::Type::from_name(&o).is_some_and(|t| crate::types::IMPL_BUILTINS.contains(&t)) || o.ends_with("[]") => {
+                        let te = match o.strip_suffix("[]") {
+                            // `impl AsBytes for u8[]`.
+                            Some(e) => TypeExpr::Array {
+                                elem: Box::new((TypeExpr::Named { name: e.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
+                                len: None,
+                                mark: Mode::Read,
+                            },
+                            None => TypeExpr::Named { name: o.clone(), mark: Mode::Read, legacy: None },
+                        };
+                        match ctx.ty_of(&te) {
                             Some(t) => Some((m.0, t)),
                             None => {
                                 errs.push(unsupported(f.name.1.clone(), "a method of this type"));
@@ -5884,7 +5961,15 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
     }
     for imp in program.impls.iter().filter(|i| ours(&i.target.1)) {
         let generic = !imp.generics.is_empty();
-        let owner = if imp.target_args.is_empty() {
+        let array = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')).filter(|(_, l)| !l.is_empty());
+        let owner = if let Some((elem, len)) = array {
+            // `impl<T, usize N> ... for T[N]`.
+            TypeExpr::Array {
+                elem: Box::new((TypeExpr::Named { name: elem.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
+                len: Some((len.to_string(), 0..0)),
+                mark: Mode::Read,
+            }
+        } else if imp.target_args.is_empty() {
             TypeExpr::Named { name: imp.target.0.clone(), mark: Mode::Read, legacy: None }
         } else {
             TypeExpr::Generic { name: imp.target.0.clone(), args: imp.target_args.clone(), mark: Mode::Read }
@@ -6543,6 +6628,394 @@ void flint_term_color(int32_t fg, int32_t bg) {
     if (fg > 0) printf("\x1b[%dm", fg <= 8 ? 29 + fg : 81 + fg);
     if (bg > 0) printf("\x1b[%dm", bg <= 8 ? 39 + bg : 91 + bg);
 }
+/* ---- std::fs, std::time::SystemTime: files, folders and the system clock ----
+   Paths come as UTF-8 bytes and their length. Results: a number >= 0, or
+   minus the system's error code (errno / GetLastError). */
+#ifdef _WIN32
+static wchar_t *fl_wpath(const uint8_t *p, int64_t n) {
+    if (memchr(p, 0, (size_t)n)) return NULL;
+    int w = n ? MultiByteToWideChar(CP_UTF8, 0, (const char *)p, (int)n, NULL, 0) : 0;
+    wchar_t *s = malloc(((size_t)w + 1) * sizeof(wchar_t));
+    if (!s) return NULL;
+    if (w) MultiByteToWideChar(CP_UTF8, 0, (const char *)p, (int)n, s, w);
+    s[w] = 0;
+    return s;
+}
+#define FL_BADPATH 123 /* ERROR_INVALID_NAME */
+static int64_t fl_err(void) { DWORD e = GetLastError(); return -(int64_t)(e ? e : 1); }
+int32_t flint_os_windows(void) { return 1; }
+int64_t flint_fs_open(const uint8_t *p, int64_t n, int32_t flags) {
+    wchar_t *w = fl_wpath(p, n);
+    if (!w) return -FL_BADPATH;
+    int rd = flags & 1, wr = flags & 2, ap = flags & 4, tr = flags & 8, cr = flags & 16, cn = flags & 32;
+    DWORD access = 0;
+    if (rd) access |= GENERIC_READ;
+    if (wr) access |= GENERIC_WRITE;
+    if (ap) access |= (FILE_GENERIC_WRITE & ~FILE_WRITE_DATA);
+    DWORD disp = cn ? CREATE_NEW : cr ? (tr ? CREATE_ALWAYS : OPEN_ALWAYS) : tr ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, disp,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return fl_err();
+    return (int64_t)(intptr_t)h;
+}
+int64_t flint_fs_read(int64_t h, uint8_t *buf, int64_t n) {
+    DWORD got = 0;
+    if (n > 0x40000000) n = 0x40000000;
+    if (!ReadFile((HANDLE)(intptr_t)h, buf, (DWORD)n, &got, NULL)) {
+        if (GetLastError() == ERROR_BROKEN_PIPE || GetLastError() == ERROR_HANDLE_EOF) return 0;
+        return fl_err();
+    }
+    return got;
+}
+int64_t flint_fs_write(int64_t h, const uint8_t *buf, int64_t n) {
+    DWORD put = 0;
+    if (n > 0x40000000) n = 0x40000000;
+    if (!WriteFile((HANDLE)(intptr_t)h, buf, (DWORD)n, &put, NULL)) return fl_err();
+    return put;
+}
+int64_t flint_fs_seek(int64_t h, int64_t off, int32_t whence) {
+    LARGE_INTEGER d, now;
+    d.QuadPart = off;
+    DWORD m = whence == 0 ? FILE_BEGIN : whence == 1 ? FILE_CURRENT : FILE_END;
+    if (!SetFilePointerEx((HANDLE)(intptr_t)h, d, &now, m)) return fl_err();
+    return now.QuadPart;
+}
+int32_t flint_fs_close(int64_t h) { return CloseHandle((HANDLE)(intptr_t)h) ? 0 : (int32_t)GetLastError(); }
+int32_t flint_fs_sync(int64_t h) { return FlushFileBuffers((HANDLE)(intptr_t)h) ? 0 : (int32_t)GetLastError(); }
+int32_t flint_fs_set_len(int64_t h, int64_t len) {
+    FILE_END_OF_FILE_INFO info;
+    info.EndOfFile.QuadPart = len;
+    return SetFileInformationByHandle((HANDLE)(intptr_t)h, FileEndOfFileInfo, &info, sizeof info) ? 0 : (int32_t)GetLastError();
+}
+static void fl_filetime(FILETIME t, int64_t *out) {
+    uint64_t v = ((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime;
+    int64_t s = (int64_t)(v / 10000000ULL) - 11644473600LL;
+    out[2] = s;
+    out[3] = (int64_t)((v % 10000000ULL) * 100);
+}
+/* out: [kind (0 file, 1 folder, 2 link, 3 other), length, seconds, nanoseconds + 2^32 * read-only] */
+int32_t flint_fs_fstat(int64_t h, int64_t *out) {
+    BY_HANDLE_FILE_INFORMATION i;
+    if (!GetFileInformationByHandle((HANDLE)(intptr_t)h, &i)) return (int32_t)GetLastError();
+    out[0] = (i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? 2 : (i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+    out[1] = (int64_t)(((uint64_t)i.nFileSizeHigh << 32) | i.nFileSizeLow);
+    fl_filetime(i.ftLastWriteTime, out);
+    if (i.dwFileAttributes & FILE_ATTRIBUTE_READONLY) out[3] |= (int64_t)1 << 32;
+    return 0;
+}
+int32_t flint_fs_stat(const uint8_t *p, int64_t n, int32_t follow, int64_t *out) {
+    wchar_t *w = fl_wpath(p, n);
+    if (!w) return FL_BADPATH;
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return (int32_t)GetLastError();
+    int32_t r = flint_fs_fstat((int64_t)(intptr_t)h, out);
+    if (follow && r == 0 && out[0] == 2) out[0] = 0;
+    CloseHandle(h);
+    return r;
+}
+int32_t flint_fs_mkdir(const uint8_t *p, int64_t n) {
+    wchar_t *w = fl_wpath(p, n);
+    if (!w) return FL_BADPATH;
+    BOOL ok = CreateDirectoryW(w, NULL);
+    free(w);
+    return ok ? 0 : (int32_t)GetLastError();
+}
+int32_t flint_fs_rmdir(const uint8_t *p, int64_t n) {
+    wchar_t *w = fl_wpath(p, n);
+    if (!w) return FL_BADPATH;
+    BOOL ok = RemoveDirectoryW(w);
+    free(w);
+    return ok ? 0 : (int32_t)GetLastError();
+}
+int32_t flint_fs_unlink(const uint8_t *p, int64_t n) {
+    wchar_t *w = fl_wpath(p, n);
+    if (!w) return FL_BADPATH;
+    BOOL ok = DeleteFileW(w);
+    free(w);
+    return ok ? 0 : (int32_t)GetLastError();
+}
+int32_t flint_fs_rename(const uint8_t *p, int64_t n, const uint8_t *q, int64_t m) {
+    wchar_t *a = fl_wpath(p, n), *b = fl_wpath(q, m);
+    if (!a || !b) { free(a); free(b); return FL_BADPATH; }
+    BOOL ok = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
+    free(a); free(b);
+    return ok ? 0 : (int32_t)GetLastError();
+}
+typedef struct { HANDLE h; WIN32_FIND_DATAW d; int pending; } FlDir;
+int64_t flint_fs_opendir(const uint8_t *p, int64_t n) {
+    uint8_t *pat = malloc((size_t)n + 3);
+    if (!pat) return -8;
+    memcpy(pat, p, (size_t)n);
+    int64_t k = n;
+    if (k > 0 && pat[k - 1] != '/' && pat[k - 1] != '\\') pat[k++] = '\\';
+    pat[k++] = '*';
+    wchar_t *w = fl_wpath(pat, k);
+    free(pat);
+    if (!w) return -FL_BADPATH;
+    FlDir *d = malloc(sizeof *d);
+    if (!d) { free(w); return -8; }
+    d->h = FindFirstFileExW(w, FindExInfoBasic, &d->d, FindExSearchNameMatch, NULL, 0);
+    free(w);
+    if (d->h == INVALID_HANDLE_VALUE) { int64_t e = fl_err(); free(d); return e; }
+    d->pending = 1;
+    return (int64_t)(intptr_t)d;
+}
+/* The next entry: the length of its name (put into buf), 0 at the end, or -error. kind: as in fstat. */
+int64_t flint_fs_readdir(int64_t dh, uint8_t *buf, int64_t cap, int64_t *kind) {
+    FlDir *d = (FlDir *)(intptr_t)dh;
+    for (;;) {
+        if (!d->pending) {
+            if (!FindNextFileW(d->h, &d->d)) {
+                if (GetLastError() == ERROR_NO_MORE_FILES) return 0;
+                return fl_err();
+            }
+        }
+        d->pending = 0;
+        const wchar_t *nm = d->d.cFileName;
+        if ((nm[0] == '.' && nm[1] == 0) || (nm[0] == '.' && nm[1] == '.' && nm[2] == 0)) continue;
+        int len = WideCharToMultiByte(CP_UTF8, 0, nm, -1, (char *)buf, (int)cap, NULL, NULL);
+        if (len <= 0) return fl_err();
+        DWORD a = d->d.dwFileAttributes;
+        *kind = (a & FILE_ATTRIBUTE_REPARSE_POINT) ? 2 : (a & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+        return len - 1;
+    }
+}
+void flint_fs_closedir(int64_t dh) {
+    FlDir *d = (FlDir *)(intptr_t)dh;
+    FindClose(d->h);
+    free(d);
+}
+/* The kind of error (the order of std::io::ErrorKind) for a system error code. */
+int32_t flint_fs_kind(int32_t c) {
+    switch (c) {
+        case 2: case 3: case 15: case 161: return 0;
+        case 5: case 32: case 33: return 1;
+        case 80: case 183: return 2;
+        case 267: return 3;
+        case 145: return 5;
+        case 19: return 6;
+        case 39: case 112: return 7;
+        case 87: case 123: return 8;
+        case 50: case 120: return 13;
+        default: return 14;
+    }
+}
+/* The system's text for an error code (UTF-8): its length. */
+int64_t flint_fs_error_text(int32_t c, uint8_t *buf, int64_t cap) {
+    wchar_t w[512];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)c, 0, w, 512, NULL);
+    while (n > 0 && (w[n - 1] == '\r' || w[n - 1] == '\n' || w[n - 1] == ' ' || w[n - 1] == '.')) n--;
+    if (n == 0) return 0;
+    int len = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, (char *)buf, (int)cap, NULL, NULL);
+    return len > 0 ? len : 0;
+}
+/* out: [seconds since 1970-01-01 UTC, nanoseconds] */
+void flint_time_system(int64_t *out) {
+    FILETIME t;
+    GetSystemTimePreciseAsFileTime(&t);
+    int64_t tmp[4];
+    fl_filetime(t, tmp);
+    out[0] = tmp[2];
+    out[1] = tmp[3];
+}
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+static char *fl_cpath(const uint8_t *p, int64_t n) {
+    if (memchr(p, 0, (size_t)n)) return NULL;
+    char *s = malloc((size_t)n + 1);
+    if (!s) return NULL;
+    memcpy(s, p, (size_t)n);
+    s[n] = 0;
+    return s;
+}
+int32_t flint_os_windows(void) { return 0; }
+int64_t flint_fs_open(const uint8_t *p, int64_t n, int32_t flags) {
+    char *s = fl_cpath(p, n);
+    if (!s) return -EINVAL;
+    int rd = flags & 1, wr = (flags & 2) || (flags & 4);
+    int f = (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
+    if (flags & 4) f |= O_APPEND;
+    if (flags & 8) f |= O_TRUNC;
+    if (flags & 32) f |= O_CREAT | O_EXCL;
+    else if (flags & 16) f |= O_CREAT;
+#ifdef O_CLOEXEC
+    f |= O_CLOEXEC;
+#endif
+    int fd;
+    do { fd = open(s, f, 0666); } while (fd < 0 && errno == EINTR);
+    int e = errno;
+    free(s);
+    return fd < 0 ? -(int64_t)e : fd;
+}
+int64_t flint_fs_read(int64_t h, uint8_t *buf, int64_t n) {
+    ssize_t r;
+    if (n > 0x40000000) n = 0x40000000;
+    do { r = read((int)h, buf, (size_t)n); } while (r < 0 && errno == EINTR);
+    return r < 0 ? -(int64_t)errno : r;
+}
+int64_t flint_fs_write(int64_t h, const uint8_t *buf, int64_t n) {
+    ssize_t r;
+    if (n > 0x40000000) n = 0x40000000;
+    do { r = write((int)h, buf, (size_t)n); } while (r < 0 && errno == EINTR);
+    return r < 0 ? -(int64_t)errno : r;
+}
+int64_t flint_fs_seek(int64_t h, int64_t off, int32_t whence) {
+    off_t r = lseek((int)h, (off_t)off, whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : SEEK_END);
+    return r < 0 ? -(int64_t)errno : (int64_t)r;
+}
+int32_t flint_fs_close(int64_t h) { return close((int)h) == 0 ? 0 : errno; }
+int32_t flint_fs_sync(int64_t h) { return fsync((int)h) == 0 ? 0 : errno; }
+int32_t flint_fs_set_len(int64_t h, int64_t len) { return ftruncate((int)h, (off_t)len) == 0 ? 0 : errno; }
+static void fl_stat_out(const struct stat *st, int64_t *out) {
+    out[0] = S_ISLNK(st->st_mode) ? 2 : S_ISDIR(st->st_mode) ? 1 : S_ISREG(st->st_mode) ? 0 : 3;
+    out[1] = (int64_t)st->st_size;
+#ifdef __APPLE__
+    out[2] = (int64_t)st->st_mtimespec.tv_sec;
+    out[3] = (int64_t)st->st_mtimespec.tv_nsec;
+#else
+    out[2] = (int64_t)st->st_mtim.tv_sec;
+    out[3] = (int64_t)st->st_mtim.tv_nsec;
+#endif
+    if ((st->st_mode & 0222) == 0) out[3] |= (int64_t)1 << 32;
+}
+int32_t flint_fs_fstat(int64_t h, int64_t *out) {
+    struct stat st;
+    if (fstat((int)h, &st) != 0) return errno;
+    fl_stat_out(&st, out);
+    return 0;
+}
+int32_t flint_fs_stat(const uint8_t *p, int64_t n, int32_t follow, int64_t *out) {
+    char *s = fl_cpath(p, n);
+    if (!s) return EINVAL;
+    struct stat st;
+    int r = follow ? stat(s, &st) : lstat(s, &st);
+    int e = errno;
+    free(s);
+    if (r != 0) return e;
+    fl_stat_out(&st, out);
+    return 0;
+}
+int32_t flint_fs_mkdir(const uint8_t *p, int64_t n) {
+    char *s = fl_cpath(p, n);
+    if (!s) return EINVAL;
+    int r = mkdir(s, 0777), e = errno;
+    free(s);
+    return r == 0 ? 0 : e;
+}
+int32_t flint_fs_rmdir(const uint8_t *p, int64_t n) {
+    char *s = fl_cpath(p, n);
+    if (!s) return EINVAL;
+    int r = rmdir(s), e = errno;
+    free(s);
+    return r == 0 ? 0 : e;
+}
+int32_t flint_fs_unlink(const uint8_t *p, int64_t n) {
+    char *s = fl_cpath(p, n);
+    if (!s) return EINVAL;
+    int r = unlink(s), e = errno;
+    free(s);
+    return r == 0 ? 0 : e;
+}
+int32_t flint_fs_rename(const uint8_t *p, int64_t n, const uint8_t *q, int64_t m) {
+    char *a = fl_cpath(p, n), *b = fl_cpath(q, m);
+    if (!a || !b) { free(a); free(b); return EINVAL; }
+    int r = rename(a, b), e = errno;
+    free(a); free(b);
+    return r == 0 ? 0 : e;
+}
+typedef struct { DIR *d; char *path; } FlDir;
+int64_t flint_fs_opendir(const uint8_t *p, int64_t n) {
+    char *s = fl_cpath(p, n);
+    if (!s) return -EINVAL;
+    DIR *d = opendir(s);
+    if (!d) { int e = errno; free(s); return -(int64_t)e; }
+    FlDir *fd = malloc(sizeof *fd);
+    if (!fd) { closedir(d); free(s); return -ENOMEM; }
+    fd->d = d;
+    fd->path = s;
+    return (int64_t)(intptr_t)fd;
+}
+/* The next entry: the length of its name (put into buf), 0 at the end, or -error. kind: as in fstat. */
+int64_t flint_fs_readdir(int64_t dh, uint8_t *buf, int64_t cap, int64_t *kind) {
+    FlDir *fd = (FlDir *)(intptr_t)dh;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(fd->d);
+        if (!e) return errno ? -(int64_t)errno : 0;
+        const char *nm = e->d_name;
+        if ((nm[0] == '.' && nm[1] == 0) || (nm[0] == '.' && nm[1] == '.' && nm[2] == 0)) continue;
+        size_t len = strlen(nm);
+        if ((int64_t)len > cap) return -ENAMETOOLONG;
+        memcpy(buf, nm, len);
+        int k = -1;
+#ifdef DT_DIR
+        if (e->d_type == DT_DIR) k = 1;
+        else if (e->d_type == DT_LNK) k = 2;
+        else if (e->d_type == DT_REG) k = 0;
+        else if (e->d_type != DT_UNKNOWN) k = 3;
+#endif
+        if (k < 0) {
+            size_t pl = strlen(fd->path);
+            char *full = malloc(pl + len + 2);
+            struct stat st;
+            k = 3;
+            if (full) {
+                memcpy(full, fd->path, pl);
+                full[pl] = '/';
+                memcpy(full + pl + 1, nm, len + 1);
+                if (lstat(full, &st) == 0) k = S_ISLNK(st.st_mode) ? 2 : S_ISDIR(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 0 : 3;
+                free(full);
+            }
+        }
+        *kind = k;
+        return (int64_t)len;
+    }
+}
+void flint_fs_closedir(int64_t dh) {
+    FlDir *fd = (FlDir *)(intptr_t)dh;
+    closedir(fd->d);
+    free(fd->path);
+    free(fd);
+}
+int32_t flint_fs_kind(int32_t c) {
+    switch (c) {
+        case ENOENT: return 0;
+        case EACCES: case EPERM: return 1;
+        case EEXIST: return 2;
+        case ENOTDIR: return 3;
+        case EISDIR: return 4;
+        case ENOTEMPTY: return 5;
+        case EROFS: return 6;
+        case ENOSPC: return 7;
+        case EINVAL: case ENAMETOOLONG: return 8;
+        case EINTR: return 12;
+        case ENOSYS: return 13;
+        default: return 14;
+    }
+}
+int64_t flint_fs_error_text(int32_t c, uint8_t *buf, int64_t cap) {
+    const char *s = strerror(c);
+    size_t n = strlen(s);
+    if ((int64_t)n > cap) {
+        n = (size_t)cap;
+        while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(buf, s, n);
+    return (int64_t)n;
+}
+void flint_time_system(int64_t *out) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    out[0] = (int64_t)t.tv_sec;
+    out[1] = (int64_t)t.tv_nsec;
+}
+#endif
 "#;
 
 /// The `clang` to call: `FLINT_CLANG`, else `clang` on PATH, else (Windows)

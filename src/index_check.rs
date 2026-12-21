@@ -54,10 +54,22 @@ impl Checker {
             sigs.pop()
         } else {
             let kt = self.peek_type(index);
-            let fits = |p: Type| p == kt.base || (p.is_int() && kt.base.is_int() && matches!(index.0, Expr::Int(_)));
+            let lit = matches!(index.0, Expr::StructLit { .. });
+            let fits = |p: Type| {
+                p == kt.base || (p.is_int() && kt.base.is_int() && matches!(index.0, Expr::Int(_)))
+                    // `s[1..3]`: a literal of the same generic struct (`RangeInclusive<usize>`), its numbers take the type
+                    || (lit && crate::checker::generics::same_template(p, kt.base))
+            };
             let mut found: Vec<(String, MethodSig)> = sigs.iter().filter(|(_, s)| s.params.first().is_some_and(|p| p.base == kt.base)).cloned().collect();
             if found.is_empty() {
                 found = sigs.iter().filter(|(_, s)| s.params.first().is_some_and(|p| fits(p.base))).cloned().collect();
+            }
+            if found.is_empty() {
+                // `r := 2..<4; s[r]`: the numbers of the range get the type of the key (like Rust).
+                if let Some((_, sig)) = sigs.iter().find(|(_, s)| s.params.first().is_some_and(|p| crate::checker::generics::same_template(p.base, kt.base))) {
+                    let want = sig.params[0].base;
+                    self.note_lit(index, want);
+                }
             }
             if found.len() == 1 {
                 found.pop()

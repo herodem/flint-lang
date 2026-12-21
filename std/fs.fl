@@ -1,0 +1,653 @@
+// std::fs – files and folders (like Rust's `std::fs`).
+//
+//     use std::fs;
+//     use std::fs::File;
+//     use std::io::{Read, Write};
+//
+//     fs::write("notes.txt", "first line\n").unwrap();
+//     text := own fs::readToString("notes.txt").unwrap();
+//
+//     mut f := own File::options().append(true).open("notes.txt").unwrap();
+//     f.writeAll("second line\n".bytes()).unwrap();
+//
+//     foreach (entry in fs::readDir(".").unwrap()) {
+//         print(entry.unwrap().fileName());
+//     }
+//
+// Paths are anything with `AsRef<Path>` (`string`, `String`, `Path`,
+// `PathBuf`). Errors are `io::Error`. A `File` closes itself when its owner
+// ends. Needs the heap and an operating system.
+
+use std::heap::{List, String};
+use std::io::{Error, ErrorKind, Read, Write, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+extern "C" i64 fn flint_fs_open(const* const u8 path, i64 len, i32 flags);
+extern "C" i64 fn flint_fs_read(i64 handle, const* mut u8 buf, i64 len);
+extern "C" i64 fn flint_fs_write(i64 handle, const* const u8 buf, i64 len);
+extern "C" i64 fn flint_fs_seek(i64 handle, i64 offset, i32 whence);
+extern "C" i32 fn flint_fs_close(i64 handle);
+extern "C" i32 fn flint_fs_sync(i64 handle);
+extern "C" i32 fn flint_fs_set_len(i64 handle, i64 len);
+extern "C" i32 fn flint_fs_fstat(i64 handle, const* mut i64 out);
+extern "C" i32 fn flint_fs_stat(const* const u8 path, i64 len, i32 follow, const* mut i64 out);
+extern "C" i32 fn flint_fs_mkdir(const* const u8 path, i64 len);
+extern "C" i32 fn flint_fs_rmdir(const* const u8 path, i64 len);
+extern "C" i32 fn flint_fs_unlink(const* const u8 path, i64 len);
+extern "C" i32 fn flint_fs_rename(const* const u8 from, i64 fromLen, const* const u8 to, i64 toLen);
+extern "C" i64 fn flint_fs_opendir(const* const u8 path, i64 len);
+extern "C" i64 fn flint_fs_readdir(i64 dir, const* mut u8 buf, i64 cap, const* mut i64 kind);
+extern "C" void fn flint_fs_closedir(i64 dir);
+
+// ---------------------------------------------------------------- helpers
+
+/// `Ok` for 0, else the system error with this number.
+own Result<void, Error> fn check(i32 code) {
+    if (code != 0) {
+        return Err(own Error::fromRawOsError(code));
+    }
+    return Ok();
+}
+
+/// A negative result of the runtime is the error number.
+own Error fn osError(i64 negative) {
+    return Error::fromRawOsError((i32)(0 - negative));
+}
+
+/// An empty path names nothing (like Rust: `NotFound`).
+own Error fn emptyPath() {
+    return Error::from(ErrorKind::NotFound);
+}
+
+/// Opens with the runtime's flags: 1 read, 2 write, 4 append, 8 truncate,
+/// 16 create, 32 create new.
+own Result<File, Error> fn openWith(string path, i32 flags) {
+    b := path.bytes();
+    if (b.len == 0) {
+        return Err(own emptyPath());
+    }
+    mut i64 h = 0;
+    unsafe { h = flint_fs_open(&b[0], (i64)b.len, flags); }
+    if (h < 0) {
+        return Err(own osError(h));
+    }
+    return Ok(File { handle = h });
+}
+
+/// Metadata from the runtime's `[kind, length, seconds, nanoseconds | readonly << 32]`.
+Metadata fn metadataOf(i64[4] out) {
+    return Metadata {
+        kind = out[0],
+        length = (u64)out[1],
+        secs = out[2],
+        nanos = (u32)(out[3] & 0xFFFFFFFF),
+        ro = (out[3] >> 32) != 0,
+    };
+}
+
+own Result<Metadata, Error> fn statPath(string path, i32 follow) {
+    b := path.bytes();
+    if (b.len == 0) {
+        return Err(own emptyPath());
+    }
+    mut i64[4] out = [0; 4];
+    mut i32 c = 0;
+    unsafe { c = flint_fs_stat(&b[0], (i64)b.len, follow, &mut out[0]); }
+    try check(c);
+    return Ok(metadataOf(out));
+}
+
+own Result<void, Error> fn mkdir(string path) {
+    b := path.bytes();
+    if (b.len == 0) {
+        return Err(own emptyPath());
+    }
+    mut i32 c = 0;
+    unsafe { c = flint_fs_mkdir(&b[0], (i64)b.len); }
+    return check(c);
+}
+
+own Result<void, Error> fn rmdir(string path) {
+    b := path.bytes();
+    if (b.len == 0) {
+        return Err(own emptyPath());
+    }
+    mut i32 c = 0;
+    unsafe { c = flint_fs_rmdir(&b[0], (i64)b.len); }
+    return check(c);
+}
+
+own Result<void, Error> fn unlink(string path) {
+    b := path.bytes();
+    if (b.len == 0) {
+        return Err(own emptyPath());
+    }
+    mut i32 c = 0;
+    unsafe { c = flint_fs_unlink(&b[0], (i64)b.len); }
+    return check(c);
+}
+
+// ---------------------------------------------------------------- File
+
+/// An open file (like Rust's `File`). It closes when its owner ends.
+pub struct File {
+    i64 handle;
+}
+
+impl File {
+    /// Opens a file for reading.
+    pub own Result<File, Error> fn open<P>(P path) where P : AsRef<Path> {
+        return openWith(path.asRef().asStr(), 1);
+    }
+
+    /// Opens a file for writing: creates it, or empties it when it exists.
+    pub own Result<File, Error> fn create<P>(P path) where P : AsRef<Path> {
+        return openWith(path.asRef().asStr(), 2 | 8 | 16);
+    }
+
+    /// Creates a new file for reading and writing; `AlreadyExists` when it exists.
+    pub own Result<File, Error> fn createNew<P>(P path) where P : AsRef<Path> {
+        return openWith(path.asRef().asStr(), 1 | 2 | 32);
+    }
+
+    /// Options for opening a file in another way:
+    /// `File::options().append(true).open(path)`.
+    pub OpenOptions fn options() {
+        return OpenOptions::new();
+    }
+
+    /// Facts about the open file.
+    pub own Result<Metadata, Error> fn metadata(this) {
+        mut i64[4] out = [0; 4];
+        mut i32 c = 0;
+        unsafe { c = flint_fs_fstat(this.handle, &mut out[0]); }
+        try check(c);
+        return Ok(metadataOf(out));
+    }
+
+    /// Cuts the file to `size` bytes or makes it longer with zeros.
+    pub own Result<void, Error> fn setLen(mut this, u64 size) {
+        mut i32 c = 0;
+        unsafe { c = flint_fs_set_len(this.handle, (i64)size); }
+        return check(c);
+    }
+
+    /// Waits until all data and facts of the file are stored on the disk.
+    pub own Result<void, Error> fn syncAll(mut this) {
+        mut i32 c = 0;
+        unsafe { c = flint_fs_sync(this.handle); }
+        return check(c);
+    }
+
+    /// Waits until all data of the file is stored on the disk.
+    pub own Result<void, Error> fn syncData(mut this) {
+        return this.syncAll();
+    }
+}
+
+impl Read for File {
+    own Result<usize, Error> fn read(mut this, mut u8[] buf) {
+        if (buf.len == 0) {
+            return Ok(0);
+        }
+        mut i64 n = 0;
+        unsafe { n = flint_fs_read(this.handle, &mut buf[0], (i64)buf.len); }
+        if (n < 0) {
+            return Err(own osError(n));
+        }
+        return Ok((usize)n);
+    }
+}
+
+impl Write for File {
+    own Result<usize, Error> fn write(mut this, u8[] buf) {
+        if (buf.len == 0) {
+            return Ok(0);
+        }
+        mut i64 n = 0;
+        unsafe { n = flint_fs_write(this.handle, &buf[0], (i64)buf.len); }
+        if (n < 0) {
+            return Err(own osError(n));
+        }
+        return Ok((usize)n);
+    }
+
+    /// A `File` keeps nothing in buffers, so there is nothing to send.
+    own Result<void, Error> fn flush(mut this) {
+        return Ok();
+    }
+}
+
+impl Seek for File {
+    own Result<u64, Error> fn seek(mut this, SeekFrom pos) {
+        mut i64 off = 0;
+        mut i32 whence = 0;
+        match (pos) {
+            Start(n) => {
+                if (n > 9223372036854775807) {
+                    return Err(own Error::from(ErrorKind::InvalidInput));
+                }
+                off = (i64)n;
+            }
+            End(n) => { off = n; whence = 2; }
+            Current(n) => { off = n; whence = 1; }
+        }
+        mut i64 r = 0;
+        unsafe { r = flint_fs_seek(this.handle, off, whence); }
+        if (r < 0) {
+            return Err(own osError(r));
+        }
+        return Ok((u64)r);
+    }
+}
+
+impl Drop for File {
+    void fn drop(mut this) {
+        if (this.handle >= 0) {
+            unsafe { flint_fs_close(this.handle); }
+            this.handle = -1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- OpenOptions
+
+/// How to open a file (like Rust's `OpenOptions`):
+///
+///     f := own OpenOptions::new().read(true).write(true).create(true).open("x.txt");
+pub copy struct OpenOptions {
+    bool r;
+    bool w;
+    bool a;
+    bool t;
+    bool c;
+    bool cn;
+}
+
+impl OpenOptions {
+    /// Nothing set yet; set at least `read`, `write` or `append`.
+    pub OpenOptions fn new() {
+        return OpenOptions { r = false, w = false, a = false, t = false, c = false, cn = false };
+    }
+
+    /// Open for reading.
+    pub mut OpenOptions fn read(mut this, bool on) {
+        this.r = on;
+        return this;
+    }
+
+    /// Open for writing (from the start, over the old bytes).
+    pub mut OpenOptions fn write(mut this, bool on) {
+        this.w = on;
+        return this;
+    }
+
+    /// Open for writing at the end.
+    pub mut OpenOptions fn append(mut this, bool on) {
+        this.a = on;
+        return this;
+    }
+
+    /// Empty the file when it opens (needs `write`).
+    pub mut OpenOptions fn truncate(mut this, bool on) {
+        this.t = on;
+        return this;
+    }
+
+    /// Create the file when it does not exist (needs `write` or `append`).
+    pub mut OpenOptions fn create(mut this, bool on) {
+        this.c = on;
+        return this;
+    }
+
+    /// Create the file; `AlreadyExists` when it exists (needs `write` or `append`).
+    pub mut OpenOptions fn createNew(mut this, bool on) {
+        this.cn = on;
+        return this;
+    }
+
+    /// Opens the file; `InvalidInput` when the options do not fit together.
+    pub own Result<File, Error> fn open<P>(this, P path) where P : AsRef<Path> {
+        writes := this.w || this.a;
+        if (!this.r && !writes) {
+            return Err(own Error::from(ErrorKind::InvalidInput));
+        }
+        if ((this.t && (!this.w || this.a)) || ((this.c || this.cn) && !writes)) {
+            return Err(own Error::from(ErrorKind::InvalidInput));
+        }
+        mut i32 flags = 0;
+        if (this.r) { flags |= 1; }
+        if (this.w) { flags |= 2; }
+        if (this.a) { flags |= 4; }
+        if (this.t) { flags |= 8; }
+        if (this.c) { flags |= 16; }
+        if (this.cn) { flags |= 32; }
+        return openWith(path.asRef().asStr(), flags);
+    }
+}
+
+// ---------------------------------------------------------------- Metadata
+
+/// What something on the disk is (like Rust's `FileType`).
+pub copy struct FileType {
+    i64 kind;
+}
+
+impl FileType {
+    pub bool fn isFile(this) { return this.kind == 0; }
+    pub bool fn isDir(this) { return this.kind == 1; }
+    pub bool fn isSymlink(this) { return this.kind == 2; }
+}
+
+/// Whether a file may be changed (like Rust's `Permissions`).
+pub copy struct Permissions {
+    bool ro;
+}
+
+impl Permissions {
+    pub bool fn readonly(this) { return this.ro; }
+}
+
+/// Facts about a file or folder (like Rust's `Metadata`).
+pub copy struct Metadata {
+    i64 kind;
+    u64 length;
+    i64 secs;
+    u32 nanos;
+    bool ro;
+}
+
+impl Metadata {
+    pub FileType fn fileType(this) { return FileType { kind = this.kind }; }
+    pub bool fn isFile(this) { return this.kind == 0; }
+    pub bool fn isDir(this) { return this.kind == 1; }
+    pub bool fn isSymlink(this) { return this.kind == 2; }
+
+    /// The size in bytes.
+    pub u64 fn len(this) { return this.length; }
+
+    pub Permissions fn permissions(this) { return Permissions { ro = this.ro }; }
+
+    /// When the content was last changed.
+    pub own Result<SystemTime, Error> fn modified(this) {
+        mut Option<SystemTime> t = None;
+        if (this.secs >= 0) {
+            t = UNIX_EPOCH.checkedAdd(Duration::new((u64)this.secs, this.nanos));
+        } else {
+            t = UNIX_EPOCH.checkedSub(Duration::new((u64)(0 - this.secs), 0));
+            match (t) {
+                Some(s) => { t = s.checkedAdd(Duration::new(0, this.nanos)); }
+                None => { }
+            }
+        }
+        match (t) {
+            Some(s) => { return Ok(s); }
+            None => { return Err(own Error::from(ErrorKind::Other)); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- folders
+
+/// One thing in a folder (like Rust's `DirEntry`).
+pub struct DirEntry {
+    PathBuf full;
+    String name;
+    i64 kind;
+}
+
+impl DirEntry {
+    /// The folder's path joined with the name.
+    pub own PathBuf fn path(this) {
+        return this.full.asPath().toPathBuf();
+    }
+
+    /// The name, without the folder.
+    pub own String fn fileName(this) {
+        return String::from(this.name.asStr());
+    }
+
+    /// What it is (a link is not followed).
+    pub FileType fn fileType(this) {
+        return FileType { kind = this.kind };
+    }
+
+    /// Facts about it (a link is not followed).
+    pub own Result<Metadata, Error> fn metadata(this) {
+        return statPath(this.full.asPath().asStr(), 0);
+    }
+}
+
+/// The things in a folder, one after another (like Rust's `ReadDir`); the
+/// order is the system's.
+pub struct ReadDir {
+    i64 handle;
+    PathBuf dir;
+}
+
+impl Iterator for ReadDir {
+    type Item = Result<DirEntry, Error>;
+
+    own Option<Result<DirEntry, Error>> fn next(mut this) {
+        if (this.handle == 0) {
+            return None;
+        }
+        mut u8[1024] buf = [0; 1024];
+        mut i64 kind = 0;
+        mut i64 n = 0;
+        unsafe { n = flint_fs_readdir(this.handle, &mut buf[0], 1024, &mut kind); }
+        if (n == 0) {
+            unsafe { flint_fs_closedir(this.handle); }
+            this.handle = 0;
+            return None;
+        }
+        if (n < 0) {
+            return Some(Err(own osError(n)));
+        }
+        match (String::fromUtf8(buf[0..<(usize)n])) {
+            Ok(name) => {
+                full := own this.dir.join(name.asStr());
+                return Some(Ok(DirEntry { full = own full, name = own name, kind = kind }));
+            }
+            Err(e) => { return Some(Err(own Error::from(ErrorKind::InvalidData))); }
+        }
+    }
+}
+
+impl Drop for ReadDir {
+    void fn drop(mut this) {
+        if (this.handle != 0) {
+            unsafe { flint_fs_closedir(this.handle); }
+            this.handle = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- functions
+
+/// The whole content of a file.
+pub own Result<List<u8>, Error> fn read<P>(P path) where P : AsRef<Path> {
+    mut f := try File::open(path);
+    mut bytes := own List<u8>::new();
+    try f.readToEnd(mut bytes);
+    return Ok(bytes);
+}
+
+/// The whole content of a file as text; `InvalidData` when it is not UTF-8.
+pub own Result<String, Error> fn readToString<P>(P path) where P : AsRef<Path> {
+    mut f := try File::open(path);
+    mut text := own String::new();
+    try f.readToString(mut text);
+    return Ok(text);
+}
+
+/// Writes `contents` to a file: creates it, or replaces what was in it.
+/// `contents` is anything with `AsRef<u8[]>`: `string`, `String`, `u8[]`, `List<u8>`.
+pub own Result<void, Error> fn write<P, C>(P path, C contents) where P : AsRef<Path> where C : AsRef<u8[]> {
+    mut f := try File::create(path);
+    return f.writeAll(contents.asRef());
+}
+
+/// Copies a file; returns how many bytes were copied.
+pub own Result<u64, Error> fn copy<P, Q>(P from, Q to) where P : AsRef<Path> where Q : AsRef<Path> {
+    mut src := try File::open(from);
+    m := try src.metadata();
+    if (m.isDir()) {
+        return Err(own Error::from(ErrorKind::InvalidInput));
+    }
+    mut dst := try File::create(to);
+    mut u8[8192] chunk = [0; 8192];
+    mut u64 total = 0;
+    while (true) {
+        n := try src.read(mut chunk);
+        if (n == 0) {
+            break;
+        }
+        try dst.writeAll(chunk[0..<n]);
+        total += (u64)n;
+    }
+    return Ok(total);
+}
+
+/// Renames or moves a file or folder (replaces a file at `to`).
+pub own Result<void, Error> fn rename<P, Q>(P from, Q to) where P : AsRef<Path> where Q : AsRef<Path> {
+    a := from.asRef().asStr().bytes();
+    b := to.asRef().asStr().bytes();
+    if (a.len == 0 || b.len == 0) {
+        return Err(own emptyPath());
+    }
+    mut i32 c = 0;
+    unsafe { c = flint_fs_rename(&a[0], (i64)a.len, &b[0], (i64)b.len); }
+    return check(c);
+}
+
+/// Deletes a file.
+pub own Result<void, Error> fn removeFile<P>(P path) where P : AsRef<Path> {
+    return unlink(path.asRef().asStr());
+}
+
+/// Creates a folder; its parent must exist.
+pub own Result<void, Error> fn createDir<P>(P path) where P : AsRef<Path> {
+    return mkdir(path.asRef().asStr());
+}
+
+/// Creates a folder and every missing folder above it; `Ok` when it exists.
+pub own Result<void, Error> fn createDirAll<P>(P path) where P : AsRef<Path> {
+    return createAll(path.asRef());
+}
+
+own Result<void, Error> fn createAll(Path p) {
+    if (p.asStr().len() == 0) {
+        return Ok();
+    }
+    match (mkdir(p.asStr())) {
+        Ok(_) => { return Ok(); }
+        Err(e) => {
+            if (e.kind() != ErrorKind::NotFound) {
+                if (p.isDir()) {
+                    return Ok();
+                }
+                return Err(e);
+            }
+        }
+    }
+    match (p.parent()) {
+        Some(up) => { try createAll(up); }
+        None => { return Err(own Error::from(ErrorKind::Other)); }
+    }
+    match (mkdir(p.asStr())) {
+        Ok(_) => { return Ok(); }
+        Err(e) => {
+            if (p.isDir()) {
+                return Ok();
+            }
+            return Err(e);
+        }
+    }
+}
+
+/// Deletes an empty folder.
+pub own Result<void, Error> fn removeDir<P>(P path) where P : AsRef<Path> {
+    return rmdir(path.asRef().asStr());
+}
+
+/// Deletes a folder with everything in it. A link is deleted, not what it
+/// points to.
+pub own Result<void, Error> fn removeDirAll<P>(P path) where P : AsRef<Path> {
+    p := path.asRef().asStr();
+    m := try statPath(p, 0);
+    if (m.isSymlink()) {
+        return removeLink(p);
+    }
+    return removeAll(p);
+}
+
+/// A link to a folder is deleted as a folder on Windows.
+own Result<void, Error> fn removeLink(string p) {
+    match (unlink(p)) {
+        Ok(_) => { return Ok(); }
+        Err(e) => {
+            match (rmdir(p)) {
+                Ok(_) => { return Ok(); }
+                Err(e2) => { return Err(e); }
+            }
+        }
+    }
+}
+
+own Result<void, Error> fn removeAll(string dir) {
+    foreach (item in try readDir(dir)) {
+        entry := try item;
+        full := own entry.path();
+        if (entry.fileType().isDir()) {
+            try removeAll(full.asPath().asStr());
+        } else if (entry.fileType().isSymlink()) {
+            try removeLink(full.asPath().asStr());
+        } else {
+            try unlink(full.asPath().asStr());
+        }
+    }
+    return rmdir(dir);
+}
+
+/// The things in a folder (without `.` and `..`):
+///
+///     foreach (entry in fs::readDir(".").unwrap()) { print(entry.unwrap().path()); }
+pub own Result<ReadDir, Error> fn readDir<P>(P path) where P : AsRef<Path> {
+    p := path.asRef();
+    b := p.asStr().bytes();
+    if (b.len == 0) {
+        return Err(own emptyPath());
+    }
+    mut i64 h = 0;
+    unsafe { h = flint_fs_opendir(&b[0], (i64)b.len); }
+    if (h < 0) {
+        return Err(own osError(h));
+    }
+    return Ok(ReadDir { handle = h, dir = own p.toPathBuf() });
+}
+
+/// Facts about a file or folder (a link: what it points to).
+pub own Result<Metadata, Error> fn metadata<P>(P path) where P : AsRef<Path> {
+    return statPath(path.asRef().asStr(), 1);
+}
+
+/// Facts about a file or folder; a link itself, not what it points to.
+pub own Result<Metadata, Error> fn symlinkMetadata<P>(P path) where P : AsRef<Path> {
+    return statPath(path.asRef().asStr(), 0);
+}
+
+/// Whether something exists at the path; `Err` when it cannot be found out
+/// (like Rust's `fs::exists`).
+pub own Result<bool, Error> fn exists<P>(P path) where P : AsRef<Path> {
+    match (statPath(path.asRef().asStr(), 1)) {
+        Ok(_) => { return Ok(true); }
+        Err(e) => {
+            if (e.kind() == ErrorKind::NotFound) {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+    }
+}

@@ -651,6 +651,13 @@ pub const ENUM_KEY: usize = 1 << 48;
 /// Keys of the built-in types that may get trait impls (`impl Index<Range> for string`).
 pub const BUILTIN_KEY: usize = 1 << 49;
 
+/// Keys of slice types that got trait impls (`impl AsBytes for u8[]`), by the slice's number.
+pub const SLICE_KEY: usize = 1 << 50;
+
+/// The key of all fixed arrays (`impl<T, usize N> Trait for T[N]`); their
+/// arguments are the element type and the length.
+pub const ARRAY_KEY: usize = 1 << 51;
+
 /// The built-in types an `impl Trait for ...` may name.
 pub const IMPL_BUILTINS: [Type; 17] = [
     Type::I8, Type::I16, Type::I32, Type::I64, Type::I128, Type::Isize,
@@ -663,6 +670,8 @@ pub fn type_key(t: Type) -> Option<usize> {
     match t {
         Type::Struct(sid) => Some(instance_of(sid).map(|i| i.0).unwrap_or(sid)),
         Type::Enum(eid) => Some(ENUM_KEY + enum_instance_of(eid).map(|i| i.0).unwrap_or(eid)),
+        Type::Slice(id) => Some(SLICE_KEY + id),
+        Type::Array(_) => Some(ARRAY_KEY),
         t => IMPL_BUILTINS.iter().position(|b| *b == t).map(|i| BUILTIN_KEY + i),
     }
 }
@@ -679,9 +688,13 @@ pub fn enum_instance_of(eid: usize) -> Option<(usize, Vec<GArg>)> {
 }
 
 /// The template and arguments of a struct or an enum (`(itself, [])` when it is not generic).
-fn key_and_args(t: Type) -> Option<(usize, Vec<GArg>)> {
+pub fn key_and_args(t: Type) -> Option<(usize, Vec<GArg>)> {
     let key = type_key(t)?;
     let args = match t {
+        Type::Array(id) => {
+            let (e, n) = array_info(id);
+            vec![GArg::Type(e), GArg::Len(n)]
+        }
         Type::Struct(sid) => instance_of(sid).map(|i| i.1).unwrap_or_default(),
         Type::Enum(eid) => enum_instance_of(eid).map(|i| i.1).unwrap_or_default(),
         _ => Vec::new(),

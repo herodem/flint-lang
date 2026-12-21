@@ -1,0 +1,241 @@
+// std::io – reading and writing bytes (like Rust's `std::io`).
+//
+//     use std::io::{Read, Write};
+//     use std::fs::File;
+//
+//     mut f := own File::create("out.txt").unwrap();
+//     f.writeAll("hello".bytes()).unwrap();
+//
+// `Read`, `Write` and `Seek` are plain traits: anything can implement them
+// (a file, a socket, a buffer in memory). Errors are `io::Error` values with an
+// `ErrorKind` and, when they come from the system, its error number.
+
+use std::heap::{List, String};
+
+extern "C" i32 fn flint_fs_kind(i32 code);
+extern "C" i64 fn flint_fs_error_text(i32 code, const* mut u8 buf, i64 cap);
+
+/// What kind of error happened (like Rust's `io::ErrorKind`).
+pub enum ErrorKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    ReadOnlyFilesystem,
+    StorageFull,
+    InvalidInput,
+    InvalidData,
+    UnexpectedEof,
+    WriteZero,
+    Interrupted,
+    Unsupported,
+    Other,
+}
+
+impl ErrorKind {
+    /// A short description: `entity not found`.
+    pub string fn description(this) {
+        match (this) {
+            NotFound => { return "entity not found"; }
+            PermissionDenied => { return "permission denied"; }
+            AlreadyExists => { return "entity already exists"; }
+            NotADirectory => { return "not a directory"; }
+            IsADirectory => { return "is a directory"; }
+            DirectoryNotEmpty => { return "directory not empty"; }
+            ReadOnlyFilesystem => { return "read-only filesystem or storage medium"; }
+            StorageFull => { return "no storage space"; }
+            InvalidInput => { return "invalid input parameter"; }
+            InvalidData => { return "invalid data"; }
+            UnexpectedEof => { return "unexpected end of file"; }
+            WriteZero => { return "write zero"; }
+            Interrupted => { return "operation interrupted"; }
+            Unsupported => { return "unsupported"; }
+            Other => { return "other error"; }
+        }
+    }
+}
+
+/// An error of reading or writing (like Rust's `io::Error`): a kind, and the
+/// system's error number or an own text.
+///
+///     e := own Error::new(ErrorKind::InvalidData, "the header is too short");
+///     print(e);            // the header is too short
+pub struct Error {
+    ErrorKind k;
+    /// The system's error number, 0 when the error does not come from the system.
+    i32 code;
+    /// The own text of `Error::new` / `Error::other`.
+    Option<String> text;
+}
+
+impl Error {
+    /// An error of this kind (not from the system, without own text).
+    pub own Error fn from(ErrorKind kind) {
+        return Error { k = kind, code = 0, text = None };
+    }
+
+    /// An error of this kind with own text: a `string` or a `String`.
+    pub own Error fn new<M>(ErrorKind kind, M message) where M : AsRef<string> {
+        return Error { k = kind, code = 0, text = Some(own String::from(message.asRef())) };
+    }
+
+    /// An error of the kind `Other` with own text.
+    pub own Error fn other<M>(M message) where M : AsRef<string> {
+        return Error::new(ErrorKind::Other, message);
+    }
+
+    /// The error with this system error number (`errno`, on Windows `GetLastError`).
+    pub own Error fn fromRawOsError(i32 code) {
+        mut i32 index = 14;
+        unsafe { index = flint_fs_kind(code); }
+        return Error { k = ErrorKind::fromIndex((usize)index), code = code, text = None };
+    }
+
+    /// What kind of error it is.
+    pub ErrorKind fn kind(this) {
+        return this.k;
+    }
+
+    /// The system error number, when the error comes from the system.
+    pub Option<i32> fn rawOsError(this) {
+        if (this.code == 0) {
+            return None;
+        }
+        return Some(this.code);
+    }
+
+    /// The own text, when the error has one (like Rust's `get_ref`).
+    pub Option<string> fn message(this) {
+        match (this.text) {
+            Some(t) => { return Some(t.asStr()); }
+            None => { return None; }
+        }
+    }
+}
+
+impl Printable for Error {
+    void fn write(this, mut Writer out) {
+        match (this.text) {
+            Some(t) => {
+                out.write(t);
+                return;
+            }
+            None => { }
+        }
+        if (this.code == 0) {
+            out.write(this.k.description());
+            return;
+        }
+        mut u8[256] buf = [0; 256];
+        mut i64 n = 0;
+        unsafe { n = flint_fs_error_text(this.code, &mut buf[0], 256); }
+        if (n > 0) {
+            // The runtime gives UTF-8 text cut at a character boundary.
+            unsafe { out.write(textFromBytes(buf[0..<(usize)n])); }
+        } else {
+            out.write(this.k.description());
+        }
+        out.format(" (os error {0})", this.code);
+    }
+}
+
+/// Something bytes can be read from (like Rust's `io::Read`).
+pub trait Read {
+    /// Reads up to `buf.len` bytes into `buf` and returns how many were read;
+    /// 0 means the end (or an empty `buf`).
+    own Result<usize, Error> fn read(mut this, mut u8[] buf);
+
+    /// Fills the whole `buf`; `UnexpectedEof` when the data ends earlier.
+    own Result<void, Error> fn readExact(mut this, mut u8[] buf) {
+        mut usize done = 0;
+        while (done < buf.len) {
+            n := try this.read(mut buf[done..<buf.len]);
+            if (n == 0) {
+                return Err(own Error::from(ErrorKind::UnexpectedEof));
+            }
+            done += n;
+        }
+        return Ok();
+    }
+
+    /// Reads everything up to the end and adds it to `out`; returns how many
+    /// bytes were added.
+    own Result<usize, Error> fn readToEnd(mut this, mut List<u8> out) {
+        mut u8[4096] chunk = [0; 4096];
+        mut usize total = 0;
+        while (true) {
+            n := try this.read(mut chunk);
+            if (n == 0) {
+                break;
+            }
+            for (mut usize i = 0; i < n; i++) {
+                out.push(chunk[i]);
+            }
+            total += n;
+        }
+        return Ok(total);
+    }
+
+    /// Reads everything up to the end as UTF-8 text and adds it to `out`;
+    /// `InvalidData` (and nothing added) when it is not valid UTF-8.
+    own Result<usize, Error> fn readToString(mut this, mut String out) {
+        mut bytes := own List<u8>::new();
+        n := try this.readToEnd(mut bytes);
+        match (String::fromUtf8(bytes.slice())) {
+            Ok(text) => { out.append(text.asStr()); }
+            Err(e) => { return Err(own Error::from(ErrorKind::InvalidData)); }
+        }
+        return Ok(n);
+    }
+}
+
+/// Something bytes can be written to (like Rust's `io::Write`).
+pub trait Write {
+    /// Writes some of `buf` and returns how many bytes were written.
+    own Result<usize, Error> fn write(mut this, u8[] buf);
+
+    /// Sends what waits in buffers to its destination.
+    own Result<void, Error> fn flush(mut this);
+
+    /// Writes the whole `buf`; `WriteZero` when nothing more can be written.
+    own Result<void, Error> fn writeAll(mut this, u8[] buf) {
+        mut usize done = 0;
+        while (done < buf.len) {
+            n := try this.write(buf[done..<buf.len]);
+            if (n == 0) {
+                return Err(own Error::from(ErrorKind::WriteZero));
+            }
+            done += n;
+        }
+        return Ok();
+    }
+}
+
+/// Where `seek` moves to (like Rust's `io::SeekFrom`).
+pub copy enum SeekFrom {
+    /// This many bytes from the start.
+    Start(u64),
+    /// This many bytes from the end (usually negative).
+    End(i64),
+    /// This many bytes from the current position.
+    Current(i64),
+}
+
+/// Something with a position that can be moved (like Rust's `io::Seek`).
+pub trait Seek {
+    /// Moves the position; returns the new position from the start.
+    own Result<u64, Error> fn seek(mut this, SeekFrom pos);
+
+    /// Moves to the start.
+    own Result<void, Error> fn rewind(mut this) {
+        try this.seek(SeekFrom::Start(0));
+        return Ok();
+    }
+
+    /// The current position from the start.
+    own Result<u64, Error> fn streamPosition(mut this) {
+        return this.seek(SeekFrom::Current(0));
+    }
+}

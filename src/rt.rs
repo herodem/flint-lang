@@ -86,7 +86,7 @@ impl Interpreter<'_> {
                 Value::Void
             }
             "flint_time_now" => Value::Int(START.get_or_init(Instant::now).elapsed().as_millis() as i128, Type::I64),
-            _ => return None,
+            _ => return self.fs_fn(name, &args),
         };
         Some(v)
     }

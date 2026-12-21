@@ -17,6 +17,8 @@ const MAX_CALL_DEPTH: usize = 10_000;
 mod heap;
 #[path = "rt.rs"]
 mod rt;
+#[path = "fs_rt.rs"]
+mod fs_rt;
 #[path = "sync_rt.rs"]
 mod sync_rt;
 #[path = "deref_rt.rs"]
@@ -1492,9 +1494,51 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The type name of a built-in value whose `impl` has `method` (`impl Twice for i32`).
-    fn impl_of_builtin(&self, v: &Value, method: &str) -> Option<Rc<str>> {
-        let name = builtin_name(v)?;
-        self.funcs.contains_key(format!("{name}::{method}").as_str()).then_some(name)
+    fn impl_of_builtin(&self, v: &Value, method: &Spanned<String>) -> Option<Rc<str>> {
+        let has = |n: &str| {
+            let k = format!("{n}::{}", method.0);
+            // A method of a generic trait is named with its arguments (`asRef[u8[]]`).
+            self.funcs.contains_key(k.as_str()) || self.funcs.keys().any(|f| f.starts_with(k.as_str()) && f[k.len()..].starts_with('['))
+        };
+        if let Some(n) = self.info.slice_methods.get(&(method.1.start, method.1.end)) {
+            if has(n) {
+                return Some(Rc::from(n.as_str()));
+            }
+        }
+        if let Some(name) = builtin_name(v) {
+            return has(&name).then_some(name);
+        }
+        // A slice in generic code (`impl AsBytes for u8[]`): the type of its elements.
+        let first = match v {
+            Value::Array(items) => items.first().cloned(),
+            Value::Slice(s, path, start, len) if *len > 0 => match at(&s.borrow(), path) {
+                Value::Array(items) => items.get(*start).cloned(),
+                _ => None,
+            },
+            Value::Slice(..) => None,
+            _ => return None,
+        };
+        if let Some(e) = first.map(deref) {
+            let en = match &e {
+                Value::Struct(n, _) => Some(n.clone()),
+                Value::Enum(en, ..) => Some(Rc::from(en.name.as_str())),
+                e => builtin_name(e),
+            };
+            if let Some(en) = en {
+                let n = format!("{en}[]");
+                return has(&n).then(|| Rc::from(n.as_str()));
+            }
+        }
+        // An empty slice: the one slice type with this method.
+        let mut found = self.funcs.keys().filter_map(|k| {
+            let (owner, m) = k.rsplit_once("::")?;
+            (owner.ends_with("[]") && (m == method.0 || m.starts_with(&format!("{}[", method.0)))).then_some(owner)
+        });
+        let one = found.next()?;
+        if found.any(|o| o != one) {
+            return None;
+        }
+        Some(Rc::from(one))
     }
 
     /// Calls `slice()` / `iter()` of a struct (or enum) value given as `this`.
@@ -1944,6 +1988,24 @@ impl<'a> Interpreter<'a> {
                 *at_mut(&mut s.borrow_mut(), &path) = new.clone();
                 Ok(if *prefix { new } else { old })
             }
+            Expr::Deref(p) if !self.is_borrow_site(span) && !self.info.derefs.contains_key(&(span.start, span.end)) => {
+                // Reading a number through a pointer cast to another number type of the
+                // same size (`*(* const char)&n`): the same bits as the other type, as in a
+                // compiled program.
+                let mut pv = deref(self.eval(p)?);
+                let mut view = None;
+                if let Value::Ptr(Ptr::Var { view: v, .. }) = &mut pv {
+                    if v.is_some_and(|(real, shown)| scalar_bits_type(real) && scalar_bits_type(shown) && real.byte_size() == shown.byte_size()) {
+                        view = v.take();
+                    }
+                }
+                let (s, path) = self.ptr_target(pv, span)?;
+                let v = at(&s.borrow(), &path).clone();
+                match view {
+                    Some((real, shown)) => reinterpret(&v, real, shown, span),
+                    None => Ok(v),
+                }
+            }
             Expr::Deref(_) => {
                 let (s, path) = self.expr_ref(e)?;
                 if self.is_borrow_site(span) {
@@ -2143,7 +2205,7 @@ impl<'a> Interpreter<'a> {
                         Value::Struct(n, _) => n.clone(),
                         Value::Enum(e, ..) => Rc::<str>::from(e.name.as_str()),
                         // `name.trim()` on a `String`: a trait method of `string`.
-                        v => builtin_name(v).expect("checker guarantees a struct"),
+                        v => self.impl_of_builtin(v, method).or_else(|| builtin_name(v)).expect("checker guarantees a struct"),
                     };
                     (name, Some((s, path)), None)
                 }
@@ -2152,7 +2214,7 @@ impl<'a> Interpreter<'a> {
                     let name = match &v {
                         Value::Struct(n, _) => n.clone(),
                         Value::Enum(e, ..) => Rc::<str>::from(e.name.as_str()),
-                        v => builtin_name(v).expect("checker guarantees a struct"),
+                        v => self.impl_of_builtin(v, method).or_else(|| builtin_name(v)).expect("checker guarantees a struct"),
                     };
                     (name, None, Some(v))
                 }
@@ -2167,7 +2229,7 @@ impl<'a> Interpreter<'a> {
             match found {
                 Ok(name) => (name, Some((s, path)), None),
                 // `x.twice()` with `impl Twice for i32`.
-                Err(v) if self.impl_of_builtin(&v, &method.0).is_some() => (self.impl_of_builtin(&v, &method.0).unwrap(), Some((s, path)), None),
+                Err(v) if self.impl_of_builtin(&v, method).is_some() => (self.impl_of_builtin(&v, method).unwrap(), Some((s, path)), None),
                 // A built-in type in generic code (`a.compare(b)` with `T` = `i32`).
                 Err(v) => return self.builtin_trait_call(v, method, args, span),
             }
@@ -2177,7 +2239,7 @@ impl<'a> Interpreter<'a> {
             let name = match &v {
                 Value::Struct(n, _) => n.clone(),
                 Value::Enum(e, ..) if self.own_method(&v, &method.0) => Rc::<str>::from(e.name.as_str()),
-                _ => match self.impl_of_builtin(&v, &method.0) {
+                _ => match self.impl_of_builtin(&v, method) {
                     Some(n) => n,
                     None => return self.builtin_trait_call(v, method, args, span),
                 },
@@ -2247,6 +2309,16 @@ impl<'a> Interpreter<'a> {
     /// The constant parameters of a method of a generic struct: the lengths
     /// of the fields of `this` that hold them.
     fn env_of_this(&self, key: &str, this: &Value) -> Option<HashMap<String, i128>> {
+        // `impl<T, usize N> ... for T[N]`: `N` is the length of the array.
+        if let Some((owner, _)) = key.split_once("]::") {
+            if let Some((_, len)) = owner.split_once('[').filter(|(_, l)| !l.is_empty()) {
+                let n = match deref(this.clone()) {
+                    Value::Array(items) => items.len() as i128,
+                    _ => 0,
+                };
+                return Some(HashMap::from([(len.to_string(), n)]));
+            }
+        }
         let consts = self.info.method_consts.get(key)?;
         let v = deref(this.clone());
         let Value::Struct(_, fields) = &v else { return None };
@@ -2827,4 +2899,50 @@ impl Interpreter<'_> {
             }
         }
     }
+}
+
+/// Number types (and `char`, `bool`) whose bits can be read as another such type.
+fn scalar_bits_type(t: Type) -> bool {
+    t.is_int() || t.is_float() || t == Type::Char || t == Type::Bool
+}
+
+/// The bits of `v` (stored as `real`) read as `shown` (same size).
+fn reinterpret(v: &Value, real: Type, shown: Type, span: &Span) -> RResult<Value> {
+    let size = real.byte_size().unwrap_or(16);
+    let mask = if size >= 16 { u128::MAX } else { (1u128 << (size * 8)) - 1 };
+    let bits = match v {
+        Value::Int(i, _) => *i as u128,
+        Value::UInt(u, _) => *u,
+        Value::Char(c) => *c as u128,
+        Value::Bool(b) => *b as u128,
+        Value::Float(f, Type::F32) => (*f as f32).to_bits() as u128,
+        Value::Float(f, _) => f.to_bits() as u128,
+        _ => unreachable!("checker guarantees a number"),
+    } & mask;
+    Ok(match shown {
+        Type::Char => match u32::try_from(bits).ok().and_then(char::from_u32) {
+            Some(c) => Value::Char(c),
+            None => {
+                let mut d = runtime_error(span, format!("0x{bits:X} is not a valid `char`"));
+                d.label(format!("the bits of a `{real}` read as `char`"));
+                d.help("a `char` is a Unicode scalar value: 0 to 0x10FFFF without 0xD800 to 0xDFFF");
+                return Err(d);
+            }
+        },
+        Type::Bool => match bits {
+            0 | 1 => Value::Bool(bits == 1),
+            _ => {
+                let mut d = runtime_error(span, format!("{bits} is not a valid `bool`"));
+                d.label(format!("the bits of a `{real}` read as `bool`"));
+                return Err(d);
+            }
+        },
+        Type::F32 => Value::Float(f32::from_bits(bits as u32) as f64, Type::F32),
+        Type::F64 => Value::Float(f64::from_bits(bits as u64), Type::F64),
+        t if t.is_signed_int() => {
+            let shift = 128 - size * 8;
+            Value::Int(((bits << shift) as i128) >> shift, t)
+        }
+        t => Value::UInt(bits, t),
+    })
 }

@@ -308,7 +308,7 @@ void fn main() {
     let err = run_err("struct S { i32 x; }\nimpl Sliceable for S { type Item = i32; i32 fn slice(this) { return this.x; } }\nvoid fn main() { }\n");
     assert!(err.contains("`slice` must return a read-only slice"), "{err}");
     let err = run_err("struct S { i32 x; }\nvoid fn main() { s := own S { x = 1 }; foreach (v in s) { } }\n");
-    assert!(err.contains("give `S` the trait `Sliceable`"), "{err}");
+    assert!(err.contains("`Sliceable` (its elements are a slice)"), "{err}");
 }
 
 #[test]

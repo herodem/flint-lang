@@ -204,7 +204,7 @@ fn foreach_ranges_break_continue_return() {
     let out = run_ok("i32 fn find(i32[] s, i32 v) { foreach (i in 0..<s.len) { if (s[i] == v) { return (i32)i; } } return -1; } void fn main() { foreach (i in 1..5) { if (i == 2) { continue; } if (i == 4) { break; } print(i); } print(find([5, 6, 7], 7)); print(find([5], 1)); }");
     assert_eq!(out, "1\n3\n2\n-1\n");
     check_err("void fn main() { foreach (mut i in 0..2) { } }", &["numbers of a range cannot be changed"]);
-    check_err("void fn main() { x := 5; foreach (i in x) { } }", &["goes through arrays and slices"]);
+    check_err("void fn main() { x := 5; foreach (i in x) { } }", &["goes through arrays, slices and iterators"]);
 }
 
 #[test]

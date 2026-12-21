@@ -149,9 +149,9 @@ impl Index<usize> for Row {
     type Output = i32;
     i32 fn index(this, usize i) { return this.cells[i]; }
 }
-impl Index<Range> for Row {
+impl Index<Range<usize>> for Row {
     type Output = usize;
-    usize fn index(this, Range r) { return r.end - r.start; }
+    usize fn index(this, Range<usize> r) { return r.end - r.start; }
 }
 void fn main() {
     r := own Row { cells = [1, 2, 3, 4, 5] };

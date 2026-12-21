@@ -23,3 +23,323 @@ pub i64 fn now() {
     unsafe { t = flint_time_now(); }
     return t;
 }
+
+// ----- Duration and SystemTime (like Rust's `std::time`) ----------------------
+
+extern "C" void fn flint_time_system(const* mut i64 out);
+
+/// A length of time (like Rust's `Duration`): whole seconds and nanoseconds.
+///
+///     d := Duration::fromMillis(1500);
+///     print(d.asSecsF64());               // 1.5
+///     print(d);                           // 1.5s
+pub copy struct Duration {
+    u64 secs;
+    u32 nanos;
+}
+
+impl Duration {
+    /// `secs` seconds and `nanos` nanoseconds (more than a second of
+    /// nanoseconds is carried into the seconds).
+    pub const Duration fn new(u64 secs, u32 nanos) {
+        return Duration { secs = secs + (u64)(nanos / 1_000_000_000), nanos = nanos % 1_000_000_000 };
+    }
+
+    pub const Duration fn fromSecs(u64 secs) {
+        return Duration { secs = secs, nanos = 0 };
+    }
+
+    pub const Duration fn fromMillis(u64 millis) {
+        return Duration { secs = millis / 1000, nanos = (u32)(millis % 1000) * 1_000_000 };
+    }
+
+    pub const Duration fn fromMicros(u64 micros) {
+        return Duration { secs = micros / 1_000_000, nanos = (u32)(micros % 1_000_000) * 1000 };
+    }
+
+    pub const Duration fn fromNanos(u64 nanos) {
+        return Duration { secs = nanos / 1_000_000_000, nanos = (u32)(nanos % 1_000_000_000) };
+    }
+
+    /// Seconds as a decimal number; a negative or too big number stops the program.
+    pub Duration fn fromSecsF64(f64 secs) {
+        if (!(secs >= 0.0) || secs >= 18446744073709551616.0) {
+            panic("Duration::fromSecsF64: the value must be positive and finite");
+        }
+        whole := (u64)secs;
+        return Duration { secs = whole, nanos = (u32)((secs - (f64)whole) * 1_000_000_000.0) };
+    }
+
+    /// The whole seconds (without the part of a second).
+    pub u64 fn asSecs(this) {
+        return this.secs;
+    }
+
+    pub u64 fn asMillis(this) {
+        return this.secs * 1000 + (u64)(this.nanos / 1_000_000);
+    }
+
+    pub u64 fn asMicros(this) {
+        return this.secs * 1_000_000 + (u64)(this.nanos / 1000);
+    }
+
+    pub u64 fn asNanos(this) {
+        return this.secs * 1_000_000_000 + (u64)this.nanos;
+    }
+
+    pub f64 fn asSecsF64(this) {
+        return (f64)this.secs + (f64)this.nanos / 1_000_000_000.0;
+    }
+
+    /// The part of a second, in milliseconds / microseconds / nanoseconds.
+    pub u32 fn subsecMillis(this) {
+        return this.nanos / 1_000_000;
+    }
+
+    pub u32 fn subsecMicros(this) {
+        return this.nanos / 1000;
+    }
+
+    pub u32 fn subsecNanos(this) {
+        return this.nanos;
+    }
+
+    pub bool fn isZero(this) {
+        return this.secs == 0 && this.nanos == 0;
+    }
+
+    /// The sum, or `None` when it does not fit.
+    pub Option<Duration> fn checkedAdd(this, Duration other) {
+        if (this.secs > 0xFFFF_FFFF_FFFF_FFFF - other.secs) {
+            return None;
+        }
+        mut u64 s = this.secs + other.secs;
+        mut u32 n = this.nanos + other.nanos;
+        if (n >= 1_000_000_000) {
+            if (s == 0xFFFF_FFFF_FFFF_FFFF) {
+                return None;
+            }
+            s += 1;
+            n -= 1_000_000_000;
+        }
+        return Some(Duration { secs = s, nanos = n });
+    }
+
+    /// The difference, or `None` when `other` is longer.
+    pub Option<Duration> fn checkedSub(this, Duration other) {
+        if (this.secs < other.secs || (this.secs == other.secs && this.nanos < other.nanos)) {
+            return None;
+        }
+        mut u64 s = this.secs - other.secs;
+        mut u32 n = this.nanos;
+        if (n < other.nanos) {
+            s -= 1;
+            n += 1_000_000_000;
+        }
+        return Some(Duration { secs = s, nanos = n - other.nanos });
+    }
+
+    /// The difference, or zero when `other` is longer.
+    pub Duration fn saturatingSub(this, Duration other) {
+        match (this.checkedSub(other)) {
+            Some(d) => { return d; }
+            None => { return Duration { secs = 0, nanos = 0 }; }
+        }
+    }
+}
+
+impl Add<Duration> for Duration {
+    type Output = Duration;
+    Duration fn add(this, Duration other) {
+        match (this.checkedAdd(other)) {
+            Some(d) => { return d; }
+            None => { panic("overflow when adding durations"); }
+        }
+    }
+}
+
+impl Sub<Duration> for Duration {
+    type Output = Duration;
+    Duration fn sub(this, Duration other) {
+        match (this.checkedSub(other)) {
+            Some(d) => { return d; }
+            None => { panic("overflow when subtracting durations"); }
+        }
+    }
+}
+
+impl Equatable for Duration {
+    bool fn equals(this, Duration other) {
+        return this.secs == other.secs && this.nanos == other.nanos;
+    }
+}
+
+impl Comparable for Duration {
+    i32 fn compare(this, Duration other) {
+        if (this.secs != other.secs) {
+            return this.secs < other.secs ? -1 : 1;
+        }
+        if (this.nanos != other.nanos) {
+            return this.nanos < other.nanos ? -1 : 1;
+        }
+        return 0;
+    }
+}
+
+/// `1.5s`, `0.25s`, `3s` (like Rust's `{:?}` of a `Duration`, in seconds).
+impl Printable for Duration {
+    void fn write(this, mut Writer out) {
+        out.write(this.secs);
+        if (this.nanos != 0) {
+            mut u32 n = this.nanos;
+            mut i32 digits = 9;
+            while (n % 10 == 0) {
+                n /= 10;
+                digits -= 1;
+            }
+            out.write(".");
+            mut u32 p = 1;
+            mut i32 k = 1;
+            while (k < digits) {
+                p *= 10;
+                k += 1;
+            }
+            while (p > n && p > 1) {
+                out.write("0");
+                p /= 10;
+            }
+            out.write(n);
+        }
+        out.write("s");
+    }
+}
+
+/// A moment of the system's calendar clock (like Rust's `SystemTime`). The
+/// clock can be set back, so a later reading may be earlier.
+///
+///     start := SystemTime::now();
+///     match (start.elapsed()) { Ok(d) => { print(d); } Err(e) => { } }
+///     since := SystemTime::now().durationSince(time::UNIX_EPOCH);
+pub copy struct SystemTime {
+    /// Seconds since 1970-01-01 00:00:00 UTC (negative before it).
+    i64 secs;
+    u32 nanos;
+}
+
+/// 1970-01-01 00:00:00 UTC, the moment `SystemTime` counts from.
+pub const SystemTime UNIX_EPOCH = SystemTime { secs = 0, nanos = 0 };
+
+/// `durationSince` of a later moment: how much later it was.
+pub copy struct SystemTimeError {
+    Duration d;
+}
+
+impl SystemTimeError {
+    pub Duration fn duration(this) {
+        return this.d;
+    }
+}
+
+impl Printable for SystemTimeError {
+    void fn write(this, mut Writer out) {
+        out.write("second time provided was later than self");
+    }
+}
+
+impl SystemTime {
+    /// The current time of the system clock.
+    pub SystemTime fn now() {
+        mut i64[2] t = [0, 0];
+        unsafe { flint_time_system(&mut t[0]); }
+        return SystemTime { secs = t[0], nanos = (u32)t[1] };
+    }
+
+    /// The time since `earlier`, or `Err` when `earlier` is later than this.
+    pub Result<Duration, SystemTimeError> fn durationSince(this, SystemTime earlier) {
+        if (this.compare(earlier) >= 0) {
+            return Ok(span(this, earlier));
+        }
+        return Err(SystemTimeError { d = span(earlier, this) });
+    }
+
+    /// The time from this moment until now.
+    pub Result<Duration, SystemTimeError> fn elapsed(this) {
+        return SystemTime::now().durationSince(this);
+    }
+
+    /// This moment moved later / earlier, or `None` when it does not fit.
+    pub Option<SystemTime> fn checkedAdd(this, Duration d) {
+        if (d.secs > 0x7FFF_FFFF_FFFF_FFFF || this.secs > 0x7FFF_FFFF_FFFF_FFFF - (i64)d.secs) {
+            return None;
+        }
+        mut i64 s = this.secs + (i64)d.secs;
+        mut u32 n = this.nanos + d.nanos;
+        if (n >= 1_000_000_000) {
+            s += 1;
+            n -= 1_000_000_000;
+        }
+        return Some(SystemTime { secs = s, nanos = n });
+    }
+
+    pub Option<SystemTime> fn checkedSub(this, Duration d) {
+        if (d.secs > 0x7FFF_FFFF_FFFF_FFFF || this.secs < -0x7FFF_FFFF_FFFF_FFFF + (i64)d.secs) {
+            return None;
+        }
+        mut i64 s = this.secs - (i64)d.secs;
+        mut u32 n = this.nanos;
+        if (n < d.nanos) {
+            s -= 1;
+            n += 1_000_000_000;
+        }
+        return Some(SystemTime { secs = s, nanos = n - d.nanos });
+    }
+}
+
+/// `a - b` for `a` not earlier than `b`.
+Duration fn span(SystemTime a, SystemTime b) {
+    mut u64 s = (u64)(a.secs - b.secs);
+    mut u32 n = a.nanos;
+    if (n < b.nanos) {
+        s -= 1;
+        n += 1_000_000_000;
+    }
+    return Duration { secs = s, nanos = n - b.nanos };
+}
+
+impl Add<Duration> for SystemTime {
+    type Output = SystemTime;
+    SystemTime fn add(this, Duration d) {
+        match (this.checkedAdd(d)) {
+            Some(t) => { return t; }
+            None => { panic("overflow when adding duration to instant"); }
+        }
+    }
+}
+
+impl Sub<Duration> for SystemTime {
+    type Output = SystemTime;
+    SystemTime fn sub(this, Duration d) {
+        match (this.checkedSub(d)) {
+            Some(t) => { return t; }
+            None => { panic("overflow when subtracting duration from instant"); }
+        }
+    }
+}
+
+impl Equatable for SystemTime {
+    bool fn equals(this, SystemTime other) {
+        return this.secs == other.secs && this.nanos == other.nanos;
+    }
+}
+
+impl Comparable for SystemTime {
+    i32 fn compare(this, SystemTime other) {
+        if (this.secs != other.secs) {
+            return this.secs < other.secs ? -1 : 1;
+        }
+        if (this.nanos != other.nanos) {
+            return this.nanos < other.nanos ? -1 : 1;
+        }
+        return 0;
+    }
+}
