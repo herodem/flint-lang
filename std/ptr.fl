@@ -3,16 +3,16 @@
 
 /// A pointer that points to nothing (address 0), for C functions that take
 /// "no value": `ptr::null<u8>()`, or just `ptr::null()` where the type is known.
-pub const * const T fn null<T>() {
+pub const *const T fn null<T>() {
     unsafe {
-        return (* const T)0;
+        return (*const T)0;
     }
 }
 
-/// Like `null`, for pointers through which data may be written (`* mut T`).
-pub const * mut T fn nullMut<T>() {
+/// Like `null`, for pointers through which data may be written (`*mut T`).
+pub const *mut T fn nullMut<T>() {
     unsafe {
-        return (* mut T)0;
+        return (*mut T)0;
     }
 }
 
@@ -20,9 +20,9 @@ pub const * mut T fn nullMut<T>() {
 /// place still holds the same value, so exactly one of the two may be used
 /// or cleaned up afterwards (write another value there with `ptr::write`, or
 /// forget the copy). Only inside `unsafe`; `p` must point to a live value.
-pub extern own T fn read<T>(const* const T p);
+pub extern own T fn read<T>(*const T p);
 
 /// Puts `value` at `p` without cleaning up what was there (Rust's
 /// `ptr::write`): the old value is not dropped, so read it out first or the
 /// place must be empty. Only inside `unsafe`.
-pub extern void fn write<T>(const* mut T p, own T value);
+pub extern void fn write<T>(*mut T p, own T value);

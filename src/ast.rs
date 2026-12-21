@@ -336,16 +336,16 @@ pub enum TypeExpr {
         len: Option<Spanned<String>>,
         mark: Mode,
     },
-    /// A raw pointer, written in front and read left to right:
-    /// `const* mut i32` – a pointer (that cannot be re-pointed) to an `i32`
-    /// that may be written through it (`writable`). `qual` is the first
-    /// `const*` / `mut*` (outermost level only). `mark` is an `own` / `mut`
-    /// written before the whole type (always an error on pointers).
+    /// A raw pointer, written in front and read left to right: `*mut i32` – a
+    /// pointer to an `i32` that may be written through it (`writable`). Whether
+    /// the pointer itself may change is said by the variable (`mut *mut i32 p`).
+    /// `mark` is an `own` / `mut` written before the whole type (always an
+    /// error on pointers). `old` (outermost level only): written in an old way.
     Ptr {
         elem: Box<Spanned<TypeExpr>>,
         writable: bool,
         mark: Mode,
-        qual: PtrQual,
+        old: Option<OldPtr>,
     },
     /// `i32 fn(i32, mut Point, own string)` – a function returning `ret`
     /// `extern "C" i32 fn(i32)` (`c_abi`): a C function (called the C way;
@@ -365,22 +365,24 @@ pub enum TypeExpr {
 }
 
 
-/// The first qualifier of a pointer type.
+/// A pointer type written in an old way, parsed only to explain the new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PtrQual {
-    /// A pointer inside a pointer type (`const* mut* const i32`: the second
-    /// level, whose qualifier is the `writable` of the outer level).
-    Inner,
-    /// The first `const*` / `mut*`: whether the pointer itself may change.
-    /// `slot`: written where a variable or parameter is declared, the only
-    /// places where `mut*` is allowed (a field follows its struct variable).
-    Outer { mutable: bool, span: Span, slot: bool },
-    /// A bare first `*` (`* mut u8`): a pointer that is not a variable
-    /// (a field, an element, a return type, a cast, a type argument).
-    Bare { span: Span },
-    /// The old postfix form `i32*` / `i32* mut`, parsed only to explain it
-    /// (`var_mut`: written with `mut` in front, `mut i32* p`).
-    Legacy { var_mut: bool, slot: bool },
+pub struct OldPtr {
+    pub form: OldPtrForm,
+    /// The pointer itself may change (`mut* mut u8 p`, `mut u8* p`).
+    pub var_mut: bool,
+    /// Written where a variable or parameter is declared.
+    pub slot: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldPtrForm {
+    /// `i32*` / `i32* mut`
+    Postfix,
+    /// `const* mut i32 p` / `mut* mut i32 p`
+    Qualified,
+    /// `* mut i32`, with a space after the `*`
+    Spaced,
 }
 
 /// Old ways to write a borrowed type.
@@ -393,37 +395,18 @@ pub enum OldType {
 }
 
 impl TypeExpr {
-    /// The first `const*` / `mut*` of a pointer type written in the new way:
-    /// whether the pointer itself may change, and where it is written.
-    pub fn ptr_outer(&self) -> Option<(bool, Span)> {
+    /// Notes on a pointer type written in an old way that it belongs to a variable
+    /// or parameter (with `mut` in front of it: `var_mut`). Returns whether the old
+    /// form itself says that the variable may change (`mut* mut u8 p`).
+    pub fn mark_ptr_slot(&mut self, var_mut: bool) -> bool {
         match self {
-            TypeExpr::Ptr { qual: PtrQual::Outer { mutable, span, .. }, .. } => Some((*mutable, span.clone())),
-            _ => None,
+            TypeExpr::Ptr { old: Some(old), .. } => {
+                old.slot = true;
+                old.var_mut |= var_mut;
+                old.var_mut
+            }
+            _ => false,
         }
-    }
-
-    /// Marks the first `const*` / `mut*` as belonging to a variable or parameter.
-    pub fn mark_ptr_slot(&mut self) {
-        if let TypeExpr::Ptr { qual: PtrQual::Outer { slot, .. } | PtrQual::Legacy { slot, .. }, .. } = self {
-            *slot = true;
-        }
-    }
-
-    /// Notes on an old postfix pointer (`mut i32* p`) that the variable had `mut`
-    /// in front, so the hint can say `mut* const i32 p`.
-    pub fn note_legacy_var_mut(&mut self) {
-        if let TypeExpr::Ptr { qual: PtrQual::Legacy { var_mut, .. }, .. } = self {
-            *var_mut = true;
-        }
-    }
-}
-
-/// `mut i32`, `const* const i32` – what a pointer points to, with its qualifier.
-pub fn pointee_text(t: &TypeExpr, writable: bool) -> String {
-    let q = if writable { "mut" } else { "const" };
-    match t {
-        TypeExpr::Ptr { elem, writable: w, .. } => format!("{q}* {}", pointee_text(&elem.0, *w)),
-        _ => format!("{q} {t}"),
     }
 }
 
@@ -467,13 +450,8 @@ impl std::fmt::Display for TypeExpr {
                     write!(f, "{}{t}{dims}", mark_prefix(first_mark.unwrap_or(Mode::Read)))
                 }
             }
-            TypeExpr::Ptr { elem, writable, mark, qual } => {
-                let first = match qual {
-                    PtrQual::Outer { mutable: true, .. } | PtrQual::Legacy { var_mut: true, .. } => "mut",
-                    PtrQual::Outer { mutable: false, .. } | PtrQual::Legacy { slot: true, .. } => "const",
-                    _ => "",
-                };
-                write!(f, "{}{first}* {}", mark_prefix(*mark), pointee_text(&elem.0, *writable))
+            TypeExpr::Ptr { elem, writable, mark, .. } => {
+                write!(f, "{}*{} {}", mark_prefix(*mark), if *writable { "mut" } else { "const" }, elem.0)
             }
             TypeExpr::Func { ret, params, c_abi } => {
                 if *c_abi {

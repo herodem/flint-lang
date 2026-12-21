@@ -70,7 +70,7 @@ pub enum Ptr {
         off: i128,
         /// The variable, for messages.
         name: Rc<str>,
-        /// After a cast to another pointer type (`(* const u8)p`): the type
+        /// After a cast to another pointer type (`(*const u8)p`): the type
         /// really stored there and the type the pointer now shows. The
         /// interpreter has no bytes to read as another type.
         view: Option<(Type, Type)>,
@@ -2310,7 +2310,7 @@ impl<'a> Interpreter<'a> {
             }
             Expr::Deref(p) if !self.is_borrow_site(span) && !self.info.derefs.contains_key(&(span.start, span.end)) => {
                 // Reading a number through a pointer cast to another number type of the
-                // same size (`*(* const char)&n`): the same bits as the other type, as in a
+                // same size (`*(*const char)&n`): the same bits as the other type, as in a
                 // compiled program.
                 let mut pv = deref(self.eval(p)?);
                 let mut view = None;
@@ -2352,7 +2352,7 @@ impl<'a> Interpreter<'a> {
                 let addr = match deref(self.eval(inner)?) {
                     Value::Int(i, _) => (i as i64) as u64 as u128,
                     Value::UInt(u, _) => u & u64::MAX as u128,
-                    // `(* const u8)p` – another pointer type.
+                    // `(*const u8)p` – another pointer type.
                     Value::Ptr(Ptr::Addr(a, _)) => a,
                     Value::Ptr(Ptr::Var { slot, path, index, off, name, view }) => {
                         let view = match (self.info.ptr_retypes.get(&(span.start, span.end)), view) {

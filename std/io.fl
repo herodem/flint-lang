@@ -13,7 +13,7 @@
 use std::heap::{List, String};
 
 extern "C" i32 fn flint_fs_kind(i32 code);
-extern "C" i64 fn flint_fs_error_text(i32 code, const* mut u8 buf, i64 cap);
+extern "C" i64 fn flint_fs_error_text(i32 code, *mut u8 buf, i64 cap);
 
 /// What kind of error happened (like Rust's `io::ErrorKind`).
 pub enum ErrorKind {

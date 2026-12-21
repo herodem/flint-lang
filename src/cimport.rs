@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Changes when the generated text changes, so old caches are made again.
-const VERSION: &str = "flint-cimport-4";
+const VERSION: &str = "flint-cimport-5";
 
 /// Extra flags for clang from the command line (`-I DIR`, `-D NAME`).
 pub static C_FLAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -277,22 +277,19 @@ impl CType {
             CType::F32 => "f32".into(),
             CType::F64 => "f64".into(),
             CType::Struct(n) => n.clone(),
-            // `* mut u8` (C `uint8_t*`), `* const* const u8` (C `const uint8_t* const*`); a parameter gets `const` in front (`const* mut u8`).
-            CType::Ptr(t, c) => format!("* {}", Self::pointee(t, *c)?),
+            // `*mut u8` (C `uint8_t*`), `*const *const u8` (C `const uint8_t* const*`).
+            CType::Ptr(t, c) => {
+                let q = if *c { "const" } else { "mut" };
+                match &**t {
+                    CType::Bad(_) | CType::Array(..) => format!("*{q} void"),
+                    t => format!("*{q} {}", t.flint()?),
+                }
+            }
             CType::Array(t, n) => match &**t {
                 CType::Ptr(..) | CType::Array(..) | CType::Bad(_) | CType::Void => return None,
                 t => format!("{}[{n}]", t.flint()?),
             },
             CType::Bad(_) => return None,
-        })
-    }
-    /// What a pointer points to, with `const` / `mut` in front: `mut u8`, `const* mut i32`.
-    fn pointee(t: &CType, c: bool) -> Option<String> {
-        let q = if c { "const" } else { "mut" };
-        Some(match t {
-            CType::Ptr(t2, c2) => format!("{q}* {}", Self::pointee(t2, *c2)?),
-            CType::Bad(_) | CType::Array(..) => format!("{q} void"),
-            t => format!("{q} {}", t.flint()?),
         })
     }
     fn why(&self) -> String {
@@ -618,8 +615,6 @@ fn generate(ast: &Json, macros: &str) -> String {
                     if !pnames.insert(pn.clone()) {
                         pn = format!("p{i}");
                     }
-                    // A parameter is a variable: its pointer starts with `const*`.
-                    let t = if t.starts_with('*') { format!("const{t}") } else { t };
                     params.push(format!("{t} {pn}"));
                 }
                 Err(e) => {

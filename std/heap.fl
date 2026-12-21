@@ -286,7 +286,7 @@ impl String {
     /// The text for a C function: a pointer to the bytes followed by a 0 byte.
     /// It points into the string, so it is valid only until the string changes
     /// or is dropped. (Native programs only.)
-    pub extern * const u8 fn cText(mut this);
+    pub extern *const u8 fn cText(mut this);
 
     /// The text as a `string` that borrows this string (like Rust's `as_str`).
     pub extern string fn asStr(this);
@@ -294,7 +294,7 @@ impl String {
     /// A new string with a copy of C text: the bytes at `text` up to the first
     /// 0 byte. Only inside `unsafe` (the pointer must point to such text).
     /// (Native programs only.)
-    pub extern own String fn fromC(const* const u8 text);
+    pub extern own String fn fromC(*const u8 text);
 }
 
 impl String {

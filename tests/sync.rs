@@ -616,7 +616,7 @@ fn atomic_functions_and_own_inner_mut_types() {
 struct Counter { u32 hits; Ordering order; }
 impl InnerMut for Counter { }
 impl Counter {
-    void fn hit(this) { unsafe { atomicAdd((* mut u32)&this.hits, 1, this.order); } }
+    void fn hit(this) { unsafe { atomicAdd((*mut u32)&this.hits, 1, this.order); } }
     u32 fn get(this) { unsafe { return atomicLoad(&this.hits, Ordering::Acquire); } }
 }
 static Counter C = Counter { hits = 0, order = Ordering::Relaxed };

@@ -229,36 +229,36 @@ pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
 // must not be changed in other ways at the same time.
 
 /// Reads the value.
-pub extern T fn atomicLoad<T>(const* const T p, Ordering order) where T : Copy;
+pub extern T fn atomicLoad<T>(*const T p, Ordering order) where T : Copy;
 
 /// Writes a new value.
-pub extern void fn atomicStore<T>(const* mut T p, T value, Ordering order) where T : Copy;
+pub extern void fn atomicStore<T>(*mut T p, T value, Ordering order) where T : Copy;
 
 /// Writes a new value and gives back the old one.
-pub extern T fn atomicSwap<T>(const* mut T p, T value, Ordering order) where T : Copy;
+pub extern T fn atomicSwap<T>(*mut T p, T value, Ordering order) where T : Copy;
 
 /// Writes `desired` only if the value is `expected` (compared bit by bit):
 /// `Ok(old)` when it was written, `Err(current)` when the value was different.
-pub extern Result<T, T> fn atomicCompareExchange<T>(const* mut T p, T expected, T desired, Ordering order) where T : Copy;
+pub extern Result<T, T> fn atomicCompareExchange<T>(*mut T p, T expected, T desired, Ordering order) where T : Copy;
 
 /// Adds to the value (numbers; integers wrap around), gives back the old one.
-pub extern T fn atomicAdd<T>(const* mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
+pub extern T fn atomicAdd<T>(*mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
 
 /// Subtracts from the value (numbers; integers wrap around), gives back the old one.
-pub extern T fn atomicSub<T>(const* mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
+pub extern T fn atomicSub<T>(*mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
 
 /// Bitwise AND with the value (integers and `bool`), gives back the old one.
-pub extern T fn atomicAnd<T>(const* mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+pub extern T fn atomicAnd<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
 
 /// Bitwise OR with the value (integers and `bool`), gives back the old one.
-pub extern T fn atomicOr<T>(const* mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+pub extern T fn atomicOr<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
 
 /// Bitwise XOR with the value (integers and `bool`), gives back the old one.
-pub extern T fn atomicXor<T>(const* mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+pub extern T fn atomicXor<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
 
 /// Whether the processor does atomic operations on this value without a
 /// lock (1, 2, 4 or 8 bytes usually are).
-pub extern bool fn atomicIsLockFree<T>(const* const T p) where T : Copy;
+pub extern bool fn atomicIsLockFree<T>(*const T p) where T : Copy;
 
 // ----- Text: ranges, length, parts ------------------------------------------
 
@@ -474,13 +474,13 @@ impl Step for char {
         mut u32 n = (u32)this + 1;
         if (n == 0xD800) { n = 0xE000; }
         if (n > 0x10FFFF) { return None; }
-        unsafe { return Some(*(* const char)&n); }
+        unsafe { return Some(*(*const char)&n); }
     }
     Option<char> fn backward(this) {
         if (this == '\0') { return None; }
         mut u32 n = (u32)this - 1;
         if (n == 0xDFFF) { n = 0xD7FF; }
-        unsafe { return Some(*(* const char)&n); }
+        unsafe { return Some(*(*const char)&n); }
     }
 }
 

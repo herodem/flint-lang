@@ -2364,7 +2364,7 @@ impl Checker {
                                 self.err(span, "Flint has no `&` / `&mut` in types any more")
                                     .label("borrowing is not part of the type")
                                     .help(format!(
-                                        "a parameter `{name} x` is lent for reading automatically; write `mut {name} x` to change it (a raw pointer is written `const* const {name} p`)"
+                                        "a parameter `{name} x` is lent for reading automatically; write `mut {name} x` to change it (a raw pointer is written `*const {name} p`)"
                                     ));
                                 return Some(t);
                             }
@@ -2474,37 +2474,26 @@ impl Checker {
                     reference,
                 }
             }
-            TypeExpr::Ptr { elem, writable, mark, qual } => {
-                if let PtrQual::Legacy { var_mut, slot } = qual {
+            TypeExpr::Ptr { elem, writable, mark, old } => {
+                if let Some(old) = old {
                     let new_form = te.to_string();
                     let new_form = new_form.trim_start_matches("own ").trim_start_matches("mut ");
-                    let d = self.err(span, "pointer types are now written in front of the type, read left to right")
-                        .label(format!("write `{new_form}`"));
-                    if *var_mut {
-                        d.help(format!("the first `mut*` says the pointer itself may change, so the `mut` in front goes away: `{new_form}`"));
-                    } else if *slot {
-                        d.help(format!(
-                            "every `*` gets `const` or `mut` in front of it (the first one: may the pointer itself change?), and so does the type pointed to: `{new_form}`; `{}` if the pointer itself changes",
-                            new_form.replacen("const*", "mut*", 1)
-                        ));
+                    let var = if old.slot && old.var_mut { "mut " } else { "" };
+                    let msg = match old.form {
+                        OldPtrForm::Spaced => "the `*` of a pointer type is written together with the `const` / `mut` behind it, without a space",
+                        _ => "a pointer type is now written `*const T` (read only) or `*mut T` (the data may be written)",
+                    };
+                    let help = if old.form == OldPtrForm::Spaced {
+                        format!("write `{var}{new_form}`")
+                    } else if old.slot && old.var_mut {
+                        format!("write `mut {new_form}`: the `mut` in front says that the variable may point elsewhere, like for every other variable")
+                    } else if old.slot {
+                        format!("write `{new_form}`; `mut {new_form}` if the variable is to point elsewhere later")
                     } else {
-                        d.help(format!(
-                            "the type pointed to gets `const` or `mut` in front of it, and so does every further `*`: `{new_form}` (the first `*` stays bare here: whether a field or an element may change follows the variable that holds it)"
-                        ));
-                    }
+                        format!("write `{new_form}`; the type is written the same way everywhere")
+                    };
+                    self.err(span, msg).label(format!("write `{var}{new_form}`")).help(help);
                     return None;
-                }
-                if let PtrQual::Outer { slot: false, span: qspan, .. } = qual {
-                    let fixed = te.to_string();
-                    let fixed = fixed.trim_start_matches("own ").trim_start_matches("mut ");
-                    let fixed = format!("*{}", fixed.split_once('*').map(|x| x.1).unwrap_or(""));
-                    let what = if is_return { "a returned pointer" } else { "a pointer in a field, an array element, a cast or a type argument" };
-                    self.err(qspan, format!("`const*` / `mut*` first is written only on a variable or a parameter; {what} starts with a bare `*`"))
-                        .help(if is_return {
-                            format!("write `{fixed}`; the caller decides with its own variable (`mut* mut u8 p = f();`)")
-                        } else {
-                            format!("write `{fixed}`; whether a field or an element may be pointed elsewhere follows the variable that holds it (`mut s := ...`), like for every other field")
-                        });
                 }
                 let et = self.resolve_type(elem, false, false)?;
                 if et.is_unknown() {
@@ -2512,7 +2501,7 @@ impl Checker {
                 }
                 if et.base.has_slice() {
                     self.err(span, format!("a pointer cannot point to a slice `{}`", et.base))
-                        .help(format!("point to its elements instead: `* const {}`", et.base.elem().unwrap_or(et.base)));
+                        .help(format!("point to its elements instead: `*const {}`", et.base.elem().unwrap_or(et.base)));
                     return None;
                 }
                 let t = intern_ptr(et.base, *writable);
@@ -2524,12 +2513,14 @@ impl Checker {
                             .help("remove `own`");
                     }
                     Mode::Mut => {
-                        let what = if is_return { "a returned pointer is always a copy, so it cannot be `mut`" } else { "`mut` in front of a pointer type is not used" };
+                        let what = if is_return { "a returned pointer is always a copy, so it cannot be `mut`" } else { "`mut` in front of a pointer type is written only on a variable or a parameter" };
                         let fixed = te.to_string();
                         let fixed = fixed.trim_start_matches("mut ");
-                        self.err(span, what.to_string()).help(format!(
-                            "whether the pointer may change is said by its first `const*` / `mut*`, and whether the data may be written by the `const` / `mut` in front of the type pointed to: `{fixed}`"
-                        ));
+                        self.err(span, what.to_string()).help(if is_return {
+                            format!("write `{fixed}`; the caller decides with its own variable (`mut {fixed} p = f();`)")
+                        } else {
+                            format!("write `{fixed}`; whether a field or an element may be pointed elsewhere follows the variable that holds it (`mut s := ...`), like for every other field")
+                        });
                     }
                 }
                 Ty::value(t)
@@ -2556,7 +2547,7 @@ impl Checker {
                     for ((mode, p), t) in params.iter().zip(&param_tys) {
                         if *mode != Mode::Read {
                             self.err(&p.1, "a C function takes its arguments by value, so `mut`/`own` cannot be used")
-                                .help("pass a pointer instead (`const* mut i32`)");
+                                .help("pass a pointer instead (`*mut i32`)");
                         } else if !t.is_unknown() && !self.c_type(t.base, false) {
                             self.err(&p.1, format!("C does not know the type `{t}`")).help("use numbers, `bool` or pointers");
                         }
@@ -2579,13 +2570,13 @@ impl Checker {
     /// The type a parameter has inside the function, from its mode.
     fn param_ty(&mut self, mode: Mode, t: Ty, span: &Span) -> Ty {
         let base = t.base;
-        // A pointer parameter: `const* mut u8 buf` may write the data, `const* const u8 buf`
-        // only reads it. `mut* mut u8 out` lends the caller's pointer variable (like `mut i32 x`).
+        // A pointer parameter: `*mut u8 buf` may write the data, `*const u8 buf`
+        // only reads it. `mut *mut u8 out` lends the caller's pointer variable (like `mut i32 x`).
         if let Some((elem, _)) = base.ptr() {
             if mode == Mode::Own {
                 self.err(span, "`own` cannot be used on a pointer")
                     .label("a pointer never owns what it points to")
-                    .help(format!("write `const* const {elem} p` to read through it, or `const* mut {elem} p` to write through it"));
+                    .help(format!("write `*const {elem} p` to read through it, or `*mut {elem} p` to write through it"));
                 return t;
             }
         }
@@ -3138,12 +3129,12 @@ impl Checker {
             }
             if p.mode != Mode::Read {
                 self.err(p.mode_span.as_ref().unwrap_or(&p.ty.1), "a C function takes its arguments by value, so `mut`/`own` cannot be used")
-                    .help(format!("pass a pointer instead (`const* mut i32 {}`) and call it with `&mut x`", p.name.0));
+                    .help(format!("pass a pointer instead (`*mut i32 {}`) and call it with `&mut x`", p.name.0));
             } else if !t.is_unknown() && !self.c_type(t.base, false) {
                 let help = if matches!(t.base, Type::Struct(_) | Type::Array(_)) {
-                    format!("pass a pointer: `const* const {t} {}` (structs must be `extern \"C\" struct`)", p.name.0)
+                    format!("pass a pointer: `*const {t} {}` (structs must be `extern \"C\" struct`)", p.name.0)
                 } else if self.is_text(t.base) {
-                    "pass C text as `const* const u8`: `s.cText()` of a `String` gives it".to_string()
+                    "pass C text as `*const u8`: `s.cText()` of a `String` gives it".to_string()
                 } else {
                     "use numbers, `bool` or pointers".to_string()
                 };
@@ -4447,7 +4438,7 @@ impl Checker {
                     } else if self.vars[root].for_init {
                         format!("a loop variable that changes must be `mut`: write `for (mut {name} := ...; ...; ...)`")
                     } else if matches!(self.vars[root].ty.base, Type::Ptr(_)) {
-                        format!("declare it as `{} {name} = ...;` (the first `mut*`: the pointer itself may change), or `mut {name} := ...;`", crate::types::ptr_text(self.vars[root].ty.base, true))
+                        format!("declare it as `mut {} {name} = ...;` or `mut {name} := ...;`", self.vars[root].ty.base)
                     } else {
                         format!("declare it as `mut {name} := ...;`")
                     };
@@ -4469,8 +4460,7 @@ impl Checker {
             .label("a pointer parameter keeps the address the caller gave")
             .note(decl, "declared here")
             .help(format!(
-                "to walk through the data, copy it into a local variable (`{m} cur = {name};`) and move that one; to change the caller's pointer, declare `{m} {name}` and call with `f(mut ptr)`",
-                m = crate::types::ptr_text(ty, true)
+                "to walk through the data, copy it into a local variable (`mut {ty} cur = {name};`) and move that one; to change the caller's pointer, declare `mut {ty} {name}` and call with `f(mut ptr)`"
             ));
     }
 
@@ -5022,19 +5012,18 @@ impl Checker {
                 };
                 if write && !writable {
                     let name = expr_text(&p.0).unwrap_or("p".to_string());
+                    let wanted = crate::types::intern_ptr(elem, true);
                     let help = match self.lookup(&name).map(|id| self.vars[id].param) {
                         Some(Some(Mode::Mut)) => format!(
-                            "the first `mut*` only lets the function change the caller's pointer; to write the data, write `mut` in front of the type pointed to: `mut* {} {name}`",
-                            crate::types::pointee_text(elem, true)
+                            "the `mut` in front only lets the function change the caller's pointer; to write the data, the type must be `*mut` too: `mut {wanted} {name}`"
                         ),
-                        Some(Some(_)) => format!("declare the parameter as `const* {} {name}` to write through it", crate::types::pointee_text(elem, true)),
+                        Some(Some(_)) => format!("declare the parameter as `{wanted} {name}` to write through it"),
                         Some(None) => format!(
-                            "declare it as `const* {} {name} = &mut x;` (or just `{name} := &mut x;`) to write through it; the variable `x` must be `mut`",
-                            crate::types::pointee_text(elem, true)
+                            "declare it as `{wanted} {name} = &mut x;` (or just `{name} := &mut x;`) to write through it; the variable `x` must be `mut`"
                         ),
-                        None => format!("use a pointer of type `const* {}`, made with `&mut x`", crate::types::pointee_text(elem, true)),
+                        None => format!("use a pointer of type `{wanted}`, made with `&mut x`"),
                     };
-                    self.err(&e.1, format!("cannot write through `{name}`: it is a read-only pointer `* {}`", crate::types::pointee_text(elem, false)))
+                    self.err(&e.1, format!("cannot write through `{name}`: it is a read-only pointer `{}`", crate::types::intern_ptr(elem, false)))
                         .help(help);
                 }
                 Ty::value(elem)
@@ -5167,7 +5156,7 @@ impl Checker {
             return (to, Vec::new());
         }
         if let (Some((fe, fw)), Some((te, tw))) = (from.base.ptr(), to.base.ptr()) {
-            // `(* const u8)p` – another type pointed to (safe, as in Rust).
+            // `(*const u8)p` – another type pointed to (safe, as in Rust).
             // Adding `mut` at any level turns read-only data into writable
             // data, so that needs `unsafe` (Rust allows it anywhere).
             let mut adds_mut = !fw && tw;
@@ -6469,7 +6458,7 @@ impl Checker {
             }
             // A `mut` parameter is the caller's value: `=` replaces it there.
             Some(Mode::Mut) => {
-                // `out = &local;` for a `mut*` parameter: the caller would get the
+                // `out = &local;` for a `mut *mut T out` parameter: the caller would get the
                 // address of a variable that is gone when the function returns.
                 if let (Type::Ptr(_), Expr::AddrOf { inner, .. }) = (base.base, &value.0) {
                     if let Some(local) = expr_root(&inner.0).and_then(|r| self.lookup(r)) {
@@ -6531,7 +6520,7 @@ impl Checker {
                     } else if self.vars[id].loop_var {
                         format!("to change the elements of the array, write `foreach (mut {n} in ...)`")
                     } else if matches!(base.base, Type::Ptr(_)) {
-                        format!("declare it as `{} {n} = ...;` (the first `mut*`: the pointer itself may change), or `mut {n} := ...;`", crate::types::ptr_text(base.base, true))
+                        format!("declare it as `mut {} {n} = ...;` or `mut {n} := ...;`", base.base)
                     } else {
                         format!("declare it as `mut {n} := ...;`")
                     };
@@ -8665,7 +8654,7 @@ impl Checker {
                     return plain(elem);
                 }
                 if !writable {
-                    self.err(&method.1, "`writeVolatile` needs a pointer through which data may be written (`* mut`)");
+                    self.err(&method.1, "`writeVolatile` needs a pointer through which data may be written (`*mut`)");
                 }
                 if args.len() != 1 {
                     self.err(span, "`writeVolatile` takes the value to write: `p.writeVolatile(v)`");
@@ -9851,7 +9840,7 @@ impl Checker {
                     continue;
                 }
                 let help = if self.is_text(t.base) {
-                    "C needs text as `const* const u8` ending with a 0 byte: pass `s.cText()` of a `String`".to_string()
+                    "C needs text as `*const u8` ending with a 0 byte: pass `s.cText()` of a `String`".to_string()
                 } else {
                     "pass numbers, `bool` or pointers (a struct by its address `&x`)".to_string()
                 };
@@ -9896,8 +9885,8 @@ impl Checker {
                         }
                         _ if matches!(a.0, Expr::AddrOf { .. }) && matches!(p.base, Type::Ptr(_)) => {
                             let w = p.base.ptr().map(|(e, _)| crate::types::intern_ptr(e, true)).unwrap();
-                            self.err(&a.1, format!("{what} changes the caller's pointer variable (`{}`), so it needs a variable lent with `mut`", crate::types::ptr_text(p.base, true)))
-                                .help(format!("store the address in a `mut*` variable and pass `mut ptr`; if the function should only write the data, declare the parameter as `{} name` (first `const*`)", crate::types::ptr_text(w, false)));
+                            self.err(&a.1, format!("{what} changes the caller's pointer variable (`mut {}`), so it needs a variable lent with `mut`", p.base))
+                                .help(format!("store the address in a `mut` pointer variable and pass `mut ptr`; if the function should only write the data, declare the parameter as `{w} name` (without `mut` in front)"));
                         }
                         _ => {
                             self.err(&a.1, format!("{what} changes this argument, so it needs a variable lent with `mut`"))

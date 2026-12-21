@@ -26,7 +26,7 @@ pub i64 fn now() {
 
 // ----- Duration and SystemTime (like Rust's `std::time`) ----------------------
 
-extern "C" void fn flint_time_system(const* mut i64 out);
+extern "C" void fn flint_time_system(*mut i64 out);
 
 /// A length of time (like Rust's `Duration`): whole seconds and nanoseconds.
 ///

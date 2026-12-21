@@ -243,12 +243,12 @@ impl fmt::Display for Type {
                     write!(f, "{t}{dims}")
                 }
             }
-            // `* const i32` (read only), `* mut i32` (data may be written
+            // `*const i32` (read only), `*mut i32` (data may be written
             // through it). Whether the pointer itself may change belongs to
-            // the variable (`const*` / `mut*`), not to the type.
+            // the variable (`mut *const i32 p`), not to the type.
             Type::Ptr(id) => {
                 let (elem, writable) = ptr_info(*id);
-                write!(f, "* {}", pointee_text(elem, writable))
+                write!(f, "*{} {elem}", if writable { "mut" } else { "const" })
             }
             Type::Param(id) => f.write_str(&param_name(*id)),
             Type::Borrow(id) => {
@@ -389,30 +389,6 @@ impl Type {
             }
             _ => false,
         }
-    }
-}
-
-/// `mut i32`, `const* const i32` – what a pointer points to, with its qualifier.
-pub fn pointee_text(t: Type, writable: bool) -> String {
-    let q = if writable { "mut" } else { "const" };
-    match t {
-        Type::Ptr(id) => {
-            let (e, w) = ptr_info(id);
-            format!("{q}* {}", pointee_text(e, w))
-        }
-        _ => format!("{q} {t}"),
-    }
-}
-
-/// A pointer type written with its first qualifier: `mut* const u8` when the
-/// pointer itself may change (`first_mut`), else `const* const u8`.
-pub fn ptr_text(t: Type, first_mut: bool) -> String {
-    match t {
-        Type::Ptr(id) => {
-            let (e, w) = ptr_info(id);
-            format!("{}* {}", if first_mut { "mut" } else { "const" }, pointee_text(e, w))
-        }
-        _ => t.to_string(),
     }
 }
 

@@ -1,8 +1,8 @@
 struct Point { i32 x; i32 y; }
 
-void fn fill(const* mut u8 buf, i32 n) {
+void fn fill(*mut u8 buf, i32 n) {
     unsafe {
-        mut* mut u8 cur = buf;
+        mut *mut u8 cur = buf;
         mut i32 i = 0;
         while (i < n) {
             *cur = (u8)(i * 3);
@@ -12,7 +12,7 @@ void fn fill(const* mut u8 buf, i32 n) {
     }
 }
 
-i32 fn sum(const* const i32 p, i32 n) {
+i32 fn sum(*const i32 p, i32 n) {
     mut i32 s = 0;
     unsafe {
         for (mut i := 0; i < n; i++) {
@@ -22,7 +22,7 @@ i32 fn sum(const* const i32 p, i32 n) {
     return s;
 }
 
-void fn take(mut* mut u8 slot, const* mut u8 to) {
+void fn take(mut *mut u8 slot, *mut u8 to) {
     slot = to;
 }
 
@@ -45,11 +45,11 @@ i32 fn main() {
         println("{0}", cur == &numbers[4]);
         println("{0}", *cur);
         mut u8[2] other = [9, 8];
-        mut* mut u8 slot = &mut bytes[0];
+        mut *mut u8 slot = &mut bytes[0];
         take(mut slot, &mut other[1]);
         println("{0}", *slot);
-        const* const u32 reg = (* const u32)0x40021000;
-        println("{0}", reg == (* const u32)0x40021000);
+        *const u32 reg = (*const u32)0x40021000;
+        println("{0}", reg == (*const u32)0x40021000);
     }
     println("{0}", pt.x);
     return 3;

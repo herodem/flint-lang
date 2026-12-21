@@ -460,12 +460,12 @@ fn c_functions_are_called() {
         const char *greet(void) { return \"hi from C\"; }\n\
         int64_t count(const char *s) { int64_t n = 0; while (s[n]) n++; return n; }\n";
     let fl = "extern \"C\" struct Pt { i32 x; i32 y; u8 tag; f64 w; }\n\
-        extern \"C\" f64 fn area(const* const Pt p);\n\
-        extern \"C\" void fn grow(const* mut Pt p, i32 by);\n\
+        extern \"C\" f64 fn area(*const Pt p);\n\
+        extern \"C\" void fn grow(*mut Pt p, i32 by);\n\
         extern \"C\" bool fn is_big(i32 v);\n\
         extern \"C\" i8 fn neg(i8 v);\n\
-        extern \"C\" * const u8 fn greet();\n\
-        extern \"C\" i64 fn count(const* const u8 s);\n\
+        extern \"C\" *const u8 fn greet();\n\
+        extern \"C\" i64 fn count(*const u8 s);\n\
         extern \"C\" f64 fn sqrt(f64 x);\n\
         void fn main() {\n\
             mut p := own Pt { x = 2, y = 3, tag = 0, w = 1.5 };\n\
@@ -595,15 +595,15 @@ fn c_headers_are_imported() {
 #[test]
 fn variadic_c_functions_and_null_pointers() {
     let src = "use std::ptr;\n\
-        extern \"C\" i32 fn printf(const* const u8 fmt, ...);\n\
-        extern \"C\" i32 fn fflush(const* mut void stream);\n\
+        extern \"C\" i32 fn printf(*const u8 fmt, ...);\n\
+        extern \"C\" i32 fn fflush(*mut void stream);\n\
         void fn main() {\n\
             mut f := own String::from(\"%d %u %.2f %s %lld\\n\");\n\
             mut w := own String::from(\"text\");\n\
             i8 small = -3;\n\
             f32 h = 1.5;\n\
             i64 big = 123456789012;\n\
-            const* mut u8 q = ptr::nullMut();\n\
+            *mut u8 q = ptr::nullMut();\n\
             println(\"{0}\", q.isNull());\n\
             mut i32 x = 1;\n\
             println(\"{0}\", (&x).isNull() || !ptr::null<i32>().isNull());\n\
@@ -622,7 +622,7 @@ fn variadic_c_functions_and_null_pointers() {
     let (_, out, _) = flint_run(&dir, &["--interp"]);
     assert_eq!(out, "true\nfalse\n");
     // `...` takes only values C knows.
-    let dir = project(&[("main.fl", "extern \"C\" i32 fn printf(const* const u8 fmt, ...);\nvoid fn main() { mut f := own String::from(\"%s\"); unsafe { printf(f.cText(), \"text\"); } }\n")]);
+    let dir = project(&[("main.fl", "extern \"C\" i32 fn printf(*const u8 fmt, ...);\nvoid fn main() { mut f := own String::from(\"%s\"); unsafe { printf(f.cText(), \"text\"); } }\n")]);
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("check").arg(dir.join("main.fl")).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("cannot be given to a C function's `...`"), "{err}");
@@ -676,19 +676,19 @@ fn pointer_casts_read_memory_as_another_type() {
         r#"
 i32 fn main() {
     mut u32 x = 0x01020304;
-    const* const u32 p = &x;
-    const* const u8 b = (* const u8)p;
+    *const u32 p = &x;
+    *const u8 b = (*const u8)p;
     unsafe { println("{0}", *b); println("{0}", *(b + 3)); }
     println("{0}", (usize)p != 0);
     println("{0}", (usize)(b + 1) - (usize)b);
-    w := (* mut u8)&mut x;
+    w := (*mut u8)&mut x;
     unsafe {
-        const* mut u32 m = (* mut u32)w;
+        *mut u32 m = (*mut u32)w;
         *m = 7;
     }
     println("{0}", x);
-    v := (* mut void)&mut x;
-    unsafe { println("{0}", *(* const u32)v); }
+    v := (*mut void)&mut x;
+    unsafe { println("{0}", *(*const u32)v); }
     return 0;
 }
 "#,
@@ -711,11 +711,11 @@ fn c_calls_flint_functions() {
         int32_t count_small(bool (*f)(uint8_t, int8_t)) { int32_t n = 0; for (int i = 0; i < 300; i += 50) if (f((uint8_t)i, (int8_t)-i)) n++; return n; }\n";
     let fl = "extern \"C\" i32 fn apply(extern \"C\" i32 fn(i32) f, i32 x);\n\
         extern \"C\" i32 fn count_small(extern \"C\" bool fn(u8, i8) f);\n\
-        extern \"C\" void fn qsort(const* mut void base, u64 n, u64 size, extern \"C\" i32 fn(const* const void, const* const void) cmp);\n\
+        extern \"C\" void fn qsort(*mut void base, u64 n, u64 size, extern \"C\" i32 fn(*const void, *const void) cmp);\n\
         extern \"C\" i32 fn twice(i32 x) { return x * 2; }\n\
         extern \"C\" bool fn small(u8 v, i8 w) { return v < 120 && w > -120; }\n\
-        extern \"C\" i32 fn byValue(const* const void a, const* const void b) {\n\
-            unsafe { x := *(* const i32)a; y := *(* const i32)b; return x < y ? -1 : (x > y ? 1 : 0); }\n\
+        extern \"C\" i32 fn byValue(*const void a, *const void b) {\n\
+            unsafe { x := *(*const i32)a; y := *(*const i32)b; return x < y ? -1 : (x > y ? 1 : 0); }\n\
         }\n\
         bool fn ask(extern \"C\" bool fn(u8, i8) f, u8 v) { return f(v, 0); }\n\
         void fn main() {\n\
@@ -723,7 +723,7 @@ fn c_calls_flint_functions() {
             unsafe {\n\
                 println(\"{0}\", apply(twice, 21));\n\
                 println(\"{0}\", count_small(small));\n\
-                qsort((* mut void)&mut a, 5, 4, byValue);\n\
+                qsort((*mut void)&mut a, 5, 4, byValue);\n\
             }\n\
             println(\"{0}\", a);\n\
             f := small;\n\
@@ -1001,7 +1001,7 @@ fn no_std_errors() {
 fn volatile_access() {
     let fl = "void fn main() {\n\
         mut u32 reg = 5;\n\
-        const* mut u32 p = &mut reg;\n\
+        *mut u32 p = &mut reg;\n\
         unsafe {\n\
             p.writeVolatile(p.readVolatile() + 37);\n\
             println(\"{0}\", p.readVolatile());\n\
@@ -1016,7 +1016,7 @@ fn volatile_access() {
         let ll = std::fs::read_to_string(dir.join("build").join("main.ll")).unwrap();
         assert!(ll.contains("store volatile i32") && ll.contains("load volatile i32"), "{ll}");
     }
-    let dir = project(&[("main.fl", "struct S { i32 x; }\nvoid fn main() {\n u32 r = 1;\n const* const u32 q = &r;\n q.writeVolatile(2);\n S s = own S { x = 1 };\n unsafe { (&s).readVolatile(); }\n}\n")]);
+    let dir = project(&[("main.fl", "struct S { i32 x; }\nvoid fn main() {\n u32 r = 1;\n *const u32 q = &r;\n q.writeVolatile(2);\n S s = own S { x = 1 };\n unsafe { (&s).readVolatile(); }\n}\n")]);
     let (code, _, err) = flint_run(&dir, &["--interp"]);
     assert_eq!(code, 1);
     assert!(err.contains("only allowed inside `unsafe"), "{err}");
@@ -1032,20 +1032,20 @@ fn runtime_threads() {
         return;
     }
     let fl = "use std::sync::Atomic;\n\
-        extern \"C\" u64 fn flint_thread_spawn(extern \"C\" void fn(const* mut void) f, const* mut void arg);\n\
+        extern \"C\" u64 fn flint_thread_spawn(extern \"C\" void fn(*mut void) f, *mut void arg);\n\
         extern \"C\" void fn flint_thread_join(u64 handle);\n\
         extern \"C\" void fn flint_thread_yield();\n\
         static Atomic<i32> HITS = own Atomic::new(0);\n\
-        extern \"C\" void fn work(const* mut void arg) {\n\
+        extern \"C\" void fn work(*mut void arg) {\n\
             for (mut i := 0; i < 100000; i++) { HITS += 1; }\n\
-            unsafe { flint_thread_yield(); p := (* mut i32)arg; *p = *p * 10; }\n\
+            unsafe { flint_thread_yield(); p := (*mut i32)arg; *p = *p * 10; }\n\
             println(\"{0:F2}\", 0.5);\n\
         }\n\
         void fn main() {\n\
             mut i32[4] slots = [1, 2, 3, 4];\n\
             mut u64[4] hs = [0; 4];\n\
             unsafe {\n\
-                for (mut i := 0; i < 4; i++) { hs[i] = flint_thread_spawn(work, (* mut void)&mut slots[i]); }\n\
+                for (mut i := 0; i < 4; i++) { hs[i] = flint_thread_spawn(work, (*mut void)&mut slots[i]); }\n\
                 for (mut i := 0; i < 4; i++) { flint_thread_join(hs[i]); }\n\
             }\n\
             println(\"{0} {1} {2}\", HITS.load(Ordering::SeqCst), slots, hs[0] != 0);\n\

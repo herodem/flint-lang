@@ -246,9 +246,9 @@ fn number_bits_read_as_another_type() {
     i32 m = -1;
     f32 f = 1.0;
     unsafe {
-        println("{0}", *(* const char)&n);
-        println("{0}", *(* const u32)&m);
-        println("{0}", *(* const u32)&f);
+        println("{0}", *(*const char)&n);
+        println("{0}", *(*const u32)&m);
+        println("{0}", *(*const u32)&f);
     }
 }
 "#,
@@ -260,7 +260,7 @@ fn number_bits_read_as_another_type() {
         "run --interp",
         r#"void fn main() {
     u32 n = 0xD800;
-    unsafe { println("{0}", *(* const char)&n); }
+    unsafe { println("{0}", *(*const char)&n); }
 }
 "#,
     );

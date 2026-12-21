@@ -178,13 +178,13 @@ fn option_holds_a_pointer_instead_of_null() {
         r#"
 void fn main() {
     mut u8[4] buf = [1, 2, 3, 4];
-    Option<* mut u8> p = Some(&mut buf[1]);
+    Option<*mut u8> p = Some(&mut buf[1]);
     match (p) {
         Some(ptr) => { unsafe { *ptr = 9; } }
         None => {}
     }
     println("{0}", buf);
-    Option<* const u8> q = None;
+    Option<*const u8> q = None;
     println("{0}", q.isNone());
 }
 "#,

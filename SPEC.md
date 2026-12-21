@@ -128,7 +128,7 @@ There are no built-in aliases (no `int`, `double`) and **no implicit conversions
 | struct | `Point` | 9 |
 | enum | `Color`, `Shape` | 9.4 |
 | array, slice | `i32[3]`, `i32[2][3]`, `i32[]` | 4.4 |
-| pointer | `* const i32`, `* mut u8` (data may be written through it); a variable `const* mut u8 p` / `mut* mut u8 p` (the pointer may also change) | 15 |
+| pointer | `*const i32`, `*mut u8` (data may be written through it); a variable `*mut u8 p` / `mut *mut u8 p` (the pointer may also change) | 15 |
 
 Borrowing is **not part of a type**. Whether a variable owns its value or borrows it follows from how it was declared (sections 6 and 7). A return type says whether a function gives a new value (`own T`), a borrow (`T`) or a borrow for changing (`mut T`), section 7.6.
 
@@ -927,8 +927,8 @@ if (find(a, 8).isSome()) { ... }    // also `isNone()`
 - `Some(...)` and `None` are written without `Option::` (also in `match`). Their type comes from where they go (a return type, a typed variable, a parameter, the other side of `==`) or from the value: `x := Some(2.5);` is `Option<f64>`, but `x := None;` is an error ("cannot tell what `T` is") – write `Option<i32> x = None;` or `Option<i32>::None`.
 - Handling: `match` (both cases, or `_`), `try` (the function must return some `Option<...>`; `try` on a `Result` inside a function returning an `Option` and the other way round are errors), `.or(default)`, `.unwrap()` / `.expect("message")` (`None` stops the program), `.isSome()`, `.isNone()`. Unlike `Result`, an `Option` **can** be printed (`Some(3)`, `None`) and compared with `==` when `T` can.
 - `match` **borrows** the `Option` like any enum (§9.4): `Some(s)` reads the value and the `Option` stays usable. `try` and `.or()` use it up, like for `Result`.
-- **Copy or move – like `Result`:** `Option<T>` is a copy type when `T` is (`Option<i32>`, `Option<* const u8>`), otherwise a move type: `own Option<string> fn nickname(...)`, `n := own nickname("Robert");`.
-- **Instead of a null pointer:** `Option<* mut u8> p = Some(&mut buf[0]);` / `Option<* const u8> q = None;` – the pointer inside can be used only after `match` checks it is there.
+- **Copy or move – like `Result`:** `Option<T>` is a copy type when `T` is (`Option<i32>`, `Option<*const u8>`), otherwise a move type: `own Option<string> fn nickname(...)`, `n := own nickname("Robert");`.
+- **Instead of a null pointer:** `Option<*mut u8> p = Some(&mut buf[0]);` / `Option<*const u8> q = None;` – the pointer inside can be used only after `match` checks it is there.
 - `Option` cannot be redefined and cannot get an `impl` (it already has everything above).
 
 ---
@@ -1119,7 +1119,7 @@ foreach (x in mut it) { ... }             // an `Iterator` kept in a variable, b
 | Operators | Notes |
 |-----------|-------|
 | `f(x)`, `.`, `t.0`, `a[i]`, `a[lo..hi]`, `x++`, `x--` | calls, fields, tuple elements, indexes, slices, postfix |
-| `-x`, `!x`, `(T)x`, `++x`, `--x`, `mut x`, `own x`, `try x`, `&x`, `&mut x`, `*p`, `(* mut u32)a` | prefix (`(T)x` is a cast, §12.1; pointers §15) |
+| `-x`, `!x`, `(T)x`, `++x`, `--x`, `mut x`, `own x`, `try x`, `&x`, `&mut x`, `*p`, `(*mut u32)a` | prefix (`(T)x` is a cast, §12.1; pointers §15) |
 | `* / %` | |
 | `+ -` | `+` also joins texts (the result is a new `String`) |
 | `<< >>` | shifts (§14.5) |
@@ -1175,8 +1175,8 @@ A pointer holds the address of a value. It is meant for low-level code (buffers,
 
 ```
 mut x := 5;
-const* const i32 r = &x;   // address, read only – allowed anywhere
-const* mut i32 w = &mut x; // address, data may be written through it (x must be `mut`)
+*const i32 r = &x;         // address, read only – allowed anywhere
+*mut i32 w = &mut x;       // address, data may be written through it (x must be `mut`)
 unsafe {
     *w = 10;               // write through the pointer
     println("{0}", *r);             // read through the pointer: 10
@@ -1185,71 +1185,69 @@ unsafe {
 
 ### 15.1 Types and addresses
 
-- A pointer type is written **in front** of the type it points to and is **read left to right**, like in Rust, Go or Zig. Every `*` has `const` or `mut` glued in front of it, and so has the type pointed to – nothing is left out:
-  - the **first** `const*` / `mut*`: may the pointer itself change (point elsewhere)?
-  - every further `const*` / `mut*`: may the pointer at that level be changed through the one before it?
-  - `const` / `mut` in front of the type pointed to: may the data be written through the pointer?
-- `const` means the same everywhere in Flint: *cannot change* (§5.3). There is no new keyword.
-- Examples: `const* const i32`, `mut* mut u8`, `const* mut* const i32` (a pointer to a pointer variable), `const* const i32[4]` (a pointer to an array: the `*` applies to everything on its right), `(* mut i32)[4]` (an array of 4 pointers – the parentheses are needed; the first `*` of an element is bare, see below).
-- For a Rust programmer: `let mut pp: *mut *mut i32` is `mut* mut* mut i32 pp` – Rust's `let mut` moved into the type as the first qualifier. For a C programmer: `const int * const p` is `const* const i32 p`, read in the other direction.
+- A pointer type is written **in front** of the type it points to and is **read left to right**, like in Rust, Go or Zig: `*const T` is a pointer through which data is only read, `*mut T` one through which it may be written. The `*` and the `const` / `mut` behind it belong together and are written without a space.
+- The type is written the same way **everywhere**: in a variable, a parameter, a return type, a struct field, an array element, a type argument and a cast.
+- Whether the pointer itself may change (point elsewhere) is not part of the type. As for every other variable, `mut` in front of the declaration says it: `mut *const i32 p`. Without it the variable cannot point elsewhere, and nothing extra is written; its value does not have to be known when compiling (`*const i32 p = f();`).
+- A `const` that stands alone is always the keyword of a constant or a `const fn` (§5.3): `const *const u8 P = ...;` is a constant whose type is `*const u8`, `const *const T fn null<T>()` is a `const fn` that returns `*const T`.
+- Examples: `*const i32`, `*mut u8`, `*mut *const i32` (a pointer to a pointer variable), `*const i32[4]` (a pointer to an array: the `*` applies to everything on its right), `(*mut i32)[4]` (an array of 4 pointers – the parentheses are needed).
+- For a Rust programmer: `let mut pp: *mut *mut i32` is `mut *mut *mut i32 pp`. For a C programmer: `const int *const p` is `*const i32 p`, read in the other direction.
 - `&x` takes the address of a variable, a field or an array element: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (an element of a slice). Taking an address is **safe** and allowed anywhere.
 - `&` needs something stored in a variable: `&f()` or `&(1 + 2)` is a compile error ("store the value in a variable first"). A `const` has no address.
 - A pointer is a simple value: it is copied (`q := p`), can be stored in variables, fields, arrays and tuples, compared with `==` / `!=`, but not printed.
-- There is no `null`. A pointer variable needs a starting value like every variable; a pointer that may be missing is an `Option<* mut u8>` (§11.1).
-- The old postfix form (`i32*`, `i32* mut`, `mut u8* p`) is a compile error whose help shows the new form (`const* mut i32` on a variable, `* mut i32` in a field, `mut* const u8 p`). A pointer type without `const` / `mut` in front of the type pointed to (`const* i32`) is an error too.
+- There is no `null`. A pointer variable needs a starting value like every variable; a pointer that may be missing is an `Option<*mut u8>` (§11.1).
+- The old forms are compile errors whose help shows the new one: a qualifier in front of the `*` (`const* mut i32 p`, `mut* mut i32 p`), a space after the `*` (`* const i32`) and the `*` behind the type (`i32*`, `i32* mut`, `mut u8* p`). A pointer type without `const` / `mut` behind the `*` is an error too.
 
-### 15.2 What may change: `const*` / `mut*`
+### 15.2 What may change: `mut` in front and `*mut`
 
 | Declaration | Write `*p = ...` | Point elsewhere `p = ...` |
 |-------------|------------------|---------------------------|
-| `const* const i32 p = &x;` | no | no |
-| `mut* const i32 p = &x;` | no | yes |
-| `const* mut i32 p = &mut x;` | yes | no |
-| `mut* mut i32 p = &mut x;` | yes | yes |
+| `*const i32 p = &x;` | no | no |
+| `mut *const i32 p = &x;` | no | yes |
+| `*mut i32 p = &mut x;` | yes | no |
+| `mut *mut i32 p = &mut x;` | yes | yes |
 
-- For a pointer, the first `mut*` takes the place of `mut` in front of a variable: `mut const* const i32 p` is an error ("write `mut* const i32 p`"). Other types keep `i32 x` / `mut i32 x`.
-- **The type decides.** `const* const i32 p = &mut x;` is a read-only pointer (a writable one may always be used where a read-only one is expected). `const* mut i32 q = &x;` is an error: `&x` only reads ("this pointer is read-only, but data must be written through it here").
-- Without a type the address decides: `p := &x;` is `const* const i32`, `mut q := &mut x;` is `mut* mut i32` (`mut` in front of an inferred variable stays as for every other variable). Error messages show a type with a bare first `*` (`* const i32`), because whether a pointer may change belongs to the variable, not to the type.
-- `&mut x` needs a variable that can be changed (a `mut` local, a `mut*` pointer variable, a `mut` global, a `mut` parameter, a `mut` borrow).
-- The levels must match exactly: a `mut* const u8` variable cannot be passed where `const* mut* mut u8` is expected, otherwise a read-only pointer could be turned into a writable one. Only the outermost level may drop rights (`const* mut i32` where `const* const i32` is expected).
+- `mut` in front means the same as for every other variable (`mut i32 x`); the `const` / `mut` behind the `*` is about the data.
+- **The type decides.** `*const i32 p = &mut x;` is a read-only pointer (a writable one may always be used where a read-only one is expected). `*mut i32 q = &x;` is an error: `&x` only reads ("this pointer is read-only, but data must be written through it here").
+- Without a type the address decides: `p := &x;` is `*const i32`, `mut q := &mut x;` is `mut *mut i32` (`mut` in front of an inferred variable stays as for every other variable).
+- `&mut x` needs a variable that can be changed (a `mut` local, a `mut` global, a `mut` parameter, a `mut` borrow).
+- The levels must match exactly: a `mut *const u8` variable cannot be passed where `*mut *mut u8` is expected, otherwise a read-only pointer could be turned into a writable one. Only the outermost level may drop rights (`*mut i32` where `*const i32` is expected).
 
 Parameters, struct fields and return types use the same types:
 
 ```
-void fn fill(const* mut u8 buf, i32 n, u8 v) { ... }   // writes the data
-i32 fn sum(const* const i32 values, i32 n) { ... }      // only reads
-void fn take(mut* mut u8 out) { out = ...; }            // changes the caller's pointer
-struct Buffer { * mut u8 data; i32 length; }
-* mut u8 fn first(mut u8[] s) { return &mut s[0]; }
+void fn fill(*mut u8 buf, i32 n, u8 v) { ... }    // writes the data
+i32 fn sum(*const i32 values, i32 n) { ... }      // only reads
+void fn take(mut *mut u8 out) { out = ...; }      // changes the caller's pointer
+struct Buffer { *mut u8 data; i32 length; }
+*mut u8 fn first(mut u8[] s) { return &mut s[0]; }
 ```
 
-- A pointer is passed as it is: `fill(&mut data[0], 4, 7);`. Passing `&data[0]` to `const* mut u8 buf` is an error; passing `&mut x` to a read-only `const* const i32 p` is fine.
-- A `const*` **parameter cannot be pointed elsewhere** (`buf = buf + 1;` and `buf++` are errors). To walk through the data, copy it into a local variable: `mut* mut u8 p = buf;` and move that one.
-- A **`mut*` parameter** lends the caller's pointer variable, like `mut i32 x` (§8.1): it is called with `take(mut slot);` and assigning `out = ...` or `out++` in the function changes `slot`. The caller must pass a `mut*` variable (`take(&mut x)` is an error: "store the address in a `mut*` variable and pass `mut ptr`").
-- Pointing a `mut*` parameter to a local variable of the function (`out = &mut x;`) is a compile error: the caller would get the address of a variable that no longer exists when the function returns.
-- `mut` or `own` in front of a pointer type is an error (a returned pointer is a copy, a pointer never owns what it points to).
-- A `const fn` returning a pointer has a space after `const`: `pub const * const T fn null<T>()` (`const*` glued together is always the qualifier of a pointer).
-- **`const*` / `mut*` first is written only where a variable or a parameter is declared** (it plays the role of Rust's `let mut`). In a struct field, an array element, a return type, a cast or a type argument the first `*` is **bare**: `struct S { * mut u8 data; }`, `(* mut i32)[4]`, `* const u8 fn name()`, `(* mut u32)0x4000`, `Option<* mut u8>`. Writing `const*` / `mut*` there is an error with a hint, and a bare `*` on a variable or parameter is an error too. Whether a field or an element may be pointed elsewhere follows the variable that holds it, as in Rust: `mut s := S { p = &a }; s.p = &b;` (an error when `s` is not `mut`), `mut (* const i32)[2] ps = ...; ps[1] = &b;`. Inner levels always keep their `const*` / `mut*` (`* mut* const u8`).
+- A pointer is passed as it is: `fill(&mut data[0], 4, 7);`. Passing `&data[0]` to `*mut u8 buf` is an error; passing `&mut x` to a read-only `*const i32 p` is fine.
+- A **parameter without `mut` cannot be pointed elsewhere** (`buf = buf + 1;` and `buf++` are errors). To walk through the data, copy it into a local variable: `mut *mut u8 p = buf;` and move that one.
+- A **parameter with `mut` in front** (`mut *mut u8 out`) lends the caller's pointer variable, like `mut i32 x` (§8.1): it is called with `take(mut slot);` and assigning `out = ...` or `out++` in the function changes `slot`. The caller must pass a `mut` variable (`take(&mut x)` is an error: "store the address in a `mut` pointer variable and pass `mut ptr`").
+- Pointing such a parameter to a local variable of the function (`out = &mut x;`) is a compile error: the caller would get the address of a variable that no longer exists when the function returns.
+- `own` in front of a pointer type is an error (a pointer never owns what it points to), and so is `mut` in front of a returned pointer (it is a copy) or of a field.
+- Whether a field or an element may be pointed elsewhere follows the variable that holds it, as in Rust: `mut s := S { p = &a }; s.p = &b;` (an error when `s` is not `mut`), `mut (*const i32)[2] ps = ...; ps[1] = &b;`.
 
 ### 15.3 Using pointers: `*` and `unsafe`
 
 - `*p` reads the value, `*p = v;` writes it, also `*p += 1;`, `(*p)++`, `++(*p)`.
 - Fields and elements through a pointer: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).len`; methods: `(*p).sum()`, `(*p).bump()` (a `mut this` method needs a writable pointer).
 - `*` outside of `unsafe { ... }` is a compile error. `unsafe` is also needed for every use of a `static mut` (§5.3). An `unsafe` block is an ordinary block (with its own variables); it can be nested in any statement.
-- A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`println("{0}", *p)`, `(*p).name.len()`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
+- A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`println("{0}", *p)`, `(*p).name.len()`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(*mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
 - `*x` on something that is not a pointer is an error ("a borrowed value is used directly"), except on a type with `impl Deref` (`Box`, the guard of a `Mutex`): there `*b` is safe and needs no `unsafe` (§16.7).
 
 ### 15.4 Pointer arithmetic
 
-- `p + n` and `p - n` (n of any integer type) point n **elements** further or back; `p++`, `p--`, `p += n` work on a pointer variable declared with `mut*` first (or `mut p := ...`). The kind (read-only / writable) stays.
+- `p + n` and `p - n` (n of any integer type) point n **elements** further or back; `p++`, `p--`, `p += n` work on a pointer variable declared with `mut` in front (`mut *mut u8 p = ...`, `mut p := ...`). The kind (read-only / writable) stays.
 - `n + p`, `p - q` (the distance of two pointers) and `<` / `>` on pointers are not supported (yet).
 
 ### 15.5 Fixed addresses
 
-`(* const u32)0x40021000` turns an integer address into a pointer (for hardware registers). `(* const u32)addr` is read-only, `(* mut u32)addr` is writable.
+`(*const u32)0x40021000` turns an integer address into a pointer (for hardware registers). `(*const u32)addr` is read-only, `(*mut u32)addr` is writable.
 
 ```
-const const* mut u32 GPIOA_ODR = (* mut u32)0x4001080C;   // a global holding a register address
+const *mut u32 GPIOA_ODR = (*mut u32)0x4001080C;   // a global holding a register address
 ```
 
 ### 15.5a Casts of pointers
@@ -1258,20 +1256,20 @@ Like Rust's `as`, a pointer can be cast to another pointer type and to a number:
 
 ```
 mut u32 x = 0x01020304;
-const* const u32 p = &x;
-const* const u8 b = (* const u8)p;   // the same address, read as bytes
+*const u32 p = &x;
+*const u8 b = (*const u8)p;         // the same address, read as bytes
 usize a = (usize)p;                  // the address as a number
-v := (* mut void)&mut x;             // e.g. for C code that takes `void*`
+v := (*mut void)&mut x;             // e.g. for C code that takes `void*`
 unsafe {
     println("{0}", *b);                       // 4 on a little-endian machine
-    const* mut u32 m = (* mut u32)p; // const -> mut: only inside `unsafe`
+    *mut u32 m = (*mut u32)p;       // const -> mut: only inside `unsafe`
 }
 ```
 
-- `(* T)p` – another type pointed to (any type, also `void`); the address stays. Reading through it is in `unsafe` as always; reading a value as another type than the one stored is the programmer's responsibility (as in Rust).
-- Dropping rights (`mut` → `const`) is always allowed. **Adding `mut` at any level** (`(* mut i32)p` of a `* const i32`, `(* const* mut i32)pp`) makes read-only data writable, so it is allowed **only inside `unsafe`** (Rust allows it anywhere), and **only for data inside a type with `InnerMut`** (§16.7): the pointer is made from a place that passes through such a value (`(* mut T)&this.value` in a method of the type, `(* mut M)this.mutex` where `M` has it), or points to such a value. Other read-only data never becomes writable, also not in `unsafe` (in Rust writing it is undefined behaviour). Outside `unsafe` and for other data it is an error with a hint.
+- `(*const T)p`, `(*mut T)p` – another type pointed to (any type, also `void`); the address stays. Reading through it is in `unsafe` as always; reading a value as another type than the one stored is the programmer's responsibility (as in Rust).
+- Dropping rights (`mut` → `const`) is always allowed. **Adding `mut` at any level** (`(*mut i32)p` of a `*const i32`, `(*const *mut i32)pp`) makes read-only data writable, so it is allowed **only inside `unsafe`** (Rust allows it anywhere), and **only for data inside a type with `InnerMut`** (§16.7): the pointer is made from a place that passes through such a value (`(*mut T)&this.value` in a method of the type, `(*mut M)this.mutex` where `M` has it), or points to such a value. Other read-only data never becomes writable, also not in `unsafe` (in Rust writing it is undefined behaviour). Outside `unsafe` and for other data it is an error with a hint.
 - `(usize)p` (any integer type) gives the address; with a smaller type it is cut like other integer casts. An integer becomes a pointer as in 15.5. A pointer cannot be cast to a float or `bool`.
-- In the interpreter (no real memory): a cast pointer can be stored, compared and cast back to the real type; reading a number (or `char`, `bool`) as another of the same size gives the same bits as in a compiled program (`*(* const char)&n`; a `char` or `bool` that is not valid stops with a runtime error), reading other values or moving the pointer as another type, and `(usize)` of a pointer to a variable, stop with a runtime error (they work in a compiled program). Pointers made from numbers keep their number.
+- In the interpreter (no real memory): a cast pointer can be stored, compared and cast back to the real type; reading a number (or `char`, `bool`) as another of the same size gives the same bits as in a compiled program (`*(*const char)&n`; a `char` or `bool` that is not valid stops with a runtime error), reading other values or moving the pointer as another type, and `(usize)` of a pointer to a variable, stop with a runtime error (they work in a compiled program). Pointers made from numbers keep their number.
 
 ### 15.6 Limits of the interpreter
 
@@ -1279,7 +1277,7 @@ The interpreter has no real memory, so a pointer remembers a variable and the pl
 
 - using a pointer to a variable that no longer exists (the function returned, the block ended) – "dangling pointer";
 - moving a pointer outside its array (`*(p + 3)` on an array of 3) or moving a pointer to a single variable at all (`*(&x + 1)`);
-- using a fixed address with `*` (`(* const u32)0x40021000` can be stored, moved and compared, but not read or written).
+- using a fixed address with `*` (`(*const u32)0x40021000` can be stored, moved and compared, but not read or written).
 
 ### 15.7 Storage without values: `undefined`
 
@@ -1517,7 +1515,7 @@ A struct with `impl Comparable` / `impl Equatable` / `impl Printable` can use th
 struct Counter { u32 hits; }
 impl InnerMut for Counter { }
 impl Counter {
-    void fn hit(this) { unsafe { atomicAdd((* mut u32)&this.hits, 1, Ordering::Relaxed); } }
+    void fn hit(this) { unsafe { atomicAdd((*mut u32)&this.hits, 1, Ordering::Relaxed); } }
 }
 static Counter C = Counter { hits = 0 };     // a plain `static`, changed by C.hit()
 ```
@@ -1796,12 +1794,12 @@ All functions of `std::math` are `const fn`, so they can be used in `const` and 
 **Threads in the runtime** (the base of `std::thread`, §17.9): the C runtime has `u64 flint_thread_spawn(start, arg)` (starts an OS thread that calls `start(arg)`; 0 when it could not start), `flint_thread_join(handle)` (waits until the thread ends, then frees the handle), `flint_thread_detach(handle)` (the thread runs on by itself, frees the handle) and `flint_thread_yield()`; pthreads on Linux/macOS (programs are linked with `-pthread`), `CreateThread` on Windows. Like every C function anyone can declare and call them, with an `extern "C"` start function (§18.2). The interpreter does not run threads yet.
 
 ```
-extern "C" u64 fn flint_thread_spawn(extern "C" void fn(const* mut void) start, const* mut void arg);
+extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
 extern "C" void fn flint_thread_join(u64 handle);
 
 static Atomic<i32> HITS = own Atomic::new(0);
 
-extern "C" void fn work(const* mut void arg) { HITS += 1; }
+extern "C" void fn work(*mut void arg) { HITS += 1; }
 
 void fn main() {
     unsafe {
@@ -2231,7 +2229,7 @@ flint run / flint build      without a file: the main file of flint.toml (18.4)
 
 - `flint build main.fl` writes LLVM IR as text (one `.ll` per module) into `build/` next to the file, calls the installed `clang` to compile each module to an object file (`clang -c`) and links them into `main` (`main.exe` on Windows). No LLVM library is linked into Flint. `FLINT_CLANG` may name the clang program. On Windows clang needs a linker: Visual Studio Build Tools (MSVC) or MinGW.
 - **Incremental:** `build/cache.txt` keeps, for every module, a hash of its source, a hash of its interface (signatures of its functions) and the interface hashes of the modules it `use`s. A module is compiled again only when its source changed, its `.o` is missing, or a module it uses changed its interface. The whole program is still checked every time; at the end all `.o` files are linked.
-- **Supported so far (steps 1–9):** `void fn main()` / `i32 fn main()` (exit code), functions with number/`bool` parameters (`T x` copied, `mut T x` = the caller's variable, call `f(mut x)`) returning a number, `bool` or `void`, recursion, calls also between modules (`module::fn()`); (step 4) structs and `copy struct` with methods (`impl`, `this`/`mut this`/`own this`, `Type::fn()`), struct parameters and results (`own T fn` new value, `T fn` borrow), tuples (`t.0`, `a, b := t;`), fixed arrays incl. 2D, `[v; n]`, indexing with bounds check, `$`, `.len`, slices `a[1..3]`/`a[0..<2]` and slice parameters `i32[]`/`mut i32[]`, `foreach (x in a)`/`foreach (mut x in a)`, `.copy()`, borrows `v := mut p` and rebinding; (step 5) enums with and without data (`: u8`, default variant, methods in `impl`), `match` (also `_`, short and named patterns), `(Status)n` and `(u8)s`, `==` and `print` of enums without data, `Option<T>` (`Some`/`None`), `Result<T, E>` (`Ok`/`Err`), `try`, `.or()`, `.unwrap()`, `.isSome()`/`.isNone()`/`.isOk()`/`.isErr()` (the type of `None`/`Ok`/`Err` comes from the place it goes to); (step 6) generic functions, structs and `impl`s, also with number parameters (`Stack<T, usize N>`, `sum<usize N>(i32[N] v)`), type arguments written or found from the values, traits with `impl Trait for`, default methods, `Comparable`/`Equatable` on structs (`<`, `==`); (step 7) pointers in `unsafe`: `&x`, `&mut x`, `&a[i]`, `*p`, writing `*p = v`, `(*p).x`, `(*p)++`, `p + n`, `p - n`, `p++`, `==`/`!=`, fixed addresses `(* const u32)0x4000`, pointer parameters, results and fields (`const* mut u8 buf`, `mut* mut u8 slot` with `f(mut p)`), arrays of pointers; (step 8) `string` (text literals, parameters, results, `==`, `<`, `+`), `String` (`String::from`, `append`, `len()`, a `String` lent where a `string` is read), `Box<T>`, `List<T>` (`push`, `pop`, `insert`, `remove`, `clear`, `list[i]`, `list.len()`, slices, `foreach`, `List<T>::of`), `impl Drop`, `x.copy()` with new heap memory, `toString()`, `string::format`, `print`/`panic` with a format text, `Printable` with `Writer`, `T::parse(text)`, `Status::from(n)`, printing and `==` of arrays, tuples, enums with data, `Option` and `Result`; (step 9) `const`, `static`, `static mut` (in `unsafe`), `const fn`, type aliases, global values set before `main` starts (module order), lambdas and functions as values (`f := i32 fn(i32 x) => x * 3;`, function parameters), `std::heapless` (`List<T, N>`, `String<N>`, `Set<E>`, `tryPush` …), `E::count()`, `E::fromIndex(i)`, `e.index()`, `[undefined; N]`, `Iterable`/`Sliceable` in `foreach` and slices. Not yet: `? :` with values that own heap memory. Heap memory comes from `malloc`; every owned value is cleaned up where the interpreter cleans it up (end of its block, `return`, `break`, a new value assigned, a value given away is not cleaned up twice), in the same order, so `impl Drop` prints the same. `std::heap` is compiled as its own module (`build/std.heap.o`). Generic code is compiled for each combination of types in every module that uses it (`linkonce_odr`, the linker keeps one copy); integer types up to 64 bits, `f32`, `f64`, `bool`, `char`; local variables (`x := …`, `i32 x = …`, set later, local `const`), `=` and `+=` etc., `++`/`--`, all operators incl. `? :` and short-circuit `&&`/`||`, casts; `if`/`else`, `while`, `do … while`, `for`, `foreach (i in a..b)`, `break`, `continue`, `return`; `print` of a text literal, number or `bool` (same output as `flint run`). Integer overflow and division by zero stop the program with `runtime error: … (at file:line:col)` and exit code 1, like the interpreter. A small C runtime (`build/flint_rt.c`) is compiled once. Everything else is a compile error "… is not yet supported by the native compiler" in `flint build` (`flint run` then uses the interpreter).
+- **Supported so far (steps 1–9):** `void fn main()` / `i32 fn main()` (exit code), functions with number/`bool` parameters (`T x` copied, `mut T x` = the caller's variable, call `f(mut x)`) returning a number, `bool` or `void`, recursion, calls also between modules (`module::fn()`); (step 4) structs and `copy struct` with methods (`impl`, `this`/`mut this`/`own this`, `Type::fn()`), struct parameters and results (`own T fn` new value, `T fn` borrow), tuples (`t.0`, `a, b := t;`), fixed arrays incl. 2D, `[v; n]`, indexing with bounds check, `$`, `.len`, slices `a[1..3]`/`a[0..<2]` and slice parameters `i32[]`/`mut i32[]`, `foreach (x in a)`/`foreach (mut x in a)`, `.copy()`, borrows `v := mut p` and rebinding; (step 5) enums with and without data (`: u8`, default variant, methods in `impl`), `match` (also `_`, short and named patterns), `(Status)n` and `(u8)s`, `==` and `print` of enums without data, `Option<T>` (`Some`/`None`), `Result<T, E>` (`Ok`/`Err`), `try`, `.or()`, `.unwrap()`, `.isSome()`/`.isNone()`/`.isOk()`/`.isErr()` (the type of `None`/`Ok`/`Err` comes from the place it goes to); (step 6) generic functions, structs and `impl`s, also with number parameters (`Stack<T, usize N>`, `sum<usize N>(i32[N] v)`), type arguments written or found from the values, traits with `impl Trait for`, default methods, `Comparable`/`Equatable` on structs (`<`, `==`); (step 7) pointers in `unsafe`: `&x`, `&mut x`, `&a[i]`, `*p`, writing `*p = v`, `(*p).x`, `(*p)++`, `p + n`, `p - n`, `p++`, `==`/`!=`, fixed addresses `(*const u32)0x4000`, pointer parameters, results and fields (`*mut u8 buf`, `mut *mut u8 slot` with `f(mut p)`), arrays of pointers; (step 8) `string` (text literals, parameters, results, `==`, `<`, `+`), `String` (`String::from`, `append`, `len()`, a `String` lent where a `string` is read), `Box<T>`, `List<T>` (`push`, `pop`, `insert`, `remove`, `clear`, `list[i]`, `list.len()`, slices, `foreach`, `List<T>::of`), `impl Drop`, `x.copy()` with new heap memory, `toString()`, `string::format`, `print`/`panic` with a format text, `Printable` with `Writer`, `T::parse(text)`, `Status::from(n)`, printing and `==` of arrays, tuples, enums with data, `Option` and `Result`; (step 9) `const`, `static`, `static mut` (in `unsafe`), `const fn`, type aliases, global values set before `main` starts (module order), lambdas and functions as values (`f := i32 fn(i32 x) => x * 3;`, function parameters), `std::heapless` (`List<T, N>`, `String<N>`, `Set<E>`, `tryPush` …), `E::count()`, `E::fromIndex(i)`, `e.index()`, `[undefined; N]`, `Iterable`/`Sliceable` in `foreach` and slices. Not yet: `? :` with values that own heap memory. Heap memory comes from `malloc`; every owned value is cleaned up where the interpreter cleans it up (end of its block, `return`, `break`, a new value assigned, a value given away is not cleaned up twice), in the same order, so `impl Drop` prints the same. `std::heap` is compiled as its own module (`build/std.heap.o`). Generic code is compiled for each combination of types in every module that uses it (`linkonce_odr`, the linker keeps one copy); integer types up to 64 bits, `f32`, `f64`, `bool`, `char`; local variables (`x := …`, `i32 x = …`, set later, local `const`), `=` and `+=` etc., `++`/`--`, all operators incl. `? :` and short-circuit `&&`/`||`, casts; `if`/`else`, `while`, `do … while`, `for`, `foreach (i in a..b)`, `break`, `continue`, `return`; `print` of a text literal, number or `bool` (same output as `flint run`). Integer overflow and division by zero stop the program with `runtime error: … (at file:line:col)` and exit code 1, like the interpreter. A small C runtime (`build/flint_rt.c`) is compiled once. Everything else is a compile error "… is not yet supported by the native compiler" in `flint build` (`flint run` then uses the interpreter).
 - clang is looked for in `FLINT_CLANG`, then on PATH, then (Windows) in `C:\Program Files\LLVM\bin`.
 - **Unused code is left out:** every function and value is compiled into its own section (`-ffunction-sections -fdata-sections`) and the linker drops the ones nothing uses (`--gc-sections` on Linux and for chips, `-dead_strip` on macOS, `/OPT:REF` on Windows with MSVC), like Rust and C. So the standard library costs only what the program calls (a `println("x")` program has none of `std::core`'s text methods). Kept even when nothing in the program uses them: `#[unsafe(export)]` functions and statics (C or the chip may call them) and everything with `#[unsafe(section(...))]` (`@llvm.used`, like Rust's `#[used]`). The entry point comes from the linker (`ENTRY(...)` in a linker script). Startup code and interrupt vectors written with `asm(".section ...")` stay when the linker script keeps their section (`KEEP(*(.vectors))`, as in C), and what they jump to stays with them. Text literals share one section and stay.
 - **Options:** `--release` compiles with `-O3` into `build/release/` (default is a debug build `-O0 -g` in `build/`); `--target=<triple>` (e.g. `--target=aarch64-linux-gnu`) compiles for another platform into `build/<triple>/` (clang needs that platform's C library and linker). `-o file` names the program.
@@ -2243,8 +2241,8 @@ Native programs can call functions of C libraries (and of any language that expo
 
 ```
 extern "C" f64 fn sqrt(f64 x);          // a C function: no body, ends with `;`
-extern "C" void fn grow(const* mut Pt p, i32 by);
-extern "C" * const u8 fn getenv(const* const u8 name);
+extern "C" void fn grow(*mut Pt p, i32 by);
+extern "C" *const u8 fn getenv(*const u8 name);
 
 extern "C" struct Pt {                   // fields laid out like the C struct
     i32 x;
@@ -2262,9 +2260,9 @@ void fn main() {
 }
 ```
 
-- Parameters and results: integer types up to 64 bits, `f32`, `f64`, `bool`, pointers (to these types, to `void` or to `extern "C"` structs); result also `void`. Arguments are passed by value: no `mut`/`own` parameters, structs and arrays are passed as pointers (`const* const Pt p`, `const* mut Pt p`, `&p`, `&mut p`). The C name is the name of the declaration (also inside a module: `extern "C"` in `game/audio.fl` calls the C function `play`, not `game::audio::play`).
+- Parameters and results: integer types up to 64 bits, `f32`, `f64`, `bool`, pointers (to these types, to `void` or to `extern "C"` structs); result also `void`. Arguments are passed by value: no `mut`/`own` parameters, structs and arrays are passed as pointers (`*const Pt p`, `*mut Pt p`, `&p`, `&mut p`). The C name is the name of the declaration (also inside a module: `extern "C"` in `game/audio.fl` calls the C function `play`, not `game::audio::play`).
 - A C function cannot be used as a value (wrap it in a Flint function).
-- **Flint functions that C calls** (callbacks, like Rust's `extern "C" fn` with a body): `extern "C" i32 fn byValue(const* const void a, const* const void b) { ... }` is an ordinary Flint function (checked like any other, works in the interpreter too) that uses C's calling convention, so C can call it. Its parameters and result follow the rules above. As a value its type is a **C function type** `extern "C" i32 fn(const* const void, const* const void)`, which is a type C knows (a parameter of a C function, a field of an `extern "C"` struct); `extern "C"` in front of a function type belongs to its outermost `fn`, as in a declaration. A Flint function type and a C function type are different types: a lambda or a plain Flint function cannot be given to C. Calling a value of a C function type from Flint needs no `unsafe` (like Rust). The name is not exported to C (C gets the function only as a value), unless it is exported:
+- **Flint functions that C calls** (callbacks, like Rust's `extern "C" fn` with a body): `extern "C" i32 fn byValue(*const void a, *const void b) { ... }` is an ordinary Flint function (checked like any other, works in the interpreter too) that uses C's calling convention, so C can call it. Its parameters and result follow the rules above. As a value its type is a **C function type** `extern "C" i32 fn(*const void, *const void)`, which is a type C knows (a parameter of a C function, a field of an `extern "C"` struct); `extern "C"` in front of a function type belongs to its outermost `fn`, as in a declaration. A Flint function type and a C function type are different types: a lambda or a plain Flint function cannot be given to C. Calling a value of a C function type from Flint needs no `unsafe` (like Rust). The name is not exported to C (C gets the function only as a value), unless it is exported:
 - **Attributes** `#[unsafe(...)]` before a top-level function or `static` tell the linker something the compiler cannot check, so (as in Rust 2024) they are always written with `unsafe`. Each attribute is `name` or `name("value")`; one per `#[...]`, several may follow each other. Without `unsafe`, unknown, twice, or before anything else = error.
   - `#[unsafe(export)]` (Rust's `#[unsafe(no_mangle)]`): C sees the item under its plain name, without the module path: `#[unsafe(export)] extern "C" void fn app_main() { ... }` (e.g. the entry point a boot loader or SDK calls, or a function of a library written in Flint), `#[unsafe(export)] static Desc app_desc = ...;`. A function must be `extern "C"` with a body. All exported names share C's one name space: the same name exported twice is an error, and `main` cannot be exported (the native program gives C its own `main`). Flint code uses an exported item as usual; `pub` still decides whether other Flint modules see it.
   - `#[unsafe(section(".iram1"))]` (Rust's `#[unsafe(link_section = "...")]`): the function's code or the static's storage goes into that linker section (needed on microcontrollers: code in RAM, a descriptor the boot loader looks for). Not on `const` (no storage), C functions without a body or generic functions. A static in a section must have a value the native compiler can store as data.
@@ -2275,29 +2273,29 @@ void fn main() {
   - The text is the target's own assembler syntax (on x86 currently AT&T, Rust uses Intel). Only native programs run it; the interpreter reports an error.
 
 ```
-extern "C" void fn qsort(const* mut void base, u64 n, u64 size, extern "C" i32 fn(const* const void, const* const void) cmp);
+extern "C" void fn qsort(*mut void base, u64 n, u64 size, extern "C" i32 fn(*const void, *const void) cmp);
 
-extern "C" i32 fn byValue(const* const void a, const* const void b) {
+extern "C" i32 fn byValue(*const void a, *const void b) {
     unsafe {
-        x := *(* const i32)a;
-        y := *(* const i32)b;
+        x := *(*const i32)a;
+        y := *(*const i32)b;
         return x < y ? -1 : (x > y ? 1 : 0);
     }
 }
 
 void fn main() {
     mut i32[5] v = [5, 3, 9, 1, 7];
-    unsafe { qsort((* mut void)&mut v, 5, 4, byValue); }
+    unsafe { qsort((*mut void)&mut v, 5, 4, byValue); }
     println("{0}", v);                            // [1, 3, 5, 7, 9]
 }
 ```
-- `...` at the end of the parameters: more arguments may follow, like C's `printf`: `extern "C" i32 fn printf(const* const u8 fmt, ...);`, `printf(f.cText(), n, 2.5, s.cText())`. The extra arguments are numbers, `bool` or pointers, widened as in C (small integers and `bool` to `int`, `f32` to `double`); text is passed with `cText()`.
-- Pointers to nothing, like Rust's `std::ptr`: `use std::ptr;` then `ptr::null<T>()` (a `* const T`) and `ptr::nullMut<T>()` (a `* mut T`); the type may be left out where it is known (`const* mut u8 p = ptr::nullMut();`, an argument). `p.isNull()` tells whether a pointer is one (also in the interpreter).
+- `...` at the end of the parameters: more arguments may follow, like C's `printf`: `extern "C" i32 fn printf(*const u8 fmt, ...);`, `printf(f.cText(), n, 2.5, s.cText())`. The extra arguments are numbers, `bool` or pointers, widened as in C (small integers and `bool` to `int`, `f32` to `double`); text is passed with `cText()`.
+- Pointers to nothing, like Rust's `std::ptr`: `use std::ptr;` then `ptr::null<T>()` (a `*const T`) and `ptr::nullMut<T>()` (a `*mut T`); the type may be left out where it is known (`*mut u8 p = ptr::nullMut();`, an argument). `p.isNull()` tells whether a pointer is one (also in the interpreter).
 - `ptr::read(p)` gives the value at `p` without taking it out (a bitwise copy, Rust's `ptr::read`), `ptr::write(p, own v)` puts a value there without cleaning up the old one (Rust's `ptr::write`). Only inside `unsafe`: afterwards exactly one of the two copies may be used or cleaned up. Like the atomic functions, these two are provided by the compiler; everything else is written over them.
 - `std::mem` (`use std::mem;`), plain Flint over `ptr::read`/`ptr::write` like in Rust: `mem::swap(mut a, mut b)` exchanges two values, `mem::replace(mut place, own v)` puts `v` there and gives back the old value, `mem::take(mut place)` gives the value back and leaves `T::default()` there (`T : Default`).
-- **Volatile access** (registers of a chip), like Rust's `p.read_volatile()` / `p.write_volatile(v)`: `unsafe { GPIO_OUT.writeVolatile(1 << 8); u32 v = GPIO_IN.readVolatile(); }`. Each call is exactly one load or store that the optimizer never leaves out, repeats or merges. For numbers, `bool` and pointers; `writeVolatile` needs a `* mut` pointer. Only inside `unsafe`.
+- **Volatile access** (registers of a chip), like Rust's `p.read_volatile()` / `p.write_volatile(v)`: `unsafe { GPIO_OUT.writeVolatile(1 << 8); u32 v = GPIO_IN.readVolatile(); }`. Each call is exactly one load or store that the optimizer never leaves out, repeats or merges. For numbers, `bool` and pointers; `writeVolatile` needs a `*mut` pointer. Only inside `unsafe`.
 - `extern "C" struct` (also `extern "C" copy struct`): fields only numbers, `bool`, pointers, fixed arrays and other `extern "C"` structs, in the C order and alignment.
-- Text: `s.cText()` of a `String` gives `* const u8` to its bytes followed by a 0 byte (valid until the `String` changes or is dropped); `String::fromC(p)` (only in `unsafe`) copies C text that ends with a 0 byte into a new `String`.
+- Text: `s.cText()` of a `String` gives `*const u8` to its bytes followed by a 0 byte (valid until the `String` changes or is dropped); `String::fromC(p)` (only in `unsafe`) copies C text that ends with a 0 byte into a new `String`.
 - Linking (`flint build` and `flint run`): `--link FILE` adds a library (`.a`, `.lib`), an object file (`.o`, `.obj`) or C source (`.c`, compiled by clang); `-l NAME` links a library by name (`-l m` = libm on Linux, `-l foo` = `libfoo.a` / `foo.lib`), `-L DIR` adds a folder where `-l` looks. A Rust library: `crate-type = ["staticlib"]`, `--link target/release/libname.a` (Windows `name.lib`; Rust's standard library may need system libraries, e.g. `-l ws2_32 -l userenv -l ntdll` on Windows).
 - Example: `examples/native_c/` (`flint run examples/native_c/main.fl --link examples/native_c/geo.c -l m`).
 - Planned: structs by value, C function types in `use c` headers, library names in the source or a project file, a generator of declarations from `.h` files.
@@ -2312,7 +2310,7 @@ use c "sqlite3.h" as sql;                // `as` gives the module a name (defaul
 use c "math.h";
 
 void fn main() {
-    mut* mut sql::sqlite3 db = ptr::nullMut();
+    mut *mut sql::sqlite3 db = ptr::nullMut();
     mut name := own String::from(":memory:");
     unsafe {
         println("{0}", math::sqrt(2.0));
@@ -2322,7 +2320,7 @@ void fn main() {
 ```
 
 - What is imported: functions (as `pub extern "C"`, called inside `unsafe`), structs (`extern "C" struct` with their fields; a struct whose fields are not in the header or cannot be used, e.g. with bit fields or unions inside, has no fields: only pointers to it are used), enum values and object-like `#define` constants of numbers, simple expressions (`(1 << 3)`) and texts (`const`), and `typedef` names of numbers and structs (`pub type uLong = u64;`).
-- Types: `char` → `u8` (text is `* const u8`, see `cText()`/`String::fromC`), `int` → `i32`, `long` → `i64` (`i32` on Windows), `size_t` → `u64`, `const T*` → `* const T`, `T*` → `* mut T`, `T**` → `* mut* mut T` (a parameter starts with `const*`: `const* mut T p`), enums → `i32`, function pointers → `* mut void` (pass `ptr::nullMut()` for none).
+- Types: `char` → `u8` (text is `*const u8`, see `cText()`/`String::fromC`), `int` → `i32`, `long` → `i64` (`i32` on Windows), `size_t` → `u64`, `const T*` → `*const T`, `T*` → `*mut T`, `T**` → `*mut *mut T`, enums → `i32`, function pointers → `*mut void` (pass `ptr::nullMut()` for none).
 - Variadic functions (`printf`) are imported with `...`. The Windows C runtime (UCRT) defines `printf` and its relatives only `inline` in `stdio.h`; to use them, ask for the real functions like Rust's `libc` crate does: `defines = ["_NO_CRT_STDIO_INLINE"]` and `libs = ["legacy_stdio_definitions"]` in `[c]` of `flint.toml` (18.4).
 - Not imported (with the reason, shown when the name is used): functions with structs or unions by value or `long double`, `static`/`inline` functions, macros with parameters, global variables of the library. Names that start with `_` are left out.
 - The header is looked for in the folder of the file, the project folder, folders given with `-I DIR` (`flint run/build/check -I include`, or the environment variable `FLINT_CFLAGS`), and clang's system folders. The library itself is linked as in 18.2 (`-l sqlite3`, `--link file.c`).
@@ -2397,7 +2395,7 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 6. Syntax of future explicit lifetime annotations
 7. Whether method receivers should be marked at the call (`mut list.push(1)`, `own jan.retire()`); now they are not
 9. Whether `mut` parameters of simple types (`void fn inc(mut i32 x)`) stay, or are replaced by pointers
-10. A null pointer: there is none; a pointer that may be missing is an `Option<* const u8>` (§11.1). Open: whether `Option<* const T>` should be as small as a plain pointer (address 0 meaning `None`, as in Rust) when compiled
+10. A null pointer: there is none; a pointer that may be missing is an `Option<*const u8>` (§11.1). Open: whether `Option<*const T>` should be as small as a plain pointer (address 0 meaning `None`, as in Rust) when compiled
 
 ---
 

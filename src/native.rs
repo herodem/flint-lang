@@ -4569,10 +4569,10 @@ impl<'a> Gen<'a> {
                 Ok((self.load(&a, &t), t))
             }
             Expr::PtrCast { ty, inner } => {
-                // `(* mut u32)0x40021000`: a fixed address.
+                // `(*mut u32)0x40021000`: a fixed address.
                 let Some(t @ Ty::Ptr(_)) = self.ty_of(&ty.0) else { return self.fail(&ty.1, "a pointer of this type") };
                 let (v, from) = self.expr(inner)?;
-                // `(* const u8)p` – another pointer type: the same address.
+                // `(*const u8)p` – another pointer type: the same address.
                 if let Ty::Ptr(_) = from {
                     return Ok((v, t));
                 }
@@ -4943,7 +4943,7 @@ impl<'a> Gen<'a> {
         }
         let target = self.call_target(callee, args).or_else(|| {
             // A generic function whose type arguments come only from the place
-            // the result goes to: `u8* mut p = ptr::nullMut();`.
+            // the result goes to: `*mut u8 p = ptr::nullMut();`.
             let (Expr::Var(n), Some(h)) = (&callee.0, hint.as_ref()) else { return None };
             let g = self.ctx.gfns.get(n)?;
             let mut env = Vec::new();

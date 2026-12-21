@@ -23,21 +23,21 @@ use std::io::{Error, ErrorKind, Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-extern "C" i64 fn flint_fs_open(const* const u8 path, i64 len, i32 flags);
-extern "C" i64 fn flint_fs_read(i64 handle, const* mut u8 buf, i64 len);
-extern "C" i64 fn flint_fs_write(i64 handle, const* const u8 buf, i64 len);
+extern "C" i64 fn flint_fs_open(*const u8 path, i64 len, i32 flags);
+extern "C" i64 fn flint_fs_read(i64 handle, *mut u8 buf, i64 len);
+extern "C" i64 fn flint_fs_write(i64 handle, *const u8 buf, i64 len);
 extern "C" i64 fn flint_fs_seek(i64 handle, i64 offset, i32 whence);
 extern "C" i32 fn flint_fs_close(i64 handle);
 extern "C" i32 fn flint_fs_sync(i64 handle);
 extern "C" i32 fn flint_fs_set_len(i64 handle, i64 len);
-extern "C" i32 fn flint_fs_fstat(i64 handle, const* mut i64 out);
-extern "C" i32 fn flint_fs_stat(const* const u8 path, i64 len, i32 follow, const* mut i64 out);
-extern "C" i32 fn flint_fs_mkdir(const* const u8 path, i64 len);
-extern "C" i32 fn flint_fs_rmdir(const* const u8 path, i64 len);
-extern "C" i32 fn flint_fs_unlink(const* const u8 path, i64 len);
-extern "C" i32 fn flint_fs_rename(const* const u8 from, i64 fromLen, const* const u8 to, i64 toLen);
-extern "C" i64 fn flint_fs_opendir(const* const u8 path, i64 len);
-extern "C" i64 fn flint_fs_readdir(i64 dir, const* mut u8 buf, i64 cap, const* mut i64 kind);
+extern "C" i32 fn flint_fs_fstat(i64 handle, *mut i64 out);
+extern "C" i32 fn flint_fs_stat(*const u8 path, i64 len, i32 follow, *mut i64 out);
+extern "C" i32 fn flint_fs_mkdir(*const u8 path, i64 len);
+extern "C" i32 fn flint_fs_rmdir(*const u8 path, i64 len);
+extern "C" i32 fn flint_fs_unlink(*const u8 path, i64 len);
+extern "C" i32 fn flint_fs_rename(*const u8 from, i64 fromLen, *const u8 to, i64 toLen);
+extern "C" i64 fn flint_fs_opendir(*const u8 path, i64 len);
+extern "C" i64 fn flint_fs_readdir(i64 dir, *mut u8 buf, i64 cap, *mut i64 kind);
 extern "C" void fn flint_fs_closedir(i64 dir);
 
 // ---------------------------------------------------------------- helpers

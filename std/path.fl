@@ -17,7 +17,7 @@
 use std::heap::String;
 
 extern "C" i32 fn flint_os_windows();
-extern "C" i32 fn flint_fs_stat(const* const u8 path, i64 len, i32 follow, const* mut i64 out);
+extern "C" i32 fn flint_fs_stat(*const u8 path, i64 len, i32 follow, *mut i64 out);
 
 /// Whether the program runs on Windows (`\` separates parts too).
 bool fn windows() {

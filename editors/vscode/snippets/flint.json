@@ -303,21 +303,21 @@
   "pointer": {
     "prefix": "ptr",
     "body": [
-      "const* const ${1:i32} ${2:p} = &${3:x};"
+      "*const ${1:i32} ${2:p} = &${3:x};"
     ],
     "description": "Read-only pointer to a variable"
   },
   "pointer mut": {
     "prefix": "ptrmut",
     "body": [
-      "const* mut ${1:i32} ${2:p} = &mut ${3:x};"
+      "*mut ${1:i32} ${2:p} = &mut ${3:x};"
     ],
-    "description": "Pointer through which data may be written (`const* mut`)"
+    "description": "Pointer through which data may be written (`*mut`)"
   },
   "pointer walk": {
     "prefix": "ptrwalk",
     "body": [
-      "mut* mut ${1:u8} ${2:p} = ${3:buf};",
+      "mut *mut ${1:u8} ${2:p} = ${3:buf};",
       "unsafe {",
       "\tfor (mut i := 0; i < ${4:n}; i++) {",
       "\t\t*${2:p} = ${5:0};$0",
@@ -330,14 +330,14 @@
   "pointer to pointer": {
     "prefix": "ptrptr",
     "body": [
-      "const* mut* ${1|const,mut|} ${2:i32} ${3:pp} = &mut ${4:p};"
+      "*mut *${1|const,mut|} ${2:i32} ${3:pp} = &mut ${4:p};"
     ],
-    "description": "Pointer to a pointer variable (`p` must be `mut*`); writing `*pp` points `p` elsewhere"
+    "description": "Pointer to a pointer variable (`p` must be `mut`); writing `*pp` points `p` elsewhere"
   },
   "pointer out parameter": {
     "prefix": "ptrout",
     "body": [
-      "void fn ${1:take}(mut* ${2|const,mut|} ${3:u8} ${4:out}) {",
+      "void fn ${1:take}(mut *${2|const,mut|} ${3:u8} ${4:out}) {",
       "\t$0",
       "}"
     ],
@@ -346,14 +346,14 @@
   "array of pointers": {
     "prefix": "ptrarr",
     "body": [
-      "(* ${1|const,mut|} ${2:i32})[${3:2}] ${4:ptrs} = [${5:&a, &b}];"
+      "(*${1|const,mut|} ${2:i32})[${3:2}] ${4:ptrs} = [${5:&a, &b}];"
     ],
-    "description": "Array of pointers (the parentheses: `const* const i32[4] p` is a pointer to an array; an element starts with a bare `*`)"
+    "description": "Array of pointers (the parentheses: `*const i32[4] p` is a pointer to an array)"
   },
   "register": {
     "prefix": "reg",
     "body": [
-      "const const* mut ${1:u32} ${2:REG} = (const* mut ${1:u32})${3:0x40021000};"
+      "const *mut ${1:u32} ${2:REG} = (*mut ${1:u32})${3:0x40021000};"
     ],
     "description": "Global pointer to a fixed address (hardware register)"
   },

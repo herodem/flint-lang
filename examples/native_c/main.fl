@@ -11,16 +11,16 @@ extern "C" struct Pt {
     f64 w;
 }
 
-extern "C" f64 fn area(const* const Pt p);
-extern "C" void fn grow(const* mut Pt p, i32 by);
+extern "C" f64 fn area(*const Pt p);
+extern "C" void fn grow(*mut Pt p, i32 by);
 extern "C" bool fn is_big(i32 v);
 extern "C" i8 fn neg(i8 v);
 extern "C" u8 fn inc(u8 v);
 extern "C" f32 fn half(f32 f);
-extern "C" * const u8 fn greet();
+extern "C" *const u8 fn greet();
 // From the C library (libm).
 extern "C" f64 fn sqrt(f64 x);
-extern "C" i32 fn puts(const* const u8 text);
+extern "C" i32 fn puts(*const u8 text);
 
 void fn main() {
     mut p := own Pt { x = 2, y = 3, tag = 0, w = 1.5 };

@@ -128,7 +128,7 @@ Vestavěné aliasy nejsou (žádné `int` ani `double`) a **nejsou ani implicitn
 | struktura | `Point` | 9 |
 | výčet (enum) | `Color`, `Shape` | 9.4 |
 | pole, slice | `i32[3]`, `i32[2][3]`, `i32[]` | 4.4 |
-| ukazatel | `* const i32`, `* mut u8` (přes ukazatel jde zapisovat); proměnná `const* mut u8 p` / `mut* mut u8 p` (i samotný ukazatel jde změnit) | 15 |
+| ukazatel | `*const i32`, `*mut u8` (přes ukazatel jde zapisovat); proměnná `*mut u8 p` / `mut *mut u8 p` (i samotný ukazatel jde změnit) | 15 |
 
 Výpůjčka **není součástí typu**. Jestli proměnná svou hodnotu vlastní, nebo si ji půjčuje, vyplývá z toho, jak byla deklarovaná (kapitoly 6 a 7). Návratový typ říká, jestli funkce dává novou hodnotu (`own T`), výpůjčku (`T`) nebo výpůjčku k měnění (`mut T`), kapitola 7.6.
 
@@ -927,8 +927,8 @@ if (find(a, 8).isSome()) { ... }    // také `isNone()`
 - `Some(...)` a `None` se píšou bez `Option::` (i v `match`). Typ berou z místa, kam jdou (návratový typ, proměnná s typem, parametr, druhá strana `==`), nebo z hodnoty: `x := Some(2.5);` je `Option<f64>`, ale `x := None;` je chyba („nejde určit, co je `T`“) – napiš `Option<i32> x = None;` nebo `Option<i32>::None`.
 - Ošetření: `match` (oba případy, nebo `_`), `try` (funkce musí vracet nějaký `Option<...>`; `try` na `Result` ve funkci vracející `Option` a naopak je chyba), `.or(výchozí)`, `.unwrap()` / `.expect("zpráva")` (`None` zastaví program), `.isSome()`, `.isNone()`. Na rozdíl od `Result` jde `Option` **vypsat** (`Some(3)`, `None`) a porovnat pomocí `==`, když to jde s `T`.
 - `match` `Option` **půjčuje** jako každý enum (§9.4): `Some(s)` hodnotu čte a `Option` zůstane použitelný. `try` a `.or()` ho spotřebují, stejně jako u `Result`.
-- **Kopírovat, nebo přesouvat – jako `Result`:** `Option<T>` je kopírovací typ, když je kopírovací `T` (`Option<i32>`, `Option<* const u8>`), jinak přesouvací: `own Option<string> fn nickname(...)`, `n := own nickname("Robert");`.
-- **Místo nulového ukazatele:** `Option<* mut u8> p = Some(&mut buf[0]);` / `Option<* const u8> q = None;` – ukazatel uvnitř jde použít až poté, co `match` ověří, že tam je.
+- **Kopírovat, nebo přesouvat – jako `Result`:** `Option<T>` je kopírovací typ, když je kopírovací `T` (`Option<i32>`, `Option<*const u8>`), jinak přesouvací: `own Option<string> fn nickname(...)`, `n := own nickname("Robert");`.
+- **Místo nulového ukazatele:** `Option<*mut u8> p = Some(&mut buf[0]);` / `Option<*const u8> q = None;` – ukazatel uvnitř jde použít až poté, co `match` ověří, že tam je.
 - `Option` nejde předefinovat a nemůže dostat `impl` (všechno výše už má).
 
 ---
@@ -1119,7 +1119,7 @@ foreach (x in mut it) { ... }             // `Iterator` v proměnné, vypůjčen
 | Operátory | Poznámka |
 |-----------|----------|
 | `f(x)`, `.`, `t.0`, `a[i]`, `a[lo..hi]`, `x++`, `x--` | volání, pole, prvky n-tice, postfix, indexy, slicy |
-| `-x`, `!x`, `(T)x`, `++x`, `--x`, `mut x`, `own x`, `try x`, `&x`, `&mut x`, `*p`, `(* mut u32)a` | prefix (`(T)x` je přetypování, §12.1; ukazatele §15) |
+| `-x`, `!x`, `(T)x`, `++x`, `--x`, `mut x`, `own x`, `try x`, `&x`, `&mut x`, `*p`, `(*mut u32)a` | prefix (`(T)x` je přetypování, §12.1; ukazatele §15) |
 | `* / %` | |
 | `+ -` | `+` spojuje i texty (výsledek je nový `String`) |
 | `<< >>` | posuny (§14.5) |
@@ -1175,8 +1175,8 @@ Ukazatel drží adresu hodnoty. Je určený pro nízkoúrovňový kód (buffery,
 
 ```
 mut x := 5;
-const* const i32 r = &x;   // adresa, jen pro čtení – dovoleno kdekoli
-const* mut i32 w = &mut x; // adresa, přes kterou jde zapisovat (x musí být `mut`)
+*const i32 r = &x;         // adresa, jen pro čtení – dovoleno kdekoli
+*mut i32 w = &mut x;       // adresa, přes kterou jde zapisovat (x musí být `mut`)
 unsafe {
     *w = 10;               // zápis přes ukazatel
     println("{0}", *r);             // čtení přes ukazatel: 10
@@ -1185,71 +1185,69 @@ unsafe {
 
 ### 15.1 Typy a adresy
 
-- Typ ukazatele se píše **před** typ, na který ukazuje, a **čte se zleva doprava**, jako v Rustu, Go nebo Zigu. Každá `*` má před sebou přilepené `const` nebo `mut` a stejně tak typ, na který se ukazuje – nic se nevynechává:
-  - **první** `const*` / `mut*`: smí se samotný ukazatel změnit (přesměrovat)?
-  - každé další `const*` / `mut*`: smí se ukazatel na té úrovni změnit přes ten předchozí?
-  - `const` / `mut` před typem, na který se ukazuje: smí se přes ukazatel zapisovat data?
-- `const` znamená ve Flintu všude totéž: *nejde změnit* (§5.3). Žádné nové klíčové slovo.
-- Příklady: `const* const i32`, `mut* mut u8`, `const* mut* const i32` (ukazatel na proměnnou s ukazatelem), `const* const i32[4]` (ukazatel na pole: `*` platí na všechno napravo od ní), `(* mut i32)[4]` (pole 4 ukazatelů – závorky jsou nutné; první `*` prvku je holá, viz níže).
-- Pro programátora v Rustu: `let mut pp: *mut *mut i32` je `mut* mut* mut i32 pp` – rustové `let mut` se přesunulo do typu jako první kvalifikátor. Pro programátora v C: `const int * const p` je `const* const i32 p`, čteno opačným směrem.
+- Typ ukazatele se píše **před** typ, na který ukazuje, a **čte se zleva doprava**, jako v Rustu, Go nebo Zigu: `*const T` je ukazatel, přes který se data jen čtou, `*mut T` ukazatel, přes který jde i zapisovat. `*` a `const` / `mut` za ní patří k sobě a píšou se bez mezery.
+- Typ se píše **všude stejně**: u proměnné, parametru, návratového typu, pole struktury, prvku pole, typového argumentu i přetypování.
+- To, jestli se smí změnit (přesměrovat) samotný ukazatel, není součást typu. Říká to `mut` před deklarací, jako u každé jiné proměnné: `mut *const i32 p`. Bez něj proměnnou přesměrovat nejde a nic dalšího se nepíše; její hodnota nemusí být známá při překladu (`*const i32 p = f();`).
+- `const`, které stojí samostatně, je vždy klíčové slovo konstanty nebo `const fn` (§5.3): `const *const u8 P = ...;` je konstanta typu `*const u8`, `const *const T fn null<T>()` je `const fn`, která vrací `*const T`.
+- Příklady: `*const i32`, `*mut u8`, `*mut *const i32` (ukazatel na proměnnou s ukazatelem), `*const i32[4]` (ukazatel na pole: `*` platí na všechno napravo od ní), `(*mut i32)[4]` (pole 4 ukazatelů – závorky jsou nutné).
+- Pro programátora v Rustu: `let mut pp: *mut *mut i32` je `mut *mut *mut i32 pp`. Pro programátora v C: `const int *const p` je `*const i32 p`, čteno opačným směrem.
 - `&x` získá adresu proměnné, pole struktury nebo prvku pole: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (prvek slicu). Získat adresu je **bezpečné** a jde to kdekoli.
 - `&` potřebuje něco uloženého v proměnné: `&f()` nebo `&(1 + 2)` je chyba při kompilaci („nejdřív hodnotu ulož do proměnné“). `const` adresu nemá.
 - Ukazatel je jednoduchá hodnota: kopíruje se (`q := p`), jde ho uložit do proměnných, polí struktur, polí a n-tic, porovnat pomocí `==` / `!=`, ale ne vypsat.
-- `null` neexistuje. Proměnná s ukazatelem potřebuje počáteční hodnotu jako každá proměnná; ukazatel, který může chybět, je `Option<* mut u8>` (§11.1).
-- Starý zápis za typem (`i32*`, `i32* mut`, `mut u8* p`) je chyba při kompilaci, jejíž nápověda ukáže nový tvar (`const* mut i32` u proměnné, `* mut i32` v poli struktury, `mut* const u8 p`). Chybou je i typ ukazatele bez `const` / `mut` před typem, na který ukazuje (`const* i32`).
+- `null` neexistuje. Proměnná s ukazatelem potřebuje počáteční hodnotu jako každá proměnná; ukazatel, který může chybět, je `Option<*mut u8>` (§11.1).
+- Staré zápisy jsou chyby při kompilaci, jejichž nápověda ukáže nový tvar: kvalifikátor před `*` (`const* mut i32 p`, `mut* mut i32 p`), mezera za `*` (`* const i32`) a `*` za typem (`i32*`, `i32* mut`, `mut u8* p`). Chybou je i typ ukazatele bez `const` / `mut` za `*`.
 
-### 15.2 Co se smí měnit: `const*` / `mut*`
+### 15.2 Co se smí měnit: `mut` vpředu a `*mut`
 
 | Deklarace | Zápis `*p = ...` | Přesměrování `p = ...` |
 |-----------|------------------|------------------------|
-| `const* const i32 p = &x;` | ne | ne |
-| `mut* const i32 p = &x;` | ne | ano |
-| `const* mut i32 p = &mut x;` | ano | ne |
-| `mut* mut i32 p = &mut x;` | ano | ano |
+| `*const i32 p = &x;` | ne | ne |
+| `mut *const i32 p = &x;` | ne | ano |
+| `*mut i32 p = &mut x;` | ano | ne |
+| `mut *mut i32 p = &mut x;` | ano | ano |
 
-- U ukazatele nahrazuje první `mut*` slovo `mut` před proměnnou: `mut const* const i32 p` je chyba („napiš `mut* const i32 p`“). Ostatní typy zůstávají `i32 x` / `mut i32 x`.
-- **Rozhoduje typ.** `const* const i32 p = &mut x;` je ukazatel jen pro čtení (ukazatel pro zápis jde vždy použít tam, kde se čeká ukazatel pro čtení). `const* mut i32 q = &x;` je chyba: `&x` jen čte („tento ukazatel je jen pro čtení, ale tady se přes něj musí zapisovat“).
-- Bez typu rozhoduje adresa: `p := &x;` je `const* const i32`, `mut q := &mut x;` je `mut* mut i32` (`mut` před odvozenou proměnnou zůstává jako u každé jiné proměnné). Chybové hlášky ukazují typ s holou první `*` (`* const i32`), protože to, jestli se ukazatel smí měnit, patří k proměnné, ne k typu.
-- `&mut x` potřebuje proměnnou, kterou jde měnit (lokální `mut`, proměnnou s ukazatelem `mut*`, globální `mut`, parametr `mut`, výpůjčku `mut`).
-- Úrovně musí přesně sedět: proměnnou `mut* const u8` nejde předat tam, kde se čeká `const* mut* mut u8`, jinak by šlo z ukazatele pro čtení udělat ukazatel pro zápis. Práva smí ubrat jen vnější úroveň (`const* mut i32` tam, kde se čeká `const* const i32`).
+- `mut` vpředu znamená totéž co u každé jiné proměnné (`mut i32 x`); `const` / `mut` za `*` mluví o datech.
+- **Rozhoduje typ.** `*const i32 p = &mut x;` je ukazatel jen pro čtení (ukazatel pro zápis jde vždy použít tam, kde se čeká ukazatel pro čtení). `*mut i32 q = &x;` je chyba: `&x` jen čte („tento ukazatel je jen pro čtení, ale tady se přes něj musí zapisovat“).
+- Bez typu rozhoduje adresa: `p := &x;` je `*const i32`, `mut q := &mut x;` je `mut *mut i32` (`mut` před odvozenou proměnnou zůstává jako u každé jiné proměnné).
+- `&mut x` potřebuje proměnnou, kterou jde měnit (lokální `mut`, globální `mut`, parametr `mut`, výpůjčku `mut`).
+- Úrovně musí přesně sedět: proměnnou `mut *const u8` nejde předat tam, kde se čeká `*mut *mut u8`, jinak by šlo z ukazatele pro čtení udělat ukazatel pro zápis. Práva smí ubrat jen vnější úroveň (`*mut i32` tam, kde se čeká `*const i32`).
 
 Parametry, pole struktur a návratové typy používají stejné typy:
 
 ```
-void fn fill(const* mut u8 buf, i32 n, u8 v) { ... }   // zapisuje data
-i32 fn sum(const* const i32 values, i32 n) { ... }      // jen čte
-void fn take(mut* mut u8 out) { out = ...; }            // změní ukazatel volajícího
-struct Buffer { * mut u8 data; i32 length; }
-* mut u8 fn first(mut u8[] s) { return &mut s[0]; }
+void fn fill(*mut u8 buf, i32 n, u8 v) { ... }    // zapisuje data
+i32 fn sum(*const i32 values, i32 n) { ... }      // jen čte
+void fn take(mut *mut u8 out) { out = ...; }      // změní ukazatel volajícího
+struct Buffer { *mut u8 data; i32 length; }
+*mut u8 fn first(mut u8[] s) { return &mut s[0]; }
 ```
 
-- Ukazatel se předává tak, jak je: `fill(&mut data[0], 4, 7);`. Předat `&data[0]` do `const* mut u8 buf` je chyba; předat `&mut x` do `const* const i32 p` jen pro čtení je v pořádku.
-- **Parametr `const*` nejde přesměrovat** (`buf = buf + 1;` i `buf++` jsou chyby). Pro procházení dat ho zkopíruj do lokální proměnné: `mut* mut u8 p = buf;` a posouvej tu.
-- **Parametr `mut*`** půjčí proměnnou s ukazatelem volajícího, stejně jako `mut i32 x` (§8.1): volá se `take(mut slot);` a přiřazení `out = ...` nebo `out++` ve funkci změní `slot`. Volající musí předat proměnnou `mut*` (`take(&mut x)` je chyba: „ulož adresu do proměnné `mut*` a předej `mut ptr`“).
-- Nasměrovat parametr `mut*` na lokální proměnnou funkce (`out = &mut x;`) je chyba při kompilaci: volající by dostal adresu proměnné, která po návratu z funkce už neexistuje.
-- `mut` nebo `own` před typem ukazatele je chyba (vrácený ukazatel je kopie, ukazatel nikdy nevlastní to, na co ukazuje).
-- `const fn` vracející ukazatel má za `const` mezeru: `pub const * const T fn null<T>()` (slepené `const*` je vždy kvalifikátor ukazatele).
-- **`const*` / `mut*` na začátku se píše jen tam, kde se deklaruje proměnná nebo parametr** (hraje roli rustového `let mut`). V poli struktury, prvku pole, návratovém typu, přetypování a typovém argumentu je první `*` **holá**: `struct S { * mut u8 data; }`, `(* mut i32)[4]`, `* const u8 fn name()`, `(* mut u32)0x4000`, `Option<* mut u8>`. Napsat tam `const*` / `mut*` je chyba s nápovědou a holá `*` u proměnné nebo parametru je také chyba. Jestli jde pole struktury nebo prvek přesměrovat, určuje jako v Rustu proměnná, která je drží: `mut s := S { p = &a }; s.p = &b;` (chyba, když `s` není `mut`), `mut (* const i32)[2] ps = ...; ps[1] = &b;`. Vnitřní úrovně mají vždy své `const*` / `mut*` (`* mut* const u8`).
+- Ukazatel se předává tak, jak je: `fill(&mut data[0], 4, 7);`. Předat `&data[0]` do `*mut u8 buf` je chyba; předat `&mut x` do `*const i32 p` jen pro čtení je v pořádku.
+- **Parametr bez `mut` nejde přesměrovat** (`buf = buf + 1;` i `buf++` jsou chyby). Pro procházení dat ho zkopíruj do lokální proměnné: `mut *mut u8 p = buf;` a posouvej tu.
+- **Parametr s `mut` vpředu** (`mut *mut u8 out`) půjčí proměnnou s ukazatelem volajícího, stejně jako `mut i32 x` (§8.1): volá se `take(mut slot);` a přiřazení `out = ...` nebo `out++` ve funkci změní `slot`. Volající musí předat proměnnou `mut` (`take(&mut x)` je chyba: „ulož adresu do proměnné `mut` s ukazatelem a předej `mut ptr`“).
+- Nasměrovat takový parametr na lokální proměnnou funkce (`out = &mut x;`) je chyba při kompilaci: volající by dostal adresu proměnné, která po návratu z funkce už neexistuje.
+- `own` před typem ukazatele je chyba (ukazatel nikdy nevlastní to, na co ukazuje) a stejně tak `mut` před vráceným ukazatelem (je to kopie) nebo před polem struktury.
+- Jestli jde pole struktury nebo prvek přesměrovat, určuje jako v Rustu proměnná, která je drží: `mut s := S { p = &a }; s.p = &b;` (chyba, když `s` není `mut`), `mut (*const i32)[2] ps = ...; ps[1] = &b;`.
 
 ### 15.3 Práce s ukazateli: `*` a `unsafe`
 
 - `*p` přečte hodnotu, `*p = v;` ji zapíše, dále `*p += 1;`, `(*p)++`, `++(*p)`.
 - Pole struktur a prvky přes ukazatel: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).len`; metody: `(*p).sum()`, `(*p).bump()` (metoda s `mut this` potřebuje ukazatel pro zápis).
 - `*` mimo `unsafe { ... }` je chyba při kompilaci. `unsafe` je potřeba i pro každé použití `static mut` (§5.3). Blok `unsafe` je obyčejný blok (s vlastními proměnnými) a může být uvnitř jakéhokoli příkazu.
-- Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`println("{0}", *p)`, `(*p).name.len()`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
+- Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`println("{0}", *p)`, `(*p).name.len()`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(*mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
 - `*x` na něčem, co není ukazatel, je chyba („vypůjčená hodnota se používá přímo“), kromě typu s `impl Deref` (`Box`, strážce `Mutex`): tam je `*b` bezpečné a `unsafe` nepotřebuje (§16.7).
 
 ### 15.4 Aritmetika ukazatelů
 
-- `p + n` a `p - n` (n libovolného celočíselného typu) ukazují o n **prvků** dál nebo zpět; `p++`, `p--`, `p += n` fungují na proměnné s ukazatelem deklarované s prvním `mut*` (nebo `mut p := ...`). Druh (pro čtení / pro zápis) zůstává.
+- `p + n` a `p - n` (n libovolného celočíselného typu) ukazují o n **prvků** dál nebo zpět; `p++`, `p--`, `p += n` fungují na proměnné s ukazatelem deklarované s `mut` vpředu (`mut *mut u8 p = ...`, `mut p := ...`). Druh (pro čtení / pro zápis) zůstává.
 - `n + p`, `p - q` (vzdálenost dvou ukazatelů) a `<` / `>` na ukazatelích (zatím) nejsou.
 
 ### 15.5 Pevné adresy
 
-`(* const u32)0x40021000` udělá z celočíselné adresy ukazatel (pro registry hardwaru). `(* const u32)addr` je jen pro čtení, `(* mut u32)addr` pro zápis.
+`(*const u32)0x40021000` udělá z celočíselné adresy ukazatel (pro registry hardwaru). `(*const u32)addr` je jen pro čtení, `(*mut u32)addr` pro zápis.
 
 ```
-const const* mut u32 GPIOA_ODR = (* mut u32)0x4001080C;   // globální proměnná s adresou registru
+const *mut u32 GPIOA_ODR = (*mut u32)0x4001080C;   // globální proměnná s adresou registru
 ```
 
 ### 15.5a Přetypování ukazatelů
@@ -1258,20 +1256,20 @@ Jako rustové `as` jde ukazatel přetypovat na jiný typ ukazatele a na číslo:
 
 ```
 mut u32 x = 0x01020304;
-const* const u32 p = &x;
-const* const u8 b = (* const u8)p;   // stejná adresa, čtená po bajtech
+*const u32 p = &x;
+*const u8 b = (*const u8)p;         // stejná adresa, čtená po bajtech
 usize a = (usize)p;                  // adresa jako číslo
-v := (* mut void)&mut x;             // např. pro kód v C, který bere `void*`
+v := (*mut void)&mut x;             // např. pro kód v C, který bere `void*`
 unsafe {
     println("{0}", *b);                       // 4 na little-endian stroji
-    const* mut u32 m = (* mut u32)p; // const -> mut: jen uvnitř `unsafe`
+    *mut u32 m = (*mut u32)p;       // const -> mut: jen uvnitř `unsafe`
 }
 ```
 
-- `(* T)p` – jiný typ, na který se ukazuje (jakýkoli, i `void`); adresa zůstává. Čtení přes něj je jako vždy v `unsafe`; číst hodnotu jako jiný typ, než jaký je uložený, je odpovědnost programátora (jako v Rustu).
-- Ubrat práva (`mut` → `const`) jde vždy. **Přidat `mut` na kterékoli úrovni** (`(* mut i32)p` z `* const i32`, `(* const* mut i32)pp`) udělá z dat jen pro čtení data pro zápis, proto je to dovolené **jen uvnitř `unsafe`** (Rust to dovolí kdekoli) a **jen pro data uvnitř typu s `InnerMut`** (§16.7): ukazatel vznikl z místa, které prochází takovou hodnotou (`(* mut T)&this.value` v metodě toho typu, `(* mut M)this.mutex`, kde ho má `M`), nebo na takovou hodnotu ukazuje. Jiná data jen pro čtení se nikdy nestanou zapisovatelnými, ani v `unsafe` (v Rustu je zápis do nich nedefinované chování). Mimo `unsafe` a pro jiná data je to chyba s nápovědou.
+- `(*const T)p`, `(*mut T)p` – jiný typ, na který se ukazuje (jakýkoli, i `void`); adresa zůstává. Čtení přes něj je jako vždy v `unsafe`; číst hodnotu jako jiný typ, než jaký je uložený, je odpovědnost programátora (jako v Rustu).
+- Ubrat práva (`mut` → `const`) jde vždy. **Přidat `mut` na kterékoli úrovni** (`(*mut i32)p` z `*const i32`, `(*const *mut i32)pp`) udělá z dat jen pro čtení data pro zápis, proto je to dovolené **jen uvnitř `unsafe`** (Rust to dovolí kdekoli) a **jen pro data uvnitř typu s `InnerMut`** (§16.7): ukazatel vznikl z místa, které prochází takovou hodnotou (`(*mut T)&this.value` v metodě toho typu, `(*mut M)this.mutex`, kde ho má `M`), nebo na takovou hodnotu ukazuje. Jiná data jen pro čtení se nikdy nestanou zapisovatelnými, ani v `unsafe` (v Rustu je zápis do nich nedefinované chování). Mimo `unsafe` a pro jiná data je to chyba s nápovědou.
 - `(usize)p` (jakýkoli celočíselný typ) dá adresu; s menším typem se ořízne jako jiná přetypování celých čísel. Celé číslo se stane ukazatelem jako v 15.5. Ukazatel nejde přetypovat na desetinné číslo ani `bool`.
-- V interpretu (nemá skutečnou paměť): přetypovaný ukazatel jde uložit, porovnat a přetypovat zpět na skutečný typ; čtení čísla (nebo `char`, `bool`) jako jiného stejně velkého dá stejné bity jako v kompilovaném programu (`*(* const char)&n`; neplatný `char` nebo `bool` zastaví program chybou za běhu), čtení jiných hodnot nebo posun jako jiný typ a `(usize)` ukazatele na proměnnou zastaví program chybou za běhu (v kompilovaném programu fungují). Ukazatele vyrobené z čísel si číslo drží.
+- V interpretu (nemá skutečnou paměť): přetypovaný ukazatel jde uložit, porovnat a přetypovat zpět na skutečný typ; čtení čísla (nebo `char`, `bool`) jako jiného stejně velkého dá stejné bity jako v kompilovaném programu (`*(*const char)&n`; neplatný `char` nebo `bool` zastaví program chybou za běhu), čtení jiných hodnot nebo posun jako jiný typ a `(usize)` ukazatele na proměnnou zastaví program chybou za běhu (v kompilovaném programu fungují). Ukazatele vyrobené z čísel si číslo drží.
 
 ### 15.6 Omezení interpretu
 
@@ -1279,7 +1277,7 @@ Interpret nemá skutečnou paměť, takže si ukazatel pamatuje proměnnou a mí
 
 - použití ukazatele na proměnnou, která už neexistuje (funkce skončila, blok skončil) – „visící ukazatel“;
 - posun ukazatele mimo jeho pole (`*(p + 3)` na poli o 3 prvcích) nebo jakýkoli posun ukazatele na samostatnou proměnnou (`*(&x + 1)`);
-- použití pevné adresy s `*` (`(* const u32)0x40021000` jde uložit, posunout a porovnat, ale ne číst ani zapisovat).
+- použití pevné adresy s `*` (`(*const u32)0x40021000` jde uložit, posunout a porovnat, ale ne číst ani zapisovat).
 
 ### 15.7 Místo bez hodnot: `undefined`
 
@@ -1517,7 +1515,7 @@ Struktura s `impl Comparable` / `impl Equatable` / `impl Printable` může oper�
 struct Counter { u32 hits; }
 impl InnerMut for Counter { }
 impl Counter {
-    void fn hit(this) { unsafe { atomicAdd((* mut u32)&this.hits, 1, Ordering::Relaxed); } }
+    void fn hit(this) { unsafe { atomicAdd((*mut u32)&this.hits, 1, Ordering::Relaxed); } }
 }
 static Counter C = Counter { hits = 0 };     // obyčejný `static`, mění ho C.hit()
 ```
@@ -1796,12 +1794,12 @@ Všechny funkce `std::math` jsou `const fn`, takže je jde použít v hodnotách
 **Vlákna v runtime** (základ `std::thread`, §17.9): C runtime má `u64 flint_thread_spawn(start, arg)` (spustí vlákno OS, které zavolá `start(arg)`; 0, když se nespustilo), `flint_thread_join(handle)` (počká na konec vlákna a uvolní handle), `flint_thread_detach(handle)` (vlákno běží dál samo, handle se uvolní) a `flint_thread_yield()`; pthreads na Linuxu/macOS (programy se linkují s `-pthread`), `CreateThread` na Windows. Jako každou C funkci je může deklarovat a volat kdokoli, se startovní funkcí `extern "C"` (§18.2). Interpret vlákna zatím nespouští.
 
 ```
-extern "C" u64 fn flint_thread_spawn(extern "C" void fn(const* mut void) start, const* mut void arg);
+extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
 extern "C" void fn flint_thread_join(u64 handle);
 
 static Atomic<i32> HITS = own Atomic::new(0);
 
-extern "C" void fn work(const* mut void arg) { HITS += 1; }
+extern "C" void fn work(*mut void arg) { HITS += 1; }
 
 void fn main() {
     unsafe {
@@ -2231,7 +2229,7 @@ flint run / flint build        bez souboru: hlavní soubor z flint.toml (18.4)
 
 - `flint build main.fl` zapíše LLVM IR jako text (jeden `.ll` na modul) do složky `build/` vedle souboru, zavolá nainstalovaný `clang`, který každý modul přeloží na objektový soubor (`clang -c`), a slinkuje je do `main` (na Windows `main.exe`). Do Flintu se nelinkuje žádná knihovna LLVM. Proměnná `FLINT_CLANG` může určit program clang. Na Windows clang potřebuje linker: Visual Studio Build Tools (MSVC) nebo MinGW.
 - **Inkrementálně:** `build/cache.txt` drží pro každý modul hash zdrojáku, hash rozhraní (signatury jeho funkcí) a hashe rozhraní modulů, které `use`-uje. Modul se překládá znovu jen když se změnil jeho zdroják, chybí jeho `.o`, nebo modul, který používá, změnil rozhraní. Celý program se pořád pokaždé kontroluje; nakonec se slinkují všechny `.o`.
-- **Zatím podporováno (kroky 1–9):** `void fn main()` / `i32 fn main()` (návratový kód), funkce s parametry čísel/`bool` (`T x` se kopíruje, `mut T x` = proměnná volajícího, volání `f(mut x)`) vracející číslo, `bool` nebo `void`, rekurze, volání i mezi moduly (`modul::fn()`); (krok 4) struktury a `copy struct` s metodami (`impl`, `this`/`mut this`/`own this`, `Typ::fn()`), struktury jako parametry a výsledky (`own T fn` nová hodnota, `T fn` výpůjčka), n-tice (`t.0`, `a, b := t;`), pevná pole i 2D, `[v; n]`, indexování s kontrolou mezí, `$`, `.len`, slicy `a[1..3]`/`a[0..<2]` a parametry `i32[]`/`mut i32[]`, `foreach (x in a)`/`foreach (mut x in a)`, `.copy()`, výpůjčky `v := mut p` a jejich přesměrování; (krok 5) enumy s daty i bez dat (`: u8`, výchozí varianta, metody v `impl`), `match` (i `_`, krátké a pojmenované vzory), `(Status)n` a `(u8)s`, `==` a `print` enumů bez dat, `Option<T>` (`Some`/`None`), `Result<T, E>` (`Ok`/`Err`), `try`, `.or()`, `.unwrap()`, `.isSome()`/`.isNone()`/`.isOk()`/`.isErr()` (typ `None`/`Ok`/`Err` se bere z místa, kam hodnota jde); (krok 6) generické funkce, struktury a `impl`, i s číselnými parametry (`Stack<T, usize N>`, `sum<usize N>(i32[N] v)`), typové argumenty napsané nebo odvozené z hodnot, traity s `impl Trait for`, výchozí metody, `Comparable`/`Equatable` u struktur (`<`, `==`); (krok 7) ukazatele v `unsafe`: `&x`, `&mut x`, `&a[i]`, `*p`, zápis `*p = v`, `(*p).x`, `(*p)++`, `p + n`, `p - n`, `p++`, `==`/`!=`, pevné adresy `(* const u32)0x4000`, ukazatele v parametrech, výsledcích a polích struktur (`const* mut u8 buf`, `mut* mut u8 slot` s `f(mut p)`), pole ukazatelů; (krok 8) `string` (textové literály, parametry, výsledky, `==`, `<`, `+`), `String` (`String::from`, `append`, `len()`, `String` půjčený tam, kde se čte `string`), `Box<T>`, `List<T>` (`push`, `pop`, `insert`, `remove`, `clear`, `list[i]`, `list.len()`, výřezy, `foreach`, `List<T>::of`), `impl Drop`, `x.copy()` s novou pamětí na haldě, `toString()`, `string::format`, `print`/`panic` s formátovacím textem, `Printable` s `Writer`, `T::parse(text)`, `Status::from(n)`, výpis a `==` polí, n-tic, enumů s daty, `Option` a `Result`; (krok 9) `const`, `static`, `static mut` (v `unsafe`), `const fn`, typové aliasy, globální hodnoty nastavené před spuštěním `main` (v pořadí modulů), lambdy a funkce jako hodnoty (`f := i32 fn(i32 x) => x * 3;`, funkční parametry), `std::heapless` (`List<T, N>`, `String<N>`, `Set<E>`, `tryPush` …), `E::count()`, `E::fromIndex(i)`, `e.index()`, `[undefined; N]`, `Iterable`/`Sliceable` ve `foreach` a výřezech. Zatím ne: `? :` s hodnotami, které vlastní paměť na haldě. Paměť haldy se bere přes `malloc`; každá vlastněná hodnota se uklidí tam, kde ji uklidí interpret (konec bloku, `return`, `break`, přiřazení nové hodnoty; předaná hodnota se neuklidí dvakrát), ve stejném pořadí, takže `impl Drop` vypíše totéž. `std::heap` se překládá jako samostatný modul (`build/std.heap.o`). Generický kód se přeloží pro každou kombinaci typů v každém modulu, který ho používá (`linkonce_odr`, linker nechá jednu kopii); celočíselné typy do 64 bitů, `f32`, `f64`, `bool`, `char`; lokální proměnné (`x := …`, `i32 x = …`, nastavené později, lokální `const`), `=` a `+=` atd., `++`/`--`, všechny operátory včetně `? :` a zkráceného `&&`/`||`, přetypování; `if`/`else`, `while`, `do … while`, `for`, `foreach (i in a..b)`, `break`, `continue`, `return`; `print` textového literálu, čísla nebo `bool` (stejný výstup jako `flint run`). Přetečení a dělení nulou zastaví program hláškou `runtime error: … (at soubor:řádek:sloupec)` a kódem 1, jako interpret. Malý runtime v C (`build/flint_rt.c`) se přeloží jednou. Cokoli jiného je v `flint build` chyba „… is not yet supported by the native compiler“ (`flint run` pak použije interpret).
+- **Zatím podporováno (kroky 1–9):** `void fn main()` / `i32 fn main()` (návratový kód), funkce s parametry čísel/`bool` (`T x` se kopíruje, `mut T x` = proměnná volajícího, volání `f(mut x)`) vracející číslo, `bool` nebo `void`, rekurze, volání i mezi moduly (`modul::fn()`); (krok 4) struktury a `copy struct` s metodami (`impl`, `this`/`mut this`/`own this`, `Typ::fn()`), struktury jako parametry a výsledky (`own T fn` nová hodnota, `T fn` výpůjčka), n-tice (`t.0`, `a, b := t;`), pevná pole i 2D, `[v; n]`, indexování s kontrolou mezí, `$`, `.len`, slicy `a[1..3]`/`a[0..<2]` a parametry `i32[]`/`mut i32[]`, `foreach (x in a)`/`foreach (mut x in a)`, `.copy()`, výpůjčky `v := mut p` a jejich přesměrování; (krok 5) enumy s daty i bez dat (`: u8`, výchozí varianta, metody v `impl`), `match` (i `_`, krátké a pojmenované vzory), `(Status)n` a `(u8)s`, `==` a `print` enumů bez dat, `Option<T>` (`Some`/`None`), `Result<T, E>` (`Ok`/`Err`), `try`, `.or()`, `.unwrap()`, `.isSome()`/`.isNone()`/`.isOk()`/`.isErr()` (typ `None`/`Ok`/`Err` se bere z místa, kam hodnota jde); (krok 6) generické funkce, struktury a `impl`, i s číselnými parametry (`Stack<T, usize N>`, `sum<usize N>(i32[N] v)`), typové argumenty napsané nebo odvozené z hodnot, traity s `impl Trait for`, výchozí metody, `Comparable`/`Equatable` u struktur (`<`, `==`); (krok 7) ukazatele v `unsafe`: `&x`, `&mut x`, `&a[i]`, `*p`, zápis `*p = v`, `(*p).x`, `(*p)++`, `p + n`, `p - n`, `p++`, `==`/`!=`, pevné adresy `(*const u32)0x4000`, ukazatele v parametrech, výsledcích a polích struktur (`*mut u8 buf`, `mut *mut u8 slot` s `f(mut p)`), pole ukazatelů; (krok 8) `string` (textové literály, parametry, výsledky, `==`, `<`, `+`), `String` (`String::from`, `append`, `len()`, `String` půjčený tam, kde se čte `string`), `Box<T>`, `List<T>` (`push`, `pop`, `insert`, `remove`, `clear`, `list[i]`, `list.len()`, výřezy, `foreach`, `List<T>::of`), `impl Drop`, `x.copy()` s novou pamětí na haldě, `toString()`, `string::format`, `print`/`panic` s formátovacím textem, `Printable` s `Writer`, `T::parse(text)`, `Status::from(n)`, výpis a `==` polí, n-tic, enumů s daty, `Option` a `Result`; (krok 9) `const`, `static`, `static mut` (v `unsafe`), `const fn`, typové aliasy, globální hodnoty nastavené před spuštěním `main` (v pořadí modulů), lambdy a funkce jako hodnoty (`f := i32 fn(i32 x) => x * 3;`, funkční parametry), `std::heapless` (`List<T, N>`, `String<N>`, `Set<E>`, `tryPush` …), `E::count()`, `E::fromIndex(i)`, `e.index()`, `[undefined; N]`, `Iterable`/`Sliceable` ve `foreach` a výřezech. Zatím ne: `? :` s hodnotami, které vlastní paměť na haldě. Paměť haldy se bere přes `malloc`; každá vlastněná hodnota se uklidí tam, kde ji uklidí interpret (konec bloku, `return`, `break`, přiřazení nové hodnoty; předaná hodnota se neuklidí dvakrát), ve stejném pořadí, takže `impl Drop` vypíše totéž. `std::heap` se překládá jako samostatný modul (`build/std.heap.o`). Generický kód se přeloží pro každou kombinaci typů v každém modulu, který ho používá (`linkonce_odr`, linker nechá jednu kopii); celočíselné typy do 64 bitů, `f32`, `f64`, `bool`, `char`; lokální proměnné (`x := …`, `i32 x = …`, nastavené později, lokální `const`), `=` a `+=` atd., `++`/`--`, všechny operátory včetně `? :` a zkráceného `&&`/`||`, přetypování; `if`/`else`, `while`, `do … while`, `for`, `foreach (i in a..b)`, `break`, `continue`, `return`; `print` textového literálu, čísla nebo `bool` (stejný výstup jako `flint run`). Přetečení a dělení nulou zastaví program hláškou `runtime error: … (at soubor:řádek:sloupec)` a kódem 1, jako interpret. Malý runtime v C (`build/flint_rt.c`) se přeloží jednou. Cokoli jiného je v `flint build` chyba „… is not yet supported by the native compiler“ (`flint run` pak použije interpret).
 - clang se hledá v `FLINT_CLANG`, pak v PATH, pak (Windows) v `C:\Program Files\LLVM\bin`.
 - **Nepoužitý kód se vynechá:** každá funkce a hodnota se překládá do vlastní sekce (`-ffunction-sections -fdata-sections`) a linker vyhodí ty, které nic nepoužívá (`--gc-sections` na Linuxu a pro čipy, `-dead_strip` na macOS, `/OPT:REF` na Windows s MSVC), jako Rust a C. Standardní knihovna tak stojí jen to, co program volá (program s `println("x")` nemá žádnou z textových metod `std::core`). Zůstanou i nepoužité: funkce a statické proměnné s `#[unsafe(export)]` (může je volat C nebo čip) a vše s `#[unsafe(section(...))]` (`@llvm.used`, jako Rustové `#[used]`). Vstupní bod určuje linker (`ENTRY(...)` ve skriptu linkeru). Startovací kód a vektory přerušení napsané přes `asm(".section ...")` zůstanou, když jejich sekci drží skript linkeru (`KEEP(*(.vectors))`, jako v C), a s nimi i to, kam skáčou. Textové literály sdílejí jednu sekci a zůstávají.
 - **Přepínače:** `--release` překládá s `-O3` do `build/release/` (výchozí je ladicí překlad `-O0 -g` v `build/`); `--target=<triple>` (např. `--target=aarch64-linux-gnu`) překládá pro jinou platformu do `build/<triple>/` (clang potřebuje C knihovnu a linker té platformy). `-o soubor` pojmenuje program.
@@ -2243,8 +2241,8 @@ Nativní programy mohou volat funkce knihoven v C (a v každém jazyce, který f
 
 ```
 extern "C" f64 fn sqrt(f64 x);          // funkce v C: bez těla, končí `;`
-extern "C" void fn grow(const* mut Pt p, i32 by);
-extern "C" * const u8 fn getenv(const* const u8 name);
+extern "C" void fn grow(*mut Pt p, i32 by);
+extern "C" *const u8 fn getenv(*const u8 name);
 
 extern "C" struct Pt {                   // pole rozložená jako struktura v C
     i32 x;
@@ -2262,9 +2260,9 @@ void fn main() {
 }
 ```
 
-- Parametry a výsledky: celočíselné typy do 64 bitů, `f32`, `f64`, `bool`, ukazatele (na tyto typy, na `void` nebo na struktury `extern "C"`); výsledek i `void`. Argumenty se předávají hodnotou: žádné parametry `mut`/`own`, struktury a pole se předávají ukazatelem (`const* const Pt p`, `const* mut Pt p`, `&p`, `&mut p`). Jméno v C je jméno deklarace (i v modulu: `extern "C"` v `game/audio.fl` volá funkci `play`, ne `game::audio::play`).
+- Parametry a výsledky: celočíselné typy do 64 bitů, `f32`, `f64`, `bool`, ukazatele (na tyto typy, na `void` nebo na struktury `extern "C"`); výsledek i `void`. Argumenty se předávají hodnotou: žádné parametry `mut`/`own`, struktury a pole se předávají ukazatelem (`*const Pt p`, `*mut Pt p`, `&p`, `&mut p`). Jméno v C je jméno deklarace (i v modulu: `extern "C"` v `game/audio.fl` volá funkci `play`, ne `game::audio::play`).
 - Funkci v C nejde použít jako hodnotu (obal ji funkcí ve Flintu).
-- **Funkce Flintu, které volá C** (zpětná volání, jako `extern "C" fn` s tělem v Rustu): `extern "C" i32 fn byValue(const* const void a, const* const void b) { ... }` je obyčejná funkce Flintu (kontroluje se jako každá jiná, funguje i v interpretu), která používá volací konvenci C, takže ji C může volat. Parametry a výsledek mají stejná pravidla jako výše. Jako hodnota má **typ funkce C** `extern "C" i32 fn(const* const void, const* const void)`, což je typ, který C zná (parametr funkce v C, pole struktury `extern "C"`); `extern "C"` před typem funkce patří k jeho vnějšímu `fn`, stejně jako v deklaraci. Typ funkce Flintu a typ funkce C jsou různé typy: lambdu ani obyčejnou funkci Flintu nejde předat do C. Volání hodnoty typu funkce C z Flintu nepotřebuje `unsafe` (jako v Rustu). Jméno se do C neexportuje (C dostane funkci jen jako hodnotu), pokud není exportovaná:
+- **Funkce Flintu, které volá C** (zpětná volání, jako `extern "C" fn` s tělem v Rustu): `extern "C" i32 fn byValue(*const void a, *const void b) { ... }` je obyčejná funkce Flintu (kontroluje se jako každá jiná, funguje i v interpretu), která používá volací konvenci C, takže ji C může volat. Parametry a výsledek mají stejná pravidla jako výše. Jako hodnota má **typ funkce C** `extern "C" i32 fn(*const void, *const void)`, což je typ, který C zná (parametr funkce v C, pole struktury `extern "C"`); `extern "C"` před typem funkce patří k jeho vnějšímu `fn`, stejně jako v deklaraci. Typ funkce Flintu a typ funkce C jsou různé typy: lambdu ani obyčejnou funkci Flintu nejde předat do C. Volání hodnoty typu funkce C z Flintu nepotřebuje `unsafe` (jako v Rustu). Jméno se do C neexportuje (C dostane funkci jen jako hodnotu), pokud není exportovaná:
 - **Atributy** `#[unsafe(...)]` před funkcí nebo `static` na nejvyšší úrovni říkají linkeru něco, co kompilátor nedokáže ověřit, proto se (jako v Rustu 2024) píšou vždy s `unsafe`. Každý atribut je `jmeno` nebo `jmeno("hodnota")`; jeden v každém `#[...]`, víc jich může jít za sebou. Bez `unsafe`, neznámý, dvakrát nebo před čímkoli jiným = chyba.
   - `#[unsafe(export)]` (v Rustu `#[unsafe(no_mangle)]`): C vidí položku pod prostým jménem bez cesty modulu: `#[unsafe(export)] extern "C" void fn app_main() { ... }` (např. vstupní bod, který volá zavaděč nebo SDK, nebo funkce knihovny psané ve Flintu), `#[unsafe(export)] static Desc app_desc = ...;`. Funkce musí být `extern "C"` s tělem. Všechna exportovaná jména sdílí jeden jmenný prostor C: stejné jméno exportované dvakrát je chyba a `main` exportovat nejde (nativní program dává C vlastní `main`). Kód ve Flintu používá exportovanou položku normálně; `pub` dál rozhoduje, jestli ji vidí jiné moduly Flintu.
   - `#[unsafe(section(".iram1"))]` (v Rustu `#[unsafe(link_section = "...")]`): kód funkce nebo paměť static jde do této sekce linkeru (potřeba na mikrokontrolérech: kód v RAM, popis aplikace, který hledá zavaděč). Ne na `const` (nemá paměť), funkci C bez těla ani generickou funkci. Static v sekci musí mít hodnotu, kterou nativní kompilátor umí uložit jako data.
@@ -2275,29 +2273,29 @@ void fn main() {
   - Text je v syntaxi assembleru daného cíle (na x86 zatím AT&T, Rust používá Intel). Spouští ho jen nativní programy; interpret ohlásí chybu.
 
 ```
-extern "C" void fn qsort(const* mut void base, u64 n, u64 size, extern "C" i32 fn(const* const void, const* const void) cmp);
+extern "C" void fn qsort(*mut void base, u64 n, u64 size, extern "C" i32 fn(*const void, *const void) cmp);
 
-extern "C" i32 fn byValue(const* const void a, const* const void b) {
+extern "C" i32 fn byValue(*const void a, *const void b) {
     unsafe {
-        x := *(* const i32)a;
-        y := *(* const i32)b;
+        x := *(*const i32)a;
+        y := *(*const i32)b;
         return x < y ? -1 : (x > y ? 1 : 0);
     }
 }
 
 void fn main() {
     mut i32[5] v = [5, 3, 9, 1, 7];
-    unsafe { qsort((* mut void)&mut v, 5, 4, byValue); }
+    unsafe { qsort((*mut void)&mut v, 5, 4, byValue); }
     println("{0}", v);                            // [1, 3, 5, 7, 9]
 }
 ```
-- `...` na konci parametrů: mohou následovat další argumenty jako u `printf` v C: `extern "C" i32 fn printf(const* const u8 fmt, ...);`, `printf(f.cText(), n, 2.5, s.cText())`. Další argumenty jsou čísla, `bool` nebo ukazatele, rozšířené jako v C (malá celá čísla a `bool` na `int`, `f32` na `double`); text se předává přes `cText()`.
-- Ukazatele, které nikam neukazují, jako `std::ptr` v Rustu: `use std::ptr;` a pak `ptr::null<T>()` (`* const T`) a `ptr::nullMut<T>()` (`* mut T`); typ jde vynechat tam, kde je známý (`const* mut u8 p = ptr::nullMut();`, argument). `p.isNull()` řekne, jestli ukazatel takový je (i v interpretu).
+- `...` na konci parametrů: mohou následovat další argumenty jako u `printf` v C: `extern "C" i32 fn printf(*const u8 fmt, ...);`, `printf(f.cText(), n, 2.5, s.cText())`. Další argumenty jsou čísla, `bool` nebo ukazatele, rozšířené jako v C (malá celá čísla a `bool` na `int`, `f32` na `double`); text se předává přes `cText()`.
+- Ukazatele, které nikam neukazují, jako `std::ptr` v Rustu: `use std::ptr;` a pak `ptr::null<T>()` (`*const T`) a `ptr::nullMut<T>()` (`*mut T`); typ jde vynechat tam, kde je známý (`*mut u8 p = ptr::nullMut();`, argument). `p.isNull()` řekne, jestli ukazatel takový je (i v interpretu).
 - `ptr::read(p)` dá hodnotu na `p`, aniž by ji odtud vzal (bitová kopie, `ptr::read` v Rustu), `ptr::write(p, own v)` tam dá hodnotu, aniž by uklidil tu starou (`ptr::write` v Rustu). Jen uvnitř `unsafe`: pak smí být použita nebo uklizena právě jedna z obou kopií. Stejně jako atomické funkce je dodává překladač; všechno ostatní je napsané nad nimi.
 - `std::mem` (`use std::mem;`), obyčejný Flint nad `ptr::read`/`ptr::write` jako v Rustu: `mem::swap(mut a, mut b)` prohodí dvě hodnoty, `mem::replace(mut místo, own v)` tam dá `v` a vrátí starou hodnotu, `mem::take(mut místo)` vrátí hodnotu a nechá tam `T::default()` (`T : Default`).
-- **Volatile přístup** (registry čipu), jako `p.read_volatile()` / `p.write_volatile(v)` v Rustu: `unsafe { GPIO_OUT.writeVolatile(1 << 8); u32 v = GPIO_IN.readVolatile(); }`. Každé volání je právě jedno čtení nebo zápis, které optimalizace nikdy nevynechá, nezopakuje ani nesloučí. Pro čísla, `bool` a ukazatele; `writeVolatile` potřebuje ukazatel `* mut`. Jen uvnitř `unsafe`.
+- **Volatile přístup** (registry čipu), jako `p.read_volatile()` / `p.write_volatile(v)` v Rustu: `unsafe { GPIO_OUT.writeVolatile(1 << 8); u32 v = GPIO_IN.readVolatile(); }`. Každé volání je právě jedno čtení nebo zápis, které optimalizace nikdy nevynechá, nezopakuje ani nesloučí. Pro čísla, `bool` a ukazatele; `writeVolatile` potřebuje ukazatel `*mut`. Jen uvnitř `unsafe`.
 - `extern "C" struct` (i `extern "C" copy struct`): pole jen čísla, `bool`, ukazatele, pevná pole a jiné struktury `extern "C"`, v pořadí a zarovnání jako v C.
-- Text: `s.cText()` u `String` dá `* const u8` na jeho bajty, za kterými je bajt 0 (platí, dokud se `String` nezmění nebo nezanikne); `String::fromC(p)` (jen v `unsafe`) zkopíruje text z C ukončený bajtem 0 do nového `String`.
+- Text: `s.cText()` u `String` dá `*const u8` na jeho bajty, za kterými je bajt 0 (platí, dokud se `String` nezmění nebo nezanikne); `String::fromC(p)` (jen v `unsafe`) zkopíruje text z C ukončený bajtem 0 do nového `String`.
 - Linkování (`flint build` i `flint run`): `--link SOUBOR` přidá knihovnu (`.a`, `.lib`), objektový soubor (`.o`, `.obj`) nebo zdroják v C (`.c`, přeloží ho clang); `-l JMÉNO` přilinkuje knihovnu podle jména (`-l m` = libm na Linuxu, `-l foo` = `libfoo.a` / `foo.lib`), `-L SLOŽKA` přidá složku, kde `-l` hledá. Knihovna v Rustu: `crate-type = ["staticlib"]`, `--link target/release/libjmeno.a` (Windows `jmeno.lib`; standardní knihovna Rustu může potřebovat systémové knihovny, např. `-l ws2_32 -l userenv -l ntdll` na Windows).
 - Příklad: `examples/native_c/` (`flint run examples/native_c/main.fl --link examples/native_c/geo.c -l m`).
 - Plánováno: struktury hodnotou, typy funkcí C v hlavičkách `use c`, jména knihoven ve zdrojáku nebo v souboru projektu, generátor deklarací z `.h` souborů.
@@ -2312,7 +2310,7 @@ use c "sqlite3.h" as sql;                // `as` dá modulu jméno (jinak jméno
 use c "math.h";
 
 void fn main() {
-    mut* mut sql::sqlite3 db = ptr::nullMut();
+    mut *mut sql::sqlite3 db = ptr::nullMut();
     mut name := own String::from(":memory:");
     unsafe {
         println("{0}", math::sqrt(2.0));
@@ -2322,7 +2320,7 @@ void fn main() {
 ```
 
 - Co se importuje: funkce (jako `pub extern "C"`, volají se v `unsafe`), struktury (`extern "C" struct` s poli; struktura, jejíž pole v hlavičce nejsou nebo je nejde použít, např. s bitovými poli nebo uniemi uvnitř, je bez polí a používají se jen ukazatele na ni), hodnoty enumů a konstanty `#define` s čísly, jednoduchými výrazy (`(1 << 3)`) a texty (`const`) a jména `typedef` čísel a struktur (`pub type uLong = u64;`).
-- Typy: `char` → `u8` (text je `* const u8`, viz `cText()`/`String::fromC`), `int` → `i32`, `long` → `i64` (na Windows `i32`), `size_t` → `u64`, `const T*` → `* const T`, `T*` → `* mut T`, `T**` → `* mut* mut T` (parametr začíná `const*`: `const* mut T p`), enumy → `i32`, ukazatele na funkce → `* mut void` (bez funkce předej `ptr::nullMut()`).
+- Typy: `char` → `u8` (text je `*const u8`, viz `cText()`/`String::fromC`), `int` → `i32`, `long` → `i64` (na Windows `i32`), `size_t` → `u64`, `const T*` → `*const T`, `T*` → `*mut T`, `T**` → `*mut *mut T`, enumy → `i32`, ukazatele na funkce → `*mut void` (bez funkce předej `ptr::nullMut()`).
 - Funkce s proměnným počtem argumentů (`printf`) se importují s `...`. Běhová knihovna C ve Windows (UCRT) má `printf` a příbuzné funkce v `stdio.h` jen jako `inline`; pro jejich použití si o skutečné funkce řekněte jako crate `libc` v Rustu: `defines = ["_NO_CRT_STDIO_INLINE"]` a `libs = ["legacy_stdio_definitions"]` v sekci `[c]` souboru `flint.toml` (18.4).
 - Neimportuje se (s důvodem, který se ukáže při použití jména): funkce se strukturami nebo uniemi hodnotou nebo s `long double`, funkce `static`/`inline`, makra s parametry, globální proměnné knihovny. Jména začínající `_` se vynechají.
 - Hlavička se hledá ve složce souboru, ve složce projektu, ve složkách z `-I SLOŽKA` (`flint run/build/check -I include` nebo proměnná prostředí `FLINT_CFLAGS`) a v systémových složkách clangu. Samotná knihovna se linkuje jako v 18.2 (`-l sqlite3`, `--link soubor.c`).
@@ -2397,7 +2395,7 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 6. Syntaxe budoucích explicitních lifetime anotací
 7. Jestli označovat příjemce metody při volání (`mut list.push(1)`, `own jan.retire()`); teď se neoznačuje
 9. Jestli parametry `mut` jednoduchých typů (`void fn inc(mut i32 x)`) zůstanou, nebo je nahradí ukazatele
-10. Nulový ukazatel: žádný není; ukazatel, který může chybět, je `Option<* const u8>` (§11.1). Otevřené: zda má být `Option<* const T>` po kompilaci stejně malý jako obyčejný ukazatel (adresa 0 znamená `None`, jako v Rustu)
+10. Nulový ukazatel: žádný není; ukazatel, který může chybět, je `Option<*const u8>` (§11.1). Otevřené: zda má být `Option<*const T>` po kompilaci stejně malý jako obyčejný ukazatel (adresa 0 znamená `None`, jako v Rustu)
 
 ---
 

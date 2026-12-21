@@ -67,8 +67,7 @@ where
 
 /// `mut` / `own` in front of a parameter (or a parameter type in a function type).
 fn mode() -> impl Parser<Token, Option<(Mode, Span)>, Error = PErr> + Clone {
-    just(Token::Mut)
-        .then_ignore(just(Token::Star).not().rewind())
+    mut_word()
         .to(Mode::Mut)
         .or(just(Token::Own).to(Mode::Own))
         .map_with_span(|m, span| (m, span))
@@ -101,56 +100,46 @@ fn take_mark_peek(t: &TypeExpr) -> Mode {
     }
 }
 
-/// Joins the `mut` written in front of a variable or parameter with the first
-/// `const*` / `mut*` of a pointer type: `mut* mut u8 p` is a variable that may
-/// change. `mut` in front of a pointer type is an error (it is written `mut*`).
-fn slot_mode(m: Option<(Mode, Span)>, ty: &mut Spanned<TypeExpr>, emit: &mut dyn FnMut(PErr)) -> Option<(Mode, Span)> {
-    if let TypeExpr::Ptr { qual: PtrQual::Bare { span }, .. } = &ty.0 {
-        let span = span.clone();
-        let t = ty.0.to_string();
-        emit(Simple::custom(
-            span.clone(),
-            format!(
-                "a pointer variable or parameter says whether it may point elsewhere: write `const{t}` or `mut{t}` (a bare `*` is only for fields, elements, return types and casts)"
-            ),
-        ));
-        return m;
-    }
-    if let Some((mutable, span)) = ty.0.ptr_outer() {
-        ty.0.mark_ptr_slot();
-        match m {
-            Some((Mode::Mut, s)) => {
-                let fixed = ty.0.to_string().replacen("const*", "mut*", 1);
-                emit(Simple::custom(
-                    s,
-                    format!("a pointer says whether it may change with its first `const*` / `mut*`, not with `mut` in front: write `{fixed}`"),
-                ));
-                Some((Mode::Mut, span))
-            }
-            Some(other) => Some(other),
-            None if mutable => Some((Mode::Mut, span)),
-            None => None,
-        }
-    } else {
-        ty.0.mark_ptr_slot();
-        if let Some((Mode::Mut, _)) = m {
-            ty.0.note_legacy_var_mut();
-        }
-        m
+/// Notes on a pointer type written in an old way that it belongs to a variable
+/// or parameter, so its error can show the whole new form (`mut *const u8`).
+/// The old `mut*` counts as `mut`, so no second error follows.
+fn old_ptr_slot(m: Option<(Mode, Span)>, ty: &mut Spanned<TypeExpr>) -> Option<(Mode, Span)> {
+    let old_mut = ty.0.mark_ptr_slot(matches!(m, Some((Mode::Mut, _))));
+    match m {
+        None if old_mut => Some((Mode::Mut, ty.1.clone())),
+        m => m,
     }
 }
 
-/// The keyword `const` (a constant, a `const fn`), but not the `const*` of a
-/// pointer: `const* const u8 p` is a pointer variable, while `const * const u8 fn`
-/// (with a space) is a `const fn` returning `* const u8`.
-fn const_kw() -> impl Parser<Token, (), Error = PErr> + Clone {
-    just(Token::Const)
+/// The `*` of an old pointer type after a glued `const` / `mut` (`const* mut u8 p`).
+/// In `const *mut u8 P` and `mut *mut u8 p` the `*` belongs to the word after it,
+/// and the first word is the keyword of a constant / of a variable that may change.
+fn old_star() -> impl Parser<Token, Span, Error = PErr> + Clone {
+    just(Token::Star)
         .map_with_span(|_, s: Span| s)
-        .then(just(Token::Star).map_with_span(|_, s: Span| s).rewind().or_not())
-        .try_map(|(c, star), span| match star {
-            Some(st) if st.start == c.end => Err(Simple::expected_input_found(span, None, None)),
+        .then(any().map_with_span(|_, s: Span| s).rewind())
+        .try_map(|(star, next), span| if star.end < next.start { Ok(star) } else { Err(Simple::expected_input_found(span, None, None)) })
+}
+
+/// A keyword, but not when it is glued to the `*` of an old pointer type.
+fn not_old_ptr(kw: Token) -> impl Parser<Token, (), Error = PErr> + Clone {
+    just(kw)
+        .map_with_span(|_, s: Span| s)
+        .then(old_star().rewind().or_not())
+        .try_map(|(k, star), span| match star {
+            Some(st) if st.start == k.end => Err(Simple::expected_input_found(span, None, None)),
             _ => Ok(()),
         })
+}
+
+/// The keyword `const` (a constant, a `const fn`).
+fn const_kw() -> impl Parser<Token, (), Error = PErr> + Clone {
+    not_old_ptr(Token::Const)
+}
+
+/// The `mut` of a variable, a parameter or a type.
+fn mut_word() -> impl Parser<Token, (), Error = PErr> + Clone {
+    not_old_ptr(Token::Mut)
 }
 
 /// `i32`, `Count`, `own string`, `i32 fn(i32, mut i32)`, `i32 fn(i32) fn(bool)`
@@ -163,10 +152,10 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .or(just(Token::Amp).to(OldType::Amp))
             .then(just(Token::Mut).or_not())
             .map(|(old, m)| (if m.is_some() { Mode::Mut } else { Mode::Read }, Some(old)));
-        // `mut` in front of a type, but not the `mut*` of a pointer.
+        // `mut` in front of a type.
         let mark = just(Token::Own)
             .to(Mode::Own)
-            .or(just(Token::Mut).then_ignore(just(Token::Star).not().rewind()).to(Mode::Mut))
+            .or(mut_word().to(Mode::Mut))
             .map(|m| (m, None));
         // `Result<i32, string>` – type arguments; `(i32, string)` – a tuple.
         // A number is an argument for a constant parameter: `List<u8, 16>`.
@@ -185,7 +174,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .at_least(2)
             .allow_trailing()
             .delimited_by(just(Token::LParen), just(Token::RParen));
-        // `(const* mut i32)` – a pointer type in parentheses, for an array of pointers.
+        // `(*mut i32)` – a pointer type in parentheses, for an array of pointers.
         let paren = ty
             .clone()
             .delimited_by(just(Token::LParen), just(Token::RParen))
@@ -222,7 +211,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .ignore_then(just(Token::Mut).or_not())
             .map_with_span(|m, span: Span| (m.is_some(), span))
             .repeated();
-        // A type without pointers in front: `i32`, `Point[4]`, `(const* u8)[2]`.
+        // A type without pointers in front: `i32`, `Point[4]`, `(*const u8)[2]`.
         let core = base
             .map_with_span(|b, span| (b, span))
             .then(stars.clone())
@@ -238,7 +227,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 let legacy = !stars1.is_empty() || !stars2.is_empty();
                 let mut t = (t, base_span.clone());
                 for (writable, s) in stars1 {
-                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, qual: PtrQual::Inner }, base_span.start..s.end);
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, old: None }, base_span.start..s.end);
                 }
                 // `i32[2][3]` = 2 arrays of `i32[3]`: the last dimension is the innermost.
                 let mut inner = t;
@@ -255,76 +244,68 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 }
                 let mut t = inner;
                 for (writable, s) in stars2 {
-                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, qual: PtrQual::Inner }, base_span.start..s.end);
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, old: None }, base_span.start..s.end);
                 }
                 if legacy {
-                    if let TypeExpr::Ptr { qual, .. } = &mut t.0 {
-                        *qual = PtrQual::Legacy { var_mut: false, slot: false };
+                    if let TypeExpr::Ptr { old, .. } = &mut t.0 {
+                        *old = Some(OldPtr { form: OldPtrForm::Postfix, var_mut: false, slot: false });
                     }
                 }
                 t
             });
-        // `const* mut i32`, `mut* mut* const u8`: every `*` has `const` or `mut`
-        // in front of it (the first one: whether the pointer itself may change),
-        // and so has the type pointed to. Read left to right; the `*` applies
-        // to everything on its right (`const* const i32[4]` points to an array).
+        // `*const i32`, `*mut *const u8`: every `*` has `const` or `mut` glued
+        // behind it, which says whether what it points to may be changed.
+        // Read left to right; the `*` applies to everything on its right
+        // (`*const i32[4]` points to an array).
         let qual = just(Token::Const)
             .to(false)
             .or(just(Token::Mut).to(true))
             .map_with_span(|m, span: Span| (m, span));
-        // The first `*` may also stand alone (`* mut u8`): a pointer type
-        // that is not a variable (a field, an element, a return type, a cast).
-        let first = qual
-            .clone()
-            .or_not()
-            .then(just(Token::Star).map_with_span(|_, s: Span| s))
-            .map(|(q, star)| (q.as_ref().map(|q| q.0), q.as_ref().map(|q| q.1.start).unwrap_or(star.start), star.end));
-        let inner = qual
-            .clone()
-            .then(just(Token::Star).map_with_span(|_, s: Span| s))
-            .map(|(q, star)| (Some(q.0), q.1.start, star.end));
-        let prefix_ptr = first
-            .then(inner.repeated())
-            .map(|(f, mut rest)| {
-                rest.insert(0, f);
-                rest
-            })
-            .then(qual.or_not())
-            // A bare `*` must be followed by `const` / `mut`: `(*p)[2]` and
-            // `(*p).x` are expressions, not types.
-            .try_map(|(quals, last): (Vec<(Option<bool>, usize, usize)>, Option<(bool, Span)>), span: Span| {
-                if last.is_none() && quals[0].0.is_none() {
-                    Err(Simple::expected_input_found(span, None, None))
-                } else {
-                    Ok((quals, last))
-                }
-            })
+        let star = just(Token::Star).map_with_span(|_, s: Span| s);
+        let level = star.clone().then(qual.clone());
+        // The old `const* mut i32 p` / `mut* mut i32 p`, parsed only to explain it.
+        let old_first = qual.then(old_star().rewind()).try_map(|((m, q), star), span: Span| {
+            if q.end == star.start {
+                Ok((m, q))
+            } else {
+                Err(Simple::expected_input_found(span, None, None))
+            }
+        });
+        // A `*` without `const` / `mut` behind it is a type only after another
+        // part of a pointer type: `(*p)[2]` and `(*p).x` are expressions.
+        let new_ptr = level.clone().repeated().at_least(1).then(star.clone().or_not()).map(|(l, s)| (None, l, s));
+        let old_ptr = old_first.then(level.repeated()).then(star.or_not()).map(|((o, l), s)| (Some(o), l, s));
+        let prefix_ptr = old_ptr
+            .or(new_ptr)
             .then(core.clone())
-            .validate(|((quals, last), core), _span, emit| {
-                if last.is_none() {
+            .validate(|((old, levels, lone), core), _span, emit| {
+                if lone.is_some() {
                     emit(Simple::custom(
                         core.1.clone(),
                         format!(
-                            "say whether the data a pointer points to may change: write `const {0}` (read only) or `mut {0}` (may be written)",
+                            "say whether the data a pointer points to may change: write `*const {0}` (read only) or `*mut {0}` (may be written)",
                             core.0
                         ),
                     ));
                 }
-                (quals, last, core)
+                (old, levels, core)
             })
-            .map(|(quals, last, core)| {
+            .map(|(old, levels, core): (Option<(bool, Span)>, Vec<(Span, (bool, Span))>, Spanned<TypeExpr>)| {
                 let end = core.1.end;
-                let mut writable = last.map(|l| l.0).unwrap_or(false);
+                let start = old.as_ref().map(|o| o.1.start);
+                let spaced = levels.iter().any(|(star, (_, q))| star.end != q.start);
                 let mut t = core;
-                for (i, (m, start, star_end)) in quals.iter().enumerate().rev() {
-                    let qual = match (i, m) {
-                        (0, Some(m)) => PtrQual::Outer { mutable: *m, span: *start..*star_end, slot: false },
-                        (0, None) => PtrQual::Bare { span: *start..*star_end },
-                        _ => PtrQual::Inner,
-                    };
-                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, qual }, *start..end);
-                    writable = m.unwrap_or(false);
+                for (star, (writable, _)) in levels.into_iter().rev() {
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, old: None }, star.start..end);
                 }
+                if let TypeExpr::Ptr { old: o, .. } = &mut t.0 {
+                    *o = match old {
+                        Some((var_mut, _)) => Some(OldPtr { form: OldPtrForm::Qualified, var_mut, slot: false }),
+                        None if spaced => Some(OldPtr { form: OldPtrForm::Spaced, var_mut: false, slot: false }),
+                        None => None,
+                    };
+                }
+                t.1.start = start.unwrap_or(t.1.start);
                 t
             });
         // `'a` in front of a type: its lifetime. It comes before `mut`, like
@@ -365,8 +346,8 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 }
             });
 
-        let param_type = mode().then(ty).validate(|(m, mut t), _span, emit| {
-            let m = slot_mode(m, &mut t, &mut |e| emit(e));
+        let param_type = mode().then(ty).map(|(m, mut t)| {
+            let m = old_ptr_slot(m, &mut t);
             (m.map(|m| m.0).unwrap_or(Mode::Read), t)
         });
         let param_types = param_type
@@ -404,7 +385,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 if let Some(ext) = ext {
                     match &mut t.0 {
                         TypeExpr::Func { c_abi, .. } => *c_abi = true,
-                        _ => return Err(Simple::custom(ext, "`extern \"C\"` in a type must be followed by a function type, e.g. `extern \"C\" void fn(const* mut void)`")),
+                        _ => return Err(Simple::custom(ext, "`extern \"C\"` in a type must be followed by a function type, e.g. `extern \"C\" void fn(*mut void)`")),
                     }
                     t.1 = ext.start..t.1.end;
                 }
@@ -441,7 +422,7 @@ fn param() -> impl Parser<Token, Param, Error = PErr> + Clone {
         .then(ident())
         .validate(|((((m, c), mut ty), dots), name), _span, emit| {
             let m = lifetime_mode(m, &mut ty, &mut |e| emit(e));
-            let m = slot_mode(m, &mut ty, &mut |e| emit(e));
+            let m = old_ptr_slot(m, &mut ty);
             ((((m, c), ty), dots.is_some()), name)
         })
         .map(|((((m, const_span), mut ty), pack), name)| {
@@ -1160,7 +1141,7 @@ where
         })
         .delimited_by(just(Token::LParen), just(Token::RParen))
         .map(Prefix::Cast);
-    // `(u32*)0x40021000` – a pointer cast (`(a*)` can never be an expression).
+    // `(*mut u32)0x40021000` – a pointer cast (`(*mut` can never start an expression).
     let ptr_cast = type_expr()
         .delimited_by(just(Token::LParen), just(Token::RParen))
         .try_map(|t: Spanned<TypeExpr>, span: Span| match t.0 {
@@ -1487,9 +1468,8 @@ where
         .map(Stmt::Return);
 
     let mut_flag = just(Token::Mut).or_not().map(|m| m.is_some());
-    // `mut` in front of a typed variable (not the `mut*` of a pointer type).
-    let mut_kw = just(Token::Mut)
-        .then_ignore(just(Token::Star).not().rewind())
+    // `mut` in front of a typed variable.
+    let mut_kw = mut_word()
         .map_with_span(|_, span: Span| (Mode::Mut, span))
         .or_not();
 
@@ -1501,8 +1481,8 @@ where
     let typed_let = mut_kw
         .clone()
         .then(type_expr())
-        .validate(|(m, mut ty), _span, emit| {
-            let m = slot_mode(m, &mut ty, &mut |e| emit(e));
+        .map(|(m, mut ty)| {
+            let m = old_ptr_slot(m, &mut ty);
             (m.is_some(), ty)
         })
         .then(ident())
@@ -1732,8 +1712,8 @@ where
     // `i32 x;` / `mut i32 x;` – the value comes later by `x = ...;`.
     let uninit = mut_kw
         .then(type_expr())
-        .validate(|(m, mut ty), _span, emit| {
-            let m = slot_mode(m, &mut ty, &mut |e| emit(e));
+        .map(|(m, mut ty)| {
+            let m = old_ptr_slot(m, &mut ty);
             (m.is_some(), ty)
         })
         .then(ident())
@@ -2271,7 +2251,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(just(Token::Eq).ignore_then(expr.clone()).or_not())
         .then_ignore(end_semi())
         .map(|(((kw, mut ty), name), value)| {
-            ty.0.mark_ptr_slot();
+            ty.0.mark_ptr_slot(false);
             let mark = take_mark(&mut ty.0);
             let mut bad = None;
             let t = ty.0.to_string();

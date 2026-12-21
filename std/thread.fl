@@ -18,7 +18,7 @@
 
 use std::sync::Atomic;
 
-extern "C" u64 fn flint_thread_spawn(extern "C" void fn(const* mut void) start, const* mut void arg);
+extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
 extern "C" void fn flint_thread_join(u64 handle);
 extern "C" void fn flint_thread_detach(u64 handle);
 extern "C" void fn flint_thread_yield();
@@ -53,10 +53,10 @@ struct Start {
     Atomic<bool> taken;
 }
 
-extern "C" void fn threadStart(const* mut void arg) {
+extern "C" void fn threadStart(*mut void arg) {
     mut void fn() f = nothing;
     unsafe {
-        s := (* mut Start)arg;
+        s := (*mut Start)arg;
         f = (*s).f;
         (*s).taken.store(true, Ordering::Release);
     }
@@ -70,7 +70,7 @@ void fn nothing() { }
 pub own JoinHandle fn spawn(void fn() f) {
     mut s := Start { f = f, taken = own Atomic::new(false) };
     mut u64 h = 0;
-    unsafe { h = flint_thread_spawn(threadStart, (* mut void)&mut s); }
+    unsafe { h = flint_thread_spawn(threadStart, (*mut void)&mut s); }
     if (h == 0) {
         panic("thread::spawn: the system could not start a thread");
     }

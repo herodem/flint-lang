@@ -47,12 +47,12 @@ impl<T> Atomic<T> where T : Copy {
 
     /// Puts a new value in.
     pub void fn store(this, T value, Ordering order) {
-        unsafe { atomicStore((* mut T)&this.value, value, order); }
+        unsafe { atomicStore((*mut T)&this.value, value, order); }
     }
 
     /// Puts a new value in and gives back the old one.
     pub T fn swap(this, T value, Ordering order) {
-        unsafe { return atomicSwap((* mut T)&this.value, value, order); }
+        unsafe { return atomicSwap((*mut T)&this.value, value, order); }
     }
 
     /// Puts in `desired` only if the value is `expected` (compared bit by bit).
@@ -60,7 +60,7 @@ impl<T> Atomic<T> where T : Copy {
     ///
     ///     match (LOCK.compareExchange(false, true, Ordering::Acquire)) { Ok(_) => { ... } Err(_) => { ... } }
     pub Result<T, T> fn compareExchange(this, T expected, T desired, Ordering order) {
-        unsafe { return atomicCompareExchange((* mut T)&this.value, expected, desired, order); }
+        unsafe { return atomicCompareExchange((*mut T)&this.value, expected, desired, order); }
     }
 
     /// Whether the processor changes this value without a lock. Values of
@@ -75,12 +75,12 @@ impl<T> Atomic<T> where T : Copy, Add<T>, Sub<T> {
     /// Adds to the value and gives back the old one. Integers
     /// wrap around on overflow, like C++ and Rust atomics.
     pub T fn fetchAdd(this, T value, Ordering order) {
-        unsafe { return atomicAdd((* mut T)&this.value, value, order); }
+        unsafe { return atomicAdd((*mut T)&this.value, value, order); }
     }
 
     /// Subtracts from the value and gives back the old one.
     pub T fn fetchSub(this, T value, Ordering order) {
-        unsafe { return atomicSub((* mut T)&this.value, value, order); }
+        unsafe { return atomicSub((*mut T)&this.value, value, order); }
     }
 }
 
@@ -88,17 +88,17 @@ impl<T> Atomic<T> where T : Copy, Add<T>, Sub<T> {
 impl<T> Atomic<T> where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T> {
     /// Bitwise AND with the value, gives back the old one.
     pub T fn fetchAnd(this, T value, Ordering order) {
-        unsafe { return atomicAnd((* mut T)&this.value, value, order); }
+        unsafe { return atomicAnd((*mut T)&this.value, value, order); }
     }
 
     /// Bitwise OR with the value, gives back the old one.
     pub T fn fetchOr(this, T value, Ordering order) {
-        unsafe { return atomicOr((* mut T)&this.value, value, order); }
+        unsafe { return atomicOr((*mut T)&this.value, value, order); }
     }
 
     /// Bitwise XOR with the value, gives back the old one.
     pub T fn fetchXor(this, T value, Ordering order) {
-        unsafe { return atomicXor((* mut T)&this.value, value, order); }
+        unsafe { return atomicXor((*mut T)&this.value, value, order); }
     }
 }
 
@@ -184,7 +184,7 @@ impl<T> OnceLock<T> {
             Err(_) => { return Err(own value); }
         }
         unsafe {
-            p := (* mut Option<T>)&this.value;
+            p := (*mut Option<T>)&this.value;
             *p = Some(own value);
         }
         this.state.store(2, Ordering::Release);
@@ -197,7 +197,7 @@ impl<T> OnceLock<T> {
             match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
                 Ok(_) => {
                     unsafe {
-                        p := (* mut Option<T>)&this.value;
+                        p := (*mut Option<T>)&this.value;
                         *p = Some(own init());
                     }
                     this.state.store(2, Ordering::Release);
@@ -243,7 +243,7 @@ impl<T> LazyLock<T> {
             match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
                 Ok(_) => {
                     unsafe {
-                        p := (* mut Option<T>)&this.value;
+                        p := (*mut Option<T>)&this.value;
                         *p = Some(own this.init());
                     }
                     this.state.store(2, Ordering::Release);
@@ -312,7 +312,7 @@ impl<T> Mutex<T> {
 /// inside; changes need a `mut` guard (`mut g := own m.lock();`). The lock
 /// opens when the guard ends.
 pub struct MutexGuard<T> {
-    * const Mutex<T> mutex;
+    *const Mutex<T> mutex;
 }
 
 impl<T> Deref for MutexGuard<T> {
@@ -327,7 +327,7 @@ impl<T> DerefMut for MutexGuard<T> {
     // The value changes through the read-only `this` of the `Mutex`, which is
     // allowed because `Mutex` has `InnerMut` (and the guard owns the lock).
     mut T fn derefMut(mut this) {
-        unsafe { return (*(* mut Mutex<T>)this.mutex).value; }
+        unsafe { return (*(*mut Mutex<T>)this.mutex).value; }
     }
 }
 

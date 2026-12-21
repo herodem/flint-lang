@@ -10,30 +10,30 @@ use boards::espidf;
 const u32 LED_PIN = 8;
 
 // Watchdogs: RTC, super watchdog (SWD), TIMG0, TIMG1
-const const* mut u32 RTC_WDT_CONFIG0 = (* mut u32)0x60008090;
-const const* mut u32 RTC_WDT_PROTECT = (* mut u32)0x600080A8;
-const const* mut u32 RTC_SWD_CONF = (* mut u32)0x600080AC;
-const const* mut u32 RTC_SWD_PROTECT = (* mut u32)0x600080B0;
-const const* mut u32 TIMG0_WDT_CONFIG0 = (* mut u32)0x6001F048;
-const const* mut u32 TIMG0_WDT_PROTECT = (* mut u32)0x6001F064;
-const const* mut u32 TIMG1_WDT_CONFIG0 = (* mut u32)0x60020048;
-const const* mut u32 TIMG1_WDT_PROTECT = (* mut u32)0x60020064;
+const *mut u32 RTC_WDT_CONFIG0 = (*mut u32)0x60008090;
+const *mut u32 RTC_WDT_PROTECT = (*mut u32)0x600080A8;
+const *mut u32 RTC_SWD_CONF = (*mut u32)0x600080AC;
+const *mut u32 RTC_SWD_PROTECT = (*mut u32)0x600080B0;
+const *mut u32 TIMG0_WDT_CONFIG0 = (*mut u32)0x6001F048;
+const *mut u32 TIMG0_WDT_PROTECT = (*mut u32)0x6001F064;
+const *mut u32 TIMG1_WDT_CONFIG0 = (*mut u32)0x60020048;
+const *mut u32 TIMG1_WDT_PROTECT = (*mut u32)0x60020064;
 const u32 WDT_KEY = 0x50D83AA1;
 const u32 SWD_KEY = 0x8F1D312A;
 const u32 SWD_AUTO_FEED = 1 << 31;            // the chip feeds the SWD itself
 
 // GPIO
-const const* mut u32 GPIO_OUT_W1TS = (* mut u32)0x60004008;
-const const* mut u32 GPIO_OUT_W1TC = (* mut u32)0x6000400C;
-const const* mut u32 GPIO_ENABLE_W1TS = (* mut u32)0x60004024;
-const const* mut u32 GPIO_FUNC8_OUT_SEL = (* mut u32)0x60004574; // 0x554 + 4 * pin
-const const* mut u32 IO_MUX_GPIO8 = (* mut u32)0x60009024;      // 0x04 + 4 * pin
+const *mut u32 GPIO_OUT_W1TS = (*mut u32)0x60004008;
+const *mut u32 GPIO_OUT_W1TC = (*mut u32)0x6000400C;
+const *mut u32 GPIO_ENABLE_W1TS = (*mut u32)0x60004024;
+const *mut u32 GPIO_FUNC8_OUT_SEL = (*mut u32)0x60004574; // 0x554 + 4 * pin
+const *mut u32 IO_MUX_GPIO8 = (*mut u32)0x60009024;      // 0x04 + 4 * pin
 const u32 SIG_GPIO_OUT = 0x80;
 const u32 MCU_SEL_GPIO = 1;
 
 // System timer: 16 MHz, counts from reset
-const const* mut u32 SYSTIMER_UNIT0_OP = (* mut u32)0x60023004;
-const const* mut u32 SYSTIMER_UNIT0_LO = (* mut u32)0x60023044;
+const *mut u32 SYSTIMER_UNIT0_OP = (*mut u32)0x60023004;
+const *mut u32 SYSTIMER_UNIT0_LO = (*mut u32)0x60023044;
 const u32 TIMER_MHZ = 16;
 
 /// The LED pin.
@@ -77,7 +77,7 @@ pub struct Board {
     pub Delay delay;
 }
 
-void fn disableWatchdog(const* mut u32 config, const* mut u32 protect) {
+void fn disableWatchdog(*mut u32 config, *mut u32 protect) {
     unsafe {
         protect.writeVolatile(WDT_KEY);
         config.writeVolatile(0);

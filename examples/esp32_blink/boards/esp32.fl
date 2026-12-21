@@ -10,20 +10,20 @@ const u32 LED_PIN = 2;
 const u32 CPU_MHZ = 80;
 
 // Watchdogs (on after reset: the bootloader's RTC one, TIMG0 from the ROM)
-const const* mut u32 RTC_WDT_CONFIG0 = (* mut u32)0x3FF4808C;
-const const* mut u32 RTC_WDT_PROTECT = (* mut u32)0x3FF480A4;
-const const* mut u32 TIMG0_WDT_CONFIG0 = (* mut u32)0x3FF5F048;
-const const* mut u32 TIMG0_WDT_PROTECT = (* mut u32)0x3FF5F064;
-const const* mut u32 TIMG1_WDT_CONFIG0 = (* mut u32)0x3FF60048;
-const const* mut u32 TIMG1_WDT_PROTECT = (* mut u32)0x3FF60064;
+const *mut u32 RTC_WDT_CONFIG0 = (*mut u32)0x3FF4808C;
+const *mut u32 RTC_WDT_PROTECT = (*mut u32)0x3FF480A4;
+const *mut u32 TIMG0_WDT_CONFIG0 = (*mut u32)0x3FF5F048;
+const *mut u32 TIMG0_WDT_PROTECT = (*mut u32)0x3FF5F064;
+const *mut u32 TIMG1_WDT_CONFIG0 = (*mut u32)0x3FF60048;
+const *mut u32 TIMG1_WDT_PROTECT = (*mut u32)0x3FF60064;
 const u32 WDT_KEY = 0x50D83AA1;               // unlocks the watchdog registers
 
 // GPIO
-const const* mut u32 GPIO_OUT_W1TS = (* mut u32)0x3FF44008;      // 1 = pin high
-const const* mut u32 GPIO_OUT_W1TC = (* mut u32)0x3FF4400C;      // 1 = pin low
-const const* mut u32 GPIO_ENABLE_W1TS = (* mut u32)0x3FF44024;   // 1 = output
-const const* mut u32 GPIO_FUNC2_OUT_SEL = (* mut u32)0x3FF44538; // 0x530 + 4 * pin
-const const* mut u32 IO_MUX_GPIO2 = (* mut u32)0x3FF49040;
+const *mut u32 GPIO_OUT_W1TS = (*mut u32)0x3FF44008;      // 1 = pin high
+const *mut u32 GPIO_OUT_W1TC = (*mut u32)0x3FF4400C;      // 1 = pin low
+const *mut u32 GPIO_ENABLE_W1TS = (*mut u32)0x3FF44024;   // 1 = output
+const *mut u32 GPIO_FUNC2_OUT_SEL = (*mut u32)0x3FF44538; // 0x530 + 4 * pin
+const *mut u32 IO_MUX_GPIO2 = (*mut u32)0x3FF49040;
 const u32 SIG_GPIO_OUT = 0x100;               // the pin follows GPIO_OUT
 const u32 MCU_SEL_GPIO = 2;                   // IO_MUX function "GPIO"
 
@@ -66,7 +66,7 @@ pub struct Board {
     pub Delay delay;
 }
 
-void fn disableWatchdog(const* mut u32 config, const* mut u32 protect) {
+void fn disableWatchdog(*mut u32 config, *mut u32 protect) {
     unsafe {
         protect.writeVolatile(WDT_KEY);
         config.writeVolatile(0);

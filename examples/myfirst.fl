@@ -1,17 +1,23 @@
-use std::fs;
-use std::fs::File;
-use std::io::{Read, Write, Seek, SeekFrom};
-use std::path::Path;
+use std::heap::List;
 
 
 
 void fn main() {
-    mut g := own File::open("dir1/data.txt").unwrap();
-    g.seek(SeekFrom::Start(0)).unwrap();
-    mut u8[17] word = [0; 17];
-    g.readExact(mut word).unwrap();
-    print(word);
-
-    s := own String::fromUtf8(word).unwrap();
-    print(s);
+    mut List<i32> l = own List<i32>::new();
+    for (mut i32 i = 1; i < 11; i++)
+    {
+        l.push(i);
+    }
+    //
+    mut Option<i32> o = l.getMut(1);
+    match (o)
+    {
+        Option::Some(v)=> { v = 100; }
+        _=> {}
+    }
+    l.remove(5);
+    //
+    foreach (x in l) {
+        println("{0}", x);
+    }
 }
