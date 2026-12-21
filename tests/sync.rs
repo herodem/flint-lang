@@ -92,10 +92,10 @@ static Atomic<i32> TICKS = own Atomic::new(0);
 void fn tick() { TICKS.fetchAdd(1, Ordering::SeqCst); }
 void fn main() {
     for (mut i := 0; i < 5; i++) { tick(); }
-    print(TICKS.load(Ordering::SeqCst));
-    print(TICKS.swap(100, Ordering::SeqCst));
-    print(TICKS.fetchSub(1, Ordering::SeqCst));
-    print(TICKS.load(Ordering::SeqCst));
+    println(TICKS.load(Ordering::SeqCst));
+    println(TICKS.swap(100, Ordering::SeqCst));
+    println(TICKS.fetchSub(1, Ordering::SeqCst));
+    println(TICKS.load(Ordering::SeqCst));
 }
 "#);
     assert_eq!(out, "5\n5\n100\n99\n");
@@ -109,23 +109,23 @@ static Atomic<u8> FLAGS = own Atomic::new(250);
 void fn main() {
     a := own Atomic::new(7);
     match (a.compareExchange(7, 8, Ordering::SeqCst)) {
-        Ok(old) => { print("ok {0}", old); }
-        Err(cur) => { print("err {0}", cur); }
+        Ok(old) => { println("ok {0}", old); }
+        Err(cur) => { println("err {0}", cur); }
     }
     match (a.compareExchange(7, 9, Ordering::SeqCst)) {
-        Ok(old) => { print("ok {0}", old); }
-        Err(cur) => { print("err {0}", cur); }
+        Ok(old) => { println("ok {0}", old); }
+        Err(cur) => { println("err {0}", cur); }
     }
-    print(FLAGS.fetchAdd(10, Ordering::SeqCst));
-    print(FLAGS.load(Ordering::SeqCst));
-    print(FLAGS.fetchOr(1, Ordering::SeqCst));
-    print(FLAGS.fetchAnd(2, Ordering::SeqCst));
-    print(FLAGS.fetchXor(3, Ordering::SeqCst));
-    print(FLAGS.load(Ordering::SeqCst));
+    println(FLAGS.fetchAdd(10, Ordering::SeqCst));
+    println(FLAGS.load(Ordering::SeqCst));
+    println(FLAGS.fetchOr(1, Ordering::SeqCst));
+    println(FLAGS.fetchAnd(2, Ordering::SeqCst));
+    println(FLAGS.fetchXor(3, Ordering::SeqCst));
+    println(FLAGS.load(Ordering::SeqCst));
     b := own Atomic::new(false);
-    print(b.fetchOr(true, Ordering::SeqCst));
-    print(b.load(Ordering::SeqCst));
-    print(b.isLockFree());
+    println(b.fetchOr(true, Ordering::SeqCst));
+    println(b.load(Ordering::SeqCst));
+    println(b.isLockFree());
 }
 "#);
     assert_eq!(out, "ok 7\nerr 8\n250\n4\n4\n5\n0\n3\nfalse\ntrue\ntrue\n");
@@ -141,20 +141,20 @@ static Atomic<Mode> MODE = own Atomic::new(Mode::Idle);
 void fn main() {
     f := own Atomic::new(1.5);
     f.fetchAdd(2.25, Ordering::SeqCst);
-    print(f.load(Ordering::SeqCst));
+    println(f.load(Ordering::SeqCst));
     MODE.store(Mode::Run, Ordering::SeqCst);
-    print(MODE.load(Ordering::SeqCst) == Mode::Run);
-    print(MODE.isLockFree());
+    println(MODE.load(Ordering::SeqCst) == Mode::Run);
+    println(MODE.isLockFree());
     p := own Atomic::new(P { x = 1, y = 2 });
     p.store(P { x = 3, y = 4 }, Ordering::SeqCst);
     v := p.load(Ordering::SeqCst);
-    print(v.x + v.y);
+    println(v.x + v.y);
     match (p.compareExchange(P { x = 3, y = 4 }, P { x = 5, y = 6 }, Ordering::SeqCst)) {
-        Ok(_) => { print("swapped"); }
-        Err(_) => { print("not"); }
+        Ok(_) => { println("swapped"); }
+        Err(_) => { println("not"); }
     }
-    print(p.load(Ordering::SeqCst).y);
-    print(p.isLockFree());
+    println(p.load(Ordering::SeqCst).y);
+    println(p.isLockFree());
 }
 "#);
     assert_eq!(out, "3.75\ntrue\ntrue\n7\nswapped\n6\nfalse\n");
@@ -171,7 +171,7 @@ void fn main() {
     f := own Atomic::new(1.5);
     f.fetchOr(2.0, Ordering::SeqCst);
     c := own b.copy();
-    print(BAD.load(Ordering::SeqCst));
+    println(BAD.load(Ordering::SeqCst));
 }
 "#);
     assert!(err.contains("`BAD` cannot be a `const`"), "{err}");
@@ -203,16 +203,16 @@ void fn add(i32 x) {
     mut g := own DATA.lock();
     g.push(x);
     if (g.len() > 2) { return; }
-    print(DATA.isLocked());
+    println(DATA.isLocked());
 }
 void fn main() {
     add(1);
     add(2);
     add(3);
-    print(DATA.isLocked());
+    println(DATA.isLocked());
     g := own DATA.lock();
-    print(g.len());
-    foreach (x in g.slice()) { print(x); }
+    println(g.len());
+    foreach (x in g.slice()) { println(x); }
 }
 "#);
     assert_eq!(out, "true\ntrue\nfalse\n3\n1\n2\n3\n");
@@ -233,12 +233,12 @@ void fn main() {
         g.note("b");
     }
     g := own m.lock();
-    print(g.count);
-    print(g.last);
+    println(g.count);
+    println(g.last);
     l := own Mutex::new(own List<i32>::new());
     mut h := own l.lock();
     h.push(4);
-    print(h.len());
+    println(h.len());
 }
 "#);
     assert_eq!(out, "2\nb\n1\n");
@@ -300,20 +300,20 @@ use std::sync::OnceLock;
 use std::heap::String;
 struct Config { i32 size; String name; }
 own Config fn load() {
-    print("loading");
+    println("loading");
     return Config { size = 42, name = own String::from("demo") };
 }
 static OnceLock<Config> CONFIG = own OnceLock::new();
 static OnceLock<i32> NUM = own OnceLock::new();
 void fn main() {
-    print(CONFIG.isSet());
+    println(CONFIG.isSet());
     c := CONFIG.getOrInit(load);
-    print(c.size);
-    print(CONFIG.getOrInit(load).name);
-    print(CONFIG.isSet());
-    match (NUM.set(5)) { Ok(_) => { print("set"); } Err(v) => { print("already {0}", v); } }
-    match (NUM.set(6)) { Ok(_) => { print("set"); } Err(v) => { print("already {0}", v); } }
-    print(NUM.get());
+    println(c.size);
+    println(CONFIG.getOrInit(load).name);
+    println(CONFIG.isSet());
+    match (NUM.set(5)) { Ok(_) => { println("set"); } Err(v) => { println("already {0}", v); } }
+    match (NUM.set(6)) { Ok(_) => { println("set"); } Err(v) => { println("already {0}", v); } }
+    println(NUM.get());
 }
 "#);
     assert_eq!(out, "false\nloading\n42\ndemo\ntrue\nset\nalready 6\n5\n");
@@ -325,7 +325,7 @@ fn once_lock_get_before_set_stops() {
 use std::sync::OnceLock;
 static OnceLock<i32> NUM = own OnceLock::new();
 void fn main() {
-    print(NUM.get());
+    println(NUM.get());
 }
 "#);
     assert!(err.contains("the value was not set yet"), "{err}");
@@ -336,7 +336,7 @@ fn own_fn_parameter_type() {
     let out = run_ok(r#"
 use std::heap::String;
 own String fn mk() { return String::from("x"); }
-void fn call(own String fn() f) { s := own f(); print(s); }
+void fn call(own String fn() f) { s := own f(); println(s); }
 void fn main() { call(mk); }
 "#);
     assert_eq!(out, "x\n");
@@ -371,10 +371,10 @@ void fn main() {
     }
     g := own COUNT.lock();
     x := *g;
-    print(x);
+    println(x);
     mut d := own DATA.lock();
     (*d).push(5);
-    print((*d).len());
+    println((*d).len());
 }
 "#);
     assert_eq!(out, "20\n1\n");
@@ -387,11 +387,11 @@ use std::sync::{LazyLock, Mutex};
 use std::heap::List;
 struct Config { i32 level; String name; }
 own Config fn load() {
-    print("loading");
+    println("loading");
     return Config { level = 3, name = own String::from("prod") };
 }
 i32[4] fn squares() {
-    print("table");
+    println("table");
     return [0, 1, 4, 9];
 }
 own Mutex<List<i32>> fn makeLog() {
@@ -403,23 +403,23 @@ static LazyLock<Mutex<List<i32>>> LOG = own LazyLock::new(makeLog);
 i32 fn answer() { return 6 * 7; }
 static LazyLock<i32> ANSWER = own LazyLock::new(answer);
 void fn main() {
-    print("start");
-    print(CONFIG.isInit());
-    print(CONFIG.level);
-    print(CONFIG.name);
-    print(CONFIG.isInit());
+    println("start");
+    println(CONFIG.isInit());
+    println(CONFIG.level);
+    println(CONFIG.name);
+    println(CONFIG.isInit());
     c := *CONFIG;
-    print(c.level);
-    print((*TABLE)[3]);
+    println(c.level);
+    println((*TABLE)[3]);
     x := (*TABLE)[2];
-    print(x);
+    println(x);
     {
         mut g := own LOG.lock();
         g.push(7);
         g.push(8);
     }
-    print(LOG.lock().len());
-    print(*ANSWER + 1);
+    println(LOG.lock().len());
+    println(*ANSWER + 1);
 }
 "#);
     assert_eq!(out, "start\nfalse\nloading\n3\nprod\ntrue\n3\ntable\n9\n4\n2\n43\n");
@@ -432,7 +432,7 @@ use std::sync::LazyLock;
 i32 fn make() { return *SELF + 1; }
 static LazyLock<i32> SELF = own LazyLock::new(make);
 void fn main() {
-    print(*SELF);
+    println(*SELF);
 }
 "#);
     assert!(err.contains("uses the same LazyLock"), "{err}");
@@ -444,7 +444,7 @@ fn lazy_lock_cannot_be_a_const() {
 use std::sync::LazyLock;
 i32 fn make() { return 1; }
 const LazyLock<i32> X = own LazyLock::new(make);
-void fn main() { print(*X); }
+void fn main() { println(*X); }
 "#);
     assert!(err.contains("cannot be a `const`"), "{err}");
 }
@@ -461,15 +461,15 @@ void fn add(i32 x) {
     g.push(x);
 }
 void fn main() {
-    print(LOG.lock().capacity());
+    println(LOG.lock().capacity());
     add(1);
     add(2);
-    print(LOG.lock().len());
+    println(LOG.lock().len());
     {
         mut t := own TEXT.lock();
         t.append("ahoj");
     }
-    print(*TEXT.lock());
+    println(*TEXT.lock());
 }
 "#);
     assert_eq!(out, "0\n2\nahoj\n");
@@ -487,21 +487,21 @@ void fn main() {
     C += 10;
     C -= 2;
     x := C;
-    print(x);
-    print(C);
-    if (C > 10) { print("big"); }
+    println(x);
+    println(C);
+    if (C > 10) { println("big"); }
     ++C;
-    print(C.load(Ordering::SeqCst));
+    println(C.load(Ordering::SeqCst));
     s := S { n = own Atomic::new(1) };
     s.n += 4;
     s.n--;
-    print(s.n * 2);
+    println(s.n * 2);
     mut a := own Atomic::new(1.5);
     a += 1.0;
-    print(a);
+    println(a);
     b := own Atomic::new(false);
     b = true;
-    print(b);
+    println(b);
 }
 "#);
     assert_eq!(out, "14\n14\nbig\n15\n8\n2.5\ntrue\n");
@@ -513,7 +513,7 @@ fn atomic_used_twice_in_one_statement() {
         ("C = C + 1;", "`C` is used twice in one statement"),
         ("x := C + C;", "used twice in one statement"),
         ("C += C;", "used twice in one statement"),
-        ("print(C.load(Ordering::SeqCst) + C);", "used twice in one statement"),
+        ("println(C.load(Ordering::SeqCst) + C);", "used twice in one statement"),
         ("C *= 2;", "`*=` needs `MulAssign`"),
         ("x := C++;", "has no value"),
         ("B++;", "`++` needs `AddAssign` on `std::sync::Atomic<bool>`"),
@@ -542,9 +542,9 @@ void fn main() {
     r *= 3;
     r++;
     x := r;
-    print(x);
-    print(r.writes);
-    if (r > 20) { print("big"); }
+    println(x);
+    println(r.writes);
+    if (r > 20) { println("big"); }
 }
 "#);
     assert_eq!(out, "22\n4\nbig\n");
@@ -588,12 +588,12 @@ static Atomic<bool> READY = own Atomic::new(false);
 void fn main() {
     C.store(5, Ordering::Relaxed);
     C.fetchAdd(2, Ordering::AcqRel);
-    print(C.load(Ordering::Acquire));
+    println(C.load(Ordering::Acquire));
     READY.store(true, Ordering::Release);
-    print(READY.load(Ordering::Acquire));
-    print(C.swap(1, Ordering::Relaxed));
-    match (C.compareExchange(1, 9, Ordering::Release)) { Ok(o) => { print(o); } Err(e) => { print(e); } }
-    print(C.load(Ordering::SeqCst));
+    println(READY.load(Ordering::Acquire));
+    println(C.swap(1, Ordering::Relaxed));
+    match (C.compareExchange(1, 9, Ordering::Release)) { Ok(o) => { println(o); } Err(e) => { println(e); } }
+    println(C.load(Ordering::SeqCst));
 }
 "#);
     assert_eq!(out, "7\ntrue\n7\n1\n9\n");
@@ -605,7 +605,7 @@ void fn main() {
         assert!(err.contains(msg), "{code}:\n{err}");
     }
     // The operators need no `Ordering` (always `SeqCst`).
-    let out = run_ok("use std::sync::Atomic;\nstatic Atomic<i32> C = own Atomic::new(0);\nvoid fn main() {\n    C += 3;\n    C++;\n    print(C);\n}\n");
+    let out = run_ok("use std::sync::Atomic;\nstatic Atomic<i32> C = own Atomic::new(0);\nvoid fn main() {\n    C += 3;\n    C++;\n    println(C);\n}\n");
     assert_eq!(out, "4\n");
 }
 
@@ -623,14 +623,14 @@ static Counter C = Counter { hits = 0, order = Ordering::Relaxed };
 void fn main() {
     C.hit();
     C.hit();
-    print(C.get());
+    println(C.get());
     mut i64 x = 5;
     unsafe {
-        print(atomicSwap(&mut x, 7, Ordering::SeqCst));
-        match (atomicCompareExchange(&mut x, 7, 9, Ordering::AcqRel)) { Ok(o) => { print(o); } Err(e) => { print(e); } }
-        print(atomicIsLockFree(&x));
+        println(atomicSwap(&mut x, 7, Ordering::SeqCst));
+        match (atomicCompareExchange(&mut x, 7, 9, Ordering::AcqRel)) { Ok(o) => { println(o); } Err(e) => { println(e); } }
+        println(atomicIsLockFree(&x));
     }
-    print(x);
+    println(x);
 }
 "#);
     assert_eq!(out, "2\n5\n7\ntrue\n9\n");
@@ -651,14 +651,14 @@ T fn bump<T>(Atomic<T> a, T by) where T : Copy, Add<T>, Sub<T> {
 }
 void fn main() {
     a := own Atomic::new(1);
-    print(bump(a, 2));
-    print(a.load(Ordering::SeqCst));
+    println(bump(a, 2));
+    println(a.load(Ordering::SeqCst));
     f := own Atomic::new(1.5);
-    print(bump(f, 1.0));
-    print(f);
+    println(bump(f, 1.0));
+    println(f);
     m := own Atomic::new((u8)6);
     m.fetchAnd(3, Ordering::SeqCst);
-    print(m);
+    println(m);
 }
 "#);
     assert_eq!(out, "1\n3\n1.5\n2.5\n2\n");

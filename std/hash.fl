@@ -1,0 +1,177 @@
+#![noStd]
+// std::hash – hashing values (like Rust's `std::hash`).
+//
+//     use std::hash::{Hash, Hasher, DefaultHasher};
+//
+//     struct Point { i32 x; i32 y; }
+//     impl Hash for Point {
+//         void fn hash<H>(this, mut H state) where H : Hasher {
+//             this.x.hash(mut state);
+//             this.y.hash(mut state);
+//         }
+//     }
+//
+//     mut h := own DefaultHasher::new();
+//     Point { x = 1, y = 2 }.hash(mut h);
+//     println(h.finish());
+//
+// `Hash` is written by hand for own types (Rust's `#[derive(Hash)]` does the
+// same). Values that are equal (`==`) must give the same hash.
+
+/// A value that can be hashed: it feeds its parts into a `Hasher`.
+pub trait Hash {
+    void fn hash<H>(this, mut H state) where H : Hasher;
+}
+
+/// Turns a stream of bytes into a `u64` hash.
+pub trait Hasher {
+    /// The hash of everything written so far (writing can go on after it).
+    u64 fn finish(this);
+
+    /// Adds bytes.
+    void fn write(mut this, u8[] bytes);
+
+    void fn writeU8(mut this, u8 i) { this.write([i]); }
+    void fn writeU16(mut this, u16 i) { this.write([(u8)i, (u8)(i >> 8)]); }
+    void fn writeU32(mut this, u32 i) { this.write([(u8)i, (u8)(i >> 8), (u8)(i >> 16), (u8)(i >> 24)]); }
+    void fn writeU64(mut this, u64 i) {
+        this.write([(u8)i, (u8)(i >> 8), (u8)(i >> 16), (u8)(i >> 24), (u8)(i >> 32), (u8)(i >> 40), (u8)(i >> 48), (u8)(i >> 56)]);
+    }
+    void fn writeUsize(mut this, usize i) { this.writeU64((u64)i); }
+    void fn writeI8(mut this, i8 i) { this.writeU8((u8)i); }
+    void fn writeI16(mut this, i16 i) { this.writeU16((u16)i); }
+    void fn writeI32(mut this, i32 i) { this.writeU32((u32)i); }
+    void fn writeI64(mut this, i64 i) { this.writeU64((u64)i); }
+    void fn writeIsize(mut this, isize i) { this.writeU64((u64)i); }
+
+    /// The length of a collection, before its items (so `[[1], [2, 3]]` and
+    /// `[[1, 2], [3]]` differ).
+    void fn writeLengthPrefix(mut this, usize len) { this.writeUsize(len); }
+
+    /// Text: its bytes and an end mark (so `("ab", "c")` and `("a", "bc")` differ).
+    void fn writeStr(mut this, string s) {
+        this.write(s.bytes());
+        this.writeU8(0xFF);
+    }
+}
+
+impl Hash for u8 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU8(this); } }
+impl Hash for u16 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU16(this); } }
+impl Hash for u32 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU32(this); } }
+impl Hash for u64 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU64(this); } }
+impl Hash for usize { void fn hash<H>(this, mut H state) where H : Hasher { state.writeUsize(this); } }
+impl Hash for i8 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeI8(this); } }
+impl Hash for i16 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeI16(this); } }
+impl Hash for i32 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeI32(this); } }
+impl Hash for i64 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeI64(this); } }
+impl Hash for isize { void fn hash<H>(this, mut H state) where H : Hasher { state.writeIsize(this); } }
+impl Hash for bool { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU8((u8)this); } }
+impl Hash for char { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU32((u32)this); } }
+impl Hash for string { void fn hash<H>(this, mut H state) where H : Hasher { state.writeStr(this); } }
+
+// Arrays like Rust's slices: the length, then every item.
+impl<T, usize N> Hash for T[N] where T : Hash {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        state.writeLengthPrefix(N);
+        foreach (x in this) {
+            x.hash(mut state);
+        }
+    }
+}
+
+// ----- DefaultHasher: SipHash-1-3, like Rust's -------------------------------
+
+/// `a + b` that wraps around past the largest `u64` (SipHash counts that way).
+u64 fn wrappingAdd(u64 a, u64 b) {
+    lo := (a & 0xFFFFFFFF) + (b & 0xFFFFFFFF);
+    hi := (a >> 32) + (b >> 32) + (lo >> 32);
+    return ((hi & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF);
+}
+
+u64 fn rotl(u64 x, u64 b) {
+    return (x << b) | (x >> (64 - b));
+}
+
+/// The hasher `HashMap` uses: SipHash-1-3 with two 64-bit keys (like Rust's
+/// `DefaultHasher`). `new()` has the keys 0, 0; a map takes random keys.
+pub struct DefaultHasher {
+    u64 v0;
+    u64 v1;
+    u64 v2;
+    u64 v3;
+    /// Bytes not processed yet (up to 7), the first one lowest.
+    u64 tail;
+    u64 ntail;
+    /// How many bytes came in.
+    u64 length;
+}
+
+impl DefaultHasher {
+    /// A hasher with the keys 0, 0 (always the same hashes).
+    pub own DefaultHasher fn new() {
+        return DefaultHasher::withKeys(0, 0);
+    }
+
+    /// A hasher with its own keys.
+    pub own DefaultHasher fn withKeys(u64 k0, u64 k1) {
+        return DefaultHasher {
+            v0 = k0 ^ 0x736F6D6570736575,
+            v1 = k1 ^ 0x646F72616E646F6D,
+            v2 = k0 ^ 0x6C7967656E657261,
+            v3 = k1 ^ 0x7465646279746573,
+            tail = 0,
+            ntail = 0,
+            length = 0,
+        };
+    }
+
+    void fn round(mut this) {
+        this.v0 = wrappingAdd(this.v0, this.v1);
+        this.v1 = rotl(this.v1, 13) ^ this.v0;
+        this.v0 = rotl(this.v0, 32);
+        this.v2 = wrappingAdd(this.v2, this.v3);
+        this.v3 = rotl(this.v3, 16) ^ this.v2;
+        this.v0 = wrappingAdd(this.v0, this.v3);
+        this.v3 = rotl(this.v3, 21) ^ this.v0;
+        this.v2 = wrappingAdd(this.v2, this.v1);
+        this.v1 = rotl(this.v1, 17) ^ this.v2;
+        this.v2 = rotl(this.v2, 32);
+    }
+
+    /// One 8-byte word (one compression round, the "1" of SipHash-1-3).
+    void fn word(mut this, u64 m) {
+        this.v3 = this.v3 ^ m;
+        this.round();
+        this.v0 = this.v0 ^ m;
+    }
+}
+
+impl Hasher for DefaultHasher {
+    void fn write(mut this, u8[] bytes) {
+        this.length = this.length + (u64)bytes.len;
+        foreach (b in bytes) {
+            this.tail = this.tail | ((u64)b << (this.ntail * 8));
+            this.ntail = this.ntail + 1;
+            if (this.ntail == 8) {
+                t := this.tail;
+                this.word(t);
+                this.tail = 0;
+                this.ntail = 0;
+            }
+        }
+    }
+
+    u64 fn finish(this) {
+        mut s := own DefaultHasher {
+            v0 = this.v0, v1 = this.v1, v2 = this.v2, v3 = this.v3,
+            tail = 0, ntail = 0, length = 0,
+        };
+        b := ((this.length & 0xFF) << 56) | this.tail;
+        s.word(b);
+        s.v2 = s.v2 ^ 0xFF;
+        s.round();
+        s.round();
+        s.round();
+        return s.v0 ^ s.v1 ^ s.v2 ^ s.v3;
+    }
+}

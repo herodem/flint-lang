@@ -18,32 +18,32 @@ void fn main() {
     mut f := own File::options().append(true).open(notes).unwrap();
     f.writeAll("write a compiler\n".bytes()).unwrap();
 
-    print(fs::readToString(notes).unwrap());
+    println(fs::readToString(notes).unwrap());
 
     // read part of a file
     mut g := own File::open(notes).unwrap();
     g.seek(SeekFrom::Start(4)).unwrap();
     mut u8[4] word = [0; 4];
     g.readExact(mut word).unwrap();
-    print(word);    // [109, 105, 108, 107] = "milk"
+    println(word);    // [109, 105, 108, 107] = "milk"
 
     // what is in the folder
     foreach (item in fs::readDir(dir).unwrap()) {
         entry := own item.unwrap();
-        print("{0} (folder: {1})", entry.path(), entry.fileType().isDir());
+        println("{0} (folder: {1})", entry.path(), entry.fileType().isDir());
     }
 
     // facts about a file
     m := fs::metadata(notes).unwrap();
     age := m.modified().unwrap().elapsed().unwrap();
-    print("{0} bytes, changed {1} ago", m.len(), age);
+    println("{0} bytes, changed {1} ago", m.len(), age);
 
     // errors say what happened
     match (fs::readToString(dir.join("missing.txt"))) {
-        Ok(text) => { print(text); }
-        Err(e) => { print("cannot read: {0} ({1})", e, e.kind()); }
+        Ok(text) => { println(text); }
+        Err(e) => { println("cannot read: {0} ({1})", e, e.kind()); }
     }
 
     fs::removeDirAll(dir).unwrap();
-    print(dir.exists());
+    println(dir.exists());
 }

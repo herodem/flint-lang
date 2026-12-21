@@ -28,29 +28,29 @@ struct Connection {
 
 impl Drop for Connection {
     void fn drop(mut this) {
-        print("closing " + this.host);
+        println("closing " + this.host);
     }
 }
 
 // A `String` can be passed where a `string` is read.
 void fn greet(string name) {
-    print("Hello, " + name + "!");
+    println("Hello, " + name + "!");
 }
 
 void fn main() {
     // 2 + 3 * 4
     e := Expr::Add(own Box::new(own Expr::Num(2)),
                    own Box::new(Expr::Mul(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
-    print(eval(e));                          // 14
+    println(eval(e));                          // 14
 
     // A list that grows.
     mut List<i32> squares = own List::new();
     foreach (i in 1..10) {
         squares.push(i * i);
     }
-    print(squares);                          // [1, 4, 9, ..., 100]
-    print(string::format("{0} values, room for {1}", squares.len(), squares.capacity()));
-    print(squares[2..4]);                    // [9, 16, 25]
+    println(squares);                          // [1, 4, 9, ..., 100]
+    println(string::format("{0} values, room for {1}", squares.len(), squares.capacity()));
+    println(squares[2..4]);                    // [9, 16, 25]
 
     // Text that grows.
     mut name := own String::from("Eva");
@@ -62,7 +62,7 @@ void fn main() {
     conns.push(own Connection { host = "db.local" });
     conns.push(own Connection { host = "cache.local" });
     first := own conns.remove(0);
-    print("got " + first.host);
-    print("end of main");
+    println("got " + first.host);
+    println("end of main");
     // Here `first`, then the list (and its last connection) are cleaned up.
 }

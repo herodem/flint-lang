@@ -86,13 +86,13 @@ void fn main() {
     const* const i32 p = &x;
     const* mut i32 q = &mut x;
     unsafe {
-        print(*p);
+        println(*p);
         *q = 10;
         *q += 1;
         (*q)++;
         ++(*q);
     }
-    print(x);
+    println(x);
 }
 "#,
     );
@@ -108,7 +108,7 @@ void fn main() {
     p := &mut x;
     unsafe { *p = 2; }
     q := p;
-    unsafe { print(*q); }
+    unsafe { println(*q); }
 }
 "#,
     );
@@ -118,7 +118,7 @@ void fn main() {
 #[test]
 fn deref_needs_unsafe() {
     check_err(
-        "void fn main() { mut x := 1; p := &mut x; print(*p); *p = 2; }",
+        "void fn main() { mut x := 1; p := &mut x; println(*p); *p = 2; }",
         &["only allowed inside `unsafe { ... }`", "outside of `unsafe`"],
     );
 }
@@ -126,7 +126,7 @@ fn deref_needs_unsafe() {
 #[test]
 fn deref_of_a_non_pointer_is_explained() {
     check_err(
-        "void fn main() { x := 1; unsafe { print(*x); } }",
+        "void fn main() { x := 1; unsafe { println(*x); } }",
         &["`*` reads through a pointer, but `x` is `i32`, not a pointer"],
     );
 }
@@ -141,7 +141,7 @@ fn address_of_a_temporary_is_an_error() {
 
 #[test]
 fn pointers_cannot_be_printed() {
-    check_err("void fn main() { x := 1; print(&x); }", &["cannot print a pointer"]);
+    check_err("void fn main() { x := 1; println(&x); }", &["cannot print a pointer"]);
 }
 
 // ----- `* mut` (data) and `mut` in front (the variable) ---------------------------
@@ -173,7 +173,7 @@ fn the_type_decides() {
         "void fn main() { mut x := 1; const* mut i32 q = &x; }",
         &["this pointer is read-only, but data must be written through it here", "write `&mut x`"],
     );
-    let out = run_ok("void fn main() { mut x := 1; const* mut i32 q = &mut x; unsafe { *q = 7; } print(x); }");
+    let out = run_ok("void fn main() { mut x := 1; const* mut i32 q = &mut x; unsafe { *q = 7; } println(x); }");
     assert_eq!(out, "7\n");
 }
 
@@ -190,12 +190,12 @@ void fn main() {
     mut y := 2;
     mut* const i32 r = &x;
     r = &y;
-    unsafe { print(*r); }
+    unsafe { println(*r); }
     mut* mut i32 w = &mut x;
     w = &mut y;
     unsafe { *w = 9; }
-    print(x);
-    print(y);
+    println(x);
+    println(y);
 }
 "#,
     );
@@ -268,7 +268,7 @@ void fn fill(const* mut u8 buf, i32 n, u8 v) {
 void fn main() {
     mut u8[3] data = [0; 3];
     fill(&mut data[0], 3, 5);
-    print(data);
+    println(data);
 }
 "#,
     );
@@ -286,7 +286,7 @@ fn read_only_address_to_writable_parameter_is_an_error() {
 #[test]
 fn writable_address_to_read_parameter_is_fine() {
     let out = run_ok(
-        "i32 fn get(const* const i32 p) { unsafe { return *p; } }\nvoid fn main() { mut x := 4; print(get(&mut x)); }",
+        "i32 fn get(const* const i32 p) { unsafe { return *p; } }\nvoid fn main() { mut x := 4; println(get(&mut x)); }",
     );
     assert_eq!(out, "4\n");
 }
@@ -331,12 +331,12 @@ void fn main() {
     unsafe { p = &DATA[0]; }
     next(mut p);
     next(mut p);
-    unsafe { print(*p); }
+    unsafe { println(*p); }
     mut x := 0;
     mut* mut i32 w = &mut x;
     point(mut w);
     unsafe { *w = 30; }
-    unsafe { print(DATA); }
+    unsafe { println(DATA); }
 }
 "#,
     );
@@ -362,11 +362,11 @@ void fn main() {
     b := own Buf { data = &mut raw[0], view = &raw[1] };
     unsafe {
         *(b.data + 2) = 9;
-        print(*b.view);
+        println(*b.view);
     }
     const* mut u8 g = first(mut raw);
     unsafe { *g = 4; }
-    print(raw);
+    println(raw);
 }
 "#,
     );
@@ -385,7 +385,7 @@ void fn main() {
     mut u8[2] raw = [1, 2];
     void fn(const* mut u8) zero = void fn(const* mut u8 p) => { unsafe { *p = 0; } };
     zero(&mut raw[1]);
-    print(raw);
+    println(raw);
 }
 "#,
     );
@@ -411,9 +411,9 @@ void fn main() {
         (*pa).x = 10;
         *py = 20;
         (*pa).bump();
-        print((*pa).sum());
+        println((*pa).sum());
     }
-    print(a.x);
+    println(a.x);
 }
 "#,
     );
@@ -432,16 +432,16 @@ void fn main() {
     mut i32[5] a = [1, 2, 3, 4, 5];
     mut* mut i32 p = &mut a[1];
     unsafe {
-        print(*(p + 2));
+        println(*(p + 2));
         *(p - 1) = 100;
         p += 3;
-        print(*p);
+        println(*p);
         p--;
-        print(*p);
+        println(*p);
     }
-    print(a);
-    print(p == &a[3]);
-    print(p != &a[3]);
+    println(a);
+    println(p == &a[3]);
+    println(p != &a[3]);
 }
 "#,
     );
@@ -458,14 +458,14 @@ void fn main() {
     unsafe { *(p + 2) = 7; }
     const* const i32[3] row = &m[1];
     unsafe {
-        print((*row)[2]);
-        print((*row).len);
+        println((*row)[2]);
+        println((*row).len);
     }
     mut a := [1, 2, 3];
     s := mut a[1..2];
     q := &mut s[0];
     unsafe { *(q + 1) = 30; }
-    print(a);
+    println(a);
 }
 "#,
     );
@@ -487,12 +487,12 @@ void fn main() {
     mut x := 3;
     mut* const i32 r = &x;
     const* const* const i32 pp = &r;
-    unsafe { print(**pp); }
+    unsafe { println(**pp); }
     mut u8 b = 0;
     mut* mut u8 buf = &mut b;
     setPtr(&mut buf);
     unsafe { *buf += 1; }
-    unsafe { print(POOL); }
+    unsafe { println(POOL); }
 }
 "#,
     );
@@ -525,7 +525,7 @@ fn values_behind_pointers_are_not_borrowed() {
     );
     // Inside `unsafe` it can be borrowed: the borrow counts as one of the pointer `p`
     // (or of the parameter it comes from, which a method may return: see `MutexGuard`).
-    assert_eq!(run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { t := *p; print(t); } }"), "hi\n");
+    assert_eq!(run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { t := *p; println(t); } }"), "hi\n");
     check_err(
         "struct B { String s; } B fn get(const* const B p) { unsafe { return *p; } } void fn main() { }",
         &["cannot return a borrow of local variable `p`"],
@@ -534,11 +534,11 @@ fn values_behind_pointers_are_not_borrowed() {
         run_ok(
             "struct In { String s; } struct W { * const In p; } \
              impl W { String fn text(this) { unsafe { return (*this.p).s; } } } \
-             void fn main() { i := own In { s = own String::from(\"in\") }; w := own W { p = &i }; print(w.text()); }"
+             void fn main() { i := own In { s = own String::from(\"in\") }; w := own W { p = &i }; println(w.text()); }"
         ),
         "in\n"
     );
-    let out = run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { print(*p); t := own (*p).copy(); print(t + \"!\"); } }");
+    let out = run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { println(*p); t := own (*p).copy(); println(t + \"!\"); } }");
     assert_eq!(out, "hi\nhi!\n");
 }
 
@@ -552,8 +552,8 @@ const const* const u32 STATUS = (* const u32)0x40021000;
 void fn main() {
     mut* mut u32 reg = (* mut u32)0x40021000;
     reg = reg + 2;
-    print(reg == (* const u32)0x40021008);
-    print(STATUS == (* const u32)0x40021000);
+    println(reg == (* const u32)0x40021008);
+    println(STATUS == (* const u32)0x40021000);
 }
 "#,
     );
@@ -574,7 +574,7 @@ fn fixed_address_cannot_be_used_in_the_interpreter() {
 #[test]
 fn dangling_pointer_is_a_runtime_error() {
     run_err(
-        "* const i32 fn bad() { x := 5; return &x; }\nvoid fn main() { p := bad(); unsafe { print(*p); } }",
+        "* const i32 fn bad() { x := 5; return &x; }\nvoid fn main() { p := bad(); unsafe { println(*p); } }",
         &["the pointer points to `x`, which no longer exists"],
     );
     run_err(
@@ -584,7 +584,7 @@ void fn main() {
     mut* const i32 p = &zero;
     foreach (i in 0..1) {
         y := i;
-        if (i == 0) { p = &y; } else { unsafe { print(*p); } }
+        if (i == 0) { p = &y; } else { unsafe { println(*p); } }
     }
 }
 "#,
@@ -595,11 +595,11 @@ void fn main() {
 #[test]
 fn leaving_the_array_is_a_runtime_error() {
     run_err(
-        "void fn main() { i32[3] a = [1, 2, 3]; p := &a[1]; unsafe { print(*(p + 2)); } }",
+        "void fn main() { i32[3] a = [1, 2, 3]; p := &a[1]; unsafe { println(*(p + 2)); } }",
         &["the pointer is outside of the array `a`: element 3, but it has 3 elements"],
     );
     run_err(
-        "void fn main() { x := 1; p := &x; unsafe { print(*(p + 1)); } }",
+        "void fn main() { x := 1; p := &x; unsafe { println(*(p + 1)); } }",
         &["the pointer was moved 1 element away from `x`, which is not an array element"],
     );
 }
@@ -613,7 +613,7 @@ fn pointer_without_value_needs_one() {
 
 #[test]
 fn multiplication_still_works() {
-    let out = run_ok("void fn main() { a := 6; b := 7; c := a * b; print(c); print(a*b); }");
+    let out = run_ok("void fn main() { a := 6; b := 7; c := a * b; println(c); println(a*b); }");
     assert_eq!(out, "42\n42\n");
 }
 
@@ -631,11 +631,11 @@ void fn main() {
         *ptrs[0] = 10;
         *ptrs[1] += 5;
     }
-    print(a);
-    print(b);
+    println(a);
+    println(b);
     i32[3] nums = [4, 5, 6];
     const* const i32[3] whole = &nums;
-    unsafe { print((*whole)[2]); }
+    unsafe { println((*whole)[2]); }
 }
 "#,
     );
@@ -697,10 +697,10 @@ void fn main() {
     b := 2;
     mut s := own S { p = &a };
     s.p = &b;
-    unsafe { print(*s.p); }
+    unsafe { println(*s.p); }
     mut (* const i32)[2] ps = [&a, &a];
     ps[1] = &b;
-    unsafe { print(*ps[1]); }
+    unsafe { println(*ps[1]); }
 }
 "#,
     );
@@ -741,7 +741,7 @@ fn pointer_casts_check_rights() {
     check_ok(
         "struct Cell { i32 n; } impl InnerMut for Cell { } \
          void fn bump(Cell c) { unsafe { p := (* mut i32)&c.n; *p = *p + 1; } } \
-         void fn main() { c := own Cell { n = 1 }; bump(c); print(c.n); }",
+         void fn main() { c := own Cell { n = 1 }; bump(c); println(c.n); }",
     );
 }
 
@@ -760,10 +760,10 @@ static Counter TOTAL = Counter { n = 0 };
 void fn main() {
     TOTAL.bump();
     TOTAL.bump();
-    print(TOTAL.n);
+    println(TOTAL.n);
     h := own Holder { c = Counter { n = 5 } };
     unsafe { p := (* mut i32)&h.c.n; *p = 9; }
-    print(h.c.n);
+    println(h.c.n);
 }
 "#,
     );
@@ -787,20 +787,20 @@ void fn main() {
     v := (* mut void)p;
     q := (* mut i32)v;
     unsafe { *q = 6; }
-    print(x);
+    println(x);
     r := (* mut u32)0x1000;
-    print((usize)(r + 1));
-    print((* const u8)r == (* const u8)0x1000);
+    println((usize)(r + 1));
+    println((* const u8)r == (* const u8)0x1000);
 }
 "#,
     );
     assert_eq!(out, "6\n4100\ntrue\n");
     run_err(
-        "void fn main() { x := 5; b := (* const u8)&x; unsafe { print(*b); } }",
+        "void fn main() { x := 5; b := (* const u8)&x; unsafe { println(*b); } }",
         &["the pointer to `x` was cast to point to `u8`, but `x` holds `i32`"],
     );
     run_err(
-        "void fn main() { x := 5; p := &x; print((usize)p); }",
+        "void fn main() { x := 5; p := &x; println((usize)p); }",
         &["the interpreter has no real address of `x`"],
     );
 }

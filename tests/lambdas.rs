@@ -65,9 +65,9 @@ void fn main() {
     f1 := f32 fn(f32 r) => { return r * 2.0; };
     f2 := f32 fn(f32 a) => a + 2.0;
     Del1 d = f1;
-    print(f1(2.5));
-    print(f2(1.5));
-    print(d(4.0));
+    println(f1(2.5));
+    println(f2(1.5));
+    println(d(4.0));
 }
 "#);
     assert_eq!(out, "5\n3.5\n8\n");
@@ -84,7 +84,7 @@ impl Tank {
 void fn main() {
     mut t := own Tank { level = 1.0 };
     t.fill(f32 fn(f32 r) => { return r * 2.0; }, 10.0);
-    print(t.level);
+    println(t.level);
 }
 "#);
     assert_eq!(out, "21\n");
@@ -96,7 +96,7 @@ fn missing_semicolon_after_return_in_lambda() {
         r#"
 void fn main() {
     f1 := f32 fn(f32 r) => { return r * 2.0 };
-    print(f1(1.0));
+    println(f1(1.0));
 }
 "#,
         &["missing `;`", "3:45"],
@@ -105,7 +105,7 @@ void fn main() {
 
 #[test]
 fn missing_semicolon_before_closing_brace() {
-    check_err("void fn main() {\n    print(1)\n}\n", &["missing `;`"]);
-    check_err("i32 fn f() {\n    return 1\n}\nvoid fn main() { print(f()); }\n", &["missing `;`"]);
+    check_err("void fn main() {\n    println(1)\n}\n", &["missing `;`"]);
+    check_err("i32 fn f() {\n    return 1\n}\nvoid fn main() { println(f()); }\n", &["missing `;`"]);
     check_err("void fn main() {\n    mut i := 0;\n    while (i < 3) { i++ }\n}\n", &["missing `;`"]);
 }

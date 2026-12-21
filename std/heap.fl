@@ -27,7 +27,7 @@ impl<T> Box<T> {
     /// Like `new`, but a full heap gives the value back in `Err`.
     pub extern own Result<Box<T>, T> fn tryNew(own T value);
 
-    /// The value (borrowed): `b.get().x`, `print(b.get())`.
+    /// The value (borrowed): `b.get().x`, `println(b.get())`.
     pub extern T fn get(this);
 
     /// The value, for changing: `v := mut b.getMut(); v.x = 5;`
@@ -129,6 +129,73 @@ impl<T> List<T> {
 
     /// Removes all values (the capacity stays).
     pub extern void fn clear(mut this);
+
+    /// Takes the value at `index` out and puts the last value in its place
+    /// (fast, but the order changes). An index outside the list stops the program.
+    pub extern own T fn swapRemove(mut this, usize index);
+
+    /// Swaps two values. An index outside the list stops the program.
+    pub extern void fn swap(mut this, usize a, usize b);
+
+    /// The value at `index`, or `None` when the list is shorter.
+    pub Option<T> fn get(this, usize index) {
+        if (index < this.len()) {
+            return Some(this[index]);
+        }
+        return None;
+    }
+
+    /// The value at `index` lent for changing, or `None` when the list is shorter.
+    pub mut Option<T> fn getMut(mut this, usize index) {
+        if (index < this.len()) {
+            return Some(mut this[index]);
+        }
+        return None;
+    }
+
+    /// The first value, or `None` when the list is empty.
+    pub Option<T> fn first(this) {
+        return this.get(0);
+    }
+
+    /// The last value, or `None` when the list is empty.
+    pub Option<T> fn last(this) {
+        if (this.isEmpty()) {
+            return None;
+        }
+        return this.get(this.len() - 1);
+    }
+
+    /// The first value lent for changing, or `None` when the list is empty.
+    pub mut Option<T> fn firstMut(mut this) {
+        return this.getMut(0);
+    }
+
+    /// The last value lent for changing, or `None` when the list is empty.
+    pub mut Option<T> fn lastMut(mut this) {
+        if (this.isEmpty()) {
+            return None;
+        }
+        n := this.len() - 1;
+        return this.getMut(n);
+    }
+
+    /// Keeps only the first `len` values (the others are cleaned up).
+    pub void fn truncate(mut this, usize len) {
+        while (this.len() > len) {
+            this.pop();
+        }
+    }
+
+    /// Turns the order of the values around.
+    pub void fn reverse(mut this) {
+        n := this.len();
+        mut usize i = 0;
+        while (i < n / 2) {
+            this.swap(i, n - 1 - i);
+            i += 1;
+        }
+    }
 }
 
 impl<T> List<T> where T : Equatable {
@@ -181,7 +248,7 @@ impl<T> Equatable for List<T> where T : Equatable {
 }
 
 /// Text that grows on the heap (like Rust's `String`). It can be passed where
-/// a `string` is read: `print(name)`, `greet(name)`.
+/// a `string` is read: `println(name)`, `greet(name)`.
 pub struct String {
     u64 block;
 }
@@ -311,6 +378,17 @@ impl AsRef<string> for String {
     string fn asRef(this) { return this.asStr(); }
 }
 
+impl Borrow<string> for String {
+    string fn borrow(this) { return this.asStr(); }
+}
+
+/// The same hash as the `string` with this text, so `map.get("Bob")` finds a `String` key.
+impl Hash for String {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        this.asStr().hash(mut state);
+    }
+}
+
 impl<T> AsRef<T[]> for List<T> {
     T[] fn asRef(this) { return this.slice(); }
 }
@@ -368,4 +446,680 @@ impl Printable for String {
 
 impl Equatable for String {
     extern bool fn equals(this, String other);
+}
+
+// ----- HashMap and HashSet (like Rust's `std::collections`) -------------------
+
+use std::hash::{Hash, Hasher, DefaultHasher};
+use std::sync::{Atomic, Ordering};
+
+/// Every map and set gets its own hash keys, so the order of its values cannot
+/// be guessed from outside (like Rust's `RandomState`, but not from the system).
+static Atomic<u64> hashSeed = own Atomic::new(0x2D358DCCAA6C78A5);
+
+/// Where the values of a `HashMap` or `HashSet` are, by their hash: open
+/// addressing with linear probing, at most 7/8 full. The map or set keeps the
+/// values one after another, in the same order as `hashes`.
+struct HashIndex {
+    /// Per place: 0 = empty, else the position of a value + 1.
+    List<usize> table;
+    /// The hash of every value, by its position.
+    List<u64> hashes;
+    u64 k0;
+    u64 k1;
+}
+
+impl HashIndex {
+    own HashIndex fn new() {
+        s := hashSeed.fetchAdd(0x9E3779B97F4A7C15, Ordering::Relaxed);
+        return HashIndex { table = own List::new(), hashes = own List::new(), k0 = s, k1 = s ^ 0x5851F42D4C957F2D };
+    }
+
+    u64 fn hashOf<Q>(this, Q key) where Q : Hash {
+        mut h := own DefaultHasher::withKeys(this.k0, this.k1);
+        key.hash(mut h);
+        return h.finish();
+    }
+
+    void fn clear(mut this) {
+        this.table.clear();
+        this.hashes.clear();
+    }
+
+    /// The place where the search for `hash` starts.
+    usize fn home(this, u64 hash) {
+        return (usize)(hash & (u64)(this.table.len() - 1));
+    }
+
+    /// The place after `i` (after the last one comes the first).
+    usize fn next(this, usize i) {
+        return (i + 1) & (this.table.len() - 1);
+    }
+
+    /// Makes the table big enough for `want` values (at most 7/8 full).
+    void fn grow(mut this, usize want) {
+        mut usize size = this.table.len();
+        if (size == 0) {
+            size = 8;
+        }
+        while (want * 8 > size * 7) {
+            size = size * 2;
+        }
+        if (size == this.table.len()) {
+            return;
+        }
+        this.table.clear();
+        mut usize i = 0;
+        while (i < size) {
+            this.table.push(0);
+            i += 1;
+        }
+        mut usize n = 0;
+        while (n < this.hashes.len()) {
+            mut j := this.home(this.hashes[n]);
+            while (this.table[j] != 0) {
+                j = this.next(j);
+            }
+            this.table[j] = n + 1;
+            n += 1;
+        }
+    }
+
+    /// A new value with `hash` after the others (the map or set adds the value itself).
+    void fn add(mut this, u64 hash) {
+        want := this.hashes.len() + 1;
+        this.grow(want);
+        mut j := this.home(hash);
+        while (this.table[j] != 0) {
+            j = this.next(j);
+        }
+        this.hashes.push(hash);
+        this.table[j] = this.hashes.len();
+    }
+
+    /// Frees the place `s`; its value's position comes back. The last value
+    /// moves into that position (the map or set does the same with `swapRemove`).
+    usize fn removeAt(mut this, usize s) {
+        e := this.table[s] - 1;
+        mask := this.table.len() - 1;
+        this.table[s] = 0;
+        // The values after the place move back where they may.
+        mut hole := s;
+        mut j := this.next(s);
+        while (this.table[j] != 0) {
+            h := this.home(this.hashes[this.table[j] - 1]);
+            // `j` may move to `hole` when its home is not between `hole` and `j`
+            // (distances around the table; `+ mask + 1` keeps them from going below 0).
+            far := (j + mask + 1 - h) & mask;
+            gap := (j + mask + 1 - hole) & mask;
+            if (far >= gap) {
+                this.table[hole] = this.table[j];
+                this.table[j] = 0;
+                hole = j;
+            }
+            j = this.next(j);
+        }
+        last := this.hashes.len() - 1;
+        if (e != last) {
+            mut k := this.home(this.hashes[last]);
+            while (this.table[k] != last + 1) {
+                k = this.next(k);
+            }
+            this.table[k] = e + 1;
+        }
+        this.hashes.swapRemove(e);
+        return e;
+    }
+}
+
+/// A key and its value in a `HashMap`: `foreach (e in map) { println(e.key(), e.value); }`.
+pub struct KeyValue<K, V> {
+    K k;
+    pub V value;
+}
+
+impl<K, V> KeyValue<K, V> {
+    /// The key (it cannot change while it is in the map).
+    pub K fn key(this) {
+        return this.k;
+    }
+}
+
+/// A map from keys to values (like Rust's `HashMap`). The keys need `Hash`
+/// and `Equatable`; equal keys must give the same hash.
+///
+///     mut ages := own HashMap<String, i32>::new();
+///     ages.insert(own String::from("Ann"), 30);
+///     println(ages.get("Ann").unwrap());
+///
+/// Values are kept one after another (`foreach (e in map)` goes through them);
+/// a table of their positions finds a key.
+pub struct HashMap<K, V> {
+    List<KeyValue<K, V>> entries;
+    HashIndex index;
+}
+
+impl<K, V> HashMap<K, V> where K : Hash, Equatable {
+    /// An empty map (no heap memory until the first value comes).
+    pub own HashMap<K, V> fn new() {
+        return HashMap<K, V> { entries = own List::new(), index = own HashIndex::new() };
+    }
+
+    /// An empty map with room for `capacity` values.
+    pub own HashMap<K, V> fn withCapacity(usize capacity) {
+        mut m := own HashMap<K, V>::new();
+        m.index.grow(capacity);
+        return m;
+    }
+
+    /// The number of keys.
+    pub usize fn len(this) {
+        return this.entries.len();
+    }
+
+    /// Whether the map has no keys.
+    pub bool fn isEmpty(this) {
+        return this.entries.isEmpty();
+    }
+
+    /// Removes all keys and values.
+    pub void fn clear(mut this) {
+        this.entries.clear();
+        this.index.clear();
+    }
+
+    /// The table place of `key`, or `None`.
+    Option<usize> fn slot<Q>(this, Q key, u64 hash) where K : Borrow<Q> where Q : Equatable {
+        if (this.index.table.isEmpty()) {
+            return None;
+        }
+        mut i := this.index.home(hash);
+        while (true) {
+            e := this.index.table[i];
+            if (e == 0) {
+                return None;
+            }
+            if (this.index.hashes[e - 1] == hash && this.entries[e - 1].k.borrow() == key) {
+                return Some(i);
+            }
+            i = this.index.next(i);
+        }
+        return None;
+    }
+
+    /// Puts `value` under `key`; the old value of the key comes back.
+    pub own Option<V> fn insert(mut this, own K key, own V value) {
+        hash := this.index.hashOf(key);
+        match (this.slot(key, hash)) {
+            Some(s) => {
+                // The new entry takes the place of the old one, which comes out.
+                e := this.index.table[s] - 1;
+                mut old := own this.entries.swapRemove(e);
+                this.entries.push(own KeyValue<K, V> { k = own key, value = own value });
+                last := this.entries.len() - 1;
+                this.entries.swap(e, last);
+                return Some(own old.value);
+            }
+            None => {}
+        }
+        this.index.add(hash);
+        this.entries.push(own KeyValue<K, V> { k = own key, value = own value });
+        return None;
+    }
+
+    /// The value of `key`, or `None`.
+    pub Option<V> fn get<Q>(this, Q key) where K : Borrow<Q> where Q : Hash, Equatable {
+        match (this.slot(key, this.index.hashOf(key))) {
+            Some(s) => {
+                return Some(this.entries[this.index.table[s] - 1].value);
+            }
+            None => { return None; }
+        }
+    }
+
+    /// The value of `key` lent for changing, or `None`.
+    pub mut Option<V> fn getMut<Q>(mut this, Q key) where K : Borrow<Q> where Q : Hash, Equatable {
+        match (this.slot(key, this.index.hashOf(key))) {
+            Some(s) => {
+                e := this.index.table[s] - 1;
+                return Some(mut this.entries[e].value);
+            }
+            None => { return None; }
+        }
+    }
+
+    /// Whether the map has `key`.
+    pub bool fn containsKey<Q>(this, Q key) where K : Borrow<Q> where Q : Hash, Equatable {
+        return this.slot(key, this.index.hashOf(key)).isSome();
+    }
+
+    /// Takes `key` and its value out; the value comes back.
+    pub own Option<V> fn remove<Q>(mut this, Q key) where K : Borrow<Q> where Q : Hash, Equatable {
+        match (this.removeEntry(key)) {
+            Some(kv) => {
+                mut x := own kv;
+                return Some(own x.value);
+            }
+            None => { return None; }
+        }
+    }
+
+    /// Takes `key` and its value out, both come back.
+    pub own Option<KeyValue<K, V>> fn removeEntry<Q>(mut this, Q key) where K : Borrow<Q> where Q : Hash, Equatable {
+        match (this.slot(key, this.index.hashOf(key))) {
+            Some(s) => {
+                e := this.index.removeAt(s);
+                return Some(own this.entries.swapRemove(e));
+            }
+            None => { return None; }
+        }
+    }
+
+    /// The place of `key` in the map, to read, change, put in or take out its
+    /// value with one search (like Rust's `entry`): the map stays lent for
+    /// changing while the entry (or a value it gives) is used.
+    ///
+    ///     counts.entry(own word.copy()).orInsert(0) += 1;
+    pub own Entry<K, V> fn entry(mut this, own K key) {
+        hash := this.index.hashOf(key);
+        match (this.slot(key, hash)) {
+            Some(s) => {
+                e := this.index.table[s] - 1;
+                return Entry::Occupied(OccupiedEntry<K, V> { map = mut this, at = e });
+            }
+            None => {}
+        }
+        return Entry::Vacant(VacantEntry<K, V> { map = mut this, k = own key, hash = hash });
+    }
+
+    /// The value of `key`; when the map does not have it, `value` is put in first
+    /// (like Rust's `entry(key).or_insert(value)`).
+    pub mut V fn getOrInsert(mut this, own K key, own V value) {
+        hash := this.index.hashOf(key);
+        match (this.slot(key, hash)) {
+            Some(s) => {
+                e := this.index.table[s] - 1;
+                return this.entries[e].value;
+            }
+            None => {}
+        }
+        this.index.add(hash);
+        this.entries.push(own KeyValue<K, V> { k = own key, value = own value });
+        n := this.entries.len() - 1;
+        return this.entries[n].value;
+    }
+}
+
+/// A key of a `HashMap` with its place in the map (Rust's `Entry`): it is there
+/// (`Occupied`), or not yet (`Vacant`). Made by `map.entry(key)`.
+pub enum Entry<K, V> {
+    Occupied('a OccupiedEntry<K, V>),
+    Vacant('a VacantEntry<K, V>),
+}
+
+impl<K, V> Entry<K, V> where K : Hash, Equatable {
+    /// The key.
+    pub K fn key(this) {
+        match (this) {
+            Entry::Occupied(o) => { return o.key(); }
+            Entry::Vacant(v) => { return v.key(); }
+        }
+    }
+
+    /// The value; `value` is put in first when the key is missing.
+    pub 'a mut V fn orInsert(own this, own V value) {
+        match (own this) {
+            Entry::Occupied(o) => { return o.intoMut(); }
+            Entry::Vacant(v) => { return v.insert(own value); }
+        }
+    }
+
+    /// The value; when the key is missing, `make()` gives the value put in first.
+    pub 'a mut V fn orInsertWith(own this, own V fn() make) {
+        match (own this) {
+            Entry::Occupied(o) => { return o.intoMut(); }
+            Entry::Vacant(v) => { return v.insert(own make()); }
+        }
+    }
+
+    /// The value; when the key is missing, `make(key)` gives the value put in first.
+    pub 'a mut V fn orInsertWithKey(own this, own V fn(K) make) {
+        match (own this) {
+            Entry::Occupied(o) => { return o.intoMut(); }
+            Entry::Vacant(v) => {
+                value := own make(v.key());
+                return v.insert(own value);
+            }
+        }
+    }
+
+    /// Changes the value with `change` when the key is there; the entry comes back.
+    pub own Entry<K, V> fn andModify(own this, void fn(mut V) change) {
+        match (own this) {
+            Entry::Occupied(o) => {
+                mut x := own o;
+                change(mut x.getMut());
+                return Entry::Occupied(own x);
+            }
+            Entry::Vacant(v) => { return Entry::Vacant(own v); }
+        }
+    }
+}
+
+impl<K, V> Entry<K, V> where K : Hash, Equatable where V : Default {
+    /// The value; `V::default()` is put in first when the key is missing.
+    pub 'a mut V fn orDefault(own this) {
+        match (own this) {
+            Entry::Occupied(o) => { return o.intoMut(); }
+            Entry::Vacant(v) => { return v.insert(own V::default()); }
+        }
+    }
+}
+
+/// A key that the map has (Rust's `OccupiedEntry`).
+pub struct OccupiedEntry<K, V> {
+    'a mut HashMap<K, V> map;
+    /// The position of the key and its value in `map.entries`.
+    usize at;
+}
+
+impl<K, V> OccupiedEntry<K, V> where K : Hash, Equatable {
+    /// The key.
+    pub K fn key(this) {
+        return this.map.entries[this.at].k;
+    }
+
+    /// The value.
+    pub V fn get(this) {
+        return this.map.entries[this.at].value;
+    }
+
+    /// The value, lent for changing while the entry is.
+    pub mut V fn getMut(mut this) {
+        return this.map.entries[this.at].value;
+    }
+
+    /// The value, lent for changing as long as the map is (the entry is used up).
+    pub 'a mut V fn intoMut(own this) {
+        return this.map.entries[this.at].value;
+    }
+
+    /// Puts in a new value; the old one comes back.
+    pub own V fn insert(mut this, own V value) {
+        at := this.at;
+        mut kv := own this.map.entries.swapRemove(at);
+        old := own kv.value;
+        this.map.entries.push(own KeyValue<K, V> { k = own kv.k, value = own value });
+        last := this.map.entries.len() - 1;
+        this.map.entries.swap(at, last);
+        return old;
+    }
+
+    /// Takes the key and its value out of the map; the value comes back.
+    pub own V fn remove(own this) {
+        mut kv := own this.removeEntry();
+        value := own kv.value;
+        return value;
+    }
+
+    /// Takes the key and its value out of the map; both come back.
+    pub own KeyValue<K, V> fn removeEntry(own this) {
+        hash := this.map.index.hashes[this.at];
+        mut s := this.map.index.home(hash);
+        while (this.map.index.table[s] != this.at + 1) {
+            s = this.map.index.next(s);
+        }
+        e := this.map.index.removeAt(s);
+        return this.map.entries.swapRemove(e);
+    }
+}
+
+/// A key that the map does not have yet (Rust's `VacantEntry`).
+pub struct VacantEntry<K, V> {
+    'a mut HashMap<K, V> map;
+    K k;
+    u64 hash;
+}
+
+impl<K, V> VacantEntry<K, V> where K : Hash, Equatable {
+    /// The key.
+    pub K fn key(this) {
+        return this.k;
+    }
+
+    /// The key back; the map does not change.
+    pub own K fn intoKey(own this) {
+        key := own this.k;
+        return key;
+    }
+
+    /// Puts the key with `value` in; the value comes back, lent for changing as long as the map is.
+    pub 'a mut V fn insert(own this, own V value) {
+        hash := this.hash;
+        key := own this.k;
+        this.map.index.add(hash);
+        this.map.entries.push(own KeyValue<K, V> { k = own key, value = own value });
+        n := this.map.entries.len() - 1;
+        return this.map.entries[n].value;
+    }
+}
+
+impl<K, V> Sliceable for HashMap<K, V> {
+    type Item = KeyValue<K, V>;
+    KeyValue<K, V>[] fn slice(this) {
+        return this.entries.slice();
+    }
+}
+
+/// `map[key]` takes anything the key can be borrowed as, like `get` (`ages["Bob"]` with `String` keys).
+impl<K, V, Q> Index<Q> for HashMap<K, V> where K : Hash, Equatable, Borrow<Q> where Q : Hash, Equatable {
+    type Output = V;
+    /// `map[key]`: the value; a missing key stops the program (like Rust).
+    V fn index(this, Q key) {
+        match (this.slot(key, this.index.hashOf(key))) {
+            Some(s) => {
+                return this.entries[this.index.table[s] - 1].value;
+            }
+            None => { panic("the key is not in the map"); }
+        }
+    }
+}
+
+/// Two maps are equal when they have the same keys with equal values (in any order).
+impl<K, V> Equatable for HashMap<K, V> where K : Hash, Equatable where V : Equatable {
+    bool fn equals(this, HashMap<K, V> other) {
+        if (this.entries.len() != other.entries.len()) {
+            return false;
+        }
+        foreach (e in this.entries) {
+            match (other.get(e.k)) {
+                Some(v) => {
+                    if (!(v == e.value)) {
+                        return false;
+                    }
+                }
+                None => { return false; }
+            }
+        }
+        return true;
+    }
+}
+
+impl<K, V> Printable for HashMap<K, V> where K : Printable where V : Printable {
+    void fn write(this, mut Writer out) {
+        out.write("{");
+        mut first := true;
+        foreach (e in this.entries) {
+            if (!first) {
+                out.write(", ");
+            }
+            first = false;
+            out.format("{0}: {1}", e.k, e.value);
+        }
+        out.write("}");
+    }
+}
+
+/// A set of values without repeats (like Rust's `HashSet`). The values need
+/// `Hash` and `Equatable`; equal values must give the same hash.
+///
+///     mut seen := own HashSet<String>::new();
+///     seen.insert(own String::from("Ann"));
+///     println(seen.contains("Ann"));
+///
+/// `foreach (x in set)` goes through the values in the order they came in
+/// (while none is removed).
+pub struct HashSet<T> {
+    List<T> items;
+    HashIndex index;
+}
+
+impl<T> HashSet<T> where T : Hash, Equatable {
+    /// An empty set (no heap memory until the first value comes).
+    pub own HashSet<T> fn new() {
+        return HashSet<T> { items = own List::new(), index = own HashIndex::new() };
+    }
+
+    /// An empty set with room for `capacity` values.
+    pub own HashSet<T> fn withCapacity(usize capacity) {
+        mut m := own HashSet<T>::new();
+        m.index.grow(capacity);
+        return m;
+    }
+
+    /// The number of values.
+    pub usize fn len(this) {
+        return this.items.len();
+    }
+
+    /// Whether the set has no values.
+    pub bool fn isEmpty(this) {
+        return this.items.isEmpty();
+    }
+
+    /// Removes all values.
+    pub void fn clear(mut this) {
+        this.items.clear();
+        this.index.clear();
+    }
+
+    /// The table place of `value`, or `None`.
+    Option<usize> fn slot<Q>(this, Q value, u64 hash) where T : Borrow<Q> where Q : Equatable {
+        if (this.index.table.isEmpty()) {
+            return None;
+        }
+        mut i := this.index.home(hash);
+        while (true) {
+            e := this.index.table[i];
+            if (e == 0) {
+                return None;
+            }
+            if (this.index.hashes[e - 1] == hash && this.items[e - 1].borrow() == value) {
+                return Some(i);
+            }
+            i = this.index.next(i);
+        }
+        return None;
+    }
+
+    /// Adds `value`; `false` when the set already has it (then it stays as it was).
+    pub bool fn insert(mut this, own T value) {
+        hash := this.index.hashOf(value);
+        if (this.slot(value, hash).isSome()) {
+            return false;
+        }
+        this.index.add(hash);
+        this.items.push(own value);
+        return true;
+    }
+
+    /// Whether the set has `value`.
+    pub bool fn contains<Q>(this, Q value) where T : Borrow<Q> where Q : Hash, Equatable {
+        return this.slot(value, this.index.hashOf(value)).isSome();
+    }
+
+    /// The value in the set equal to `value`, or `None`.
+    pub Option<T> fn get<Q>(this, Q value) where T : Borrow<Q> where Q : Hash, Equatable {
+        match (this.slot(value, this.index.hashOf(value))) {
+            Some(s) => {
+                return Some(this.items[this.index.table[s] - 1]);
+            }
+            None => { return None; }
+        }
+    }
+
+    /// Removes `value`; `false` when the set did not have it.
+    pub bool fn remove<Q>(mut this, Q value) where T : Borrow<Q> where Q : Hash, Equatable {
+        return this.take(value).isSome();
+    }
+
+    /// Takes `value` out of the set; it comes back.
+    pub own Option<T> fn take<Q>(mut this, Q value) where T : Borrow<Q> where Q : Hash, Equatable {
+        match (this.slot(value, this.index.hashOf(value))) {
+            Some(s) => {
+                e := this.index.removeAt(s);
+                return Some(own this.items.swapRemove(e));
+            }
+            None => { return None; }
+        }
+    }
+}
+
+impl<T> Sliceable for HashSet<T> {
+    type Item = T;
+    T[] fn slice(this) {
+        return this.items.slice();
+    }
+}
+
+/// Two sets are equal when they have the same values (in any order).
+impl<T> Equatable for HashSet<T> where T : Hash, Equatable {
+    bool fn equals(this, HashSet<T> other) {
+        if (this.items.len() != other.items.len()) {
+            return false;
+        }
+        foreach (x in this.items) {
+            if (!other.contains(x)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+impl<T> Printable for HashSet<T> where T : Printable {
+    void fn write(this, mut Writer out) {
+        out.write("{");
+        mut first := true;
+        foreach (x in this.items) {
+            if (!first) {
+                out.write(", ");
+            }
+            first = false;
+            out.write(x);
+        }
+        out.write("}");
+    }
+}
+
+// ----- Default (an empty value, like Rust) -----------------------------------
+
+impl Default for String {
+    own String fn default() { return String::new(); }
+}
+
+impl<T> Default for List<T> {
+    own List<T> fn default() { return List<T>::new(); }
+}
+
+impl<T> Default for Box<T> where T : Default {
+    own Box<T> fn default() { return Box::new(own T::default()); }
+}
+
+impl<K, V> Default for HashMap<K, V> where K : Hash, Equatable {
+    own HashMap<K, V> fn default() { return HashMap<K, V>::new(); }
+}
+
+impl<T> Default for HashSet<T> where T : Hash, Equatable {
+    own HashSet<T> fn default() { return HashSet<T>::new(); }
 }

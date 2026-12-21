@@ -11,7 +11,7 @@
 //     f.writeAll("second line\n".bytes()).unwrap();
 //
 //     foreach (entry in fs::readDir(".").unwrap()) {
-//         print(entry.unwrap().fileName());
+//         println(entry.unwrap().fileName());
 //     }
 //
 // Paths are anything with `AsRef<Path>` (`string`, `String`, `Path`,
@@ -613,7 +613,7 @@ own Result<void, Error> fn removeAll(string dir) {
 
 /// The things in a folder (without `.` and `..`):
 ///
-///     foreach (entry in fs::readDir(".").unwrap()) { print(entry.unwrap().path()); }
+///     foreach (entry in fs::readDir(".").unwrap()) { println(entry.unwrap().path()); }
 pub own Result<ReadDir, Error> fn readDir<P>(P path) where P : AsRef<Path> {
     p := path.asRef();
     b := p.asStr().bytes();

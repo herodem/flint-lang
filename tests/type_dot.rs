@@ -70,10 +70,10 @@ impl Point {
 fn struct_function_with_colons() {
     let src = format!("{POINT}void fn main() {{
     mut p := own Point::at(2, 3);
-    print(p.sum());
-    print(Point::origin().sum());
+    println(p.sum());
+    println(Point::origin().sum());
     p = own Point::origin();
-    print(p.x);
+    println(p.x);
 }}");
     assert_eq!(run_ok(&src), "5\n0\n0\n");
 }
@@ -82,7 +82,7 @@ fn struct_function_with_colons() {
 fn struct_function_as_value() {
     let src = format!("{POINT}void fn main() {{
     f := Point::at;
-    print(f(4, 5).sum());
+    println(f(4, 5).sum());
 }}");
     assert_eq!(run_ok(&src), "9\n");
 }
@@ -99,11 +99,11 @@ impl<A, B> Pair<A, B> {
 }
 void fn main() {
     s := own Stack<u8, 3>::filled(7);
-    print(s.items);
+    println(s.items);
     p := own Pair::make(1, true);
-    print(p.b);
+    println(p.b);
     q := own Pair<i32, string>::make(2, \"x\");
-    print(q.b);
+    println(q.b);
 }";
     assert_eq!(run_ok(src), "[7, 7, 7]\ntrue\nx\n");
 }
@@ -120,18 +120,18 @@ f64 fn area(Shape s) {
     }
 }
 void fn main() {
-    print(Color::Green);
-    print(Color::count());
-    print(variants<Color>());
-    print(Color::fromIndex(0));
-    print(i32::parse(\"12\").or(0));
-    print(own string::format(\"{0}\", 3));
-    print(area(Shape::Rect { w = 2.0, h = 3.0 }));
-    print(area(Shape::Circle(1.0)));
+    println(Color::Green);
+    println(Color::count());
+    println(variants<Color>());
+    println(Color::fromIndex(0));
+    println(i32::parse(\"12\").or(0));
+    println(own string::format(\"{0}\", 3));
+    println(area(Shape::Rect { w = 2.0, h = 3.0 }));
+    println(area(Shape::Circle(1.0)));
     o := Option<i32>::Some(4);
-    print(o);
+    println(o);
     c := Color::Red;
-    print(c.index());
+    println(c.index());
 }";
     assert_eq!(run_ok(src), "Green\n2\n2\nRed\n12\n3\n6\n3\nSome(4)\n0\n");
 }
@@ -157,15 +157,15 @@ void fn main() { s := own S<i32>.of(1); }",
         &["write `Shape::Rect { ... }`"],
     );
     check_err(
-        "void fn main() { print(i32.parse(\"1\").or(0)); }",
+        "void fn main() { println(i32.parse(\"1\").or(0)); }",
         &["write `i32::parse(...)`"],
     );
     check_err(
-        "void fn main() { print(own string.format(\"{0}\", 1)); }",
+        "void fn main() { println(own string.format(\"{0}\", 1)); }",
         &["write `string::format(...)`"],
     );
     check_err(
-        "i32 fn n<E>() where E : Enum { return E.count(); }\nenum C { A }\nvoid fn main() { print(n<C>()); }",
+        "i32 fn n<E>() where E : Enum { return E.count(); }\nenum C { A }\nvoid fn main() { println(n<C>()); }",
         &["write `E::count(...)`"],
     );
     check_err(
@@ -181,15 +181,15 @@ void fn main() {
 #[test]
 fn colons_only_after_types() {
     check_err(
-        &format!("{POINT}void fn main() {{ p := own Point::origin(); print(p::sum()); }}"),
+        &format!("{POINT}void fn main() {{ p := own Point::origin(); println(p::sum()); }}"),
         &["`p` is a value, not a type", "for a value write `p.sum(...)`"],
     );
     check_err(
-        &format!("{POINT}void fn main() {{ p := own Point::origin(); print(p.x::y); }}"),
+        &format!("{POINT}void fn main() {{ p := own Point::origin(); println(p.x::y); }}"),
         &["`::` goes only after the name of a type or a module"],
     );
     check_err(
-        "void fn main() { print(Foo::bar()); }",
+        "void fn main() { println(Foo::bar()); }",
         &["`Foo` is not a type"],
     );
 }
@@ -213,7 +213,7 @@ fn variables_cannot_be_named_like_types() {
         &["`Shape` is the name of a trait"],
     );
     check_err(
-        "T fn id<T>(T a) { T := 5; return a; }\nvoid fn main() { print(id(1)); }",
+        "T fn id<T>(T a) { T := 5; return a; }\nvoid fn main() { println(id(1)); }",
         &["`T` is the name of a type parameter"],
     );
     check_err(

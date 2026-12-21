@@ -84,16 +84,16 @@ fn text_slices_and_bytes() {
         r#"
 void fn main() {
     s := "Ahoj světe";
-    print(s[0..3]);
-    print(s[5..$]);
-    print(s[0..<4]);
-    print(s.len());
-    print(s[0]);
-    print(s[$]);
+    println(s[0..3]);
+    println(s[5..$]);
+    println(s[0..<4]);
+    println(s.len());
+    println(s[0]);
+    println(s[$]);
     t := s[5..$];
-    print(t[0..<1]);
+    println(t[0..<1]);
     e := "";
-    print(e[0..<0].len());
+    println(e[0..<0].len());
 }
 "#,
     );
@@ -106,7 +106,7 @@ fn slice_inside_a_character_panics() {
         r#"
 void fn main() {
     s := "Ahoj světe";
-    print(s[0..7]);
+    println(s[0..7]);
 }
 "#,
         "byte 8 is inside a character",
@@ -119,7 +119,7 @@ fn text_slice_out_of_bounds_panics() {
         r#"
 void fn main() {
     s := "Ab";
-    print(s[1..5]);
+    println(s[1..5]);
 }
 "#,
         "out of bounds",
@@ -132,7 +132,7 @@ fn text_byte_out_of_bounds_panics() {
         r#"
 void fn main() {
     s := "Ab";
-    print(s[5]);
+    println(s[5]);
 }
 "#,
         "index 5 is out of bounds",
@@ -155,9 +155,9 @@ impl Index<Range<usize>> for Row {
 }
 void fn main() {
     r := own Row { cells = [1, 2, 3, 4, 5] };
-    print(r[$]);
-    print(r[1..$]);
-    print(r[0..<2]);
+    println(r[$]);
+    println(r[1..$]);
+    println(r[0..<2]);
 }
 "#,
     );
@@ -175,7 +175,7 @@ impl Index<usize> for Row {
 }
 void fn main() {
     r := own Row { a = 1 };
-    print(r[$]);
+    println(r[$]);
 }
 "#,
         &["Len"],
@@ -189,13 +189,13 @@ fn traits_for_built_in_types() {
 trait Twice { i32 fn twice(this); }
 impl Twice for i32 { i32 fn twice(this) { return this * 2; } }
 trait Shout { void fn shout(this); }
-impl Shout for string { void fn shout(this) { print(this + "!"); } }
+impl Shout for string { void fn shout(this) { println(this + "!"); } }
 i32 fn make() { return 7; }
 void fn main() {
-    print(5.twice());
-    print(make().twice());
+    println(5.twice());
+    println(make().twice());
     x := 4;
-    print(x.twice());
+    println(x.twice());
     "hi".shout();
     s := "x";
     s.shout();
@@ -237,7 +237,7 @@ impl Index<Pick> for string {
     u8 fn index(this, Pick p) { return this[(usize)p.at]; }
 }
 void fn main() {
-    print("abc"[Pick { at = 1 }]);
+    println("abc"[Pick { at = 1 }]);
 }
 "#,
     );
@@ -250,27 +250,27 @@ fn text_methods() {
         r#"
 void fn main() {
     s := "  Ahoj světe \n";
-    print("[{0}]", s.trim());
-    print("[{0}]", s.trimEnd());
+    println("[{0}]", s.trim());
+    println("[{0}]", s.trimEnd());
     t := s.trim();
-    print(t.find("světe"));
-    print(t.find("x"));
-    print(t.contains("oj"));
-    print(t.startsWith("Ah"));
-    print(t.endsWith("te"));
-    print(t.get(0..3));
-    print(t.get(0..<8));
-    print(t.get(5..<t.len()));
+    println(t.find("světe"));
+    println(t.find("x"));
+    println(t.contains("oj"));
+    println(t.startsWith("Ah"));
+    println(t.endsWith("te"));
+    println(t.get(0..3));
+    println(t.get(0..<8));
+    println(t.get(5..<t.len()));
     a, b := t.splitAt(4);
-    print("[{0}|{1}]", a, b);
-    print(t.bytes().len);
-    print(t.bytes()[0]);
-    print("".isEmpty());
-    print(t.isCharBoundary(8));
+    println("[{0}|{1}]", a, b);
+    println(t.bytes().len);
+    println(t.bytes()[0]);
+    println("".isEmpty());
+    println(t.isCharBoundary(8));
     name := own String::from("  Jan ");
-    print("[{0}]", name.trim());
-    print(own "Ahoj Světe".toAsciiUppercase());
-    print(own name.toAsciiLowercase());
+    println("[{0}]", name.trim());
+    println(own "Ahoj Světe".toAsciiUppercase());
+    println(own name.toAsciiLowercase());
 }
 "#,
     );
@@ -285,13 +285,13 @@ fn char_methods() {
     let out = run_both(
         r#"
 void fn main() {
-    print('x'.toAsciiUppercase());
-    print('Q'.toAsciiLowercase());
-    print('5'.isAsciiDigit());
-    print('é'.isAsciiAlphabetic());
-    print(' '.isWhitespace());
-    print('\u{3000}'.isWhitespace());
-    print('č'.lenUtf8());
+    println('x'.toAsciiUppercase());
+    println('Q'.toAsciiLowercase());
+    println('5'.isAsciiDigit());
+    println('é'.isAsciiAlphabetic());
+    println(' '.isWhitespace());
+    println('\u{3000}'.isWhitespace());
+    println('č'.lenUtf8());
 }
 "#,
     );
@@ -304,7 +304,7 @@ fn split_at_inside_a_character_panics() {
         r#"
 void fn main() {
     a, b := "čau".splitAt(1);
-    print(a);
+    println(a);
 }
 "#,
         "inside a character",
@@ -320,8 +320,8 @@ static i32 v = 1;
 static i32 code = 2;
 void fn main() {
     l := own List<i32>::of([1, 2]);
-    print(l.len());
-    print(" x ".trim());
+    println(l.len());
+    println(" x ".trim());
 }
 "#,
     );

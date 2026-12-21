@@ -21,28 +21,28 @@ own String fn greet(string name) {
 void fn main() {
     x := 5;            // immutable, type inferred (i32)
     i32 y = 7;         // immutable, explicit type
-    print(add(x, y));
+    println(add(x, y));
 
     mut Count counter = 0;
     while (counter < 3) {
-        print(counter);
+        println(counter);
         counter = counter + 1;
     }
 
-    print(factorial(20));
+    println(factorial(20));
 
     u8 small = 200;    // the literal adapts to the declared type
-    print(small);
+    println(small);
 
     name := "Flint";
     message := own greet(name);   // a new value; `name` is only lent
-    print(message);
+    println(message);
 
     if (x > 3) {
-        print("x is greater than 3");
+        println("x is greater than 3");
     } else if (x == 3) {
-        print("x is 3");
+        println("x is 3");
     } else {
-        print("x is less than 3");
+        println("x is less than 3");
     }
 }

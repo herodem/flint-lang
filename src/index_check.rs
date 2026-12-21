@@ -101,6 +101,24 @@ impl Checker {
                 }
             }
         }
+        // `impl<K, V, Q> Index<Q> for HashMap<K, V>`: `Q` from the key (like a method's own parameter).
+        let own_gp = type_key(t).and_then(|k| self.method_generics.get(&(k, name.clone())).map(|g| g.0.clone()));
+        if let Some(gp) = own_gp {
+            let args = std::slice::from_ref(index);
+            let Some(mut env) = self.infer_generic_env(&gp, &sig.params, sig.ret, args, &span, None, "the indexer", &name) else {
+                self.check_expr(index, None, Ctx::Read);
+                self.take_origins();
+                return Some(None);
+            };
+            self.refine_literal_args(t, &name, args, &sig.params, &mut env);
+            sig = MethodSig {
+                receiver: sig.receiver,
+                params: sig.params.iter().map(|p| self.subst_ty(*p, &env)).collect(),
+                ret: self.subst_ty(sig.ret, &env),
+            };
+            self.check_outer_bounds(t, &name, &env, &span);
+            self.note_generic_call(&gp, &env, &span);
+        }
         let Some(kt) = sig.params.first().copied() else { return Some(None) };
         self.check_expr_expect(index, Ty::value(kt.base), Ctx::Read);
         self.take_origins();

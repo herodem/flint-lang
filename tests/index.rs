@@ -121,18 +121,18 @@ void fn main() {
     mut c := own Config { items = own List<Entry>::new() };
     c.add("port", 80);
     c.add("debug", 1);
-    print(c["port"].value);
-    print(c[1]);
+    println(c["port"].value);
+    println(c[1]);
     c["port"].value = 8080;
     c["debug"].value++;
     c["debug"].hist.push(5);
-    print(c[0]);
-    print(c["debug"].value);
-    print(c["debug"].hist.len());
+    println(c[0]);
+    println(c["debug"].value);
+    println(c["debug"].hist.len());
     e := c["port"];
-    print(e.key);
+    println(e.key);
     k := "debug";
-    print(c[k].value + c[0]);
+    println(c[k].value + c[0]);
 }
 "#));
     assert_eq!(out, "80\n1\n8080\n2\n1\nport\n8082\n");
@@ -153,11 +153,11 @@ void fn main() {
         (*g)["a"].value = 2;
     }
     g := own CFG.lock();
-    print((*g)["a"].value);
+    println((*g)["a"].value);
     mut c := own Config { items = own List<Entry>::new() };
     c.add("b", 5);
     bump(mut c, "b");
-    print(c["b"].value);
+    println(c["b"].value);
 }
 "#));
     assert_eq!(out, "2\n15\n");
@@ -168,7 +168,7 @@ fn indexer_errors() {
     let err = check_err(&format!("{CONFIG}{}", r#"
 void fn main() {
     c := Config { items = own List<Entry>::new() };
-    print(c[true]);
+    println(c[true]);
     c["a"].value = 3;
     c[0] = 5;
 }
@@ -238,11 +238,11 @@ void fn main() {
     inc(mut c["b"]);
     c["b"]++;
     x := c["a"];
-    print(x);
-    print(c["b"]);
-    print(c["zzz"]);
+    println(x);
+    println(c["b"]);
+    println(c["zzz"]);
     y := c.at(1);
-    print(y);
+    println(y);
 }
 "#));
     assert_eq!(out, "2\n7\n0\n7\n");
@@ -262,11 +262,11 @@ void fn main() {
     count("y");
     count("x");
     g := own WORDS.lock();
-    print(g["x"]);
-    print(g["y"]);
+    println(g["x"]);
+    println(g["y"]);
     mut b := own Box::new(own newCounts());
     b["k"] = 3;
-    print(b["k"]);
+    println(b["k"]);
 }
 "#));
     assert_eq!(out, "2\n1\n3\n");
@@ -282,8 +282,8 @@ void fn main() {
     mut c := own Counter { n = 1 };
     *c += 5;
     (*c)++;
-    print(*c);
-    print(c.n);
+    println(*c);
+    println(c.n);
 }
 "#);
     assert_eq!(out, "7\n7\n");
@@ -314,17 +314,17 @@ static Mutex<i32> N = own Mutex::new(1);
 void fn main() {
     mut b := own Box::new(5);
     inc(mut *b);
-    print(*b);
+    println(*b);
     mut g := own N.lock();
     inc(mut *g);
-    print(*g);
+    println(*g);
     mut bp := own Box::new(own P { hp = 1 });
     heal(mut *bp);
-    print((*bp).hp);
+    println((*bp).hp);
     mut c := own newCounts();
     c["a"] = 1;
     inc(mut c.at(0));
-    print(c["a"]);
+    println(c["a"]);
 }
 "#));
     assert_eq!(out, "6\n2\n11\n2\n");
@@ -380,13 +380,13 @@ void fn main() {
     inc(mut c["b"]);
     inc(mut c.at(0));
     int x = c["a"];
-    print(x);
-    print(c["b"]);
+    println(x);
+    println(c["b"]);
     mut p := own Paint { c = Color::Red };
     setBlue(mut p.color());
-    print(p.c);
+    println(p.c);
     Col k = p.color();
-    print(k);
+    println(k);
 }
 "#));
     assert_eq!(out, "3\n6\nBlue\nBlue\n");

@@ -353,7 +353,7 @@ impl<E> Printable for Set<E> {
 }
 
 /// Text of at most `N` bytes (UTF-8), stored inline: no heap, no growing.
-/// It can be passed where a `string` is read: `print(name)`, `greet(name)`.
+/// It can be passed where a `string` is read: `println(name)`, `greet(name)`.
 pub struct String<usize N> {
     u8[N] bytes;
     usize count;

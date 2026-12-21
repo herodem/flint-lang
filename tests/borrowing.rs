@@ -87,9 +87,9 @@ fn errors_example_reports_all() {
 fn read_mut_own_parameters() {
     let out = run_ok(
         r#"
-void fn show(string s) { print(s); }
+void fn show(string s) { println(s); }
 void fn inc(mut i32 x) { x = x + 1; }
-void fn take(own String s) { print("took " + s); }
+void fn take(own String s) { println("took " + s); }
 void fn main() {
     name := own String::from("Flint");
     show(name);
@@ -97,7 +97,7 @@ void fn main() {
     mut c := 0;
     inc(mut c);
     inc(mut c);
-    print(c);
+    println(c);
     take(own name);
 }
 "#,
@@ -111,7 +111,7 @@ fn mut_parameter_is_passed_on() {
         r#"
 void fn twice(mut i32 x) { x += 1; more(mut x); }
 void fn more(mut i32 x) { x++; }
-void fn main() { mut n := 1; twice(mut n); print(n); }
+void fn main() { mut n := 1; twice(mut n); println(n); }
 "#,
     );
     assert_eq!(out, "3\n");
@@ -128,7 +128,7 @@ fn missing_mut_at_call() {
 #[test]
 fn needless_markers_at_call() {
     check_err(
-        "void fn show(string s) { print(s); }\nvoid fn main() { n := own String::from(\"a\"); show(mut n); show(own n); }",
+        "void fn show(string s) { println(s); }\nvoid fn main() { n := own String::from(\"a\"); show(mut n); show(own n); }",
         &["only reads this argument; `mut` is not needed", "it does not take ownership"],
     );
 }
@@ -157,7 +157,7 @@ fn read_parameter_cannot_be_assigned() {
 #[test]
 fn use_after_own() {
     check_err(
-        "void fn take(own String s) {}\nvoid fn main() { n := own String::from(\"a\"); take(own n); print(n); }",
+        "void fn take(own String s) {}\nvoid fn main() { n := own String::from(\"a\"); take(own n); println(n); }",
         &["`n` was given away"],
     );
 }
@@ -171,9 +171,9 @@ fn local_read_borrow_ends_at_last_use() {
 void fn main() {
     mut text := own String::from("hi");
     view := text;
-    print(view);
+    println(view);
     text += "!";
-    print(text);
+    println(text);
 }
 "#,
     );
@@ -183,7 +183,7 @@ void fn main() {
 #[test]
 fn local_read_borrow_blocks_changes() {
     check_err(
-        "void fn main() { mut a := own String::from(\"x\"); v := a; a = own String::from(\"y\"); print(v); }",
+        "void fn main() { mut a := own String::from(\"x\"); v := a; a = own String::from(\"y\"); println(v); }",
         &["cannot change `a` because it is borrowed"],
     );
 }
@@ -208,8 +208,8 @@ fn borrow_cannot_be_given_away() {
 fn copy_makes_an_owned_value() {
     let out = run_ok(
         r#"
-void fn take(own String s) { print(s); }
-void fn main() { s := own String::from("q"); t := s; take(own t.copy()); print(s); }
+void fn take(own String s) { println(s); }
+void fn main() { s := own String::from("q"); t := s; take(own t.copy()); println(s); }
 "#,
     );
     assert_eq!(out, "q\nq\n");
@@ -239,9 +239,9 @@ void fn fill(mut Box b) { b.bump(); b.label = "filled"; }
 void fn main() {
     mut b := own Box { label = "x", n = 1 };
     fill(mut b);
-    print(b.get());
+    println(b.get());
     l := b.label_of();
-    print(l);
+    println(l);
 }
 "#,
     );
@@ -286,7 +286,7 @@ fn returning_a_borrow() {
     if (a > b) { return a; }
     return b;
 }
-void fn main() { x := "apple"; y := "pear"; print(longer(x, y)); }
+void fn main() { x := "apple"; y := "pear"; println(longer(x, y)); }
 "#,
     );
     assert_eq!(out, "pear\n");
@@ -315,7 +315,7 @@ fn simple_values_are_copied() {
     let out = run_ok(
         r#"
 void fn inc(mut i32 x) { x = x + 1; }
-void fn main() { mut c := 1; v := c; inc(mut c); print(v); print(c); }
+void fn main() { mut c := 1; v := c; inc(mut c); println(v); println(c); }
 "#,
     );
     assert_eq!(out, "1\n2\n");
@@ -354,15 +354,15 @@ void fn main() {
     b := own String::from("B");
     mut v := mut a;
     v = b;              // now borrows b for reading
-    print(v);
+    println(v);
     v = own b.copy();   // now owns a copy
     v += "!";
-    print(v);
+    println(v);
     v = own b.copy();
-    print(v);
-    print(a);           // never touched
+    println(v);
+    println(a);           // never touched
     a = own v;          // the owner itself can get a new value
-    print(a);
+    println(a);
 }
 "#,
     );
@@ -379,8 +379,8 @@ void fn main() {
     mut q := mut p;
     q.a = 5;
     q = own P { name = "new", a = 9 };
-    print(p.a);
-    print(q.name);
+    println(p.a);
+    println(q.name);
 }
 "#,
     );
@@ -393,7 +393,7 @@ fn mut_parameter_assignment_reaches_the_caller() {
         r#"
 struct P { string name; }
 void fn reset(mut P p) { p = own P { name = "reset" }; }
-void fn main() { mut p := own P { name = "x" }; reset(mut p); print(p.name); }
+void fn main() { mut p := own P { name = "x" }; reset(mut p); println(p.name); }
 "#,
     );
     assert_eq!(out, "reset\n");
@@ -418,7 +418,7 @@ fn read_borrow_cannot_change_fields() {
 #[test]
 fn borrow_from_a_mut_borrow_blocks_changes() {
     check_err(
-        "struct P { i32 a; }\nvoid fn main() { mut p := own P { a = 1 }; v := mut p; w := v; v.a = 2; print(w.a); }",
+        "struct P { i32 a; }\nvoid fn main() { mut p := own P { a = 1 }; v := mut p; w := v; v.a = 2; println(w.a); }",
         &["cannot change `v` because it is borrowed"],
     );
 }
@@ -455,11 +455,11 @@ void fn main() {
     mut eva := own create("Eva");
     eva.score = 5;
     w := best(jan, eva);
-    print(w.name);
+    println(w.name);
     p := mut pick(mut jan, mut eva, true);
     p.score = 10;
-    print(jan.score);
-    print(best(jan, eva).name);
+    println(jan.score);
+    println(best(jan, eva).name);
 }
 "#,
     );
@@ -511,8 +511,8 @@ fn read_only_uses_need_no_marker() {
     let out = run_ok(
         r#"
 own String fn shout(string s) { return s + "!"; }
-void fn show(string s) { print(s); }
-void fn main() { show(shout("hi")); print(shout("hey")); }
+void fn show(string s) { println(s); }
+void fn main() { show(shout("hi")); println(shout("hey")); }
 "#,
     );
     assert_eq!(out, "hi!\nhey!\n");
@@ -524,7 +524,7 @@ void fn main() { show(shout("hi")); print(shout("hey")); }
 fn old_syntax_is_explained() {
     check_err(
         r#"
-void fn f(&string s) { print(*s); }
+void fn f(&string s) { println(*s); }
 void fn main() { n := "a"; f(&n); x := @n; }
 "#,
         &[

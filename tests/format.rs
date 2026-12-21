@@ -61,7 +61,7 @@ fn run_err(src: &str, expected: &str) {
 }
 
 fn fmt(call: &str) -> String {
-    run_ok(&format!("void fn main() {{ print({call}); }}")).trim_end().to_string()
+    run_ok(&format!("void fn main() {{ println({call}); }}")).trim_end().to_string()
 }
 
 #[test]
@@ -72,9 +72,9 @@ void fn main() {
     name := "Eva";
     age := 21;
     s := own string::format("{0} is {1}; {1} is the age of {0}", name, age);
-    print(s);
-    print(string::format("{1}{0}", "a", "b"));
-    print(string::format("no holes"));
+    println(s);
+    println(string::format("{1}{0}", "a", "b"));
+    println(string::format("no holes"));
 }
 "#,
     );
@@ -109,7 +109,7 @@ void fn main() {
     i8 a = -1;
     i32 b = -1;
     i64 c = -2;
-    print(string::format("{0:X} {1:X} {2:x}", a, b, c));
+    println(string::format("{0:X} {1:X} {2:x}", a, b, c));
 }
 "#,
     );
@@ -133,7 +133,7 @@ fn other_values_are_printed_like_print() {
 enum Shape { Circle(f64), Dot }
 void fn main() {
     a := [1, 2, 3];
-    print(string::format("{0}|{1}|{2}|{3}|{4,6}|", true, Shape::Circle(2.5), a, a[1..2], Shape::Dot));
+    println(string::format("{0}|{1}|{2}|{3}|{4,6}|", true, Shape::Circle(2.5), a, a[1..2], Shape::Dot));
 }
 "#,
     );
@@ -143,7 +143,7 @@ void fn main() {
 #[test]
 fn result_must_be_marked_own() {
     check_err(
-        r#"void fn main() { s := string::format("{0}", 1); print(s); }"#,
+        r#"void fn main() { s := string::format("{0}", 1); println(s); }"#,
         &["gives a new value", "own string::format"],
     );
 }
@@ -153,7 +153,7 @@ fn works_with_consts() {
     let out = run_ok(
         r#"
 const i32 MAX = 100;
-void fn main() { print(string::format("max {0,5}", MAX)); }
+void fn main() { println(string::format("max {0,5}", MAX)); }
 "#,
     );
     assert_eq!(out, "max   100\n");
@@ -167,7 +167,7 @@ struct P { string name; }
 void fn main() {
     p := own P { name = "Jan" };
     s := own string::format("{0}!", p.name);
-    print(p.name + " " + s);
+    println(p.name + " " + s);
 }
 "#,
     );
@@ -176,35 +176,35 @@ void fn main() {
 
 #[test]
 fn literal_errors_at_compile_time() {
-    check_err(r#"void fn main() { print(string::format("{0} {2}", 1, 2)); }"#, &["uses `{2}`", "only 2 arguments"]);
-    check_err(r#"void fn main() { print(string::format("{0}")); }"#, &["uses `{0}`", "no arguments"]);
-    check_err(r#"void fn main() { print(string::format("{0}", 1, 2)); }"#, &["never used", "no `{1}`"]);
-    check_err(r#"void fn main() { print(string::format("{0", 1)); }"#, &["no closing `}`", "{{"]);
-    check_err(r#"void fn main() { print(string::format("a } b")); }"#, &["no opening `{`", "}}"]);
-    check_err(r#"void fn main() { print(string::format("{x}", 1)); }"#, &["needs the number of an argument"]);
-    check_err(r#"void fn main() { print(string::format("{0,x}", 1)); }"#, &["width after `,`"]);
-    check_err(r#"void fn main() { print(string::format("{0:Q}", 1)); }"#, &["unknown format `Q`"]);
-    check_err(r#"void fn main() { print(string::format("{0:G3}", 1)); }"#, &["`G` takes no number"]);
+    check_err(r#"void fn main() { println(string::format("{0} {2}", 1, 2)); }"#, &["uses `{2}`", "only 2 arguments"]);
+    check_err(r#"void fn main() { println(string::format("{0}")); }"#, &["uses `{0}`", "no arguments"]);
+    check_err(r#"void fn main() { println(string::format("{0}", 1, 2)); }"#, &["never used", "no `{1}`"]);
+    check_err(r#"void fn main() { println(string::format("{0", 1)); }"#, &["no closing `}`", "{{"]);
+    check_err(r#"void fn main() { println(string::format("a } b")); }"#, &["no opening `{`", "}}"]);
+    check_err(r#"void fn main() { println(string::format("{x}", 1)); }"#, &["needs the number of an argument"]);
+    check_err(r#"void fn main() { println(string::format("{0,x}", 1)); }"#, &["width after `,`"]);
+    check_err(r#"void fn main() { println(string::format("{0:Q}", 1)); }"#, &["unknown format `Q`"]);
+    check_err(r#"void fn main() { println(string::format("{0:G3}", 1)); }"#, &["`G` takes no number"]);
 }
 
 #[test]
 fn specifier_must_fit_the_type() {
-    check_err(r#"void fn main() { print(string::format("{0:D2}", 1.5)); }"#, &["only on whole numbers", "f64"]);
-    check_err(r#"void fn main() { print(string::format("{0:F2}", "x")); }"#, &["only on numbers", "string"]);
-    check_err(r#"void fn main() { print(string::format("{0:X}", true)); }"#, &["only on numbers", "bool"]);
+    check_err(r#"void fn main() { println(string::format("{0:D2}", 1.5)); }"#, &["only on whole numbers", "f64"]);
+    check_err(r#"void fn main() { println(string::format("{0:F2}", "x")); }"#, &["only on numbers", "string"]);
+    check_err(r#"void fn main() { println(string::format("{0:X}", true)); }"#, &["only on numbers", "bool"]);
 }
 
 #[test]
 fn bad_arguments() {
     check_err(
         r#"struct P { i32 x; }
-void fn main() { p := own P { x = 1 }; print(string::format("{0}", p)); }"#,
+void fn main() { p := own P { x = 1 }; println(string::format("{0}", p)); }"#,
         &["cannot format `P`: it does not have the trait `Printable`"],
     );
-    check_err(r#"void fn main() { print(string::format("{0}", i32::parse("1"))); }"#, &["cannot format a `Result`"]);
-    check_err(r#"void fn main() { print(string::format(5)); }"#, &["mismatched types"]);
-    check_err(r#"void fn main() { print(string::format()); }"#, &["needs the format text"]);
-    check_err(r#"void fn main() { print(string::trim("x")); }"#, &["no function `trim`", "string::format"]);
+    check_err(r#"void fn main() { println(string::format("{0}", i32::parse("1"))); }"#, &["cannot format a `Result`"]);
+    check_err(r#"void fn main() { println(string::format(5)); }"#, &["mismatched types"]);
+    check_err(r#"void fn main() { println(string::format()); }"#, &["needs the format text"]);
+    check_err(r#"void fn main() { println(string::trim("x")); }"#, &["no function `trim`", "string::format"]);
 }
 
 #[test]
@@ -213,17 +213,43 @@ fn text_from_a_variable_is_checked_when_running() {
         r#"
 void fn main() {
     mut f := "{0}-{1}";
-    print(string::format(f, 1, 2));
+    println(string::format(f, 1, 2));
     f = "{1:F1}/{0}";
-    print(string::format(f, 1, 2.0));
+    println(string::format(f, 1, 2.0));
 }
 "#,
     );
     assert_eq!(out, "1-2\n2.0/1\n");
     run_err(
-        r#"void fn main() { f := "{0} {1}"; print(string::format(f, 1)); }"#,
+        r#"void fn main() { f := "{0} {1}"; println(string::format(f, 1)); }"#,
         "uses `{1}`, but only 1 argument was given",
     );
-    run_err(r#"void fn main() { f := "{0:D}"; print(string::format(f, 1.5)); }"#, "only on whole numbers");
-    run_err(r#"void fn main() { f := "{0"; print(string::format(f, 1)); }"#, "wrong format text");
+    run_err(r#"void fn main() { f := "{0:D}"; println(string::format(f, 1.5)); }"#, "only on whole numbers");
+    run_err(r#"void fn main() { f := "{0"; println(string::format(f, 1)); }"#, "wrong format text");
+}
+
+/// `print` writes without a line end, `println` with one (like Rust's `print!` / `println!`);
+/// `println()` alone ends the line. The same in the interpreter and natively.
+#[test]
+fn print_and_println() {
+    let src = r#"
+void fn main() {
+    print("a");
+    print(1);
+    println();
+    println("b {0}", 2);
+    print("{0}-", 3);
+    x := own String::from("s");
+    print(x);
+    println(x);
+    print("end");
+}
+"#;
+    assert_eq!(run_ok(src), "a1\nb 2\n3-ss\nend");
+    let (ok, native, err) = flint("run", src);
+    if !err.contains("clang") {
+        assert!(ok, "{err}");
+        assert_eq!(native, "a1\nb 2\n3-ss\nend");
+    }
+    check_err("void fn main() { print(); }", &["`print` needs a value", "`println()` without a value ends the line"]);
 }

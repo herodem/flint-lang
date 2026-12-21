@@ -49,7 +49,7 @@ fn hello_world_native() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "void fn main() {\n    print(\"Ahoj!\");\n    print(\"a \\\"b\\\"\\tc\");\n}\n")]);
+    let dir = project(&[("main.fl", "void fn main() {\n    println(\"Ahoj!\");\n    println(\"a \\\"b\\\"\\tc\");\n}\n")]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(run(&dir), (0, "Ahoj!\na \"b\"\tc\n".to_string()));
@@ -60,7 +60,7 @@ fn i32_main_gives_exit_code() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "i32 fn main() { print(\"x\"); return 5; }")]);
+    let dir = project(&[("main.fl", "i32 fn main() { println(\"x\"); return 5; }")]);
     assert_eq!(build(&dir).0, 0);
     assert_eq!(run(&dir), (5, "x\n".to_string()));
 }
@@ -71,25 +71,25 @@ fn modules_and_incremental_rebuild() {
         return;
     }
     let dir = project(&[
-        ("main.fl", "use greet;\nvoid fn main() { intro(); greet::hello(); }\nvoid fn intro() { print(\"main\"); }\n"),
-        ("greet.fl", "pub void fn hello() { print(\"hello\"); }\n"),
-        ("other.fl", "pub void fn unused() { print(\"u\"); }\n"),
+        ("main.fl", "use greet;\nvoid fn main() { intro(); greet::hello(); }\nvoid fn intro() { println(\"main\"); }\n"),
+        ("greet.fl", "pub void fn hello() { println(\"hello\"); }\n"),
+        ("other.fl", "pub void fn unused() { println(\"u\"); }\n"),
     ]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.mem;"), "{out}");
+    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.mem, std.hash, std.sync;"), "{out}");
     assert_eq!(run(&dir).1, "main\nhello\n");
 
     // Nothing changed: nothing is compiled again.
-    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.mem"));
+    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.mem, std.hash, std.sync"));
 
     // Only the body of `greet` changed: only `greet` is compiled again.
-    std::fs::write(dir.join("greet.fl"), "pub void fn hello() { print(\"hi\"); }\n").unwrap();
-    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.mem"));
+    std::fs::write(dir.join("greet.fl"), "pub void fn hello() { println(\"hi\"); }\n").unwrap();
+    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.mem, std.hash, std.sync"));
     assert_eq!(run(&dir).1, "main\nhi\n");
 
     // The interface of `greet` changed: `main`, which uses it, is compiled too.
-    std::fs::write(dir.join("greet.fl"), "pub void fn hello() { print(\"hi\"); }\npub void fn bye() { }\n").unwrap();
+    std::fs::write(dir.join("greet.fl"), "pub void fn hello() { println(\"hi\"); }\npub void fn bye() { }\n").unwrap();
     assert!(build(&dir).1.contains("compiled: main, greet;"));
 
     // A missing object file is rebuilt.
@@ -107,7 +107,7 @@ fn unsupported_code_is_reported() {
 
 #[test]
 fn checker_errors_come_first() {
-    let dir = project(&[("main.fl", "void fn main() { print(y); }")]);
+    let dir = project(&[("main.fl", "void fn main() { println(y); }")]);
     let (code, _, err) = build(&dir);
     assert_eq!(code, 1);
     assert!(!err.contains("native compiler"), "{err}");
@@ -141,14 +141,14 @@ fn overflow_and_division_by_zero_stop_the_program() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "void fn main() {\n    mut i8 a = 100;\n    print(\"before\");\n    a = a + a;\n    print(a);\n}\n")]);
+    let dir = project(&[("main.fl", "void fn main() {\n    mut i8 a = 100;\n    println(\"before\");\n    a = a + a;\n    println(a);\n}\n")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "before");
     assert!(String::from_utf8_lossy(&out.stderr).contains("integer overflow: the result does not fit into i8 (at ") && String::from_utf8_lossy(&out.stderr).contains("main.fl:4:9)"));
 
-    let dir = project(&[("main.fl", "void fn main() { mut u32 z = 0; print(10 / z); }")]);
+    let dir = project(&[("main.fl", "void fn main() { mut u32 z = 0; println(10 / z); }")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -194,16 +194,16 @@ f64 fn avg(f64 a, f64 b) {
 }
 
 i32 fn main() {
-    print(fact(20));
+    println(fact(20));
     mut c := 0;
     bump(mut c, 10);
-    print(c);
+    println(c);
     twice(mut c);
-    print(c);
-    print(isEven(7));
-    print(avg(1.0, 2.5));
-    print(mathx::square(12));
-    print(mathx::fib(30));
+    println(c);
+    println(isEven(7));
+    println(avg(1.0, 2.5));
+    println(mathx::square(12));
+    println(mathx::fib(30));
     return mathx::square(3);
 }
 "#;
@@ -241,13 +241,13 @@ fn bad_index_and_slice_stop_the_program() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "void fn main() { i32[3] a = [1, 2, 3]; mut i := 3; print(a[i]); }")]);
+    let dir = project(&[("main.fl", "void fn main() { i32[3] a = [1, 2, 3]; mut i := 3; println(a[i]); }")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("index 3 is out of bounds: the array has 3 elements"));
 
-    let dir = project(&[("main.fl", "void fn main() { i32[4] a = [1, 2, 3, 4]; mut k := 3; s := a[k..1]; print(s.len); }")]);
+    let dir = project(&[("main.fl", "void fn main() { i32[4] a = [1, 2, 3, 4]; mut k := 3; s := a[k..1]; println(s.len); }")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -274,7 +274,7 @@ fn unwrap_of_none_stops_the_program() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "void fn main() { Option<i32> x = None; print(\"a\"); print(x.unwrap()); }")]);
+    let dir = project(&[("main.fl", "void fn main() { Option<i32> x = None; println(\"a\"); println(x.unwrap()); }")]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");
     let out = Command::new(dir.join("app.exe")).output().unwrap();
@@ -345,13 +345,13 @@ fn panic_stops_the_program() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "use std::heap::List;\nvoid fn main() {\n    mut l := own List<i32>::new();\n    l.push(1);\n    print(l[0]);\n    if (l.len() > 0) {\n        panic(\"bad {0}\", l.len());\n    }\n}\n")]);
+    let dir = project(&[("main.fl", "use std::heap::List;\nvoid fn main() {\n    mut l := own List<i32>::new();\n    l.push(1);\n    println(l[0]);\n    if (l.len() > 0) {\n        panic(\"bad {0}\", l.len());\n    }\n}\n")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "1\n");
     assert!(String::from_utf8_lossy(&out.stderr).contains("runtime error: panic: bad 1 (at "), "{:?}", out);
-    let dir = project(&[("main.fl", "use std::heap::List;\nvoid fn main() {\n    mut l := own List<i32>::new();\n    print(l.remove(3));\n}\n")]);
+    let dir = project(&[("main.fl", "use std::heap::List;\nvoid fn main() {\n    mut l := own List<i32>::new();\n    println(l.remove(3));\n}\n")]);
     assert_eq!(build(&dir).0, 0);
     let out = Command::new(dir.join("app.exe")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -365,7 +365,7 @@ fn generic_instances_in_several_modules() {
         return;
     }
     let dir = project(&[
-        ("main.fl", "use util;\nuse other;\nvoid fn main() { print(util::biggest(3, 9)); print(other::run()); }\n"),
+        ("main.fl", "use util;\nuse other;\nvoid fn main() { println(util::biggest(3, 9)); println(other::run()); }\n"),
         ("util.fl", "pub 'a T fn biggest<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }\n"),
         ("other.fl", "use util;\npub i32 fn run() { return util::biggest(4, 2) + util::biggest(1, 1); }\n"),
     ]);
@@ -394,7 +394,7 @@ fn release_build_works() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "i32 fn sq(i32 x) { return x * x; }\nvoid fn main() { mut i32 s = 0; for (mut i := 0; i < 10; i++) { s += sq(i); } print(s); }\n")]);
+    let dir = project(&[("main.fl", "i32 fn sq(i32 x) { return x * x; }\nvoid fn main() { mut i32 s = 0; for (mut i := 0; i < 10; i++) { s += sq(i); } println(s); }\n")]);
     let out = Command::new(env!("CARGO_BIN_EXE_flint"))
         .arg("build").arg(dir.join("main.fl")).arg("--release").arg("-o").arg(dir.join("app.exe"))
         .output().unwrap();
@@ -418,7 +418,7 @@ fn run_compiles_and_runs() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "i32 fn main() { print(\"hi\"); return 3; }")]);
+    let dir = project(&[("main.fl", "i32 fn main() { println(\"hi\"); return 3; }")]);
     assert_eq!(flint_run(&dir, &[]).0, 3);
     assert_eq!(flint_run(&dir, &[]).1, "hi\n");
     let exe = if cfg!(windows) { "main.exe" } else { "main" };
@@ -438,7 +438,7 @@ fn run_falls_back_to_the_interpreter() {
     if !have_clang() {
         return;
     }
-    let dir = project(&[("main.fl", "void fn main() { b := true; s := b ? own String::from(\"a\") : own String::from(\"b\"); print(s); }")]);
+    let dir = project(&[("main.fl", "void fn main() { b := true; s := b ? own String::from(\"a\") : own String::from(\"b\"); println(s); }")]);
     let (code, out, err) = flint_run(&dir, &[]);
     assert_eq!((code, out.as_str()), (0, "a\n"), "{err}");
     assert!(err.contains("runs in the interpreter"), "{err}");
@@ -471,16 +471,16 @@ fn c_functions_are_called() {
             mut p := own Pt { x = 2, y = 3, tag = 0, w = 1.5 };\n\
             mut t := own String::from(\"four\");\n\
             unsafe {\n\
-                print(area(&p));\n\
+                println(area(&p));\n\
                 grow(&mut p, 10);\n\
-                print(\"{0} {1} {2}\", p.x, p.y, p.tag);\n\
-                print(is_big(5));\n\
-                print(is_big(500));\n\
-                print(neg(-100));\n\
+                println(\"{0} {1} {2}\", p.x, p.y, p.tag);\n\
+                println(is_big(5));\n\
+                println(is_big(500));\n\
+                println(neg(-100));\n\
                 s := own String::fromC(greet());\n\
-                print(s);\n\
-                print(count(t.cText()));\n\
-                print(sqrt(16.0));\n\
+                println(s);\n\
+                println(count(t.cText()));\n\
+                println(sqrt(16.0));\n\
             }\n\
         }\n";
     let dir = project(&[("main.fl", fl), ("lib.c", c)]);
@@ -506,7 +506,7 @@ fn c_function_rules() {
         let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("check").arg(dir.join("main.fl")).output().unwrap();
         String::from_utf8_lossy(&out.stderr).to_string()
     };
-    let e = check("extern \"C\" i32 fn abs(i32 x);\nvoid fn main() { print(abs(-1)); }");
+    let e = check("extern \"C\" i32 fn abs(i32 x);\nvoid fn main() { println(abs(-1)); }");
     assert!(e.contains("can be called only inside `unsafe"), "{e}");
     let e = check("extern \"C\" i32 fn abs(i32 x);\nvoid fn main() { f := abs; }");
     assert!(e.contains("can only be called"), "{e}");
@@ -604,9 +604,9 @@ fn variadic_c_functions_and_null_pointers() {
             f32 h = 1.5;\n\
             i64 big = 123456789012;\n\
             const* mut u8 q = ptr::nullMut();\n\
-            print(q.isNull());\n\
+            println(q.isNull());\n\
             mut i32 x = 1;\n\
-            print((&x).isNull() || !ptr::null<i32>().isNull());\n\
+            println((&x).isNull() || !ptr::null<i32>().isNull());\n\
             unsafe {\n\
                 printf(f.cText(), small, (u8)200, h, w.cText(), big);\n\
                 fflush(ptr::nullMut());\n\
@@ -678,17 +678,17 @@ i32 fn main() {
     mut u32 x = 0x01020304;
     const* const u32 p = &x;
     const* const u8 b = (* const u8)p;
-    unsafe { print(*b); print(*(b + 3)); }
-    print((usize)p != 0);
-    print((usize)(b + 1) - (usize)b);
+    unsafe { println(*b); println(*(b + 3)); }
+    println((usize)p != 0);
+    println((usize)(b + 1) - (usize)b);
     w := (* mut u8)&mut x;
     unsafe {
         const* mut u32 m = (* mut u32)w;
         *m = 7;
     }
-    print(x);
+    println(x);
     v := (* mut void)&mut x;
-    unsafe { print(*(* const u32)v); }
+    unsafe { println(*(* const u32)v); }
     return 0;
 }
 "#,
@@ -721,13 +721,13 @@ fn c_calls_flint_functions() {
         void fn main() {\n\
             mut i32[5] a = [5, 3, 9, 1, 7];\n\
             unsafe {\n\
-                print(apply(twice, 21));\n\
-                print(count_small(small));\n\
+                println(apply(twice, 21));\n\
+                println(count_small(small));\n\
                 qsort((* mut void)&mut a, 5, 4, byValue);\n\
             }\n\
-            print(a);\n\
+            println(a);\n\
             f := small;\n\
-            print(\"{0} {1} {2}\", f(200, 0), ask(small, 3), twice(4));\n\
+            println(\"{0} {1} {2}\", f(200, 0), ask(small, 3), twice(4));\n\
         }\n";
     let dir = project(&[("main.fl", fl), ("lib.c", c)]);
     let lib = dir.join("lib.c").to_string_lossy().to_string();
@@ -776,8 +776,8 @@ fn exported_functions_have_c_names() {
         extern \"C\" i32 fn run_host();\n\
         #[unsafe(export)] extern \"C\" i32 fn app_add(i32 a, i32 b) { return a + b; }\n\
         void fn main() {\n\
-            unsafe { print(run_host()); }\n\
-            print(app_add(1, 2));\n\
+            unsafe { println(run_host()); }\n\
+            println(app_add(1, 2));\n\
             dev::app_tick(1);\n\
         }\n";
     let dev = "extern \"C\" void fn host_log(i32 n);\n\
@@ -825,9 +825,9 @@ fn sections_and_static_data() {
         #[unsafe(section(\".text.fast\"))]\n\
         i32 fn fast(i32 x) { return x + 1; }\n\
         void fn main() {\n\
-            print(fast(app_desc.ver));\n\
-            print(PAIR.1);\n\
-            unsafe { heap[0] = 7; print(heap[0]); }\n\
+            println(fast(app_desc.ver));\n\
+            println(PAIR.1);\n\
+            unsafe { heap[0] = 7; println(heap[0]); }\n\
         }\n";
     let dir = project(&[("main.fl", fl)]);
     let (code, out, err) = flint_run(&dir, &[]);
@@ -876,16 +876,16 @@ fn inline_and_global_asm() {
             return r;\n\
         }\n\
         void fn main() {\n\
-            print(add(40, 2));\n\
+            println(add(40, 2));\n\
             mut i64 x = 5;\n\
             mut P p = own P { v = 0 };\n\
             unsafe {\n\
                 asm(\"add ${0}, {1}\", const 10, inout(reg) x);\n\
                 asm(\"lea 3({1}), {0}\", lateout(reg) p.v, in(reg) x);\n\
                 asm(\"nop\");\n\
-                print(flint_asm_seven());\n\
+                println(flint_asm_seven());\n\
             }\n\
-            print(\"{0} {1}\", x, p.v);\n\
+            println(\"{0} {1}\", x, p.v);\n\
         }\n";
     let dir = project(&[("main.fl", fl)]);
     let (code, out, err) = flint_run(&dir, &[]);
@@ -970,18 +970,18 @@ fn no_std_program_runs_bare() {
 #[test]
 fn no_std_errors() {
     let dir = project(&[
-        ("main.fl", "#![noStd]\nuse lib;\nuse std::heap::Box;\nvoid fn main() { print(\"x\"); }\n"),
+        ("main.fl", "#![noStd]\nuse lib;\nuse std::heap::Box;\nvoid fn main() { println(\"x\"); }\n"),
         ("lib.fl", "pub i32 fn one() { return 1; }\n"),
     ]);
     let (code, _, err) = flint_run(&dir, &["--interp"]);
     assert_eq!(code, 1);
     assert!(err.contains("`lib` needs the standard library (it is not marked `#![noStd]`)"), "{err}");
     assert!(err.contains("a `#![noStd]` program has no heap"), "{err}");
-    let dir = project(&[("main.fl", "#![noStd]\nvoid fn main() { print(\"x\"); }\n")]);
+    let dir = project(&[("main.fl", "#![noStd]\nvoid fn main() { println(\"x\"); }\n")]);
     let (_, _, err) = flint_run(&dir, &["--interp"]);
     assert!(err.contains("needs a panic handler"), "{err}");
     assert!(err.contains("needs `#![noMain]`"), "{err}");
-    assert!(err.contains("cannot `print`"), "{err}");
+    assert!(err.contains("cannot `println`"), "{err}");
     let dir = project(&[("main.fl", "#![noStd]\n#![noMain]\n#[panicHandler] void fn p(PanicInfo info) { return; }\n#[panicHandler] void fn q(i32 x) { while (true) { } }\n")]);
     let (_, _, err) = flint_run(&dir, &["--interp"]);
     assert!(err.contains("must never return"), "{err}");
@@ -1004,7 +1004,7 @@ fn volatile_access() {
         const* mut u32 p = &mut reg;\n\
         unsafe {\n\
             p.writeVolatile(p.readVolatile() + 37);\n\
-            print(p.readVolatile());\n\
+            println(p.readVolatile());\n\
         }\n\
     }\n";
     let dir = project(&[("main.fl", fl)]);
@@ -1039,7 +1039,7 @@ fn runtime_threads() {
         extern \"C\" void fn work(const* mut void arg) {\n\
             for (mut i := 0; i < 100000; i++) { HITS += 1; }\n\
             unsafe { flint_thread_yield(); p := (* mut i32)arg; *p = *p * 10; }\n\
-            print(\"{0:F2}\", 0.5);\n\
+            println(\"{0:F2}\", 0.5);\n\
         }\n\
         void fn main() {\n\
             mut i32[4] slots = [1, 2, 3, 4];\n\
@@ -1048,7 +1048,7 @@ fn runtime_threads() {
                 for (mut i := 0; i < 4; i++) { hs[i] = flint_thread_spawn(work, (* mut void)&mut slots[i]); }\n\
                 for (mut i := 0; i < 4; i++) { flint_thread_join(hs[i]); }\n\
             }\n\
-            print(\"{0} {1} {2}\", HITS.load(Ordering::SeqCst), slots, hs[0] != 0);\n\
+            println(\"{0} {1} {2}\", HITS.load(Ordering::SeqCst), slots, hs[0] != 0);\n\
         }\n";
     let dir = project(&[("main.fl", fl)]);
     let (code, out, err) = flint_run(&dir, &[]);
@@ -1067,7 +1067,7 @@ fn std_thread_spawn_and_join() {
         use std::sync::Atomic;\n\
         static Atomic<i32> HITS = own Atomic::new(0);\n\
         void fn worker() { for (mut i := 0; i < 100000; i++) { HITS += 1; } }\n\
-        void fn hello() { print(\"hello from a thread\"); }\n\
+        void fn hello() { println(\"hello from a thread\"); }\n\
         void fn main() {\n\
             h := own thread::spawn(hello);\n\
             h.join();\n\
@@ -1079,7 +1079,7 @@ fn std_thread_spawn_and_join() {
                 b.join();\n\
                 n++;\n\
             }\n\
-            print(HITS.load(Ordering::SeqCst));\n\
+            println(HITS.load(Ordering::SeqCst));\n\
             c := own thread::spawn(worker);\n\
         }\n";
     let dir = project(&[("main.fl", fl)]);
@@ -1104,8 +1104,8 @@ fn void_results_and_constant_data() {
         const u32 LOW = !(0x7 << 12) & 0xFFFF;\n\
         Result<void, Infallible> fn ok() { return Ok(); }\n\
         void fn main() {\n\
-            match (ok()) { Ok(v) => { print(MASK); } Err(e) => { } }\n\
-            print(LOW);\n\
+            match (ok()) { Ok(v) => { println(MASK); } Err(e) => { } }\n\
+            println(LOW);\n\
         }\n";
     let dir = project(&[("main.fl", fl)]);
     let (code, _, err) = build(&dir);
@@ -1162,9 +1162,9 @@ fn unused_code_is_left_out() {
         "main.fl",
         "const u32[4] UNUSED = [0x51A7E001, 0x51A7E002, 0x51A7E003, 0x51A7E004];\n\
          const u32[4] KEPT = [0x6B9E7001, 0x6B9E7002, 0x6B9E7003, 0x6B9E7004];\n\
-         void fn unused(usize i) { print(UNUSED[i]); }\n\
-         #[unsafe(export)]\npub extern \"C\" void fn keptForC(usize i) { print(KEPT[i]); }\n\
-         void fn main() { print(\"ok\"); }\n",
+         void fn unused(usize i) { println(UNUSED[i]); }\n\
+         #[unsafe(export)]\npub extern \"C\" void fn keptForC(usize i) { println(KEPT[i]); }\n\
+         void fn main() { println(\"ok\"); }\n",
     )]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");

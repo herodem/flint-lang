@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-47";
+const CODEGEN_VERSION: &str = "flint-native-54";
 
 pub struct Options {
     /// Where the executable goes.
@@ -195,6 +195,24 @@ fn mangle(t: &Ty) -> String {
     }
 }
 
+/// `text` with the name `from` replaced by `to` where it stands as a whole word.
+fn replace_word(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars().chain(std::iter::once('\0')) {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if word == from { to } else { word.as_str() });
+        word.clear();
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Generic code (a function, a method of a generic `impl`, a default method
 /// of a trait): compiled for every combination of types it is used with.
 struct GenFn {
@@ -246,6 +264,10 @@ impl Ty {
 struct Ctx {
     /// Struct name (or instance name `Pair<i32,f64>`) → (`copy struct`, fields in order).
     structs: RefCell<HashMap<String, (bool, Vec<(String, Ty)>)>>,
+    /// Fields that keep a borrow (`'a Player p;`): stored as the address.
+    borrow_fields: HashSet<(String, String)>,
+    /// Spans of variant data types that keep a borrow.
+    borrow_types: HashSet<(usize, usize)>,
     /// Generic structs by name.
     gstructs: HashMap<String, StructDecl>,
     /// Instance name → (generic struct, type arguments).
@@ -434,6 +456,34 @@ impl Ctx {
         if *t == Ty::Void { "{}".into() } else { self.ll(t) }
     }
 
+    /// The type of data in a variant: data that keeps a borrow (`'a mut Player`) is an address.
+    fn data_ty(&self, t: &Spanned<TypeExpr>, env: &[(String, Ty)]) -> Ty {
+        let ty = self.ty_in(&t.0, env).unwrap_or(Ty::Void);
+        if self.borrow_types.contains(&(t.1.start, t.1.end)) {
+            Ty::Ptr(Box::new(ty))
+        } else {
+            ty
+        }
+    }
+
+    /// The type a field is stored as: a field that keeps a borrow holds the address.
+    fn field_ty(&self, sname: &str, field: &str, t: Ty) -> Ty {
+        if self.borrow_fields.contains(&(sname.to_string(), field.to_string())) {
+            Ty::Ptr(Box::new(t))
+        } else {
+            t
+        }
+    }
+
+    /// Whether `field` of struct (or instance) `sname` keeps a borrow.
+    fn is_borrow_field(&self, sname: &str, field: &str) -> bool {
+        let base = match self.insts.borrow().get(sname) {
+            Some((g, _)) => g.clone(),
+            None => sname.to_string(),
+        };
+        self.borrow_fields.contains(&(base, field.to_string()))
+    }
+
     /// The fields of a struct (or struct instance).
     fn sfields(&self, n: &str) -> Vec<(String, Ty)> {
         self.structs.borrow().get(n).map(|s| s.1.clone()).unwrap_or_default()
@@ -452,7 +502,7 @@ impl Ctx {
         let inst = format!("{name}<{}>", args.iter().map(mangle).collect::<Vec<_>>().join(","));
         if !self.has_struct(&inst) {
             let env: Vec<(String, Ty)> = decl.generics.iter().map(|g| g.name.0.clone()).zip(args.iter().cloned()).collect();
-            let fields: Vec<(String, Ty)> = decl.fields.iter().map(|f| self.ty_in(&f.ty.0, &env).map(|t| (f.name.0.clone(), t))).collect::<Option<_>>()?;
+            let fields: Vec<(String, Ty)> = decl.fields.iter().map(|f| self.ty_in(&f.ty.0, &env).map(|t| (f.name.0.clone(), self.field_ty(name, &f.name.0, t)))).collect::<Option<_>>()?;
             self.structs.borrow_mut().insert(inst.clone(), (decl.copy, fields));
             self.insts.borrow_mut().insert(inst.clone(), (name.to_string(), args));
         }
@@ -469,8 +519,8 @@ impl Ctx {
         for (i, v) in decl.variants.iter().enumerate() {
             let fields: Vec<(Option<String>, Ty)> = match &v.data {
                 VariantData::None => Vec::new(),
-                VariantData::Tuple(ts) => ts.iter().map(|t| (None, self.ty_in(&t.0, &env).unwrap_or(Ty::Void))).collect(),
-                VariantData::Named(fs) => fs.iter().map(|f| (Some(f.name.0.clone()), self.ty_in(&f.ty.0, &env).unwrap_or(Ty::Void))).collect(),
+                VariantData::Tuple(ts) => ts.iter().map(|t| (None, self.data_ty(t, &env))).collect(),
+                VariantData::Named(fs) => fs.iter().map(|f| (Some(f.name.0.clone()), self.data_ty(&f.ty, &env))).collect(),
             };
             let n = fields.len();
             out.push(VariantLayout { name: v.name.0.clone(), tag: values.get(i).copied().unwrap_or(i as i128), first, fields });
@@ -728,7 +778,14 @@ fn with_comdats(ir: &str) -> String {
 /// The signature of a function (with `receiver` for a method), or why it is not supported.
 fn signature(ctx: &Ctx, f: &Func, receiver: Option<(Mode, Ty)>, env: &[(String, Ty)]) -> Result<Sig, Diag> {
     let ret = ctx.ty_in(&f.ret.0, env).ok_or_else(|| unsupported(f.ret.1.clone(), "this return type"))?;
-    let how = ctx.ret_how(&ret, mark_of(&f.ret.0));
+    let mark = mark_of(&f.ret.0);
+    // `Option<V> fn get(this, ...)` without `own`: a new `Option` that keeps the
+    // address of a `V` (a copied `V` is kept as a copy unless it is `mut`).
+    let ret = match ret {
+        Ty::Enum(n, a) if n == "Option" && a.len() == 1 && mark != Mode::Own && (mark == Mode::Mut || !ctx.is_copy(&a[0])) => Ty::Enum(n, vec![Ty::Ptr(Box::new(a[0].clone()))]),
+        t => t,
+    };
+    let how = if matches!(&ret, Ty::Enum(n, a) if n == "Option" && matches!(a.first(), Some(Ty::Ptr(_)))) && mark != Mode::Own { Ret::Sret } else { ctx.ret_how(&ret, mark) };
     let mut params: Vec<(Mode, Ty)> = receiver.into_iter().collect();
     for p in &f.params {
         match ctx.ty_in(&p.ty.0, env).filter(|t| *t != Ty::Void) {
@@ -830,6 +887,20 @@ impl<'a> Gen<'a> {
     /// What `recv.method(...)` / `Type::method(...)` calls for a value of type `t`:
     /// a plain function, or generic code with its type arguments.
     fn method_target(&self, t: &Ty, method: &str) -> Option<(String, Vec<(String, Ty)>)> {
+        self.own_method_target(t, method).or_else(|| {
+            // A method of a blanket impl (`impl<T> Borrow<T> for T`), with `T` = this type.
+            let owner = self.info.blanket_methods.get(method)?;
+            let key = format!("{owner}::{method}");
+            let g = self.ctx.gfns.get(&key)?;
+            let mut env = Vec::new();
+            if let Some(o) = &g.owner {
+                unify(self.ctx, o, t, &g.params, &mut env);
+            }
+            Some((key, env))
+        })
+    }
+
+    fn own_method_target(&self, t: &Ty, method: &str) -> Option<(String, Vec<(String, Ty)>)> {
         if let Ty::Array(..) = t {
             // `impl<T, usize N> ... for T[N]`: one generic impl for every array.
             let key = self.ctx.gfns.keys().find(|k| {
@@ -1201,6 +1272,7 @@ impl<'a> Gen<'a> {
                 // `b.get()`, `b.getMut()` of a `Box` lend its value.
                 self.static_ty(recv).and_then(|t| self.ctx.heap_kind(&t)).is_some_and(|k| k.0 == H_BOX && (method.0 == "get" || method.0 == "getMut"))
             }
+            Expr::MethodCall { .. } if self.info.kept_borrows.contains(&(e.1.start, e.1.end)) => true,
             Expr::Call(..) | Expr::MethodCall { .. } => self.call_sig(e).is_some_and(|s| s.how == Ret::Borrow),
             _ => false,
         }
@@ -1316,7 +1388,7 @@ impl<'a> Gen<'a> {
                 .filter(|(p, _)| p[0] == fname)
                 .map(|(p, f)| (p[1..].to_vec(), f.clone()))
                 .collect();
-            let Ok((fa, ft)) = self.field_addr(addr, t, &(fname.clone(), 0..0)) else { continue };
+            let Ok((fa, ft)) = self.field_slot(addr, t, &(fname.clone(), 0..0)) else { continue };
             self.drop_except(&fa, &ft, &sub);
         }
     }
@@ -1569,6 +1641,18 @@ impl<'a> Gen<'a> {
                         self.drop_at(&addr, &var.t);
                         self.store(&addr, &v, &var.t);
                     }
+                } else if self.info.kept_borrows.contains(&(value.1.start, value.1.end)) {
+                    // `e.p = mut other;` with `'a mut Player p;`: the field borrows `other` now.
+                    let place = match &value.0 {
+                        Expr::MutOf(x) => (**x).clone(),
+                        _ => value.clone(),
+                    };
+                    let (v, _) = self.addr_of(&place)?;
+                    let Some(Seg::Field(f)) = target.path.last() else { return self.fail(&target.root.1, "this field") };
+                    let parent = Place { root: target.root.clone(), path: target.path[..target.path.len() - 1].to_vec() };
+                    let (b, bt) = self.place_addr(&parent)?;
+                    let (slot, _) = self.field_slot(&b, &bt, f)?;
+                    self.emit(&format!("store ptr {v}, ptr {slot}"));
                 } else {
                     let hint = self.static_ty(&target.to_expr());
                     let (v, _) = self.expr_with(value, hint)?;
@@ -2001,6 +2085,18 @@ impl<'a> Gen<'a> {
         };
         let mut vals = Vec::new();
         for (e, h) in data.iter().zip(hints) {
+            // `Some(this.items[i])` in an `Option` that keeps a borrow: the address.
+            if let Some(Ty::Ptr(_)) = &h {
+                if self.info.kept_borrows.contains(&(e.1.start, e.1.end)) {
+                    let place = match &e.0 {
+                        Expr::MutOf(x) => (**x).clone(),
+                        _ => (*e).clone(),
+                    };
+                    let (a, t) = self.addr_of(&place)?;
+                    vals.push((a, Ty::Ptr(Box::new(t))));
+                    continue;
+                }
+            }
             vals.push(self.expr_with(e, h)?);
         }
         if t.is_none() {
@@ -2140,6 +2236,17 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     let (a, ft) = self.variant_field(&addr, &t, &v.name, i);
+                    // `Some(v)` of an `Option` that keeps a borrow: `v` is that borrow.
+                    if let Ty::Ptr(inner) = &ft {
+                        if self.info.kept_borrows.contains(&(name.1.start, name.1.end)) {
+                            let p = self.load(&a, &ft);
+                            let slot = self.alloca_ptr(&format!("v.{}", ll_name(&name.0)));
+                            self.emit(&format!("store ptr {p}, ptr {slot}"));
+                            let var = Var { slot, t: (**inner).clone(), by_ref: true, backing: None, flag: None };
+                            self.scopes.last_mut().unwrap().insert(name.0.clone(), var);
+                            continue;
+                        }
+                    }
                     if ft.is_mem() {
                         let var = self.declare_mem(&name.0, &ft);
                         self.bind_mem(&var, &a, true);
@@ -2276,6 +2383,17 @@ impl<'a> Gen<'a> {
                 let problem = if is_option { "the value is `None`" } else { "the result is an error" };
                 self.panic_if(&bad, &format!("panic: `unwrap()` failed: {problem}"), span);
                 let (a, vt) = self.variant_field(&addr, &t, good, 0);
+                // `m.get(k).unwrap()` of an `Option` that keeps a borrow: the borrowed value.
+                if let Ty::Ptr(inner) = &vt {
+                    if self.info.kept_borrows.contains(&(span.start, span.end)) {
+                        let p = self.load(&a, &vt);
+                        let inner = (**inner).clone();
+                        if inner.is_mem() {
+                            return Ok((p, inner));
+                        }
+                        return Ok((self.load(&p, &inner), inner));
+                    }
+                }
                 if owned && vt.is_mem() {
                     self.temp(&a, &vt);
                 }
@@ -2920,18 +3038,25 @@ impl<'a> Gen<'a> {
     }
 
     /// Writes the text at `buf` to the screen and frees it.
-    fn print_text(&mut self, buf: &str) {
+    fn print_text(&mut self, buf: &str, newline: bool) {
         let (p, l) = (self.load_field(buf, 0), self.load_field(buf, 1));
-        self.rt("declare void @flint_print_text(ptr, i64)");
-        self.emit(&format!("call void @flint_print_text(ptr {p}, i64 {l})"));
+        self.rt("declare void @flint_print_text(ptr, i64, i1)");
+        self.emit(&format!("call void @flint_print_text(ptr {p}, i64 {l}, i1 {newline})"));
         self.free(&p);
     }
 
-    fn print(&mut self, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+    /// `print(...)` (no line end) and `println(...)` (with one, also alone: `println()`).
+    fn print(&mut self, args: &[Spanned<Expr>], span: &Span, newline: bool) -> R<(String, Ty)> {
+        if args.is_empty() {
+            let s = self.st.string("");
+            self.rt("declare void @flint_print_str(ptr, i1)");
+            self.emit(&format!("call void @flint_print_str(ptr {s}, i1 true)"));
+            return Ok(("0".into(), Ty::Void));
+        }
         if let [(Expr::Str(text), _)] = args {
             let s = self.st.string(text);
-            self.rt("declare void @flint_print_str(ptr)");
-            self.emit(&format!("call void @flint_print_str(ptr {s})"));
+            self.rt("declare void @flint_print_str(ptr, i1)");
+            self.emit(&format!("call void @flint_print_str(ptr {s}, i1 {newline})"));
             return Ok(("0".into(), Ty::Void));
         }
         let buf = self.new_text();
@@ -2941,7 +3066,7 @@ impl<'a> Gen<'a> {
         } else {
             self.format_into(&buf, args, span)?;
         }
-        self.print_text(&buf);
+        self.print_text(&buf, newline);
         Ok(("0".into(), Ty::Void))
     }
 
@@ -3313,6 +3438,51 @@ impl<'a> Gen<'a> {
                 }
                 Ok((self.load(&res, &el), el))
             }
+            (H_LIST, "swapRemove") => {
+                // The last value moves into the place of the removed one.
+                let el = el.unwrap();
+                let (i, it) = self.expr(&args[0])?;
+                let i = self.to_i64(&i, &it);
+                let len = self.load_field(&a, 1);
+                self.list_check("swapRemove", &i, &len, false, span);
+                let data = self.load_field(&a, 0);
+                let ell = self.ll(&el);
+                let (slot, last, n) = (self.tmp(), self.tmp(), self.tmp());
+                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {i}"));
+                self.emit(&format!("{n} = sub i64 {len}, 1"));
+                self.emit(&format!("{last} = getelementptr {ell}, ptr {data}, i64 {n}"));
+                let res = self.alloca(&el, "removed");
+                self.copy_mem(&res, &slot, &el);
+                let size = self.size_of(&el);
+                self.memmove(&slot, &last, &size);
+                let f = self.heap_field(&a, 1);
+                self.emit(&format!("store i64 {n}, ptr {f}"));
+                if el.is_mem() {
+                    self.temp(&res, &el);
+                }
+                Ok((self.load(&res, &el), el))
+            }
+            (H_LIST, "swap") => {
+                let el = el.unwrap();
+                let (x, xt) = self.expr(&args[0])?;
+                let x = self.to_i64(&x, &xt);
+                let (y, yt) = self.expr(&args[1])?;
+                let y = self.to_i64(&y, &yt);
+                let len = self.load_field(&a, 1);
+                self.list_check("swap", &x, &len, false, span);
+                self.list_check("swap", &y, &len, false, span);
+                let data = self.load_field(&a, 0);
+                let ell = self.ll(&el);
+                let (px, py) = (self.tmp(), self.tmp());
+                self.emit(&format!("{px} = getelementptr {ell}, ptr {data}, i64 {x}"));
+                self.emit(&format!("{py} = getelementptr {ell}, ptr {data}, i64 {y}"));
+                let t = self.alloca(&el, "swap");
+                let size = self.size_of(&el);
+                self.memmove(&t, &px, &size);
+                self.memmove(&px, &py, &size);
+                self.memmove(&py, &t, &size);
+                void
+            }
             (H_LIST, "clear") => {
                 let el = el.unwrap();
                 if self.ctx.needs_drop(&el) {
@@ -3369,7 +3539,7 @@ impl<'a> Gen<'a> {
             (_, "equals") => Ty::Bool,
             (H_LIST, "slice") => Ty::Slice(Box::new(el?)),
             (H_LIST, "pop") => Ty::Enum("Option".into(), vec![el?]),
-            (H_LIST, "remove") | (H_BOX, "get") | (H_BOX, "getMut") | (H_BOX, "take") => el?,
+            (H_LIST, "remove") | (H_LIST, "swapRemove") | (H_BOX, "get") | (H_BOX, "getMut") | (H_BOX, "take") => el?,
             _ => Ty::Void,
         })
     }
@@ -3615,11 +3785,30 @@ impl<'a> Gen<'a> {
 
     /// The address of field `name` of the struct or tuple at `base`.
     fn field_addr(&mut self, base: &str, t: &Ty, name: &Spanned<String>) -> R<(String, Ty)> {
+        let (a, ft, kept) = self.field_gep(base, t, name)?;
+        // A field that keeps a borrow (`'a Player p;`): the borrowed value.
+        if let (true, Ty::Ptr(inner)) = (kept, &ft) {
+            let p = self.tmp();
+            self.emit(&format!("{p} = load ptr, ptr {a}"));
+            return Ok((p, (**inner).clone()));
+        }
+        Ok((a, ft))
+    }
+
+    /// The address of the field itself (for a field that keeps a borrow: where the address is kept).
+    fn field_slot(&mut self, base: &str, t: &Ty, name: &Spanned<String>) -> R<(String, Ty)> {
+        let (a, ft, _) = self.field_gep(base, t, name)?;
+        Ok((a, ft))
+    }
+
+    fn field_gep(&mut self, base: &str, t: &Ty, name: &Spanned<String>) -> R<(String, Ty, bool)> {
         let (base, t) = self.open_derefs(base.to_string(), t.clone(), &name.1)?;
         let (base, t) = (base.as_str(), &t);
+        let mut kept = false;
         let (i, ft) = match t {
             Ty::Struct(s) => {
                 let fs = self.ctx.sfields(s);
+                kept = self.ctx.is_borrow_field(s, &name.0);
                 match fs.iter().position(|(n, _)| *n == name.0) {
                     Some(i) => (i, fs[i].1.clone()),
                     None => return self.fail(&name.1, "this field"),
@@ -3634,7 +3823,7 @@ impl<'a> Gen<'a> {
         let a = self.tmp();
         let tl = self.ll(t);
         self.emit(&format!("{a} = getelementptr {tl}, ptr {base}, i32 0, i32 {i}"));
-        Ok((a, ft))
+        Ok((a, ft, kept))
     }
 
     /// The address of a place (`x`, `p.x`, `a[i].y`) and its type.
@@ -3778,6 +3967,8 @@ impl<'a> Gen<'a> {
             }
         }
         let Some((k, env)) = self.method_target(&t, &m) else { return self.fail(&index.1, "this indexer") };
+        // `impl<K, V, Q> Index<Q>`: `Q` from the key.
+        let (k, env) = self.method_args_env(k, env, std::slice::from_ref(index));
         let Some((fname, sig)) = self.resolve(&k, env) else { return self.fail(&index.1, "this indexer") };
         let Some((km, kt)) = sig.params.get(1).cloned() else { return self.fail(&index.1, "this indexer") };
         let key = self.arg(index, km, &kt)?;
@@ -4158,6 +4349,16 @@ impl<'a> Gen<'a> {
                 });
                 for (f, v) in fields {
                     let ft = decl0.as_ref().and_then(|d| d.iter().find(|(n, _)| *n == f.0).map(|(_, t)| t.clone()));
+                    // `View { p = pl }` with `'a Player p;`: the address of `pl`.
+                    if self.info.kept_borrows.contains(&(v.1.start, v.1.end)) {
+                        let place = match &v.0 {
+                            Expr::MutOf(x) => (**x).clone(),
+                            _ => v.clone(),
+                        };
+                        let (a, t) = self.addr_of(&place)?;
+                        vals.push((f.0.clone(), (a, Ty::Ptr(Box::new(t)))));
+                        continue;
+                    }
                     vals.push((f.0.clone(), self.expr_with(v, ft)?));
                 }
                 let t = match known {
@@ -4168,6 +4369,10 @@ impl<'a> Gen<'a> {
                         let mut env = Vec::new();
                         for (fname, (_, vt)) in &vals {
                             if let Some(fd) = g.fields.iter().find(|f| f.name.0 == *fname) {
+                                let vt = match vt {
+                                    Ty::Ptr(inner) if self.ctx.borrow_fields.contains(&(name.0.clone(), fname.clone())) => &**inner,
+                                    vt => vt,
+                                };
                                 unify(self.ctx, &fd.ty.0, vt, &params, &mut env);
                             }
                         }
@@ -4332,22 +4537,51 @@ impl<'a> Gen<'a> {
     /// or the one for the trait arguments the checker knew there.
     fn method_variant(&self, t: &Ty, method: &str, key: &Span) -> Option<String> {
         let name = match t {
-            Ty::Struct(n) => self.ctx.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or(n.clone()),
-            Ty::Enum(n, _) => n.clone(),
-            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) => mangle(t),
-            _ => return None,
+            Ty::Struct(n) => Some(self.ctx.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or(n.clone())),
+            Ty::Enum(n, _) => Some(n.clone()),
+            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) => Some(mangle(t)),
+            _ => None,
         };
-        let prefix = format!("{name}::{method}[");
-        let mut found: Vec<String> = self.ctx.fns.keys().chain(self.ctx.gfns.keys()).filter(|k| k.starts_with(&prefix)).map(|k| k[name.len() + 2..].to_string()).collect();
-        found.sort();
-        found.dedup();
+        // (the method, the trait's arguments in its name)
+        let mut found: Vec<(String, String)> = Vec::new();
+        if let Some(name) = &name {
+            let prefix = format!("{name}::{method}[");
+            found = self
+                .ctx
+                .fns
+                .keys()
+                .chain(self.ctx.gfns.keys())
+                .filter(|k| k.starts_with(&prefix))
+                .map(|k| (k[name.len() + 2..].to_string(), k[prefix.len()..k.len() - 1].to_string()))
+                .collect();
+            found.sort();
+            found.dedup();
+        }
+        // Methods of blanket impls (`impl<T> Borrow<T> for T`), with `T` = this type.
+        let tn = name.unwrap_or_else(|| mangle(t));
+        let mut blanket: Vec<(String, String)> = self
+            .info
+            .blanket_methods
+            .iter()
+            .filter_map(|(m, owner)| {
+                let args = if m == method { String::new() } else { m.strip_prefix(method)?.strip_prefix('[')?.strip_suffix(']')?.to_string() };
+                Some((m.clone(), replace_word(&args, owner, &tn)))
+            })
+            .collect();
+        blanket.sort();
+        found.extend(blanket);
         if let Some(hint) = self.info.variant_hints.get(&(key.start, key.end)) {
+            // Type parameters in the hint (`Q` of `K : Borrow<Q>`): their types here.
+            let mut hint = hint.clone();
+            for (n, ty) in &self.env {
+                hint = replace_word(&hint, n, &mangle(ty));
+            }
             let last = |s: &str| s.split(',').map(|p| p.trim().rsplit("::").next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(",");
-            if let Some(k) = found.iter().find(|k| last(&k[method.len() + 1..k.len() - 1]) == last(hint)) {
+            if let Some((k, _)) = found.iter().find(|(_, a)| last(a) == last(&hint)) {
                 return Some(k.clone());
             }
         }
-        found.into_iter().next()
+        found.into_iter().next().map(|(k, _)| k)
     }
 
     /// The signature of the function a call expression calls.
@@ -4392,7 +4626,11 @@ impl<'a> Gen<'a> {
                 t => Some(Ty::Slice(Box::new(self.view_elem_ty(&t)?))),
             },
             Expr::Field { base, field } => match self.derefed_ty(self.static_ty(base)?, &field.1)? {
-                Ty::Struct(s) => self.ctx.sfields(&s).into_iter().find(|(n, _)| *n == field.0).map(|(_, t)| t),
+                Ty::Struct(s) => self.ctx.sfields(&s).into_iter().find(|(n, _)| *n == field.0).map(|(_, t)| match t {
+                    // A field that keeps a borrow: the borrowed value.
+                    Ty::Ptr(inner) if self.ctx.is_borrow_field(&s, &field.0) => *inner,
+                    t => t,
+                }),
                 Ty::Tuple(items) => items.get(field.0.parse::<usize>().ok()?).cloned(),
                 _ => None,
             },
@@ -4403,6 +4641,8 @@ impl<'a> Gen<'a> {
                         bt = self.deref_ty(&bt)?;
                     }
                     let (key, env) = self.method_target(&bt, m)?;
+                    // `impl<K, V, Q> Index<Q>`: `Q` from the key.
+                    let (key, env) = self.method_args_env(key, env, std::slice::from_ref(index));
                     self.peek_sig(&key, &env).map(|s| s.ret)
                 }
                 None => self.view_elem_ty(&self.static_ty(base)?),
@@ -4464,8 +4704,10 @@ impl<'a> Gen<'a> {
     }
 
     fn call(&mut self, callee: &Spanned<Expr>, args: &[Spanned<Expr>], span: &Span, hint: Option<Ty>) -> R<(String, Ty)> {
-        if matches!(&callee.0, Expr::Var(n) if n == "print") && self.var("print").is_none() {
-            return self.print(args, span);
+        if let Expr::Var(n) = &callee.0 {
+            if (n == "print" || n == "println") && self.var(n).is_none() {
+                return self.print(args, span, n == "println");
+            }
         }
         if matches!(&callee.0, Expr::Var(n) if n == "panic") && self.var("panic").is_none() {
             return self.panic_call(args, span);
@@ -4564,16 +4806,17 @@ impl<'a> Gen<'a> {
         }
         if let Some(param) = self.info.trait_statics.get(&(span.start, span.end)) {
             // `T::make()`: the function of the type `T` is here.
-            let name = match self.env.iter().find(|(n, _)| n == param) {
-                Some((_, Ty::Struct(n))) => n.clone(),
-                Some((_, Ty::Enum(n, ..))) => n.clone(),
-                _ => return self.fail(span, "this function of a type parameter"),
+            let Some(t) = self.env.iter().find(|(n, _)| n == param).map(|(_, t)| t.clone()) else {
+                return self.fail(span, "this function of a type parameter");
             };
-            if name.contains('<') {
-                return self.fail(span, "this function of a generic type");
+            // Any type: a struct, an instance of a generic one (`List<i32>`), a number, an array.
+            let Some((key, env)) = self.method_target(&t, &method.0) else { return self.fail(span, "this function of a type parameter") };
+            let Some((fname, sig)) = self.resolve(&key, env) else { return self.fail(span, "this function of a type parameter") };
+            let mut vals = Vec::new();
+            for (a, (m, t)) in args.iter().zip(&sig.params) {
+                vals.push(self.arg(a, *m, t)?);
             }
-            let callee = (Expr::Path { ty: (name, recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
-            return self.expr(&(Expr::Call(Box::new(callee), args.to_vec()), span.clone()));
+            return self.emit_call(&fname, &sig, vals);
         }
         if (method.0 == "readVolatile" || method.0 == "writeVolatile") && !path && self.info.builtins.contains(&(span.start, span.end)) {
             let (p, pt) = self.expr(recv)?;
@@ -5788,6 +6031,8 @@ fn interface(program: &Program, project: &Project, file: usize) -> String {
 fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet<usize>, errs: &mut Vec<Diag>) -> Ctx {
     let mut ctx = Ctx {
         structs: RefCell::new(HashMap::new()),
+        borrow_fields: info.borrow_fields.clone(),
+        borrow_types: info.borrow_types.clone(),
         gstructs: HashMap::new(),
         insts: RefCell::new(HashMap::new()),
         gfns: HashMap::new(),
@@ -5881,7 +6126,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
             if ok.contains(&s.name.0) {
                 continue;
             }
-            let fields: Option<Vec<(String, Ty)>> = s.fields.iter().map(|f| ctx.ty_of(&f.ty.0).map(|t| (f.name.0.clone(), t))).collect();
+            let fields: Option<Vec<(String, Ty)>> = s.fields.iter().map(|f| ctx.ty_of(&f.ty.0).map(|t| (f.name.0.clone(), ctx.field_ty(&s.name.0, &f.name.0, t)))).collect();
             let ready = fields.as_ref().is_some_and(|fs| fs.iter().all(|(_, t)| struct_names(t).iter().all(|n| ok.contains(n) || ctx.insts.borrow().contains_key(n))));
             if ready {
                 ctx.structs.borrow_mut().get_mut(&s.name.0).unwrap().1 = fields.unwrap();
@@ -6047,7 +6292,17 @@ const RUNTIME_C: &str = r#"#include <stdio.h>
 #include <stdint.h>
 #include <math.h>
 
-void flint_print_str(const char *s) { fputs(s, stdout); fputc('\n', stdout); }
+/* One `print` is one line, also when several threads print at once: the line
+   is written under the lock of `stdout` (like Rust's `println!`). */
+#ifdef _WIN32
+#define FL_OUT_LOCK() _lock_file(stdout)
+#define FL_OUT_UNLOCK() _unlock_file(stdout)
+#else
+#define FL_OUT_LOCK() flockfile(stdout)
+#define FL_OUT_UNLOCK() funlockfile(stdout)
+#endif
+
+void flint_print_str(const char *s, _Bool nl) { FL_OUT_LOCK(); fputs(s, stdout); if (nl) fputc('\n', stdout); FL_OUT_UNLOCK(); }
 void flint_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
 void flint_print_u64(uint64_t v) { printf("%llu\n", (unsigned long long)v); }
 void flint_print_bool(_Bool b) { fputs(b ? "true\n" : "false\n", stdout); }
@@ -6322,7 +6577,7 @@ void flint_str_fmt_int(FlStr *s, int64_t raw, int is_signed, int bits, int lette
     }
 }
 
-void flint_print_text(const char *p, int64_t n) { fwrite(p, 1, (size_t)n, stdout); fputc('\n', stdout); }
+void flint_print_text(const char *p, int64_t n, _Bool nl) { FL_OUT_LOCK(); fwrite(p, 1, (size_t)n, stdout); if (nl) fputc('\n', stdout); FL_OUT_UNLOCK(); }
 
 void flint_fixed_full(int32_t from, int64_t add, int64_t count, int64_t n, const char *at) {
     fflush(stdout);
@@ -7117,8 +7372,9 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
     let mut report = Report { compiled: Vec::new(), up_to_date: Vec::new() };
     for i in (0..n).filter(|i| mods.contains(i)) {
         let stem = &stems[i];
-        // the clang options too: other `[target] flags` give other code
-        let src = hash(&format!("{}{flags:?}", project.files[i].src));
+        // The generated code itself (it also holds the generic code of other
+        // modules used here), and the clang options: other `[target] flags` give other code.
+        let src = hash(&format!("{}{}{flags:?}", project.files[i].src, code[&i]));
         let mut deps = BTreeMap::new();
         for (from, _, to) in &project.links {
             if *from == i && mods.contains(to) {

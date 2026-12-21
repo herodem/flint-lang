@@ -100,15 +100,15 @@ void fn main() {
     a := Vec2 { x = 1.0, y = 2.0 };
     b := Vec2 { x = 3.0, y = 5.0 };
     c := a + b * 2.0 - a;
-    print(c.x);
-    print(c.y);
+    println(c.x);
+    println(c.y);
     d := -(a + b);
-    print(d.x);
-    print((a + b).y);
-    print(a + b == Vec2 { x = 4.0, y = 7.0 });
+    println(d.x);
+    println((a + b).y);
+    println(a + b == Vec2 { x = 4.0, y = 7.0 });
     mut e := a;
     e += b;
-    print(e.y);
+    println(e.y);
 }
 "#);
     assert_eq!(out, "6\n10\n-4\n7\ntrue\n7\n");
@@ -135,8 +135,8 @@ void fn main() {
     a := own Name { text = own String::from("Jan") };
     b := own Name { text = own String::from("Novak") };
     c := a + b;
-    print(c.text);
-    print((!a).text);
+    println(c.text);
+    println((!a).text);
 }
 "#);
     assert_eq!(out, "Jan Novak\nnot Jan\n");
@@ -152,11 +152,11 @@ impl Shl<i32> for Flags { type Output = Flags; Flags fn shl(this, i32 n) { retur
 impl Not for Flags { type Output = Flags; Flags fn not(this) { return Flags { bits = !this.bits }; } }
 void fn main() {
     f := Flags { bits = 1 } | Flags { bits = 4 };
-    print(f.bits);
-    print(f & 4);
-    print(f & 2);
-    print((f << 1).bits);
-    print((!f).bits);
+    println(f.bits);
+    println(f & 4);
+    println(f & 2);
+    println((f << 1).bits);
+    println((!f).bits);
 }
 "#);
     assert_eq!(out, "5\ntrue\nfalse\n10\n250\n");
@@ -223,13 +223,13 @@ impl AddAssign<Tens> for Total { void fn addAssign(mut this, Tens o) { this.n +=
 void fn main() {
     v := Vec2 { x = 1.0, y = 2.0 };
     w := v * 3.0;
-    print(w.y);
-    print(v * w);
+    println(w.y);
+    println(v * w);
     mut t := own Total { n = 1 };
     t += 2;
     t++;
     t += Tens { n = 1 };
-    print(t.n);
+    println(t.n);
 }
 "#);
     assert_eq!(out, "6\n15\n14\n");

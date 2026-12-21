@@ -10,7 +10,7 @@ use c "stdio.h";
 use std::ptr;
 
 void fn main() {
-    print("{0}, at most {1} shapes", shapes::SHAPES_NAME, shapes::SHAPES_MAX);
+    println("{0}, at most {1} shapes", shapes::SHAPES_NAME, shapes::SHAPES_MAX);
     mut circle := own shapes::shape { kind = shapes::SHAPE_CIRCLE, w = 1.0, h = 0.0, flags = 0 };
     mut rect := own shapes::shape { kind = shapes::SHAPE_RECT, w = 2.0, h = shapes::SHAPES_SCALE, flags = (u8)shapes::SHAPES_FLAG_BIG };
     unsafe {
@@ -18,13 +18,13 @@ void fn main() {
         shapes::canvas_add(c, &circle);
         shapes::canvas_add(c, &rect);
         area := shapes::canvas_area(c);
-        print("area {0:F3}, square root {1:F3}", area, math::sqrt(area));
+        println("area {0:F3}, square root {1:F3}", area, math::sqrt(area));
         text := own String::fromC(shapes::canvas_describe(c));
-        print(text);
+        println(text);
         shapes::canvas_free(c);
         mut f := own String::from("printf from C: %d shapes, %.1f\n");
         stdio::printf(f.cText(), 2, area);
         stdio::fflush(ptr::nullMut());
-        print(ptr::null<u8>().isNull());
+        println(ptr::null<u8>().isNull());
     }
 }

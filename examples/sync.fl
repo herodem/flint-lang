@@ -31,7 +31,7 @@ static Mutex<List<i32, 16>> LOG = own Mutex::new(own List<i32, 16>::new());
 static OnceLock<Config> CONFIG = own OnceLock::new();
 
 own Config fn loadConfig() {
-    print("loading the configuration (only once)");
+    println("loading the configuration (only once)");
     return Config { width = 80, title = own String::from("Flint") };
 }
 
@@ -46,17 +46,17 @@ void fn main() {
     mut b := own Box::new(own Player { name = own String::from("Jan"), hp = 10 });
     b.heal(5);
     b.hp += 1;
-    print("{0} has {1} hp", b.name, b.hp);
+    println("{0} has {1} hp", b.name, b.hp);
 
     log(100);
     log(200);
     c := CONFIG.getOrInit(loadConfig);
-    print("{0}: {1} columns", c.title, c.width);
-    print(CONFIG.getOrInit(loadConfig).width);
+    println("{0}: {1} columns", c.title, c.width);
+    println(CONFIG.getOrInit(loadConfig).width);
 
     g := own LOG.lock();
-    print("{0} events, {1} in the log", EVENTS, g.len());
+    println("{0} events, {1} in the log", EVENTS, g.len());
     foreach (line in g.slice()) {
-        print("  {0}", line);
+        println("  {0}", line);
     }
 }

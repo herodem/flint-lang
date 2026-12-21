@@ -107,14 +107,14 @@ fn whole_module() {
 use shapes;
 void fn main() {
     c := own shapes::Circle::new(2.0);
-    print(c.area());
+    println(c.area());
     r := own shapes::Rect { w = 2.0, h = 3.0 };
-    print(r.area());
-    print(r.w);
-    print(shapes::describe(shapes::Kind::Round));
+    println(r.area());
+    println(r.w);
+    println(shapes::describe(shapes::Kind::Round));
     shapes::Rect q = own shapes::square(3.0);
-    print(q.h);
-    print(shapes::usesHelper());
+    println(q.h);
+    println(shapes::usesHelper());
 }
 "#,
         ),
@@ -135,8 +135,8 @@ use shapes as s;
 void fn main() {
     c := own Circle::new(1.0);
     Rect r = own sq(2.0);
-    print(c.area() + r.area());
-    print(s::describe(s::Kind::Square));
+    println(c.area() + r.area());
+    println(s::describe(s::Kind::Square));
 }
 "#,
         ),
@@ -151,7 +151,7 @@ fn modules_in_folders() {
         ("geo/shapes/dot.fl", "use geo::vec::V2;\npub i32 fn sum(V2 v) { return v.x + v.y; }\n"),
         (
             "main.fl",
-            "use geo::vec;\nuse geo::shapes::dot;\nvoid fn main() { v := vec::add(vec::V2 { x = 1, y = 2 }, vec::V2 { x = 3, y = 4 }); print(dot::sum(v)); }\n",
+            "use geo::vec;\nuse geo::shapes::dot;\nvoid fn main() { v := vec::add(vec::V2 { x = 1, y = 2 }, vec::V2 { x = 3, y = 4 }); println(dot::sum(v)); }\n",
         ),
     ]);
     assert_eq!(out, "10\n");
@@ -162,7 +162,7 @@ fn modules_may_use_each_other() {
     let out = run_ok(&[
         ("a.fl", "use b;\npub i32 fn ping(i32 n) { if (n == 0) { return 0; } return 1 + b::pong(n - 1); }\n"),
         ("b.fl", "use a;\npub i32 fn pong(i32 n) { if (n == 0) { return 0; } return 10 + a::ping(n - 1); }\n"),
-        ("main.fl", "use a;\nvoid fn main() { print(a::ping(3)); }\n"),
+        ("main.fl", "use a;\nvoid fn main() { println(a::ping(3)); }\n"),
     ]);
     assert_eq!(out, "12\n");
 }
@@ -199,17 +199,17 @@ impl Named for Dog { string fn name(this) { return this.n; } }
 void fn main() {
     mut s := own Stack<i32, 4>::filled(0);
     s.push(5);
-    print(s.top());
+    println(s.top());
     mut s2 := own u::Stack<u8, 2>::filled(1);
     s2.push(3);
-    print(s2.top());
-    print(Dog { n = "Rex" }.greet());
+    println(s2.top());
+    println(Dog { n = "Rex" }.greet());
     Points p = 7;
-    print(p + START);
+    println(p + START);
     o := own u::Opt<i32>::Has(4);
     match (o) {
-        u::Opt::Has(v) => { print(v); }
-        Nothing => { print("none"); }
+        u::Opt::Has(v) => { println(v); }
+        Nothing => { println("none"); }
     }
 }
 "#,
@@ -226,16 +226,16 @@ fn std_math() {
 use std::math;
 use std::math::{min, max};
 void fn main() {
-    print(max(3, 7));
-    print(min("pear", "apple"));
-    print(math::clamp(15, 0, 10));
-    print(math::clamp(-3, 0, 10));
-    print(math::abs(-5));
-    print(math::pow(2, 10));
-    print(math::gcd(12, -18));
-    print(string::format("{0:F4}", math::sqrt(2.0)));
-    print(math::sign(-9));
-    print(math::PI > 3.14);
+    println(max(3, 7));
+    println(min("pear", "apple"));
+    println(math::clamp(15, 0, 10));
+    println(math::clamp(-3, 0, 10));
+    println(math::abs(-5));
+    println(math::pow(2, 10));
+    println(math::gcd(12, -18));
+    println(string::format("{0:F4}", math::sqrt(2.0)));
+    println(math::sign(-9));
+    println(math::PI > 3.14);
 }
 "#,
     )]);
@@ -246,14 +246,14 @@ void fn main() {
 fn local_names_hide_imported_ones() {
     let out = run_ok(&[(
         "main.fl",
-        "use std::math::max;\nvoid fn main() { i32 fn(i32, i32) max = (i32 fn(i32 a, i32 b) => a + b); print(max(1, 2)); }\nvoid fn other() { print(max(1, 2)); }\n",
+        "use std::math::max;\nvoid fn main() { i32 fn(i32, i32) max = (i32 fn(i32 a, i32 b) => a + b); println(max(1, 2)); }\nvoid fn other() { println(max(1, 2)); }\n",
     )]);
     assert_eq!(out, "3\n");
 }
 
 #[test]
 fn private_function() {
-    let err = run_err(&[("shapes.fl", SHAPES), ("main.fl", "use shapes;\nvoid fn main() { print(shapes::helper()); }\n")]);
+    let err = run_err(&[("shapes.fl", SHAPES), ("main.fl", "use shapes;\nvoid fn main() { println(shapes::helper()); }\n")]);
     assert!(err.contains("function `helper` is private in module `shapes`"), "{err}");
     assert!(err.contains("write `pub` before its declaration in `shapes.fl`"), "{err}");
 }
@@ -268,7 +268,7 @@ fn private_item_in_use() {
 fn private_field() {
     let err = run_err(&[
         ("shapes.fl", SHAPES),
-        ("main.fl", "use shapes;\nvoid fn main() { c := own shapes::Circle::new(1.0); print(c.r); }\n"),
+        ("main.fl", "use shapes;\nvoid fn main() { c := own shapes::Circle::new(1.0); println(c.r); }\n"),
     ]);
     assert!(err.contains("field `r` of `shapes::Circle` is private"), "{err}");
 }
@@ -283,7 +283,7 @@ fn private_field_blocks_struct_literal() {
 fn private_method() {
     let err = run_err(&[
         ("shapes.fl", SHAPES),
-        ("main.fl", "use shapes;\nvoid fn main() { c := own shapes::Circle::new(1.0); print(c.secret()); }\n"),
+        ("main.fl", "use shapes;\nvoid fn main() { c := own shapes::Circle::new(1.0); println(c.secret()); }\n"),
     ]);
     assert!(err.contains("method `secret` of `shapes::Circle` is private"), "{err}");
 }
@@ -352,9 +352,9 @@ fn pub_rules() {
 
 #[test]
 fn errors_point_into_the_right_file() {
-    let err = run_err(&[("lib.fl", "pub i32 fn f() { return true; }\n"), ("main.fl", "use lib;\nvoid fn main() { print(lib::f()); }\n")]);
+    let err = run_err(&[("lib.fl", "pub i32 fn f() { return true; }\n"), ("main.fl", "use lib;\nvoid fn main() { println(lib::f()); }\n")]);
     assert!(err.contains("lib.fl:1:"), "{err}");
-    let (ok, _, err) = run(&[("lib.fl", "pub i32 fn at(usize i) { i32[2] a = [1, 2]; return a[i]; }\n"), ("main.fl", "use lib;\nvoid fn main() { print(lib::at(5)); }\n")]);
+    let (ok, _, err) = run(&[("lib.fl", "pub i32 fn at(usize i) { i32[2] a = [1, 2]; return a[i]; }\n"), ("main.fl", "use lib;\nvoid fn main() { println(lib::at(5)); }\n")]);
     assert!(!ok);
     assert!(err.contains("Runtime error") && err.contains("lib.fl:1:"), "{err}");
 }
@@ -388,7 +388,7 @@ fn check_json(dir: &Path, file: &str, text: &str) -> String {
 #[test]
 fn editor_checks_a_module_of_a_project() {
     let dir = project(&[
-        ("main.fl", "use game::a;\nvoid fn main() { print(a::f()); }\n"),
+        ("main.fl", "use game::a;\nvoid fn main() { println(a::f()); }\n"),
         ("game/a.fl", "use game::b;\npub i32 fn f() { return b::g(); }\n"),
         ("game/b.fl", "pub i32 fn g() { return 1; }\n"),
     ]);
@@ -398,7 +398,7 @@ fn editor_checks_a_module_of_a_project() {
     assert!(json.contains("\"line\":1"), "{json}");
     // An error in a used file is shown at the `use`.
     std::fs::write(dir.join("game/b.fl"), "pub i32 fn g() { return true; }\n").unwrap();
-    let json = check_json(&dir, "main.fl", "use game::a;\nvoid fn main() { print(a::f()); }\n");
+    let json = check_json(&dir, "main.fl", "use game::a;\nvoid fn main() { println(a::f()); }\n");
     assert!(json.contains("in `game/b.fl` (line 1)"), "{json}");
     assert!(json.contains("\"start\":{\"line\":0,\"col\":0}"), "{json}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -428,10 +428,10 @@ use geo::*;
 use std::math::*;
 void fn main() {
     p := Point { x = 1.0, y = 2.0 };
-    print(size(p) * SCALE);
-    print(max(3, 4));
+    println(size(p) * SCALE);
+    println(max(3, 4));
     q := geo::Point { x = 5.0, y = 0.0 };
-    print(geo::size(q));
+    println(geo::size(q));
 }
 "#,
         ),
@@ -443,14 +443,14 @@ void fn main() {
         r#"
 use std::math::*;
 i32 fn max(i32 a, i32 b) { return 100; }
-void fn main() { print(max(1, 2)); }
+void fn main() { println(max(1, 2)); }
 "#,
     )]);
     assert_eq!(out, "100\n");
     let err = run_err(&[
         ("lib.fl", "pub use helper::secret;\n"),
         ("helper.fl", "i32 fn secret() { return 1; }\npub i32 fn open() { return 2; }\n"),
-        ("main.fl", "use lib::secret;\nvoid fn main() { print(secret()); }\n"),
+        ("main.fl", "use lib::secret;\nvoid fn main() { println(secret()); }\n"),
     ]);
     assert!(err.contains("private"), "{err}");
 }
@@ -462,12 +462,12 @@ fn prelude_names_can_be_replaced() {
         "main.fl",
         r#"
 struct String { i32 n; }
-void fn drop(i32 x) { print(x); }
+void fn drop(i32 x) { println(x); }
 void fn main() {
     s := own String { n = 3 };
     drop(s.n);
     t := "a" + "b";
-    print(t);
+    println(t);
 }
 "#,
     )]);
@@ -481,7 +481,7 @@ fn module_names_from_flint_toml() {
     let files = [
         ("boards/esp32.fl", "pub i32 fn id() { return 32; }\n"),
         ("boards/c3.fl", "pub i32 fn id() { return 3; }\n"),
-        ("main.fl", "use board;\nuse board::id;\nvoid fn main() { print(board::id() + id()); }\n"),
+        ("main.fl", "use board;\nuse board::id;\nvoid fn main() { println(board::id() + id()); }\n"),
         ("flint.toml", "[modules]\nboard = \"boards/esp32.fl\"\n"),
     ];
     let dir = project(&files);

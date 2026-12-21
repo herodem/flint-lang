@@ -1,0 +1,38 @@
+// HashMap and HashSet from std::heap (like Rust's).
+use std::heap::{HashMap, HashSet, List};
+
+void fn main() {
+    // Counting words.
+    text := "the cat and the dog and the bird";
+    mut counts := own HashMap<String, i32>::new();
+    mut words := own List<String>::new();
+    mut usize start = 0;
+    bytes := text.bytes();
+    mut usize i = 0;
+    while (i <= bytes.len) {
+        if (i == bytes.len || bytes[i] == b' ') {
+            word := text[start..<i];
+            n := counts.get(word).or(0);
+            if (n == 0) {
+                words.push(own String::from(word));
+            }
+            counts.insert(own String::from(word), n + 1);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    foreach (w in words) {
+        println("{0}: {1}", w, counts[w]);
+    }
+    println(counts.get("the").or(0));       // a `string` finds a `String` key
+    println(counts.containsKey("fish"));
+
+    // A set remembers what was seen.
+    mut seen := own HashSet<i32>::new();
+    foreach (x in [3, 1, 3, 2, 1]) {
+        if (!seen.insert(x)) {
+            println("{0} again", x);
+        }
+    }
+    println(seen.len());
+}

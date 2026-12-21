@@ -23,14 +23,14 @@ fn flint(cmd: &str, src: &str) -> (i32, String, String) {
 
 #[test]
 fn void_main_exits_with_zero() {
-    let (code, out, _) = flint("run", "void fn main() { print(\"hi\"); }");
+    let (code, out, _) = flint("run", "void fn main() { println(\"hi\"); }");
     assert_eq!(code, 0);
     assert_eq!(out.trim(), "hi");
 }
 
 #[test]
 fn i32_main_returns_exit_code() {
-    let (code, out, _) = flint("run", "i32 fn main() { print(\"hi\"); return 3; }");
+    let (code, out, _) = flint("run", "i32 fn main() { println(\"hi\"); return 3; }");
     assert_eq!(code, 3);
     assert_eq!(out.trim(), "hi");
     assert_eq!(flint("run", "i32 fn main() { return 0; }").0, 0);

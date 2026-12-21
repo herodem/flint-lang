@@ -13,27 +13,27 @@ Result<i32, string> fn readAge(string text) {
 void fn main() {
     // `match` handles both cases.
     match (readAge("42")) {
-        Ok(age) => { print("age: " + age.toString()); }
-        Err(e) => { print("error: " + e); }
+        Ok(age) => { println("age: " + age.toString()); }
+        Err(e) => { println("error: " + e); }
     }
     match (readAge("abc")) {
-        Ok(age) => { print("age: " + age.toString()); }
-        Err(e) => { print("error: " + e); }
+        Ok(age) => { println("age: " + age.toString()); }
+        Err(e) => { println("error: " + e); }
     }
 
     // `.or(default)` uses a default value instead of the error.
     n := i32::parse("x").or(0);
-    print(n);                         // 0
+    println(n);                         // 0
 
     // A Result can be kept in a variable (it is a new value: `own`).
     r := readAge("-5");
-    print(r.isErr());                 // true
+    println(r.isErr());                 // true
     match (r) {
-        Ok(age) => { print(age); }
-        Err(e) => { print(e); }       // age cannot be negative
+        Ok(age) => { println(age); }
+        Err(e) => { println(e); }       // age cannot be negative
     }
 
     // Numbers to text.
     s := own 3.14.toString();
-    print(s + "!");                   // 3.14!
+    println(s + "!");                   // 3.14!
 }

@@ -87,7 +87,7 @@ fn check_err(src: &str) -> String {
 
 const NOISY: &str = r#"
 struct Noisy { i32 id; }
-impl Drop for Noisy { void fn drop(mut this) { print("drop " + this.id.toString()); } }
+impl Drop for Noisy { void fn drop(mut this) { println("drop " + this.id.toString()); } }
 "#;
 
 const PLAYER: &str = r#"
@@ -108,12 +108,12 @@ void fn main() {
         .y += 20;
         .hp++;
         .heal(5);
-        print(.sum());
-        print(p.hp);
+        println(.sum());
+        println(p.hp);
     }
-    print(player.hp);
+    println(player.hp);
     using (q := player) {
-        if (.x > 5) { print(.x + .y); }
+        if (.x > 5) { println(.x + .y); }
     }
 }
 "#));
@@ -125,13 +125,13 @@ fn using_ends_its_value() {
     let out = run_ok(&format!("{NOISY}{}", r#"
 void fn main() {
     using (n := own Noisy { id = 1 }) {
-        print(.id);
+        println(.id);
     }
-    print("after");
+    println("after");
     for (mut i := 0; i < 3; i++) {
         using (n := own Noisy { id = 10 + i }) {
             if (i == 1) { continue; }
-            print("body");
+            println("body");
         }
     }
 }
@@ -156,15 +156,15 @@ void fn main() {
         .x = 1;
     }
     using (g := own DATA.lock()) {
-        print(.len());
-        print(g[1]);
+        println(.len());
+        println(g[1]);
     }
     using (mut b := own Box::new(own P { x = 1, y = 2, hp = 3 })) {
         .x = 7;
-        print(.sum());
+        println(.sum());
     }
     using (P t = own P { x = 2, y = 3, hp = 0 }) {
-        print(.sum());
+        println(.sum());
     }
 }
 "#));
@@ -190,7 +190,7 @@ void fn main() {
     let err = check_err(&format!("{PLAYER}{}", r#"
 void fn main() {
     using (p := P { x = 1, y = 0, hp = 0 }) { }
-    print(p.x);
+    println(p.x);
 }
 "#));
     assert!(err.contains("cannot find variable `p`"), "{err}");

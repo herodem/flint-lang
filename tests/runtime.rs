@@ -17,21 +17,21 @@ void fn main() {
         d := random::between(1, 6);
         if (d < 1 || d > 6) { ok = false; }
     }
-    print(ok);
-    print(random::below(1000));
+    println(ok);
+    println(random::below(1000));
     t0 := time::now();
     time::sleep(20);
-    print(time::now() - t0 >= 20);
+    println(time::now() - t0 >= 20);
     term::color(Color::Red, Color::BrightBlue);
     term::write("red");
     term::resetColor();
     term::moveTo(2, 3);
     term::write(own String::from("|text|"));
     term::flush();
-    print("");
+    println("");
     match (term::readKey()) {
-        Key::None => { print("no key"); }
-        _ => { print("a key?"); }
+        Key::None => { println("no key"); }
+        _ => { println("a key?"); }
     }
 }
 "#;

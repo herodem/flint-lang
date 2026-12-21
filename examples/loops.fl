@@ -18,7 +18,7 @@ void fn main() {
     // while: the condition is checked before every round
     mut n := 3;
     while (n > 0) {
-        print(n);
+        println(n);
         n--;
     }
 
@@ -27,7 +27,7 @@ void fn main() {
     do {
         tries++;
     } while (tries < 3);
-    print(tries);
+    println(tries);
 
     // for (start; condition; step) – `i` exists only inside the loop
     mut sum := 0;
@@ -40,16 +40,16 @@ void fn main() {
         }
         sum += i;
     }
-    print(sum);             // 1 + 3 + 5 + 7 = 16
+    println(sum);             // 1 + 3 + 5 + 7 = 16
 
     // several variables and steps, separated by `,`
     for (mut lo := 0, mut hi := 4; lo < hi; lo++, hi--) {
-        print(lo * 10 + hi);
+        println(lo * 10 + hi);
     }
 
     // `i` can be declared again: the first one ended with its loop
     for (mut i := 1; i < 100; i *= 3) {
-        print(i);
+        println(i);
     }
 
     // a struct borrowed for changing inside the loop
@@ -58,7 +58,7 @@ void fn main() {
         p := mut jan;
         p.score += 10;
     }
-    print(jan.score);
+    println(jan.score);
 
-    print(firstSquareOver(50));
+    println(firstSquareOver(50));
 }

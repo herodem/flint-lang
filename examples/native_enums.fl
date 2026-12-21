@@ -49,40 +49,40 @@ Result<i32, i32> fn calc(i32 a, i32 b) {
 
 i32 fn main() {
     s := Status::Busy;
-    print(s);
-    print((u8)s);
+    println(s);
+    println((u8)s);
     mut i32 n = 7;
-    print((Status)n);
+    println((Status)n);
     n = 1;
-    print((Status)n == Status::Ok);
+    println((Status)n == Status::Ok);
 
     shapes := own [Shape::Circle(1.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Empty];
     mut total := 0.0;
     foreach (sh in shapes) {
         total += sh.area();
     }
-    print(total);
+    println(total);
 
     i32[5] a = [5, 6, 7, 8, 9];
     match (find(a, 7)) {
-        Some(i) => { print(i); }
-        None => { print("not found"); }
+        Some(i) => { println(i); }
+        None => { println("not found"); }
     }
-    print(find(a, 1).isSome());
-    print(find(a, 1).or(99));
-    print(findBoth(a, 6, 9).or(0));
-    print(findBoth(a, 6, 1).isNone());
+    println(find(a, 1).isSome());
+    println(find(a, 1).or(99));
+    println(findBoth(a, 6, 9).or(0));
+    println(findBoth(a, 6, 1).isNone());
     Option<i32> nothing = None;
-    print(nothing.or(42));
-    print(find(a, 8).unwrap());
+    println(nothing.or(42));
+    println(find(a, 8).unwrap());
 
     r := calc(10, 2);
     match (r) {
-        Ok(v) => { print(v); }
-        Err(e) => { print(e); }
+        Ok(v) => { println(v); }
+        Err(e) => { println(e); }
     }
     bad := calc(1, 0);
-    print(bad.isErr());
-    print(calc(1, 0).or(99));
+    println(bad.isErr());
+    println(calc(1, 0).or(99));
     return 3;
 }

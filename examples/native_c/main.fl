@@ -26,17 +26,17 @@ void fn main() {
     mut p := own Pt { x = 2, y = 3, tag = 0, w = 1.5 };
     mut hello := own String::from("Hello from Flint, printed by C");
     unsafe {
-        print(area(&p));
+        println(area(&p));
         grow(&mut p, 10);
-        print("{0} {1} {2}", p.x, p.y, p.tag);
-        print(is_big(5));
-        print(is_big(500));
-        print(neg(-100));
-        print(inc(254));
-        print(half(3.0));
+        println("{0} {1} {2}", p.x, p.y, p.tag);
+        println(is_big(5));
+        println(is_big(500));
+        println(neg(-100));
+        println(inc(254));
+        println(half(3.0));
         s := own String::fromC(greet());
-        print(s);
-        print(sqrt(2.0));
+        println(s);
+        println(sqrt(2.0));
         puts(hello.cText());
     }
 }

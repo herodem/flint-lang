@@ -24,7 +24,7 @@ pub trait Comparable {
     i32 fn compare(this, Self other);
 }
 
-/// `print(x)`, `"{0}"` and `x.toString()`.
+/// `println(x)`, `"{0}"` and `x.toString()`.
 pub trait Printable {
     void fn write(this, mut Writer out);
 }
@@ -85,6 +85,43 @@ pub trait Iterator {
 }
 
 /// A cheap borrow of the value as another type (like Rust's `AsRef`):
+/// A value that can be looked at as a `B` that compares and hashes the same
+/// (like Rust's `Borrow`): `map.get("Bob")` on a `HashMap<String, i32>`.
+/// Every type is a `Borrow` of itself; `String` is also one of `string`.
+pub trait Borrow<B> {
+    B fn borrow(this);
+}
+
+impl<T> Borrow<T> for T {
+    T fn borrow(this) { return this; }
+}
+
+/// A value to start with (Rust's `Default`): `T::default()` in generic code,
+/// `entry(k).orDefault()`. Numbers give 0, `bool` false, `char` '\0', text "".
+/// Own types write it by hand: `impl Default for Point { own Point fn default() { ... } }`.
+pub trait Default {
+    own Self fn default();
+}
+
+impl Default for i8 { i8 fn default() { return 0; } }
+impl Default for i16 { i16 fn default() { return 0; } }
+impl Default for i32 { i32 fn default() { return 0; } }
+impl Default for i64 { i64 fn default() { return 0; } }
+impl Default for isize { isize fn default() { return 0; } }
+impl Default for u8 { u8 fn default() { return 0; } }
+impl Default for u16 { u16 fn default() { return 0; } }
+impl Default for u32 { u32 fn default() { return 0; } }
+impl Default for u64 { u64 fn default() { return 0; } }
+impl Default for usize { usize fn default() { return 0; } }
+impl Default for f32 { f32 fn default() { return 0.0; } }
+impl Default for f64 { f64 fn default() { return 0.0; } }
+impl Default for bool { bool fn default() { return false; } }
+impl Default for char { char fn default() { return '\0'; } }
+impl Default for string { string fn default() { return ""; } }
+
+/// Every element its default (`[0; N]` for numbers).
+impl<T, usize N> Default for T[N] where T : Default, Copy { T[N] fn default() { return [T::default(); N]; } }
+
 /// `fs::write(path, data)` takes anything with `AsRef<u8[]>` as its data,
 /// `File::open(path)` anything with `AsRef<Path>`.
 pub trait AsRef<T> {
@@ -108,7 +145,7 @@ impl AsRef<string> for string {
     string fn asRef(this) { return this; }
 }
 
-/// The place read as a value: `x := c`, `print(c)`.
+/// The place read as a value: `x := c`, `println(c)`.
 pub trait Get<T> {
     T fn get(this);
 }

@@ -70,16 +70,16 @@ fn new_text_is_a_string_on_the_heap() {
 void fn main() {
     n := 42;
     t := own n.toString();
-    print(t.len());
+    println(t.len());
     mut s := own String::from("a");
     s += "b";
     s = s + "c" + n.toString();
-    print(s);
+    println(s);
     f := own string::format("{0:F2}", 3.14159);
-    print(f);
-    print(f == "3.14");
-    print(s > "abc");
-    print("a" < s);
+    println(f);
+    println(f == "3.14");
+    println(s > "abc");
+    println("a" < s);
 }
 "#);
     assert_eq!(out, "2\nabc42\n3.14\ntrue\ntrue\ntrue\n");
@@ -88,7 +88,7 @@ void fn main() {
 #[test]
 fn a_string_param_reads_both() {
     let out = run_ok(r#"
-void fn greet(string name) { print("Hello, {0}!", name); }
+void fn greet(string name) { println("Hello, {0}!", name); }
 void fn main() {
     s := own String::from("Jan");
     greet(s);
@@ -104,7 +104,7 @@ fn a_string_fn_may_return_a_literal() {
 struct Dog { i32 age; }
 string fn label(bool big) { return big ? "big" : "small"; }
 string fn sound(Dog d) { return "woof"; }
-void fn main() { print(label(true)); print(sound(Dog { age = 1 })); }
+void fn main() { println(label(true)); println(sound(Dog { age = 1 })); }
 "#);
     assert_eq!(out, "big\nwoof\n");
 }
@@ -137,11 +137,11 @@ impl Printable for Level {
 }
 void fn main() {
     p := own Point { x = 1, y = 2 };
-    print(p);
-    print([p, p]);
-    print(Level::High);
+    println(p);
+    println([p, p]);
+    println(Level::High);
     t := own p.toString();
-    print("{0} has {1} letters", t, t.len());
+    println("{0} has {1} letters", t, t.len());
 }
 "#);
     assert_eq!(out, "(1, 2)\n[(1, 2), (1, 2)]\nHIGH\n(1, 2) has 6 letters\n");
@@ -159,7 +159,7 @@ void fn main() { }
 
 #[test]
 fn print_and_panic_format() {
-    let (ok, out, err) = run("void fn main() { print(\"{0} + {1} = {2}\", 1, 2, 3); panic(\"bad value {0}\", 7); }");
+    let (ok, out, err) = run("void fn main() { println(\"{0} + {1} = {2}\", 1, 2, 3); panic(\"bad value {0}\", 7); }");
     assert!(!ok);
     assert_eq!(out, "1 + 2 = 3\n");
     assert!(err.contains("bad value 7"), "{err}");
@@ -168,7 +168,7 @@ fn print_and_panic_format() {
 #[test]
 fn without_heap_text_is_only_printed() {
     let out = {
-        let (ok, out, err) = run_with("void fn main() { x := 5; print(\"x = {0}\", x); }", &["--no-heap"]);
+        let (ok, out, err) = run_with("void fn main() { x := 5; println(\"x = {0}\", x); }", &["--no-heap"]);
         assert!(ok, "{err}");
         out
     };
@@ -188,6 +188,6 @@ fn strings_example_runs() {
 fn no_new_text_while_compiling() {
     let err = run_err("static String S = own string::format(\"a{0}\", 1);\nvoid fn main() { }");
     assert!(err.contains("makes new text on the heap, which cannot be done in the value of a `static`"), "{err}");
-    let out = run_ok("const string NAME = \"Flint\";\nvoid fn main() { print(NAME); }");
+    let out = run_ok("const string NAME = \"Flint\";\nvoid fn main() { println(NAME); }");
     assert_eq!(out, "Flint\n");
 }

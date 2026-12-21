@@ -22,26 +22,26 @@ void fn bump() {
 void fn main() {
     mut Text<8> t = own Text::from("abc");
     t.append("de");
-    print(t);
-    print(t.len());
-    print(t == Text<8>::from("abcde"));
+    println(t);
+    println(t.len());
+    println(t == Text<8>::from("abcde"));
     match (t.tryAppend("xyzw")) {
-        Ok(_) => { print("ok"); }
-        Err(e) => { print(e); }
+        Ok(_) => { println("ok"); }
+        Err(e) => { println(e); }
     }
-    print(GREETING);
-    print(PRIMES);
-    print(BIG);
+    println(GREETING);
+    println(PRIMES);
+    println(BIG);
     bump();
     bump();
     unsafe {
-        print(counter);
+        println(counter);
     }
     Grid g = [[1; SIZE]; 2];
-    print(g);
+    println(g);
     const i32 LOCAL = 3;
     i32[LOCAL] small = [9; LOCAL];
-    print(small);
+    println(small);
     t.append("1234");
-    print("not reached");
+    println("not reached");
 }

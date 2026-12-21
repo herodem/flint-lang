@@ -87,7 +87,7 @@ fn check_err(src: &str) -> String {
 
 const NOISY: &str = r#"
 struct Noisy { i32 id; }
-impl Drop for Noisy { void fn drop(mut this) { print("drop " + this.id.toString()); } }
+impl Drop for Noisy { void fn drop(mut this) { println("drop " + this.id.toString()); } }
 "#;
 
 #[test]
@@ -98,18 +98,18 @@ void fn main() {
     {
         b := own Noisy { id = 2 };
         x := 5;
-        print(x);
+        println(x);
     }
-    print("after");
+    println("after");
     for (mut i := 0; i < 3; i++) {
         {
             n := own Noisy { id = 10 + i };
             if (i == 1) { continue; }
             if (i == 2) { break; }
-            print("body");
+            println("body");
         }
     }
-    print("end");
+    println("end");
 }
 "#));
     assert_eq!(out, "5\ndrop 2\nafter\nbody\ndrop 10\ndrop 11\ndrop 12\nend\ndrop 1\n");
@@ -122,7 +122,7 @@ void fn main() {
     {
         y := 2;
     }
-    print(y);
+    println(y);
 }
 "#);
     assert!(err.contains("cannot find variable `y`"), "{err}");
@@ -136,10 +136,10 @@ void fn main() {
     a := own Noisy { id = 1 };
     b := own Noisy { id = 2 };
     drop(own a);
-    print("between");
+    println("between");
     bx := own Box::new(own Noisy { id = 3 });
     drop(own bx);
-    print("end");
+    println("end");
 }
 "#));
     assert_eq!(out, "drop 1\nbetween\ndrop 3\nend\ndrop 2\n");
@@ -154,15 +154,15 @@ void fn main() {
     {
         mut g := own COUNT.lock();
         *g += 5;
-        print(COUNT.isLocked());
+        println(COUNT.isLocked());
     }
-    print(COUNT.isLocked());
+    println(COUNT.isLocked());
     mut g := own COUNT.lock();
     *g += 1;
     drop(own g);
-    print(COUNT.isLocked());
+    println(COUNT.isLocked());
     h := own COUNT.lock();
-    print(*h);
+    println(*h);
 }
 "#);
     assert_eq!(out, "true\nfalse\nfalse\n6\n");
@@ -189,7 +189,7 @@ void fn main() {
 #[test]
 fn own_drop_function_wins() {
     let out = run_ok(r#"
-void fn drop(i32 x) { print(x * 2); }
+void fn drop(i32 x) { println(x * 2); }
 void fn main() {
     drop(4);
 }

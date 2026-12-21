@@ -86,35 +86,35 @@ impl Comparable for Level {
 
 void fn main() {
     i32[5] a = [4, 8, 15, 16, 23];
-    print(find(a, 15));                 // Some(2)
-    print(find(a, 42));                 // None
-    print(find(a, 42).or(99));          // 99
-    print(findBoth(a, 4, 23));          // Some(4)
-    print(findBoth(a, 4, 5));           // None
+    println(find(a, 15));                 // Some(2)
+    println(find(a, 42));                 // None
+    println(find(a, 42).or(99));          // 99
+    println(findBoth(a, 4, 23));          // Some(4)
+    println(findBoth(a, 4, 5));           // None
 
     match (find(a, 16)) {
-        Some(i) => { print("16 is at " + i.toString()); }
-        None => { print("no 16"); }
+        Some(i) => { println("16 is at " + i.toString()); }
+        None => { println("no 16"); }
     }
 
     nick := nickname("Robert");
     if (nick.isSome()) {
-        print(nick);                    // Some(Bob)
+        println(nick);                    // Some(Bob)
     }
 
     Option<i32> nothing = None;
-    print(nothing == None);             // true
+    println(nothing == None);             // true
 
     t := own Tree::Leaf(7);
     Tree<string> p = own Tree::Pair("x", "y");
-    print(t.show());
-    print(p.show());
-    print(Tree<f64>::Empty.show());
+    println(t.show());
+    println(p.show());
+    println(Tree<f64>::Empty.show());
 
     s := own Shape::square(2.0);
-    print(s.area());                    // 4
-    print(s.describe());                // this is a square
-    print(Shape::Circle(1.0).describe()); // this is a circle
+    println(s.area());                    // 4
+    println(s.describe());                // this is a square
+    println(Shape::Circle(1.0).describe()); // this is a circle
 
-    print(Level::Low < Level::High);      // true
+    println(Level::Low < Level::High);      // true
 }

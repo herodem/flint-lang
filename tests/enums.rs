@@ -71,14 +71,14 @@ Color fn next(Color c) {
 void fn main() {
     c := Color::Green;
     d := c;
-    print(d);
-    print(c == Color::Green);
-    print(c != d);
-    print(next(Color::Blue));
-    print(c.toString() + "!");
+    println(d);
+    println(c == Color::Green);
+    println(c != d);
+    println(next(Color::Blue));
+    println(c.toString() + "!");
     Color[3] all = [Color::Red, Color::Green, Color::Blue];
     foreach (x in all) {
-        print((i32)x);
+        println((i32)x);
     }
 }
 "#,
@@ -100,14 +100,14 @@ enum Status : u8 {
 enum Level { Low = 10, Mid, High }
 
 void fn main() {
-    print((u8)Status::Error);
-    print((i32)Level::Mid);
-    print((Status)2);
+    println((u8)Status::Error);
+    println((i32)Level::Mid);
+    println((Status)2);
     u8 n = 7;
-    print((Status)n);
+    println((Status)n);
     i64 big = 255;
-    print((Status)big);
-    print((u8)(Status)n);
+    println((Status)big);
+    println((u8)(Status)n);
 }
 "#,
     );
@@ -122,15 +122,15 @@ enum Color { Red, Green, Blue }
 
 void fn main() {
     match (Color::from(2)) {
-        Ok(c) => { print(c); }
-        Err(e) => { print(e); }
+        Ok(c) => { println(c); }
+        Err(e) => { println(e); }
     }
     r := Color::from(5);
     match (r) {
-        Ok(c) => { print(c); }
-        Err(e) => { print(e); }
+        Ok(c) => { println(c); }
+        Err(e) => { println(e); }
     }
-    print(Color::from(1).or(Color::Red));
+    println(Color::from(1).or(Color::Red));
 }
 "#,
     );
@@ -159,17 +159,17 @@ f64 fn area(Shape s) {
 void fn main() {
     Shape[4] shapes = own [Shape::Circle(1.0), Shape::Point(1.5, 2.0), Shape::Rect { w = 2.0, h = 3.0 }, Shape::Empty];
     foreach (s in shapes) {
-        print(s);
-        print(area(s));
+        println(s);
+        println(area(s));
     }
     match (shapes[1]) {
-        Shape::Point(x, _) => { print(x); }
-        Shape::Empty => { print("empty"); }
-        Shape::Circle => { print("a circle, radius not needed"); }
-        Shape::Rect { h } => { print(h); }
+        Shape::Point(x, _) => { println(x); }
+        Shape::Empty => { println("empty"); }
+        Shape::Circle => { println("a circle, radius not needed"); }
+        Shape::Rect { h } => { println(h); }
     }
-    print(Shape::Circle(2.0) == Shape::Circle(2.0));
-    print(Shape::Circle(2.0) == Shape::Empty);
+    println(Shape::Circle(2.0) == Shape::Circle(2.0));
+    println(Shape::Circle(2.0) == Shape::Empty);
 }
 "#,
     );
@@ -188,8 +188,8 @@ enum Shape { Circle(f64), Empty }
 void fn main() {
     s := own Shape::Circle(4.0);
     match (s) {
-        Circle(r) => { print(r); }
-        Empty => { print("empty"); }
+        Circle(r) => { println(r); }
+        Empty => { println("empty"); }
     }
 }
 "#,
@@ -209,8 +209,8 @@ own Message fn make(string s) {
 
 void fn show(Message m) {
     match (m) {
-        Message::Text(t) => { print("text: " + t); }
-        Message::Quit => { print("quit"); }
+        Message::Text(t) => { println("text: " + t); }
+        Message::Quit => { println("quit"); }
     }
 }
 
@@ -219,13 +219,13 @@ void fn main() {
     show(m);
     show(m);
     match (m) {
-        Message::Text(t) => { print(t); }
+        Message::Text(t) => { println(t); }
         _ => { }
     }
     q := own make("new");
     show(q);
     match (make("tmp")) {
-        Message::Text(t) => { print(t + "!"); }
+        Message::Text(t) => { println(t + "!"); }
         _ => { }
     }
     moved := own m;
@@ -251,15 +251,15 @@ copy struct Item {
 void fn main() {
     a := Item { kind = Kind::Big, pos = Pos::At(1, 2) };
     b := a;
-    print(b.kind);
-    print(b.pos);
+    println(b.kind);
+    println(b.pos);
     p := Pos::At(3, 4);
     q := p;
     match (q) {
-        Pos::At(x, y) => { print(x + y); }
+        Pos::At(x, y) => { println(x + y); }
         Pos::Nowhere => { }
     }
-    print(p == q);
+    println(p == q);
 }
 "#,
     );
@@ -442,7 +442,7 @@ enum Color { Red, Green }
 void fn main() {
     Color := 1;
     c := Color::Red;
-    print(c.value);
+    println(c.value);
 }
 "#,
         &[
@@ -463,7 +463,7 @@ void fn main() {
     match (m) {
         Message::Text(t) => {
             m = Message::Quit;
-            print(t);
+            println(t);
         }
         _ => { }
     }
@@ -506,8 +506,8 @@ enum Never { }
 Result<i32, Never> fn f() { return Ok(5); }
 Result<void, Infallible> fn g() { return Ok(); }
 void fn main() {
-    match (f()) { Ok(v) => { print(v); } Err(e) => { match (e) { } } }
-    print(g().isOk());
+    match (f()) { Ok(v) => { println(v); } Err(e) => { match (e) { } } }
+    println(g().isOk());
 }
 "#,
     );

@@ -584,9 +584,9 @@
   "print format": {
     "prefix": "printf",
     "body": [
-      "print(\"${1:{0\\} = {1\\}}\", ${2:a}, ${3:b});$0"
+      "println(\"${1:{0\\} = {1\\}}\", ${2:a}, ${3:b});$0"
     ],
-    "description": "Print formatted text (like string::format, no heap needed)"
+    "description": "Print a formatted line (like string::format, no heap needed)"
   },
   "set": {
     "prefix": "set",
@@ -755,7 +755,7 @@
     "body": [
       "match (fs::readToString(${1:\"file.txt\"})) {",
       "\tOk(${2:text}) => { $0 }",
-      "\tErr(e) => { print(\"{0}\", e); }",
+      "\tErr(e) => { println(\"{0}\", e); }",
       "}"
     ],
     "description": "Read a whole text file (use std::fs;)"

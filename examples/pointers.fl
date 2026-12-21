@@ -58,41 +58,41 @@ void fn main() {
     unsafe {
         *w = 10;
         (*w)++;
-        print(*r);            // 11
+        println(*r);            // 11
     }
 
     mut u8[4] buffer = [0; 4];
     fill(&mut buffer[0], 4, 7);
-    print(buffer);            // [7, 7, 7, 7]
+    println(buffer);            // [7, 7, 7, 7]
 
     i32[5] numbers = [1, 2, 3, 4, 5];
-    print(sum(&numbers[0], 5));   // 15
-    print(sum(&numbers[3], 2));   // 9
+    println(sum(&numbers[0], 5));   // 15
+    println(sum(&numbers[3], 2));   // 9
 
     mut p := own Point { x = 1, y = 2 };
     const* mut Point pp = &mut p;
     unsafe {
         (*pp).x = 40;
-        print((*pp).x + (*pp).y);  // 42
+        println((*pp).x + (*pp).y);  // 42
     }
 
     // The first `mut*`: the pointer itself can point elsewhere.
     mut* const i32 cur = &numbers[0];
     cur = cur + 4;
-    print(cur == &numbers[4]);    // true
+    println(cur == &numbers[4]);    // true
 
     // A pointer to a pointer: writing through `pc` points `cur` elsewhere.
     const* mut* const i32 pc = &mut cur;
     unsafe { *pc = &numbers[1]; }
-    unsafe { print(*cur); }       // 2
+    unsafe { println(*cur); }       // 2
 
     mut* mut u8 slot = &mut buffer[0];
     take(mut slot, 2);            // now points to POOL[2]
     unsafe { *slot = 9; }
-    unsafe { print(POOL); }       // [0, 0, 9, 0, 0, 0, 0, 0]
+    unsafe { println(POOL); }       // [0, 0, 9, 0, 0, 0, 0, 0]
 
     // A fixed address (embedded registers). The interpreter has no real memory,
     // so such a pointer can be stored, moved and compared, but not used with `*`.
     const* mut u32 status = (* mut u32)0x40021000;
-    print(status + 1 == (* mut u32)0x40021004);  // true
+    println(status + 1 == (* mut u32)0x40021004);  // true
 }

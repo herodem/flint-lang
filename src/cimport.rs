@@ -432,7 +432,7 @@ const RESERVED: &[&str] = &[
     "if", "else", "while", "for", "do", "break", "continue", "return", "mut", "true", "false", "type", "fn", "struct", "enum", "copy",
     "impl", "this", "own", "ref", "match", "try", "foreach", "in", "const", "static", "unsafe", "using", "extern", "undefined", "trait", "where",
     "use", "pub", "as", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool",
-    "string", "void", "Writer", "String", "Self", "Ok", "Err", "Some", "None", "Option", "Result", "print", "panic", "inline", "readonly",
+    "string", "void", "Writer", "String", "Self", "Ok", "Err", "Some", "None", "Option", "Result", "print", "println", "panic", "inline", "readonly",
 ];
 
 fn safe(name: &str) -> String {

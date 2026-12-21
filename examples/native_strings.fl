@@ -13,7 +13,7 @@ string fn pick(bool first) {
 }
 
 void fn greet(string name) {
-    print("Hello, {0}!", name);
+    println("Hello, {0}!", name);
 }
 
 own String fn shout(string text) {
@@ -24,52 +24,52 @@ own String fn shout(string text) {
 
 void fn showI(Result<i32, string> r) {
     match (r) {
-        Ok(v) => { print(v); }
-        Err(e) => { print(e); }
+        Ok(v) => { println(v); }
+        Err(e) => { println(e); }
     }
 }
 void fn showU(Result<u8, string> r) {
     match (r) {
-        Ok(v) => { print(v); }
-        Err(e) => { print(e); }
+        Ok(v) => { println(v); }
+        Err(e) => { println(e); }
     }
 }
 void fn showF(Result<f64, string> r) {
     match (r) {
-        Ok(v) => { print(v); }
-        Err(e) => { print(e); }
+        Ok(v) => { println(v); }
+        Err(e) => { println(e); }
     }
 }
 
 void fn main() {
     s := "Flint";
-    print(s);
+    println(s);
     greet(s);
-    print(pick(false));
+    println(pick(false));
     mut name := own String::from("Ada");
     name.append(" Lovelace");
     greet(name);
-    print(name);
-    print(name.len());
-    print(name == "Ada Lovelace");
-    print("abc" < "abd");
+    println(name);
+    println(name.len());
+    println(name == "Ada Lovelace");
+    println("abc" < "abd");
     t := own shout("hey");
-    print(t);
+    println(t);
     n := 42;
-    print(n.toString() + " is the answer");
-    print(string::format("{0,6}|{1,-6}|{2:F2}|{3:X}|{4:N0}|{5:P1}|{6:E2}", 7, "ab", 3.14159, 255, 1234567, 0.256, 12345.678));
-    print("{0} and {1}", true, 2.5);
+    println(n.toString() + " is the answer");
+    println(string::format("{0,6}|{1,-6}|{2:F2}|{3:X}|{4:N0}|{5:P1}|{6:E2}", 7, "ab", 3.14159, 255, 1234567, 0.256, 12345.678));
+    println("{0} and {1}", true, 2.5);
     p := own Point { x = 3, y = 4 };
-    print(p);
-    print("point {0}", p);
-    print(p.toString());
-    print([1, 2, 3]);
-    print((1, "two", 3.0));
-    print(Shape::Circle(2.5));
-    print(Shape::Rect { w = 2.0, h = 3.0 });
-    print(Shape::Empty);
+    println(p);
+    println("point {0}", p);
+    println(p.toString());
+    println([1, 2, 3]);
+    println((1, "two", 3.0));
+    println(Shape::Circle(2.5));
+    println(Shape::Rect { w = 2.0, h = 3.0 });
+    println(Shape::Empty);
     Option<i32> o = Some(5);
-    print(o);
+    println(o);
     showI(i32::parse(" 123 "));
     showI(i32::parse("12x"));
     showU(u8::parse("-5"));
@@ -77,8 +77,8 @@ void fn main() {
     showF(f64::parse("2.5e3"));
     showF(f64::parse("1e400"));
     showF(f64::parse("999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"));
-    print(bool::parse("true").or(false));
-    print(7.compare(3));
-    print("b".compare("a"));
-    print(1.5.equals(1.5));
+    println(bool::parse("true").or(false));
+    println(7.compare(3));
+    println("b".compare("a"));
+    println(1.5.equals(1.5));
 }

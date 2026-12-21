@@ -3,8 +3,8 @@
 //     use std::path::{Path, PathBuf};
 //
 //     p := Path::new("docs/report.txt");
-//     print(p.fileName());                  // Some(report.txt)
-//     print(p.extension());                 // Some(txt)
+//     println(p.fileName());                  // Some(report.txt)
+//     println(p.extension());                 // Some(txt)
 //     mut out := own p.withExtension("md");  // docs/report.md
 //     out.push("x");                        // docs/report.md/x
 //

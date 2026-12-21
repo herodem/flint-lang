@@ -60,22 +60,22 @@ fn list_push_pop_and_capacity() {
 use std::heapless::List;
 void fn main() {
     mut List<i32, 3> list = own List::new();
-    print(list.isEmpty());
+    println(list.isEmpty());
     list.push(1);
     list.push(2);
     list.push(3);
-    print(list.isFull());
+    println(list.isFull());
     match (list.tryPush(4)) {
-        Ok(_) => { print("added"); }
-        Err(v) => { print("full, got back " + v.toString()); }
+        Ok(_) => { println("added"); }
+        Err(v) => { println("full, got back " + v.toString()); }
     }
-    print(list);
-    print(list.len());
-    print(list.capacity());
-    print(list.pop());
-    print(list.pop());
-    print(list.pop());
-    print(list.pop());
+    println(list);
+    println(list.len());
+    println(list.capacity());
+    println(list.pop());
+    println(list.pop());
+    println(list.pop());
+    println(list.pop());
 }
 "#);
     assert_eq!(out, "true\ntrue\nfull, got back 4\n[1, 2, 3]\n3\n3\nSome(3)\nSome(2)\nSome(1)\nNone\n");
@@ -89,19 +89,19 @@ i32 fn sum(i32[] s) { mut t := 0; foreach (x in s) { t += x; } return t; }
 void fn twice(mut i32[] s) { foreach (mut x in s) { x *= 2; } }
 void fn main() {
     mut l := own List<i32, 8>::of([1, 2, 3, 4]);
-    print(l[0] + l[$]);
+    println(l[0] + l[$]);
     l[1] = 20;
     l[2] += 5;
     l[0]++;
-    print(l);
-    print(sum(l));
+    println(l);
+    println(sum(l));
     twice(mut l);
-    print(l);
-    print(l[1..2]);
+    println(l);
+    println(l[1..2]);
     part := l[1..$];
-    print(part.len);
+    println(part.len);
     foreach (mut x in l) { x = 0; }
-    foreach (x in l) { print(x); }
+    foreach (x in l) { println(x); }
 }
 "#);
     assert_eq!(out, "5\n[2, 20, 8, 4]\n34\n[4, 40, 16, 8]\n[40, 16]\n3\n0\n0\n0\n0\n");
@@ -109,7 +109,7 @@ void fn main() {
 
 #[test]
 fn list_index_is_checked_against_the_length() {
-    let err = run_err("use std::heapless::List;\nvoid fn main() { l := own List<i32, 8>::of([1, 2]); print(l[2]); }\n");
+    let err = run_err("use std::heapless::List;\nvoid fn main() { l := own List<i32, 8>::of([1, 2]); println(l[2]); }\n");
     assert!(err.contains("index 2 is out of bounds"), "{err}");
 }
 
@@ -122,17 +122,17 @@ void fn main() {
     l.insert(0, "a");
     l.insert(2, "c");
     l.insert(4, "e");
-    print(l);
-    print(l.tryInsert(1, "x").isErr());
-    print(l.remove(1));
-    print(l);
-    print(l.contains("c"));
-    print(l.indexOf("e"));
-    print(l.indexOf("z"));
+    println(l);
+    println(l.tryInsert(1, "x").isErr());
+    println(l.remove(1));
+    println(l);
+    println(l.contains("c"));
+    println(l.indexOf("e"));
+    println(l.indexOf("z"));
     l.clear();
-    print(l.len());
+    println(l.len());
     l.push("again");
-    print(l);
+    println(l);
 }
 "#);
     assert_eq!(out, "[a, b, c, d, e]\ntrue\nb\n[a, c, d, e]\ntrue\nSome(3)\nNone\n0\n[again]\n");
@@ -149,11 +149,11 @@ void fn main() {
     team.push(own Player { name = "Eva", score = 2 });
     team[0].score += 10;
     foreach (mut p in team) { p.score++; }
-    foreach (p in team) { print(p.name + " " + p.score.toString()); }
+    foreach (p in team) { println(p.name + " " + p.score.toString()); }
     first := own team.remove(0);
-    print(first.name);
-    print(team.len());
-    print(team[0].name);
+    println(first.name);
+    println(team.len());
+    println(team[0].name);
 }
 "#);
     assert_eq!(out, "Jan 12\nEva 3\nJan\n1\nEva\n");
@@ -166,10 +166,10 @@ use std::heapless::List;
 void fn main() {
     a := own List<i32, 4>::of([1, 2]);
     mut b := own a.copy();
-    print(a == b);
+    println(a == b);
     b.push(3);
-    print(a == b);
-    print(a);
+    println(a == b);
+    println(a);
 }
 "#);
     assert_eq!(out, "true\nfalse\n[1, 2]\n");
@@ -189,7 +189,7 @@ fn list_errors() {
     assert!(err.contains("panic: List::push: the list is full (capacity 1)"), "{err}");
     let err = run_err("use std::heapless::List;\nvoid fn main() { mut l := own List<i32, 1>::new(); l.push(1); l.tryPush(2).expect(\"no room\"); }\n");
     assert!(err.contains("panic: no room (the result is the error `2`)"), "{err}");
-    let err = run_err("use std::heapless::List;\nvoid fn main() { l := own List<i32, 2>::new(); print(l.items); }\n");
+    let err = run_err("use std::heapless::List;\nvoid fn main() { l := own List<i32, 2>::new(); println(l.items); }\n");
     assert!(err.contains("private"), "{err}");
 }
 
@@ -202,21 +202,21 @@ use std::heapless::Set;
 enum Color { Red, Green, Blue }
 void fn main() {
     mut Set<Color> s = Set::new();
-    print(s.isEmpty());
+    println(s.isEmpty());
     s.add(Color::Blue);
     s.add(Color::Red);
     s.add(Color::Red);
-    print(s);
-    print(s.has(Color::Red));
-    print(s.has(Color::Green));
-    print(s.count());
+    println(s);
+    println(s.has(Color::Red));
+    println(s.has(Color::Green));
+    println(s.count());
     s.remove(Color::Red);
-    print(s);
-    foreach (c in Set::of([Color::Green, Color::Red])) { print(c); }
-    print(Set<Color>::all());
+    println(s);
+    foreach (c in Set::of([Color::Green, Color::Red])) { println(c); }
+    println(Set<Color>::all());
     t := s;
     s.add(Color::Green);
-    print(t);
+    println(t);
 }
 "#);
     assert_eq!(out, "true\n{Red, Blue}\ntrue\nfalse\n2\n{Blue}\nRed\nGreen\n{Red, Green, Blue}\n{Blue}\n");
@@ -230,13 +230,13 @@ enum Day : u8 { Mon = 1, Tue, Wed, Thu, Fri, Sat, Sun }
 void fn main() {
     weekend := Set::of([Day::Sat, Day::Sun]);
     work := weekend.complement();
-    print(work);
-    print(weekend.union(Set::of([Day::Fri])));
-    print(work.intersect(Set::of([Day::Mon, Day::Sun])));
-    print(work.without(Set::of([Day::Mon])));
-    print(weekend == Set::of([Day::Sun, Day::Sat]));
-    print(Set::of([Day::Sat]).isSubsetOf(weekend));
-    print(weekend.isSubsetOf(work));
+    println(work);
+    println(weekend.union(Set::of([Day::Fri])));
+    println(work.intersect(Set::of([Day::Mon, Day::Sun])));
+    println(work.without(Set::of([Day::Mon])));
+    println(weekend == Set::of([Day::Sun, Day::Sat]));
+    println(Set::of([Day::Sat]).isSubsetOf(weekend));
+    println(weekend.isSubsetOf(work));
 }
 "#);
     assert_eq!(
@@ -265,21 +265,21 @@ enum Status : u8 { Ok = 10, Bad = 20 }
 usize fn variants<E>() where E : Enum { return E::count(); }
 E fn lastOf<E>() where E : Enum { return E::fromIndex(E::count() - 1); }
 void fn main() {
-    print(Color::count());
-    print(Color::fromIndex(1));
-    print(Color::Blue.index());
-    print(Status::Bad.index());
-    print((u8)Status::Bad);
-    print(variants<Status>());
-    print(lastOf<Color>());
+    println(Color::count());
+    println(Color::fromIndex(1));
+    println(Color::Blue.index());
+    println(Status::Bad.index());
+    println((u8)Status::Bad);
+    println(variants<Status>());
+    println(lastOf<Color>());
 }
 "#);
     assert_eq!(out, "3\nGreen\n2\n1\n20\n2\nBlue\n");
-    let err = run_err("enum Color { Red }\nvoid fn main() { print(Color::fromIndex(1)); }\n");
+    let err = run_err("enum Color { Red }\nvoid fn main() { println(Color::fromIndex(1)); }\n");
     assert!(err.contains("Color has no variant at index 1"), "{err}");
     let err = run_err("enum C { A }\nimpl Enum for C { }\nvoid fn main() { }\n");
     assert!(err.contains("`Enum` cannot be implemented with `impl`"), "{err}");
-    let err = run_err("enum S { Circle(f64), Dot }\nvoid fn main() { print(S::count()); }\n");
+    let err = run_err("enum S { Circle(f64), Dot }\nvoid fn main() { println(S::count()); }\n");
     assert!(err.contains("exists only for enums whose variants carry no data"), "{err}");
 }
 
@@ -298,10 +298,10 @@ impl Iterable for Evens {
 }
 void fn main() {
     mut r := own Ring { values = [1, 2, 3, 4], used = 2 };
-    print(r.slice().len);
+    println(r.slice().len);
     r[1] = 7;
-    foreach (x in r) { print(x); }
-    foreach (x in Evens { upTo = 4 }) { print(x); }
+    foreach (x in r) { println(x); }
+    foreach (x in Evens { upTo = 4 }) { println(x); }
 }
 "#);
     assert_eq!(out, "2\n1\n7\n0\n2\n4\n");
@@ -324,14 +324,14 @@ void fn main() {
     b.items[0] = own N { t = "x" };
     unsafe {
         s := own b.items[0];
-        print(s.t);
+        println(s.t);
     }
 }
 "#);
     assert_eq!(out, "x\n");
     let err = run_err("void fn main() { i32[3] a = [undefined; 3]; }\n");
     assert!(err.contains("`undefined` can only be used inside `unsafe { }`"), "{err}");
-    let err = run_err("void fn main() { mut i32[2] a = [1, 2]; unsafe { a = [undefined; 2]; } print(a[0]); }\n");
+    let err = run_err("void fn main() { mut i32[2] a = [1, 2]; unsafe { a = [undefined; 2]; } println(a[0]); }\n");
     assert!(err.contains("this element has no value yet"), "{err}");
     let err = run_err("void fn main() { x := undefined; }\n");
     assert!(err.contains("`undefined` can only be the value in `[undefined; count]`"), "{err}");
@@ -339,7 +339,7 @@ void fn main() {
 
 #[test]
 fn panic_stops_the_program() {
-    let (ok, out, err) = run("i32 fn f(i32 x) {\n    if (x > 0) { return x; }\n    panic(\"negative: \" + x.toString());\n}\nvoid fn main() { print(f(3)); print(f(-1)); }\n");
+    let (ok, out, err) = run("i32 fn f(i32 x) {\n    if (x > 0) { return x; }\n    panic(\"negative: \" + x.toString());\n}\nvoid fn main() { println(f(3)); println(f(-1)); }\n");
     assert!(!ok);
     assert_eq!(out, "3\n");
     assert!(err.contains("panic: negative: -1"), "{err}");
@@ -352,13 +352,13 @@ Result<void, string> fn check(i32 x) { if (x > 0) { return Ok(); } return Err("n
 Result<void, string> fn both(i32 a, i32 b) { try check(a); try check(b); return Ok(); }
 void fn main() {
     check(1).unwrap();
-    print(both(1, 2).isOk());
-    print(Some(5).unwrap());
-    print(i32::parse("42").expect("a number"));
+    println(both(1, 2).isOk());
+    println(Some(5).unwrap());
+    println(i32::parse("42").expect("a number"));
 }
 "#);
     assert_eq!(out, "true\n5\n42\n");
-    let err = run_err("void fn main() { Option<i32> n = None; print(n.unwrap()); }\n");
+    let err = run_err("void fn main() { Option<i32> n = None; println(n.unwrap()); }\n");
     assert!(err.contains("panic: `unwrap()` failed: the value is `None`"), "{err}");
     let err = run_err("Result<void, string> fn f() { return Ok(1); }\nvoid fn main() { }\n");
     assert!(err.contains("`Ok()` takes no value here"), "{err}");

@@ -28,11 +28,11 @@ Flint is a general-purpose, statically typed programming language that combines:
 
 ```
 void fn main() {
-    print("Hello, Flint!");
+    println("Hello, Flint!");
 }
 
 i32 fn main() {          // alternative: the return value is the exit code
-    print("Hello, Flint!");
+    println("Hello, Flint!");
     return 0;
 }
 ```
@@ -63,7 +63,7 @@ Block comments work as in C#:
 
 Letters, digits and `_`, not starting with a digit. **Upper and lower case are different** (`count`, `Count` and `COUNT` are three names).
 
-Names of built-in types (`i32`, `f64`, `bool`, `string`, ...) are reserved: they cannot name a variable, parameter, function, struct or alias. That is why `(f32)x` is always a cast (§12.1). Names of structs, enums, traits, type aliases and type parameters in scope cannot name a variable, parameter, global or function either. So `(Status)n` is a cast too (§9.4), and `Point { ... }` is always a struct value. `Option`, `Some` and `None` (§11.1) are reserved the same way, and so are the built-in functions `print` and `panic` (§14.4).
+Names of built-in types (`i32`, `f64`, `bool`, `string`, ...) are reserved: they cannot name a variable, parameter, function, struct or alias. That is why `(f32)x` is always a cast (§12.1). Names of structs, enums, traits, type aliases and type parameters in scope cannot name a variable, parameter, global or function either. So `(Status)n` is a cast too (§9.4), and `Point { ... }` is always a struct value. `Option`, `Some` and `None` (§11.1) are reserved the same way, and so are the built-in functions `print`, `println` and `panic` (§12.2, §14.4).
 
 ### 3.3 Keywords
 
@@ -115,7 +115,7 @@ In front of a value, `&x` / `&mut x` takes an address and `*p` reads through a p
 
 There are no built-in aliases (no `int`, `double`) and **no implicit conversions**: `i32` and `i64` cannot be mixed. Numbers are converted explicitly with a cast, `(i64)x` (§12.1).
 
-**`char`** is `Copy`, `Equatable`, `Comparable` (by its number: `'a' < 'b'`) and `Printable` (`print(c)` writes it as UTF-8, `c.toString()`). It is not a number: `(u32)c` gives its number (any integer type; a smaller one keeps the low bits, `(u8)'\u{1F600}'` is 0), and only a `u8` can become a `char`: `(char)b`, `(char)65` (a literal is then a `u8`), as in Rust. Other numbers are not always characters.
+**`char`** is `Copy`, `Equatable`, `Comparable` (by its number: `'a' < 'b'`) and `Printable` (`println(c)` writes it as UTF-8, `c.toString()`). It is not a number: `(u32)c` gives its number (any integer type; a smaller one keeps the low bits, `(u8)'\u{1F600}'` is 0), and only a `u8` can become a `char`: `(char)b`, `(char)65` (a literal is then a `u8`), as in Rust. Other numbers are not always characters.
 
 ### 4.2 Other types
 
@@ -194,7 +194,7 @@ Flint has two kinds of text, like Rust's `str` and `String`:
 | `String<N>` | your own text of at most `N` bytes | inline, without the heap (`std::heapless`, §17.6) |
 
 ```
-void fn greet(string name) { print("Hello, {0}!", name); }   // takes any text
+void fn greet(string name) { println("Hello, {0}!", name); }   // takes any text
 
 greet("Eva");                                  // a literal
 mut name := own String::from("Jan");           // own text on the heap
@@ -213,7 +213,7 @@ string fn size(i32 n) { return n > 10 ? "big" : "small"; }   // a literal can be
 - **Parts and bytes, like Rust:** `s.len()` is the length in **bytes** of UTF-8 (`"světe".len()` is 6). `s[a..b]`, `s[a..<b]` and `s[a..$]` give a part of the text (a `string` borrowing the same text); `s[i]` gives the byte as `u8`. Indexes count bytes. A part that starts or ends inside a character (`"světe"[0..2]` cuts `ě` in half) stops the program with *"byte 3 is inside a character"*, an index outside the text with *"out of bounds"*. None of this is built into the compiler: std::core writes `impl Len for string`, `impl Index<Range<usize>> for string` (and the other ranges) and `impl Index<usize> for string` as ordinary code; `s[a..b]` is `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` is `s[Range { start = a, end = s.len() }]`. The error points into std/core.fl (Flint has no `#[track_caller]` yet).
 - **Methods of text** (like Rust's `str`), written in std as traits for `string` (they work on `String` and `String<N>` too, through `Deref`): trait `TextExt` of std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, one impl per kind of range; `Option<string>`: `None` outside the text or inside a character, no panic), `find(p)` (`Option<usize>`, a byte index), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (Unicode white space, like Rust), `splitAt(i)` (`(string, string)`, panics inside a character). Trait `AsciiCase` of std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` give a new `String` (only ASCII letters change, like Rust's `to_ascii_uppercase`). Characters: trait `CharExt` of std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` and `chars()` come with iterators.
 - `String` is **in the prelude** (§17.2, no `use` needed), except with `--no-heap`; a file that declares or imports its own `String` (e.g. `use std::heapless::String;`) uses that one. Messages call it just `String`.
-- **Without the heap** (`--no-heap`) `toString()`, `string::format` and `+` on text are errors (they need the heap); print values directly with `print("{0} and {1}", a, b)` or use `String<N>`. A `const`/`static` value cannot make new text either (there is no heap while compiling); it can hold a literal: `const string NAME = "Flint";`.
+- **Without the heap** (`--no-heap`) `toString()`, `string::format` and `+` on text are errors (they need the heap); print values directly with `println("{0} and {1}", a, b)` or use `String<N>`. A `const`/`static` value cannot make new text either (there is no heap while compiling); it can hold a literal: `const string NAME = "Flint";`.
 
 ---
 
@@ -247,7 +247,7 @@ if (big) {
 } else {
     title = "Small";
 }
-print(title);                  // fine: set on every path
+println(title);                  // fine: set on every path
 
 i32 x;
 x = 1;
@@ -312,7 +312,7 @@ void fn tick() {
 - The old forms are errors with a hint: a global without `const`/`static` (`i32 X = 1;`, `mut i32 x = 0;`), `inline` (now `const`) and `readonly` (removed).
 - **Globals always own their values.** `own NAME` and storing a move-type `static` somewhere (`take(own W)`, `H { s = W }`, `return W` from a function returning a borrow) are errors: use `NAME.copy()`. `g = value;` on a `static mut` needs an owned value, like a struct field. A local variable or a parameter cannot have the name of a global, a global not the name of a function or a type.
 - **`static mut` needs `unsafe`** (like Rust): every use of a `static mut` – reading, changing, taking its address – outside `unsafe { }` is a compile error that suggests `unsafe`. Any function (and, once Flint has threads or interrupts, any thread) can change it at any time, so the programmer marks the places where they have checked that this is fine. Safe shared state for threads (atomics, a mutex, a value set once, data wrapped in a type that guards it) will come from the standard library later. `static` and `const` without `mut` never change and need no `unsafe`.
-- **A `static mut` is never borrowed** (like Rust 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (a move type), and methods (`cur.grow()`, `cur.get()`) are compile errors. Inside `unsafe` its value is read and written directly – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (a copy of a copy type), `print(buf)` – or through a pointer: `p := &mut st; (*p).grow();`. Because nothing can hold a borrow of it, a `static mut` can never change under a borrow.
+- **A `static mut` is never borrowed** (like Rust 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (a move type), and methods (`cur.grow()`, `cur.get()`) are compile errors. Inside `unsafe` its value is read and written directly – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (a copy of a copy type), `println(buf)` – or through a pointer: `p := &mut st; (*p).grow();`. Because nothing can hold a borrow of it, a `static mut` can never change under a borrow.
 - Not yet: `static` inside functions, thread / interrupt safety of `static mut`, returning a borrow of a global from a function, a lambda as the value of a global.
 
 ---
@@ -361,7 +361,7 @@ void fn consume(own string s) { ... }
 
 name := "Flint";
 consume(own name);     // name is given away
-print(name);           // ERROR: `name` was given away and cannot be used any more
+println(name);           // ERROR: `name` was given away and cannot be used any more
 ```
 
 - `own x` gives the value of `x` away: to an `own` parameter, to a variable (`b := own a;`), or into a field (`Person { name = own n }`). `own` also marks the call of a function that gives a new value: `own create(...)`, `own b.copy()`.
@@ -395,7 +395,7 @@ Borrowing lets code use a value without owning it. Nothing special is written fo
 The keyword on the call must match the definition. A missing or extra keyword is a compile error with a hint:
 
 ```
-void fn show(string s) { print(s); }
+void fn show(string s) { println(s); }
 void fn increment(mut i32 x) { x = x + 1; }
 
 show(name);              // OK
@@ -406,7 +406,7 @@ show(mut name);          // ERROR: `show` only reads this argument; `mut` is not
 
 ### 7.2 Using borrowed values
 
-A borrowed value is used exactly like an owned one: `print(s)`, `s + "!"`, `p.x`, `p.sum()`. There is no dereference operator and no `->`.
+A borrowed value is used exactly like an owned one: `println(s)`, `s + "!"`, `p.x`, `p.sum()`. There is no dereference operator and no `->`.
 
 Inside a function:
 
@@ -482,9 +482,11 @@ own Player fn create(string name) {          // struct Player { String name; i32
 - An `own` function returns a new value, a local owner (`return result;`) or the result of another `own` function (`return make();`); returning a borrowed parameter is an error with the hint `x.copy()`.
 - A `mut` function returns a `mut` parameter or a part of `mut this` (`return this;`, `return a;`).
 - **`return` repeats nothing the signature already says:** no `own` or `mut` after `return` (`return this;`, `return p;`, `return Player { ... };`). The compiler still checks that the value fits the signature. `return mut x;` / `return own x;` is an error with the hint to drop the word.
-- At the call, `own` and `mut` are required where the result is kept or passed on (`:=`, `=`, arguments of `own` / `mut` parameters, fields). A missing or extra marker is an error with a hint. When the result is only read – printed, compared, passed to a read-only parameter, used for a field or a method – no marker is needed: `print(own_fn())`, `show(create("Jan"))`.
+- At the call, `own` and `mut` are required where the result is kept or passed on (`:=`, `=`, arguments of `own` / `mut` parameters, fields). A missing or extra marker is an error with a hint. When the result is only read – printed, compared, passed to a read-only parameter, used for a field or a method – no marker is needed: `println(own_fn())`, `show(create("Jan"))`.
 - `own` is not allowed on simple return types (numbers, `bool`, functions, `copy struct`): they are always copied.
-- `mut` on a simple return type (`mut i32 fn`) returns the **place** of the value, to write into: `return this.values[i];`. It is meant for `indexMut` and `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Used as a value (`x := c.at(0)`, `print(...)`) the number is copied, without a marker. A borrowed simple value (number, `bool`, simple enum) is never kept in a variable: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` and `mut r := mut *g` are compile errors. Write to it in place (`counts["a"] += 10;`, `*g += 1;`) or pass it to a `mut i32` parameter (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); that borrow lasts only for the call.
+- `mut` on a simple return type (`mut i32 fn`) returns the **place** of the value, to write into: `return this.values[i];`. It is meant for `indexMut` and `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Used as a value (`x := c.at(0)`, `println(...)`) the number is copied, without a marker. A borrowed simple value (number, `bool`, simple enum) is never kept in a variable: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` and `mut r := mut *g` are compile errors. Write to it in place (`counts["a"] += 10;`, `*g += 1;`) or pass it to a `mut i32` parameter (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); that borrow lasts only for the call.
+
+**`Option` of a borrow.** A function without `own` that returns `Option<T>` of a move type returns `None` or a **borrow** of the value inside, like Rust's `Option<&T>`: `Option<Player> fn find(this, string name) { ... return Some(this.items[i]); ... }`, and `mut Option<Player> fn findMut(mut this, ...)` returns `Some(mut this.items[i])` (Rust's `Option<&mut T>`). The caller reads it like any `Option` (`match`, `unwrap()`, `isSome()`, `or(...)`); a `Some(p)` binding is a borrow, and while it lives the source cannot change. `Some(x)` there must be a place (a field, an element, a parameter), not a new value and not a local variable. For a copy type (`Option<i32> fn get(...)`) a read-only `Option` is a copy, as before.
 
 Lifetimes are hidden and inferred, like Rust's lifetime elision. This holds for borrows (`Player fn`) and for results that only **carry** a borrow (`string fn`, a struct with a `string` field, `Option<string>`, §7.8):
 
@@ -503,7 +505,7 @@ Lifetimes are hidden and inferred, like Rust's lifetime elision. This holds for 
    ```
    mut text := "hello";
    view := text;
-   print(view);      // last use of view
+   println(view);      // last use of view
    text += "!";      // OK
    ```
 5. A borrow passed to a function is lent only for the call. Passing the same variable twice with `mut` in one call is an error.
@@ -523,7 +525,7 @@ t := own token(src);              // t borrows src
 mut list := own List<Token>::new();
 list.push(own t);                 // now list borrows src too
 drop(own src);                    // error: `src` is borrowed
-print(list.len());                // ... because list is still used here
+println(list.len());                // ... because list is still used here
 ```
 
 - While such a value is used, its source cannot be changed or given away; the borrow lasts until the last use, as in §7.7.
@@ -548,9 +550,31 @@ impl Lexer {
 
 - The order is read like Rust's `&'a mut T`: `'a mut Player p` (a borrow for changing with lifetime `'a`), `own 'a Token t` (an owned value that borrows `'a`). `mut 'a Player p` and `'a own T` are errors with the fixed form. On a variable `mut` comes first as usual: `mut 'a string s = t;`.
 - With a lifetime on the result, the result borrows only from the parameters with the same name; returning anything else is an error. A lifetime of the struct's fields (`'src`) ties the result of its method to what `this` holds, so the method can be called again while the result is used (`a := lx.next(); b := lx.next();`).
-- A name used only once in a signature is an error (it ties nothing; it catches typos), unless it is a lifetime of the struct. A lifetime on something that borrows nothing (`'a i32`) is an error.
+- A name used only once in a signature is an error (it ties nothing; it catches typos), unless it is a lifetime of the struct. A lifetime on a parameter or result that borrows nothing (`'a i32`) is an error; on a field it makes the field a borrow (§7.10).
 - `'static` is text that lives for the whole program (a literal, `const`, `static`): `Result<i32, 'static string> fn parse2(string a, string b)` may return only such text.
 - On a local variable a lifetime is allowed but adds nothing yet; the compiler infers it.
+
+### 7.10 Fields that borrow: `'a Player p;`
+
+A lifetime in front of the type of a field (or of data in an enum variant) makes it a **borrow**, like Rust's `&'a T` / `&'a mut T`; without it the field owns its value:
+
+```
+struct View { 'a Player p; }                 // borrows a Player for reading (Rust: &'a Player)
+struct Edit { 'a mut Player p; i32 step; }   // borrows for changing (Rust: &'a mut Player)
+enum Pick { Left('a mut Player), Nobody }
+
+mut pl := own Player { name = own String::from("Ann"), score = 3 };
+v := own View { p = pl };                    // `pl` is borrowed while `v` is used
+mut e := own Edit { p = mut pl, step = 2 };  // lent with `mut`; nothing else may use `pl` meanwhile
+e.p.score += e.step;                         // writes into `pl`; `e` must be `mut`, like Rust
+e.p = mut other;                             // the field now borrows `other` (`pl` is not touched)
+```
+
+- The value of the field is a place (a variable, `this.items[i]`, …), never a new value; a field that borrows for changing needs `mut` (`p = mut pl`). The struct borrows what its fields borrow (§7.8), so the usual rules hold: the source cannot be changed (read borrow) or used at all (`mut` borrow) while the struct is used, and the struct cannot outlive it.
+- Reading `v.p` gives the borrowed value; changing through it (`v.p.score = 1`, `v.p.bump()`, `mut v.p`) needs a field with `'a mut` and a struct that may be changed (`mut e`, `mut this`, a `mut` parameter).
+- A struct with a `mut` borrow cannot be copied (`.copy()` is an error, like Rust's `&mut`); it is given away with `own`. A struct with read borrows copies the borrows.
+- A method returns a borrow of what the struct borrows: without a lifetime the result borrows `this` (`mut Player fn get(mut this) { return this.p; }`). With the struct's lifetime it borrows the source itself and `this` may end: `'a mut Player fn intoMut(own this) { return this.p; }`. Like Rust, this needs `own this` when the struct borrows for changing (through `this` / `mut this` it would give two borrows for changing).
+- `match` on a value lent only for reading gives a borrow for changing inside it only for reading (Rust's `&&mut T`).
 
 ---
 
@@ -564,14 +588,14 @@ i32 fn add(i32 a, i32 b) {
 }
 
 void fn log(string text) {
-    print(text);
+    println(text);
 }
 ```
 
 - Form: `ReturnType fn name(params) { body }`. `void` is written explicitly.
 - Parameters: `[mut | own] Type name` (section 7.1). A plain parameter is read-only inside the function, also for copy types; to compute with a changed copy, copy it into a local variable (`mut n := x;`).
 - `return` is required; a non-`void` function must return on every path.
-- The built-in function `print(value)` prints a value (numbers, `bool`, text, enums, arrays, tuples, `Printable` structs). With more arguments the first is a format text: `print("{0} + {1}", a, b)` (§12.2).
+- The built-in function `println(value)` prints a value (numbers, `bool`, text, enums, arrays, tuples, `Printable` structs). With more arguments the first is a format text: `println("{0} + {1}", a, b)` (§12.2).
 - Built-in method of every value: `own x.copy()` (a new, independent copy). A struct cannot declare a method with this name.
 
 ### 8.2 Function types and values
@@ -594,7 +618,7 @@ A parameter whose function gives a new value is written `own T fn() make` (e.g. 
 ```
 triple := i32 fn(i32 x) => x * 3;                  // short form
 check := bool fn(i32 x) => { return x > 0; };      // block form
-hello := void fn() => { print("ahoj"); };
+hello := void fn() => { println("ahoj"); };
 ```
 
 A lambda cannot use local variables of the surrounding function (no closures yet). It can call named functions.
@@ -732,7 +756,7 @@ f64 fn area(Shape s) {
 
 `n` can be of any integer type. Casts are not allowed for enums with data, between two different enums, and from or to floats.
 
-**Printing and comparing.** `print(c)` and `c.toString()` (a `String`) give the variant name (`Green`), with its data: `Circle(2.5)`, `Rect { w = 2, h = 3 }`. `==` and `!=` compare the variant and its data. Both work when the data can be printed / compared (not when a variant holds a struct or a function).
+**Printing and comparing.** `println(c)` and `c.toString()` (a `String`) give the variant name (`Green`), with its data: `Circle(2.5)`, `Rect { w = 2, h = 3 }`. `==` and `!=` compare the variant and its data. Both work when the data can be printed / compared (not when a variant holds a struct or a function).
 
 **Position of a variant.** The variants of an enum without data are counted from 0 in the order they are written – independently of their numbers:
 
@@ -764,10 +788,10 @@ impl Shape {
 }
 
 s := own Shape::square(2.0);    // a function of the enum: `Enum::name(...)`, like `Point::origin()`
-print(s.area());
+println(s.area());
 
 impl Comparable for Level { i32 fn compare(this, Level other) { return (i32)this - (i32)other; } }
-print(Level::Low < Level::High);   // `<` `>` work now; `impl Printable` / `impl Equatable` replace the built-in printing / `==`
+println(Level::Low < Level::High);   // `<` `>` work now; `impl Printable` / `impl Equatable` replace the built-in printing / `==`
 ```
 
 - `Shape::name` means a variant when the enum has one with that name, otherwise a function of the enum; a method or function with the name of a variant (or `from`) is an error. `Shape::square` without `( )` is the function as a value.
@@ -789,8 +813,8 @@ A tuple holds a fixed number of values of possibly different types, without decl
 q, r := divmod(7, 2);       // take it apart into new variables
 _, rest := divmod(9, 4);    // `_` ignores a value
 t := divmod(7, 2);          // or keep it whole
-print(t.0);                 // elements are `.0`, `.1`, ...
-print(t);                   // (3, 1)
+println(t.0);                 // elements are `.0`, `.1`, ...
+println(t);                   // (3, 1)
 mut a, b := (1, 2);         // `mut` per name
 ```
 
@@ -869,10 +893,10 @@ Option<i32> fn findBoth(i32[5] a, i32 x, i32 y) {
 }
 
 match (find(a, 16)) {
-    Some(i) => { print(i); }
-    None => { print("not there"); }
+    Some(i) => { println(i); }
+    None => { println("not there"); }
 }
-print(find(a, 42).or(-1));          // the value, or the default
+println(find(a, 42).or(-1));          // the value, or the default
 if (find(a, 8).isSome()) { ... }    // also `isNone()`
 ```
 
@@ -893,11 +917,11 @@ There are no implicit conversions; numbers and text are converted with library f
 |------|--------|
 | `x.toString()` | text of a printable value (`42`, `2.5`, `true`, `Green`, a `Printable` struct); a new `String` (§4.5) |
 | `i32::parse(text)` | `Result<i32, string>`; works for every integer type, `f32`, `f64` and `bool` (`u8::parse`, `f64::parse`, `bool::parse`) |
-| `string::format(text, values...)` | a new `String` with the values filled in, like C# `string.Format` (section 12.2); `print(text, values...)` prints the same text directly |
+| `string::format(text, values...)` | a new `String` with the values filled in, like C# `string.Format` (section 12.2); `println(text, values...)` prints the same text directly |
 
 ```
 s := own count.toString();
-print("Score: " + score.toString());   // or: print("Score: {0}", score)
+println("Score: " + score.toString());   // or: println("Score: {0}", score)
 n := i32::parse(input).or(0);
 ```
 
@@ -932,9 +956,10 @@ avg := (f64)sum / (f64)len;
 
 ```
 s := own string::format("{0} is {1} years old. Hello, {0}!", name, age);
-print("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, panic and out.format take the same arguments
+println("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, panic and out.format take the same arguments
 ```
 
+- **Output: `print` and `println`** (like Rust's `print!` / `println!`). `print(x)` writes a value without a line end, `println(x)` writes it and ends the line, `println()` alone only ends the line. Both take a format text with values (`println("{0} and {1}", a, b)`). A line from one call is never mixed with the output of other threads (it is written under the lock of the standard output).
 - **Placeholder** `{index[,width][:format]}`. One value may be used many times and in any order (`"{1}{0}{1}"`). `{{` and `}}` give the characters `{` and `}`.
 - **Width** `{0,8}` pads with spaces to 8 characters, aligned right; `{0,-8}` aligned left. A longer text is never cut.
 - **Format** (only for numbers; letters as in C#, the number after the letter is optional):
@@ -952,7 +977,7 @@ print("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, pani
 - Without a format, a value is shown exactly like `print` shows it: numbers, `bool`, text, enums, tuples, arrays, slices and `Printable` structs. Functions and `Result` cannot be formatted (compile error, as with `print`).
 - Rounding of `F`/`N`/`P` is half away from zero, like .NET (`{0:F2}` of 0.125 → `0.13`); the decimal point is always `.` and the separator `,` (culture-independent, like C#'s invariant culture). NaN and infinities give `NaN`, `Infinity`, `-Infinity`.
 - **Checked while compiling** when the text is a string literal: a broken placeholder (`{0`, lone `}`, `{x}`), an unknown format, a format that does not fit the value (`D`/`X` on a float, any format on a `string`/`bool`), a placeholder number without a value, and a value that no placeholder uses are all compile errors. When the text comes from a variable, the same problems are run-time errors.
-- The result is a new `String`, so it is kept with `own` (like `x.toString()`); the values are only read. `print(text, values...)`, `panic(text, values...)` and `out.format(text, values...)` (§16.7) format the same way without making a `String`, so they also work with `--no-heap`.
+- The result is a new `String`, so it is kept with `own` (like `x.toString()`); the values are only read. `println(text, values...)`, `panic(text, values...)` and `out.format(text, values...)` (§16.7) format the same way without making a `String`, so they also work with `--no-heap`.
 - Not supported (yet): custom formats like `"0.00"` or `"#,##0"`, `C` (currency), `R`, `G` with a number, culture-specific output, and string interpolation `$"..."`.
 
 ---
@@ -968,7 +993,7 @@ print("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, pani
     *g += 1;
 }                  // g ends here: unlocked
 ```
-- `using (declaration) { ... }` is the same block with its variable written in the header, which reads better. The header is one declaration like a local one (`mut g := own DATA.lock()`, `f := own File::open(...)`, `mut p := mut player`, `P t = ...`); the variable exists only inside and ends at `}` (an owned value is cleaned up, a borrow ends). Inside, members of that variable can be written with a leading dot: `.x = 10;`, `.hp++;`, `.heal(5);`, `print(.sum());`. The dot is required (a plain `x` is still a local variable, unlike `with` in Pascal/JavaScript) and always means the innermost `using`; outer ones are reached by their names. A `using` without a name (`using (DATA.lock())`) or a leading `.` outside `using` is a compile error.
+- `using (declaration) { ... }` is the same block with its variable written in the header, which reads better. The header is one declaration like a local one (`mut g := own DATA.lock()`, `f := own File::open(...)`, `mut p := mut player`, `P t = ...`); the variable exists only inside and ends at `}` (an owned value is cleaned up, a borrow ends). Inside, members of that variable can be written with a leading dot: `.x = 10;`, `.hp++;`, `.heal(5);`, `println(.sum());`. The dot is required (a plain `x` is still a local variable, unlike `with` in Pascal/JavaScript) and always means the innermost `using`; outer ones are reached by their names. A `using` without a name (`using (DATA.lock())`) or a leading `.` outside `using` is a compile error.
 
 ```
 using (mut d := own DATA.lock()) {   // locked until }
@@ -1016,7 +1041,7 @@ for (mut i := 0; i < 10; i++) {
     if (i > 7) {
         break;               // leaves the innermost loop
     }
-    print(i);
+    println(i);
 }
 
 for (mut lo := 0, mut hi := 9; lo < hi; lo++, hi--) { ... }   // several parts with `,`
@@ -1041,7 +1066,7 @@ for (;;) { ... }                                              // endless, until 
 ```
 foreach (x in a) { total += x; }          // an array or a slice: x is each element
 foreach (mut x in a) { x *= 2; }          // x changes the element itself (a needs `mut`)
-foreach (p in team[1..$]) { print(p.name); }
+foreach (p in team[1..$]) { println(p.name); }
 foreach (i in 1..10) { ... }              // numbers 1 to 10
 foreach (i in 0..<a.len) { ... }       // 0 to a.len - 1
 foreach (x in list) { ... }               // a struct with `Sliceable`, e.g. `List<T, N>`
@@ -1127,7 +1152,7 @@ const* const i32 r = &x;   // address, read only – allowed anywhere
 const* mut i32 w = &mut x; // address, data may be written through it (x must be `mut`)
 unsafe {
     *w = 10;               // write through the pointer
-    print(*r);             // read through the pointer: 10
+    println(*r);             // read through the pointer: 10
 }
 ```
 
@@ -1184,7 +1209,7 @@ struct Buffer { * mut u8 data; i32 length; }
 - `*p` reads the value, `*p = v;` writes it, also `*p += 1;`, `(*p)++`, `++(*p)`.
 - Fields and elements through a pointer: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).len`; methods: `(*p).sum()`, `(*p).bump()` (a `mut this` method needs a writable pointer).
 - `*` outside of `unsafe { ... }` is a compile error. `unsafe` is also needed for every use of a `static mut` (§5.3). An `unsafe` block is an ordinary block (with its own variables); it can be nested in any statement.
-- A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`print(*p)`, `(*p).name.len()`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
+- A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`println(*p)`, `(*p).name.len()`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
 - `*x` on something that is not a pointer is an error ("a borrowed value is used directly"), except on a type with `impl Deref` (`Box`, the guard of a `Mutex`): there `*b` is safe and needs no `unsafe` (§16.7).
 
 ### 15.4 Pointer arithmetic
@@ -1211,7 +1236,7 @@ const* const u8 b = (* const u8)p;   // the same address, read as bytes
 usize a = (usize)p;                  // the address as a number
 v := (* mut void)&mut x;             // e.g. for C code that takes `void*`
 unsafe {
-    print(*b);                       // 4 on a little-endian machine
+    println(*b);                       // 4 on a little-endian machine
     const* mut u32 m = (* mut u32)p; // const -> mut: only inside `unsafe`
 }
 ```
@@ -1257,9 +1282,9 @@ Generic code is written once for many types. Flint follows Rust: a generic funct
     return a > b ? a : b;
 }
 
-print(max(3, 7));          // T = i32, found from the arguments
-print(max("a", "b"));      // T = string
-print(max<f64>(1.5, 2.0)); // T written out
+println(max(3, 7));          // T = i32, found from the arguments
+println(max("a", "b"));      // T = string
+println(max<f64>(1.5, 2.0)); // T written out
 ```
 
 - Type parameters are written in `<...>` right after the name. Usual names are single capitals (`T`, `K`, `V`); they cannot be names of types or traits.
@@ -1361,7 +1386,7 @@ impl Shape for Circle {
     string fn name(this) { return "circle"; }
 }
 
-void fn describe<S>(S s) where S : Shape { print(s.area()); }
+void fn describe<S>(S s) where S : Shape { println(s.area()); }
 ```
 
 - The impl must have exactly the trait's methods, with the same receiver, parameters and return type (`Self` replaced by the struct). The methods are also normal methods of the struct (`c.area()`).
@@ -1399,6 +1424,12 @@ impl<T> Convert<T> for Wrap<T> where T : Copy { T fn convert(this) { return this
 f64 fn twice<X>(X x) where X : Convert<f64> { return x.convert() * 2.0; }
 ```
 
+**Blanket impls.** `impl<T> Trait for T` gives the trait to every type, or with a `where` to every type that has other traits, like Rust's blanket impls: `impl<T> Describe for T where T : Printable { void fn describe(this) { println("value: {0}", this); } }`, then `5.describe()`, `"hi".describe()`, also on structs and in generic code. Only a trait can be given this way (`impl<T> T { ... }` is an error); the orphan rule needs the trait to be your own. A type may have a blanket impl and its own impl of the same generic trait with other arguments (`Borrow<T> for T` and `Borrow<string> for String`); a call picks by the trait's arguments, the type's own impl first. Limits: two blanket impls cannot have a method of the same name yet.
+
+**Impl parameters used only by the trait.** A parameter of `impl<...>` may appear only in the trait's arguments, like Rust: `impl<K, V, Q> Index<Q> for HashMap<K, V> where K : Borrow<Q> where Q : Hash, Equatable` makes `ages["Bob"]` work on a `HashMap<String, i32>`. Such a parameter becomes a type parameter of every method of the impl and is chosen at each use from the arguments (`Q = string`); a number literal takes the type the `where` allows (`m[5]` on `HashMap<u64, V>` is a `u64`). A parameter used neither by the type nor by the trait's arguments is an error, and so is a second impl of the same trait for the same type that could fit the same arguments.
+
+**A method may require a trait of its impl's parameter**, like Rust: `bool fn same<Q>(this, Q q) where T : Borrow<Q> where Q : Equatable` in `impl<T> Box2<T>`. Inside the method `T` has the trait; a call checks it with `T` from the receiver and `Q` from the arguments (*"`same` needs `i32 : Borrow<string>` here"*). Only a method with type parameters of its own may do this.
+
 **Methods without `this`.** A trait method may have no `this` (`own Self fn make();`, `i32 fn size();`); an impl gives it like any function of the type, and generic code calls it on the type parameter: `own T fn build<T>() where T : Make { return T::make(); }`. (Inside a trait's default body `Self::make()` is not supported yet.)
 
 **Associated types.** A trait may leave a type to each impl, like Rust: `type Output;` in the trait (its methods use `Output` or `Self::Output`), `type Output = Vec2;` in every impl (required, like Rust, also when the method's return type already says it). Generic code names it `T::Output` (from the trait of `T` that has it; when two of its traits have `Output`, `T::Output` is an error).
@@ -1435,13 +1466,14 @@ Known exceptions (to be revised): `Copy` and `Enum` are given by the compiler (`
 | `Iterable` | `X fn iter(this)` (`X` = an array, a slice, a `Sliceable` type or an `Iterator`) | `foreach (v in x)` goes through `x.iter()` (read only) | – |
 | `Iterator` | `own Option<Item> fn next(mut this)` (`type Item = T;`) | `foreach (v in it)`: `next()` until `None` (§13.2) | `fs::ReadDir` |
 | `AsRef<T>` | `T fn asRef(this)` (a cheap borrow as `T`) | nothing in the language: functions take `P path where P : AsRef<Path>` or `C data where C : AsRef<u8[]>` (like Rust) | `string` and `u8[]` as `u8[]`, every array `T[N]` as `T[]`, `string` as `string`; in std also `String`, `List<T>` (as `T[]`), `Path`, `PathBuf` |
+| `Default` | `own Self fn default()` | nothing in the language: generic code calls `T::default()`, `entry(k).orDefault()` | numbers (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), arrays `T[N]` of them; in std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (empty). Own types write it by hand (no `derive` yet). Differences from Rust: `Option` has none (it is built in and cannot get an `impl` yet), and `i32::default()` cannot be called directly on a built-in type yet (`T::default()` with `T = i32` works) |
 | `Enum` | `usize fn index(this)` (`E::count()` is `usize` too), and `E::count()`, `E::fromIndex(i)` | position of a variant (§9.4) | every enum without data; never with `impl`. Includes `Copy`, `Equatable`, `Printable` |
 | `Drop` | `void fn drop(mut this)` | runs automatically when the owner of the value ends | `Box`, `List`, `String` of `std::heap`, `MutexGuard` |
 | `Deref` | `T fn deref(this)` (a borrow of the value inside) | `.field` / `.method()` reach the value inside (automatic dereference), `*b` is the value | `Box`, `MutexGuard` |
 | `DerefMut` | `mut T fn derefMut(mut this)` (the same `T`) | changes through `.field` / `mut this` methods / `*b = v`; needs `Deref` too | `Box`, `MutexGuard` |
 | `Index<K>` | `T fn index(this, K key)` | `x[key]` with a key of type `K` (one impl per key type) | – |
 | `IndexMut<K>` | `mut T fn indexMut(mut this, K key)` (the same `T`) | changes of `x[key]`; needs `Index<K>` too | – |
-| `Get<T>` | `T fn get(this)` (a copy, `T` is `Copy`) | the place read as a value: `x := c`, `print(c)`, `c > 5` | `Atomic` |
+| `Get<T>` | `T fn get(this)` (a copy, `T` is `Copy`) | the place read as a value: `x := c`, `println(c)`, `c > 5` | `Atomic` |
 | `Set<T>` | `void fn set(this or mut this, T value)` | `c = v` with a `T` (a value of the type itself is still an ordinary assignment) | `Atomic` |
 | `AddAssign<T>`, `SubAssign<T>`, `MulAssign<T>`, `DivAssign<T>`, `RemAssign<T>` | `void fn addAssign(this or mut this, T value)` … | `c += v`, `-=`, `*=`, `/=`, `%=`; with an integer `T` also `c++;` / `c--;` (statements only, they have no value) | `Atomic` (`AddAssign`, `SubAssign`) |
 | `BitAndAssign<T>`, `BitOrAssign<T>`, `BitXorAssign<T>`, `ShlAssign<T>`, `ShrAssign<T>` | `void fn bitAndAssign(this or mut this, T value)`, `bitOrAssign`, `bitXorAssign`, `shlAssign`, `shrAssign` | `c &= v`, `\|=`, `^=`, `<<=`, `>>=` (§14.5) | `Atomic` (the first three) |
@@ -1450,7 +1482,7 @@ Known exceptions (to be revised): `Copy` and `Enum` are given by the compiler (`
 | `Add<T>`, `Sub<T>`, `Mul<T>`, `Div<T>`, `Rem<T>`, `BitAnd<T>`, `BitOr<T>`, `BitXor<T>`, `Shl<T>`, `Shr<T>` | `R fn add(this, T other)`, `sub`, `mul`, `div`, `rem`, `bitAnd`, `bitOr`, `bitXor`, `shl`, `shr` | `a + b` with `b` of type `T` gives `R` (a copy type, or `own R fn` for a new value of a move type); `T` is the right side | numbers (`Add<i32> for i32`..., `Shl`/`Shr` of any integer), `bool` (`BitAnd<bool>`...) |
 | `Neg`, `Not` | `R fn neg(this)`, `R fn not(this)` | `-a`, `!a` | signed integers and floats (`Neg`), integers and `bool` (`Not`) |
 
-A struct with `impl Comparable` / `impl Equatable` / `impl Printable` can use the operators and `print` directly (`p < q`, `p == q`, `print(p)`, also inside tuples and arrays). The methods also exist on built-in types: `3.compare(5)`, `"a".equals(b)`, `own "x".toString()`. The arithmetic and bit operators go through the traits `Add`... below.
+A struct with `impl Comparable` / `impl Equatable` / `impl Printable` can use the operators and `print` directly (`p < q`, `p == q`, `println(p)`, also inside tuples and arrays). The methods also exist on built-in types: `3.compare(5)`, `"a".equals(b)`, `own "x".toString()`. The arithmetic and bit operators go through the traits `Add`... below.
 
 **`InnerMut`** ("interior mutability", like Rust's `UnsafeCell`, but a trait instead of a special type) is how a type says that it changes through `this`. It is the only way: no library type has rights a program does not have. A program can write its own:
 
@@ -1486,7 +1518,7 @@ impl Printable for Point {
         out.format("({0}, {1})", this.x, this.y);   // or out.write(value) for one value
     }
 }
-print(p);                     // (1, 2)
+println(p);                     // (1, 2)
 t := own p.toString();        // the same text as a new `String`
 ```
 
@@ -1497,7 +1529,7 @@ t := own p.toString();        // the same text as a new `String`
 ```
 struct File { string name; }
 impl Drop for File {
-    void fn drop(mut this) { print("closing {0}", this.name); }
+    void fn drop(mut this) { println("closing {0}", this.name); }
 }
 ```
 
@@ -1505,7 +1537,7 @@ impl Drop for File {
 
 ```
 mut b := own Box::new(own Player { name = own String::from("Jan"), hp = 10 });
-print(b.hp);          // b.deref().hp
+println(b.hp);          // b.deref().hp
 b.hp = 20;            // b.derefMut().hp = 20
 b.heal(5);            // b.derefMut().heal(5)  (`heal` takes `mut this`)
 foreach (i in b.items) { ... }
@@ -1535,11 +1567,11 @@ impl Index<i32> for Config {           // a second indexer, for another key type
     i32 fn index(this, i32 i) { return this.items[i].value; }
 }
 
-print(cfg["port"].value);   // index
+println(cfg["port"].value);   // index
 cfg["port"].value = 8080;   // indexMut (cfg must be `mut`)
 cfg["log"].hist.push(5);    // a `mut this` method: indexMut
 e := cfg["port"];           // a borrow: cfg stays borrowed while e is used
-print(cfg[0]);
+println(cfg[0]);
 ```
 
 - A type can have one `Index<K>` for each key type; `x[key]` picks the one whose key type is the type of `key` (an integer literal fits any integer key when only one does). A key type without an indexer is an error that lists the key types.
@@ -1658,7 +1690,7 @@ Inside the compiler an item of a module has its full name: `shapes::Circle`, `st
 
 The standard library is a folder `std/` of ordinary `.fl` files, written in Flint. The compiler finds it in the environment variable `FLINT_STD`, or as a folder `std` next to the `flint` program or in one of the folders above it (so `target/debug/flint` finds the `std` of its project).
 
-Basic functions stay **built in** and need no `use` (the prelude): `print`, `panic`, `toString`, `T::parse`, `string::format`, `Result`, `Option`, `copy`, the built-in traits, and, through the prelude `std::prelude` (§17.2), the type `String` of `std::heap` (§4.5; not with `--no-heap`) and the function `drop(own x)` of `std::mem` (`std/mem.fl`, ends a value now, §16.7). A file that declares its own `drop` or `String` uses that one.
+Basic functions stay **built in** and need no `use` (the prelude): `print`, `println`, `panic`, `toString`, `T::parse`, `string::format`, `Result`, `Option`, `copy`, the built-in traits, and, through the prelude `std::prelude` (§17.2), the type `String` of `std::heap` (§4.5; not with `--no-heap`) and the function `drop(own x)` of `std::mem` (`std/mem.fl`, ends a value now, §16.7). A file that declares its own `drop` or `String` uses that one.
 
 `std::math` (`std/math.fl`):
 
@@ -1686,6 +1718,7 @@ All functions of `std::math` are `const fn`, so they can be used in `const` and 
 |---|---|
 | `std::term` | `start()` (keys without Enter and without echo, cursor hidden; on Windows ANSI colors and UTF-8 on), `stop()` (also done when the program ends, after an error or Ctrl+C), `readKey()` → `Key` (never waits: `Key::None`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Escape`, `Space`, `Backspace`, `Tab`, `Char(u8)`), `clear()`, `moveTo(col, row)` (from 0), `write(text)` (no new line), `flush()`, `color(fg, bg)` with `Color::Default`, `Black` … `White`, `Gray`, `BrightRed` … `BrightWhite`, `resetColor()`, `showCursor(bool)` |
 | `std::time` | `sleep(ms)`, `now()` → `i64` milliseconds of a clock that never goes back; `Duration`, `SystemTime`, `UNIX_EPOCH` (§17.12) |
+| `std::hash` | `Hash`, `Hasher`, `DefaultHasher` (SipHash-1-3, like Rust) (§17.13) |
 | `std::random` | `below(n)` → `0 .. n-1`, `between(lo, hi)` (both included), `chance()` → `bool`, `seed(i64)` (the same numbers every run; without it the numbers start from the clock). Park–Miller, written in Flint; not for cryptography |
 
 `std::term` and `std::time` are thin Flint functions over **runtime functions**: the standard library declares them as `extern "C" … fn flint_term_…;` and calls them in `unsafe`, so user code needs no `unsafe`. Native programs get them from the C runtime (`flint_rt.c`: termios on Linux/macOS, `_kbhit`/`_getch`/`Sleep` and VT mode on Windows), the interpreter has the same functions in Rust. Only C functions declared in `std` may take `string` (C gets `const char *p, int64_t n`).
@@ -1705,7 +1738,7 @@ void fn main() {
         h := flint_thread_spawn(work, ptr::nullMut());
         flint_thread_join(h);
     }
-    print(HITS.load(Ordering::SeqCst));     // 1
+    println(HITS.load(Ordering::SeqCst));     // 1
 }
 ```
 
@@ -1723,11 +1756,11 @@ These types are ordinary Flint code (`std/heapless.fl`) stored **inline**, like 
 mut List<i32, 16> temps = own List::new();       // empty (a new value, so `own`)
 list := own List<i32, 8>::of([3, 1, 4]);          // with copies of the values
 temps.push(21);                                  // a full list stops the program (panic)
-match (temps.tryPush(5)) { Ok(_) => { } Err(v) => { print("full"); } }   // or gives the value back
+match (temps.tryPush(5)) { Ok(_) => { } Err(v) => { println("full"); } }   // or gives the value back
 temps[0] = 22; temps[$] += 1;                    // like an array; index checked against the length
-print(temps.len());                              // the number of values
+println(temps.len());                              // the number of values
 foreach (mut t in temps) { t -= 20; }
-print(total(temps));                             // passed where `i32[]` is expected
+println(total(temps));                             // passed where `i32[]` is expected
 part := temps[1..$];                             // a slice
 ```
 
@@ -1753,9 +1786,9 @@ enum Day { Mon, Tue, Wed, Thu, Fri, Sat, Sun }
 weekend := Set::of([Day::Sat, Day::Sun]);          // Set<Day>
 mut Set<Day> gym = Set::new();
 gym.add(Day::Mon);
-print(weekend.has(Day::Sun));                    // true
-print(weekend.complement());                    // {Mon, Tue, Wed, Thu, Fri}
-foreach (d in gym.union(weekend)) { print(d); }  // in declaration order
+println(weekend.has(Day::Sun));                    // true
+println(weekend.complement());                    // {Mon, Tue, Wed, Thu, Fri}
+foreach (d in gym.union(weekend)) { println(d); }  // in declaration order
 ```
 
 | Function | Meaning |
@@ -1771,7 +1804,7 @@ foreach (d in gym.union(weekend)) { print(d); }  // in declaration order
 ```
 mut String<16> name = own String::from("Jan");   // longer text than N: panic (`tryFrom` gives a Result)
 name.append("ek");                               // does not fit: panic
-print(name.tryAppend("...").isErr());            // or a Result, nothing changed
+println(name.tryAppend("...").isErr());            // or a Result, nothing changed
 greet(name);                                     // lent where a `string` is read
 ```
 
@@ -1820,6 +1853,42 @@ Fields and methods of the value can be used directly on the `Box` (automatic der
 
 **`List<T>`** – a list that grows on the heap (Rust's `Vec`). It has the methods of the heapless `List<T, N>` (§17.6) – `push` and `insert` only stop the program when the heap is full – plus `withCapacity(n)`; `capacity()` grows (4, 8, 16, ...). `new()` allocates nothing until the first value; it is a `const fn`, so `static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());` works (also in the interpreter). While a part of the list is borrowed (`s := l[0..1]`), the list cannot be changed – growing would move its values.
 
+More `List` methods (like Rust's `Vec`): `get(i)` / `getMut(i)` → `Option<T>` (a borrow, `None` outside the list), `first()`, `last()`, `firstMut()`, `lastMut()`, `swap(a, b)`, `swapRemove(i)` (the last value takes its place, fast), `truncate(len)`, `reverse()`.
+
+**`HashMap<K, V>`** and **`HashSet<T>`** – like Rust's (`use std::heap::{HashMap, HashSet};`). Keys need `Hash` and `Equatable` (§17.13). Values are kept one after another and a table finds them (open addressing; every map gets its own hash keys).
+
+| `HashMap<K, V>` | Meaning |
+|---|---|
+| `new()`, `withCapacity(n)`, `len()`, `isEmpty()`, `clear()` | |
+| `insert(own K key, own V value)` → `own Option<V>` | the old value of the key, or `None` |
+| `get(key)` → `Option<V>`, `getMut(key)` → `mut Option<V>` | a borrow of the value |
+| `containsKey(key)`, `remove(key)` → `own Option<V>`, `removeEntry(key)` → `own Option<KeyValue<K, V>>` | |
+| `getOrInsert(own K key, own V value)` → `mut V` | the value; `value` is put in first when the key is missing |
+| `entry(own K key)` → `own Entry<K, V>` | the place of the key, below |
+| `map[key]` | the value; a missing key panics; `key` is any `Q` with `K : Borrow<Q>` (`ages["Bob"]`) |
+| `foreach (e in map)` | `e.key()`, `e.value` (a `KeyValue<K, V>`) |
+| `print`, `==` | `{Bob: 31, Ann: 27}`; equal keys with equal values |
+
+`HashSet<T>`: `new()`, `withCapacity(n)`, `len()`, `isEmpty()`, `clear()`, `insert(own T v)` → `bool` (`false` when it was there; the set keeps the old one), `contains(v)`, `get(v)` → `Option<T>`, `remove(v)` → `bool`, `take(v)` → `own Option<T>`, `foreach`, `print` (`{a, b}`), `==`.
+
+Lookups take any `Q` the key can be borrowed as (trait `Borrow<Q>` of std::core, like Rust): `ages.get("Bob")` works on a `HashMap<String, i32>` because `String` has `Borrow<string>` and hashes like its text; every type is a `Borrow` of itself. Differences from Rust: no own hasher type parameter (`HashMap<K, V, S>`), the hash keys do not come from the system, iteration gives `KeyValue` instead of `(&K, &V)`.
+
+`map.entry(key)` (like Rust) finds the key once; the map stays lent for changing while the entry is used. `Entry<K, V>` is `Occupied(OccupiedEntry)` or `Vacant(VacantEntry)`:
+
+| | |
+|---|---|
+| `Entry` | `key()`, `orInsert(own V v)` → `'a mut V`, `orDefault()` (with `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
+| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `mut V`, `intoMut()` → `'a mut V`, `insert(own V v)` → `own V` (the old one), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
+| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a mut V` |
+
+```
+s := mut stats.entry(own name.copy()).orInsertWith(newStat);   // a struct value: change it through `s`
+s.count += 1;
+counts.entry(own word.copy()).andModify(inc).orInsert(1);      // a number: `void fn inc(mut i32 n) { n += 1; }`
+```
+
+Differences from Rust: `removeEntry` gives a `KeyValue` instead of `(K, V)`, and a number in the map cannot be changed through the borrow that `orInsert` returns (`*map.entry(k).or_insert(0) += 1` in Rust): numbers are never borrowed in a variable (§7.5), so use `andModify` or a `mut` parameter.
+
 **`String`** – text that grows on the heap (Rust's `String`): `String::new()` (allocates nothing, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bytes), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`. `String::fromUtf8(bytes)` → `Result<String, Utf8Error>` checks UTF-8 (`e.validUpTo()`, like Rust).
 
 **`string` and `String`** (§4.5). The built-in `string` is text that is only read (literals, borrowed text), `String` is own text. A `String` can be passed to every **read-only** `string` parameter (`void fn greet(string name)` takes `"Eva"`, a `String` and a `String<16>`), so functions should take `string`. New text (`toString()`, `string::format`, `+`) is always a `String`.
@@ -1866,7 +1935,7 @@ The library is **the same for every processor**. The native compiler turns atomi
 | `fetchAnd(v, o)`, `fetchOr(v, o)`, `fetchXor(v, o)` → old value | integers and `bool` only (`where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>`) |
 | `isLockFree()` | `true` for a number (up to 64 bits), `bool`, pointer or enum without data; other `T` (e.g. a `copy struct`) are changed under a short internal lock of the runtime |
 
-**Used like a plain value** (like C++): `Atomic` implements `Get`, `Set`, `AddAssign`, `SubAssign`, `BitAndAssign`, `BitOrAssign`, `BitXorAssign` (each with `SeqCst`) and `OneAccessPerStatement` (§16.7), so `x := c`, `print(c)`, `c = 5`, `c += n`, `c -= n`, `c &= m`, `c |= m`, `c ^= m`, `c++;`, `c--;` are each one atomic operation, and the same `Atomic` twice in one statement (`c = c + 1`, `c += c`) is an error: another thread or interrupt could change it in between (the classic C++ trap). `*=`, `/=`, `%=`, `<<=`, `>>=` are not available (no `MulAssign`, `ShlAssign`...); use `compareExchange` for them.
+**Used like a plain value** (like C++): `Atomic` implements `Get`, `Set`, `AddAssign`, `SubAssign`, `BitAndAssign`, `BitOrAssign`, `BitXorAssign` (each with `SeqCst`) and `OneAccessPerStatement` (§16.7), so `x := c`, `println(c)`, `c = 5`, `c += n`, `c -= n`, `c &= m`, `c |= m`, `c ^= m`, `c++;`, `c--;` are each one atomic operation, and the same `Atomic` twice in one statement (`c = c + 1`, `c += c`) is an error: another thread or interrupt could change it in between (the classic C++ trap). `*=`, `/=`, `%=`, `<<=`, `>>=` are not available (no `MulAssign`, `ShlAssign`...); use `compareExchange` for them.
 
 **Memory order.** Like in Rust, every method except `isLockFree` has a last parameter `Ordering order` (`use std::sync::{Atomic, Ordering};`); it is an ordinary parameter, there is no default. The operators (`x := c`, `c = 5`, `c += 1`, `c++`) always use `SeqCst`; for another order call the method.
 
@@ -1916,7 +1985,7 @@ void fn log(i32 x) {
 own Config fn loadConfig() { ... }
 static LazyLock<Config> CONFIG = own LazyLock::new(loadConfig);
 
-print(CONFIG.level);            // loadConfig() runs here, only once
+println(CONFIG.level);            // loadConfig() runs here, only once
 c := *CONFIG;                   // a borrow of the value
 x := TABLE[3];                  // `[ ]` reaches the array inside too
 ```
@@ -1947,7 +2016,7 @@ void fn worker() { HITS += 1; }
 void fn main() {
     h := own thread::spawn(worker);   // starts `worker` in a new thread of the system
     h.join();                          // waits until it ends
-    print(HITS.load(Ordering::SeqCst));   // 1
+    println(HITS.load(Ordering::SeqCst));   // 1
 }
 ```
 
@@ -1984,11 +2053,11 @@ void fn main() {
 
     foreach (item in fs::readDir("out").unwrap()) {
         entry := own item.unwrap();
-        print("{0} {1}", entry.fileName(), entry.fileType().isDir());
+        println("{0} {1}", entry.fileName(), entry.fileType().isDir());
     }
     match (fs::readToString("missing.txt")) {
-        Ok(t) => { print(t); }
-        Err(e) => { print("{0} ({1})", e, e.kind()); }   // No such file or directory (os error 2) (NotFound)
+        Ok(t) => { println(t); }
+        Err(e) => { println("{0} ({1})", e, e.kind()); }   // No such file or directory (os error 2) (NotFound)
     }
 }
 ```
@@ -2025,6 +2094,22 @@ Every path parameter is generic, `P path where P : AsRef<Path>`, so a `string`, 
 
 ---
 
+
+### 17.13 Hashing: `std::hash`
+
+Like Rust's `std::hash`: `trait Hash { void fn hash<H>(this, mut H state) where H : Hasher; }` – a type feeds its data to a `Hasher`; `trait Hasher` has `finish()` → `u64`, `write(u8[])` and default methods `writeU8` ... `writeU64`, `writeUsize`, `writeI8` ... `writeIsize`, `writeLengthPrefix(n)`, `writeStr(s)`. `DefaultHasher` is SipHash-1-3 like Rust's: `DefaultHasher::new()` (keys 0, 0) gives the same numbers as Rust's `DefaultHasher::new()`, `DefaultHasher::withKeys(k0, k1)`.
+
+`Hash` exists for all integers, `bool`, `char`, `string`, `String` (the same as its text), and fixed arrays of hashable values. A struct gets it by hand (there is no `derive` yet): feed every field that `==` compares.
+
+```
+impl Hash for Point {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        this.x.hash(mut state);
+        this.y.hash(mut state);
+    }
+}
+```
+
 ## 18. Implementation
 
 - The compiler is written in Rust and uses the libraries `logos` (lexer), `chumsky` (parser), `ariadne` (error messages) and `clap` (command line).
@@ -2050,7 +2135,7 @@ flint run / flint build      without a file: the main file of flint.toml (18.4)
 - **Incremental:** `build/cache.txt` keeps, for every module, a hash of its source, a hash of its interface (signatures of its functions) and the interface hashes of the modules it `use`s. A module is compiled again only when its source changed, its `.o` is missing, or a module it uses changed its interface. The whole program is still checked every time; at the end all `.o` files are linked.
 - **Supported so far (steps 1–9):** `void fn main()` / `i32 fn main()` (exit code), functions with number/`bool` parameters (`T x` copied, `mut T x` = the caller's variable, call `f(mut x)`) returning a number, `bool` or `void`, recursion, calls also between modules (`module::fn()`); (step 4) structs and `copy struct` with methods (`impl`, `this`/`mut this`/`own this`, `Type::fn()`), struct parameters and results (`own T fn` new value, `T fn` borrow), tuples (`t.0`, `a, b := t;`), fixed arrays incl. 2D, `[v; n]`, indexing with bounds check, `$`, `.len`, slices `a[1..3]`/`a[0..<2]` and slice parameters `i32[]`/`mut i32[]`, `foreach (x in a)`/`foreach (mut x in a)`, `.copy()`, borrows `v := mut p` and rebinding; (step 5) enums with and without data (`: u8`, default variant, methods in `impl`), `match` (also `_`, short and named patterns), `(Status)n` and `(u8)s`, `==` and `print` of enums without data, `Option<T>` (`Some`/`None`), `Result<T, E>` (`Ok`/`Err`), `try`, `.or()`, `.unwrap()`, `.isSome()`/`.isNone()`/`.isOk()`/`.isErr()` (the type of `None`/`Ok`/`Err` comes from the place it goes to); (step 6) generic functions, structs and `impl`s, also with number parameters (`Stack<T, usize N>`, `sum<usize N>(i32[N] v)`), type arguments written or found from the values, traits with `impl Trait for`, default methods, `Comparable`/`Equatable` on structs (`<`, `==`); (step 7) pointers in `unsafe`: `&x`, `&mut x`, `&a[i]`, `*p`, writing `*p = v`, `(*p).x`, `(*p)++`, `p + n`, `p - n`, `p++`, `==`/`!=`, fixed addresses `(* const u32)0x4000`, pointer parameters, results and fields (`const* mut u8 buf`, `mut* mut u8 slot` with `f(mut p)`), arrays of pointers; (step 8) `string` (text literals, parameters, results, `==`, `<`, `+`), `String` (`String::from`, `append`, `len()`, a `String` lent where a `string` is read), `Box<T>`, `List<T>` (`push`, `pop`, `insert`, `remove`, `clear`, `list[i]`, `list.len()`, slices, `foreach`, `List<T>::of`), `impl Drop`, `x.copy()` with new heap memory, `toString()`, `string::format`, `print`/`panic` with a format text, `Printable` with `Writer`, `T::parse(text)`, `Status::from(n)`, printing and `==` of arrays, tuples, enums with data, `Option` and `Result`; (step 9) `const`, `static`, `static mut` (in `unsafe`), `const fn`, type aliases, global values set before `main` starts (module order), lambdas and functions as values (`f := i32 fn(i32 x) => x * 3;`, function parameters), `std::heapless` (`List<T, N>`, `String<N>`, `Set<E>`, `tryPush` …), `E::count()`, `E::fromIndex(i)`, `e.index()`, `[undefined; N]`, `Iterable`/`Sliceable` in `foreach` and slices. Not yet: `? :` with values that own heap memory. Heap memory comes from `malloc`; every owned value is cleaned up where the interpreter cleans it up (end of its block, `return`, `break`, a new value assigned, a value given away is not cleaned up twice), in the same order, so `impl Drop` prints the same. `std::heap` is compiled as its own module (`build/std.heap.o`). Generic code is compiled for each combination of types in every module that uses it (`linkonce_odr`, the linker keeps one copy); integer types up to 64 bits, `f32`, `f64`, `bool`, `char`; local variables (`x := …`, `i32 x = …`, set later, local `const`), `=` and `+=` etc., `++`/`--`, all operators incl. `? :` and short-circuit `&&`/`||`, casts; `if`/`else`, `while`, `do … while`, `for`, `foreach (i in a..b)`, `break`, `continue`, `return`; `print` of a text literal, number or `bool` (same output as `flint run`). Integer overflow and division by zero stop the program with `runtime error: … (at file:line:col)` and exit code 1, like the interpreter. A small C runtime (`build/flint_rt.c`) is compiled once. Everything else is a compile error "… is not yet supported by the native compiler" in `flint build` (`flint run` then uses the interpreter).
 - clang is looked for in `FLINT_CLANG`, then on PATH, then (Windows) in `C:\Program Files\LLVM\bin`.
-- **Unused code is left out:** every function and value is compiled into its own section (`-ffunction-sections -fdata-sections`) and the linker drops the ones nothing uses (`--gc-sections` on Linux and for chips, `-dead_strip` on macOS, `/OPT:REF` on Windows with MSVC), like Rust and C. So the standard library costs only what the program calls (a `print("x")` program has none of `std::core`'s text methods). Kept even when nothing in the program uses them: `#[unsafe(export)]` functions and statics (C or the chip may call them) and everything with `#[unsafe(section(...))]` (`@llvm.used`, like Rust's `#[used]`). The entry point comes from the linker (`ENTRY(...)` in a linker script). Startup code and interrupt vectors written with `asm(".section ...")` stay when the linker script keeps their section (`KEEP(*(.vectors))`, as in C), and what they jump to stays with them. Text literals share one section and stay.
+- **Unused code is left out:** every function and value is compiled into its own section (`-ffunction-sections -fdata-sections`) and the linker drops the ones nothing uses (`--gc-sections` on Linux and for chips, `-dead_strip` on macOS, `/OPT:REF` on Windows with MSVC), like Rust and C. So the standard library costs only what the program calls (a `println("x")` program has none of `std::core`'s text methods). Kept even when nothing in the program uses them: `#[unsafe(export)]` functions and statics (C or the chip may call them) and everything with `#[unsafe(section(...))]` (`@llvm.used`, like Rust's `#[used]`). The entry point comes from the linker (`ENTRY(...)` in a linker script). Startup code and interrupt vectors written with `asm(".section ...")` stay when the linker script keeps their section (`KEEP(*(.vectors))`, as in C), and what they jump to stays with them. Text literals share one section and stay.
 - **Options:** `--release` compiles with `-O3` into `build/release/` (default is a debug build `-O0 -g` in `build/`); `--target=<triple>` (e.g. `--target=aarch64-linux-gnu`) compiles for another platform into `build/<triple>/` (clang needs that platform's C library and linker). `-o file` names the program.
 - **`flint run`** uses the same build folder and cache; the executable goes into the build folder (`build/main`, `build/release/main`). Each program file other than `main.fl` gets its own folder `build/<name>/` (`flint build` too), so the programs of one folder (like `examples/`) do not compile over each other.
 
@@ -2072,7 +2157,7 @@ void fn main() {
     mut p := own Pt { x = 2, y = 3 };
     mut name := own String::from("HOME");
     unsafe {                             // C code is not checked: calls only inside `unsafe`
-        print(sqrt(2.0));
+        println(sqrt(2.0));
         grow(&mut p, 10);
         home := own String::fromC(getenv(name.cText()));
     }
@@ -2105,7 +2190,7 @@ extern "C" i32 fn byValue(const* const void a, const* const void b) {
 void fn main() {
     mut i32[5] v = [5, 3, 9, 1, 7];
     unsafe { qsort((* mut void)&mut v, 5, 4, byValue); }
-    print(v);                            // [1, 3, 5, 7, 9]
+    println(v);                            // [1, 3, 5, 7, 9]
 }
 ```
 - `...` at the end of the parameters: more arguments may follow, like C's `printf`: `extern "C" i32 fn printf(const* const u8 fmt, ...);`, `printf(f.cText(), n, 2.5, s.cText())`. The extra arguments are numbers, `bool` or pointers, widened as in C (small integers and `bool` to `int`, `f32` to `double`); text is passed with `cText()`.
@@ -2130,7 +2215,7 @@ void fn main() {
     mut* mut sql::sqlite3 db = ptr::nullMut();
     mut name := own String::from(":memory:");
     unsafe {
-        print(math::sqrt(2.0));
+        println(math::sqrt(2.0));
         if (sql::sqlite3_open(name.cText(), &mut db) == sql::SQLITE_OK) { ... }
     }
 }

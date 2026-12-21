@@ -68,8 +68,8 @@ void fn main() {
     mut a := Vector2 { x = 1.0, y = 2.0 };
     b := a;
     a.x = 5.0;
-    print(b.x);
-    print(a.x);
+    println(b.x);
+    println(a.x);
 }"#,
     );
     assert_eq!(out, "1\n5\n");
@@ -79,11 +79,11 @@ void fn main() {
 fn plain_struct_of_numbers_is_borrowed_not_copied() {
     // `q := p` borrows even though `P` has only numbers.
     check_err(
-        "struct P { i32 x; } void fn main() { mut p := own P { x = 1 }; q := p; p.x = 2; print(q.x); }",
+        "struct P { i32 x; } void fn main() { mut p := own P { x = 1 }; q := p; p.x = 2; println(q.x); }",
         &["cannot change `p` because it is borrowed"],
     );
     check_err(
-        "struct P { i32 x; } void fn take(own P a) {} void fn main() { p := own P { x = 1 }; take(own p); print(p.x); }",
+        "struct P { i32 x; } void fn take(own P a) {} void fn main() { p := own P { x = 1 }; take(own p); println(p.x); }",
         &["`p` was given away", "own p.copy()"],
     );
 }
@@ -105,7 +105,7 @@ fn changing_a_borrowed_struct_suggests_copy() {
 fn explicit_copy_of_a_plain_struct() {
     let out = run_ok(
         r#"struct P { i32 x; string s; }
-void fn main() { a := own P { x = 1, s = "a" }; mut b := own a.copy(); b.x = 2; print(a.x); print(b.x); }"#,
+void fn main() { a := own P { x = 1, s = "a" }; mut b := own a.copy(); b.x = 2; println(a.x); println(b.x); }"#,
     );
     assert_eq!(out, "1\n2\n");
 }
@@ -135,7 +135,7 @@ void fn main() {
     mut l := Line { a = Vector2 { x = 1.0, y = 2.0 }, t = (3, true) };
     m := l;
     l.a.x = 9.0;
-    print(m.a.x);
+    println(m.a.x);
 }"#,
     );
     assert_eq!(out, "1\n");

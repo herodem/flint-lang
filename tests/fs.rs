@@ -76,37 +76,37 @@ use std::heap::String;
 void fn main() {
     fs::createDirAll("DIR/a/b").unwrap();
     fs::write("DIR/a/hello.txt", "Ahoj světe\n").unwrap();
-    print(fs::readToString("DIR/a/hello.txt").unwrap());
+    println(fs::readToString("DIR/a/hello.txt").unwrap());
     s := own String::from("from String\n");
     fs::write("DIR/s.txt", s).unwrap();
     u8[3] arr = [65, 66, 10];
     fs::write("DIR/b.bin", arr).unwrap();
-    print(fs::read("DIR/b.bin").unwrap());
+    println(fs::read("DIR/b.bin").unwrap());
     mut f := own File::options().append(true).open("DIR/s.txt").unwrap();
     f.writeAll("second\n".bytes()).unwrap();
     m := f.metadata().unwrap();
-    print("{0} {1} {2}", m.len(), m.isFile(), m.isDir());
+    println("{0} {1} {2}", m.len(), m.isFile(), m.isDir());
     mut g := own File::open("DIR/s.txt").unwrap();
-    print(g.seek(SeekFrom::Start(5)).unwrap());
+    println(g.seek(SeekFrom::Start(5)).unwrap());
     mut u8[6] buf = [0; 6];
     g.readExact(mut buf).unwrap();
-    print(buf);
-    print(fs::copy("DIR/s.txt", "DIR/a/b/c.txt").unwrap());
+    println(buf);
+    println(fs::copy("DIR/s.txt", "DIR/a/b/c.txt").unwrap());
     fs::rename("DIR/b.bin", "DIR/a/b2.bin").unwrap();
-    print(fs::exists("DIR/b.bin").unwrap());
-    print(fs::exists("DIR/a/b2.bin").unwrap());
+    println(fs::exists("DIR/b.bin").unwrap());
+    println(fs::exists("DIR/a/b2.bin").unwrap());
     mut h := own OpenOptions::new().read(true).write(true).create(true).truncate(true).open("DIR/x.txt").unwrap();
     h.writeAll("abcdef".bytes()).unwrap();
     h.rewind().unwrap();
     mut t := own String::new();
     h.readToString(mut t).unwrap();
-    print(t);
-    print(h.streamPosition().unwrap());
+    println(t);
+    println(h.streamPosition().unwrap());
     h.setLen(3).unwrap();
-    print(fs::readToString("DIR/x.txt").unwrap());
-    print(fs::metadata("DIR/x.txt").unwrap().modified().unwrap().elapsed().unwrap().asSecs() < 60);
+    println(fs::readToString("DIR/x.txt").unwrap());
+    println(fs::metadata("DIR/x.txt").unwrap().modified().unwrap().elapsed().unwrap().asSecs() < 60);
     fs::removeDirAll("DIR").unwrap();
-    print(fs::exists("DIR").unwrap());
+    println(fs::exists("DIR").unwrap());
 }
 "#.replace("DIR", &dir));
     assert_eq!(out, "Ahoj světe\n\n[65, 66, 10]\n19 true false\n5\n[83, 116, 114, 105, 110, 103]\n19\nfalse\ntrue\nabcdef\n6\nabc\ntrue\nfalse\n");
@@ -122,14 +122,14 @@ use std::io::{Error, ErrorKind};
 
 void fn main() {
     fs::createDir("DIR").unwrap();
-    match (fs::readToString("DIR/nope.txt")) { Ok(_) => { } Err(e) => { print(e.kind()); print(e.rawOsError().isSome()); } }
-    match (fs::createDir("DIR")) { Ok(_) => { } Err(e) => { print(e.kind()); } }
+    match (fs::readToString("DIR/nope.txt")) { Ok(_) => { } Err(e) => { println(e.kind()); println(e.rawOsError().isSome()); } }
+    match (fs::createDir("DIR")) { Ok(_) => { } Err(e) => { println(e.kind()); } }
     fs::write("DIR/f", "x").unwrap();
-    match (fs::removeDir("DIR")) { Ok(_) => { } Err(e) => { print(e.kind()); } }
-    match (File::createNew("DIR/f")) { Ok(_) => { } Err(e) => { print(e.kind()); } }
-    match (File::options().open("DIR/f")) { Ok(_) => { } Err(e) => { print(e.kind()); print(e); } }
-    match (fs::removeFile("")) { Ok(_) => { } Err(e) => { print(e.kind()); } }
-    print(Error::from(ErrorKind::UnexpectedEof));
+    match (fs::removeDir("DIR")) { Ok(_) => { } Err(e) => { println(e.kind()); } }
+    match (File::createNew("DIR/f")) { Ok(_) => { } Err(e) => { println(e.kind()); } }
+    match (File::options().open("DIR/f")) { Ok(_) => { } Err(e) => { println(e.kind()); println(e); } }
+    match (fs::removeFile("")) { Ok(_) => { } Err(e) => { println(e.kind()); } }
+    println(Error::from(ErrorKind::UnexpectedEof));
     fs::removeDirAll("DIR").unwrap();
 }
 "#.replace("DIR", &dir));
@@ -154,13 +154,13 @@ void fn main() {
         entry := own item.unwrap();
         if (entry.fileType().isDir()) {
             dirs += 1;
-            print(entry.fileName());
+            println(entry.fileName());
         } else {
             files += 1;
             size += entry.metadata().unwrap().len();
         }
     }
-    print("{0} {1} {2}", files, dirs, size);
+    println("{0} {1} {2}", files, dirs, size);
     fs::removeDirAll("DIR").unwrap();
 }
 "#.replace("DIR", &dir));
@@ -191,13 +191,13 @@ impl Read for Mem {
 void fn main() {
     mut m := own Mem { data = [104, 105, 33, 10], pos = 0 };
     mut s := own String::new();
-    print(m.readToString(mut s).unwrap());
-    print(s);
+    println(m.readToString(mut s).unwrap());
+    println(s);
     mut bad := own Mem { data = [104, 255, 33, 10], pos = 0 };
-    match (bad.readToString(mut s)) { Ok(_) => { } Err(e) => { print(e.kind()); } }
+    match (bad.readToString(mut s)) { Ok(_) => { } Err(e) => { println(e.kind()); } }
     mut short := own Mem { data = [1, 2, 3, 4], pos = 2 };
     mut u8[3] b = [0; 3];
-    match (short.readExact(mut b)) { Ok(_) => { } Err(e) => { print(e.kind() == ErrorKind::UnexpectedEof); } }
+    match (short.readExact(mut b)) { Ok(_) => { } Err(e) => { println(e.kind() == ErrorKind::UnexpectedEof); } }
 }
 "#,
     );
@@ -218,9 +218,9 @@ own Result<i32, Error> fn parse(string s) {
 
 void fn main() {
     e := own Error::other(own String::from("custom"));
-    print("{0} {1} {2}", e, e.kind(), e.message());
-    match (parse("")) { Ok(v) => { print(v); } Err(x) => { print("{0} / {1} / {2}", x, x.kind(), x.rawOsError()); } }
-    print(Error::from(ErrorKind::NotFound).message());
+    println("{0} {1} {2}", e, e.kind(), e.message());
+    match (parse("")) { Ok(v) => { println(v); } Err(x) => { println("{0} / {1} / {2}", x, x.kind(), x.rawOsError()); } }
+    println(Error::from(ErrorKind::NotFound).message());
 }
 "#,
     );
@@ -235,23 +235,23 @@ use std::path::{Path, PathBuf};
 
 void fn main() {
     p := Path::new("docs/report.tar.gz");
-    print(p.fileName());
-    print(p.extension());
-    print(p.fileStem());
-    print(p.parent());
-    print(Path::new("/").parent());
+    println(p.fileName());
+    println(p.extension());
+    println(p.fileStem());
+    println(p.parent());
+    println(Path::new("/").parent());
     mut b := own p.withExtension("md");
-    print(b);
+    println(b);
     b.push("x");
-    print(b);
-    print(b.pop());
+    println(b);
+    println(b.pop());
     b.setFileName("y.txt");
-    print(b);
-    print(Path::new("a").join("/abs"));
-    print(Path::new("/x").isAbsolute());
-    print(Path::new("x").isAbsolute());
-    print(Path::new("a/b.txt/").withExtension("md"));
-    print(Path::new("a/b.txt").withExtension(""));
+    println(b);
+    println(Path::new("a").join("/abs"));
+    println(Path::new("/x").isAbsolute());
+    println(Path::new("x").isAbsolute());
+    println(Path::new("a/b.txt/").withExtension("md"));
+    println(Path::new("a/b.txt").withExtension(""));
 }
 "#,
     );
@@ -273,17 +273,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 void fn main() {
     d := Duration::fromMillis(1500);
-    print(d);
-    print(d.asSecs());
-    print(d.subsecMillis());
-    print(d + Duration::fromSecs(2));
-    print(Duration::fromSecs(1).checkedSub(d).isNone());
-    print(Duration::fromSecs(1) < d);
+    println(d);
+    println(d.asSecs());
+    println(d.subsecMillis());
+    println(d + Duration::fromSecs(2));
+    println(Duration::fromSecs(1).checkedSub(d).isNone());
+    println(Duration::fromSecs(1) < d);
     now := SystemTime::now();
-    print(now.durationSince(UNIX_EPOCH).unwrap().asSecs() > 1700000000);
-    print(UNIX_EPOCH.durationSince(now).isErr());
+    println(now.durationSince(UNIX_EPOCH).unwrap().asSecs() > 1700000000);
+    println(UNIX_EPOCH.durationSince(now).isErr());
     later := now + Duration::fromSecs(10);
-    print(later.durationSince(now).unwrap());
+    println(later.durationSince(now).unwrap());
 }
 "#,
     );

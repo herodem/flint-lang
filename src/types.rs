@@ -42,6 +42,11 @@ pub enum Type {
     /// A raw pointer `i32*`; the number refers to [`intern_ptr`] (element type
     /// and whether data may be written through it). Copied like a number.
     Ptr(usize),
+    /// A borrow kept inside another value: what a function without `own` puts
+    /// into its `Option<T>` result (Rust's `Option<&T>`); the number refers to
+    /// [`intern_borrow`] (the borrowed type and whether it is lent for changing).
+    /// Written and shown as the borrowed type itself.
+    Borrow(usize),
     /// A type parameter of a generic function, struct or `impl` (`T` in
     /// `T fn max<T>(T a, T b)`); the number refers to [`register_param`].
     Param(usize),
@@ -107,6 +112,7 @@ impl Type {
             Type::Array(_) => "array",
             Type::Slice(_) => "slice",
             Type::Ptr(_) => "pointer",
+            Type::Borrow(_) => "borrow",
             Type::Param(_) => "type parameter",
             Type::Unknown => "{unknown}",
         }
@@ -153,6 +159,8 @@ impl Type {
             Type::Array(id) => array_info(id).0.is_copy(),
             // A slice only borrows.
             Type::Slice(_) => false,
+            // A kept borrow is copied when it only reads (like Rust's `&T`), not when it may change.
+            Type::Borrow(id) => !borrow_info(id).1,
             // A type parameter is copied only when it must be `Copy`.
             Type::Param(id) => param_bounds(id).iter().any(|b| b == "std::core::Copy"),
             _ => true,
@@ -243,6 +251,14 @@ impl fmt::Display for Type {
                 write!(f, "* {}", pointee_text(elem, writable))
             }
             Type::Param(id) => f.write_str(&param_name(*id)),
+            Type::Borrow(id) => {
+                let (t, m) = borrow_info(*id);
+                if m {
+                    write!(f, "mut {t}")
+                } else {
+                    write!(f, "{t}")
+                }
+            }
             _ => f.write_str(self.name()),
         }
     }
@@ -417,6 +433,33 @@ pub fn intern_ptr(elem: Type, writable: bool) -> Type {
     })
 }
 
+thread_local! {
+    /// The borrowed type of `Type::Borrow` and whether it is lent for changing.
+    static BORROWS: RefCell<Vec<(Type, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A borrow of `t` kept in a value (`mutable`: lent for changing).
+pub fn intern_borrow(t: Type, mutable: bool) -> Type {
+    // A read borrow of a copied type is just a copy (`Option<i32>`), as everywhere
+    // in Flint: numbers are never borrowed for reading.
+    if !mutable && t.is_copy() && !matches!(t, Type::Unknown) {
+        return t;
+    }
+    BORROWS.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(i) = table.iter().position(|e| *e == (t, mutable)) {
+            return Type::Borrow(i);
+        }
+        table.push((t, mutable));
+        Type::Borrow(table.len() - 1)
+    })
+}
+
+/// The borrowed type of `Type::Borrow` and whether it is lent for changing.
+pub fn borrow_info(id: usize) -> (Type, bool) {
+    BORROWS.with(|table| table.borrow()[id])
+}
+
 /// Element type of a pointer type and whether data may be written through it.
 pub fn ptr_info(id: usize) -> (Type, bool) {
     PTRS.with(|table| table.borrow()[id])
@@ -450,7 +493,7 @@ impl Type {
             Type::I8 | Type::U8 | Type::Bool => 1,
             Type::I16 | Type::U16 => 2,
             Type::I32 | Type::U32 | Type::F32 | Type::Char => 4,
-            Type::I64 | Type::U64 | Type::F64 | Type::Isize | Type::Usize | Type::Ptr(_) => 8,
+            Type::I64 | Type::U64 | Type::F64 | Type::Isize | Type::Usize | Type::Ptr(_) | Type::Borrow(_) => 8,
             Type::I128 | Type::U128 => 16,
             Type::Array(id) => {
                 let (e, n) = array_info(id);
@@ -657,6 +700,8 @@ pub const SLICE_KEY: usize = 1 << 50;
 /// The key of all fixed arrays (`impl<T, usize N> Trait for T[N]`); their
 /// arguments are the element type and the length.
 pub const ARRAY_KEY: usize = 1 << 51;
+/// The key of `impl<T> Trait for T` (a "blanket" impl for every type that fits its bounds).
+pub const BLANKET_KEY: usize = 1 << 52;
 
 /// The built-in types an `impl Trait for ...` may name.
 pub const IMPL_BUILTINS: [Type; 17] = [
@@ -704,7 +749,33 @@ pub fn key_and_args(t: Type) -> Option<(usize, Vec<GArg>)> {
 
 /// Whether a struct or an enum has the trait through an `impl ... for`.
 pub fn has_impl(t: Type, tr: &str) -> bool {
+    if has_rule(BLANKET_KEY, &[GArg::Type(t)], tr) {
+        return true;
+    }
     let Some((key, args)) = key_and_args(t) else { return false };
+    has_rule(key, &args, tr)
+}
+
+/// Whether the type parameter `p` occurs in `t` (`Q`, `List<Q>`, `Q[]`).
+pub fn mentions_param(t: Type, p: usize) -> bool {
+    match t {
+        Type::Param(q) => q == p,
+        Type::Slice(id) => mentions_param(slice_elem(id), p),
+        Type::Array(id) => mentions_param(array_info(id).0, p),
+        Type::Tuple(id) => tuple_elems(id).into_iter().any(|e| mentions_param(e, p)),
+        Type::Borrow(id) => mentions_param(borrow_info(id).0, p),
+        Type::Struct(_) | Type::Enum(_) => key_and_args(t).is_some_and(|(_, args)| args.iter().any(|a| matches!(a, GArg::Type(x) if mentions_param(*x, p)))),
+        _ => false,
+    }
+}
+
+/// Whether a blanket `impl<T> tr for T` gives `t` the trait.
+pub fn blanket_applies(t: Type, tr: &str) -> bool {
+    !matches!(t, Type::Unknown) && has_rule(BLANKET_KEY, &[GArg::Type(t)], tr)
+}
+
+/// Whether an `impl` of `tr` for the type with this key (template) fits the arguments.
+fn has_rule(key: usize, args: &[GArg], tr: &str) -> bool {
     let rules: Vec<Vec<Vec<String>>> = IMPL_RULES.with(|r| {
         r.borrow()
             .iter()
@@ -713,7 +784,7 @@ pub fn has_impl(t: Type, tr: &str) -> bool {
             .collect()
     });
     rules.iter().any(|bounds| {
-        bounds.iter().zip(&args).all(|(need, arg)| match arg {
+        bounds.iter().zip(args.iter()).all(|(need, arg)| match arg {
             GArg::Type(a) => need.iter().all(|b| implements(*a, b)),
             GArg::Len(_) => true,
         })
@@ -812,6 +883,7 @@ pub fn printable(t: Type) -> bool {
         Type::Array(_) | Type::Slice(_) => printable(t.elem().unwrap()),
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Printable"),
         Type::Func(_) | Type::Result(_) | Type::Void | Type::Ptr(_) | Type::Writer => false,
+        Type::Borrow(id) => printable(borrow_info(id).0),
         _ => true,
     }
 }
@@ -825,6 +897,7 @@ pub fn equatable(t: Type) -> bool {
         Type::Enum(id) => has_impl(t, "std::core::Equatable") || enum_payloads(id).into_iter().all(equatable),
         Type::Tuple(id) => tuple_elems(id).into_iter().all(equatable),
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Equatable"),
+        Type::Borrow(id) => equatable(borrow_info(id).0),
         Type::Func(_) | Type::Result(_) | Type::Void | Type::Writer => false,
         _ => true,
     }
@@ -866,6 +939,9 @@ pub fn builtin_op_trait_args(t: Type, tr: &str) -> Vec<Vec<Type>> {
 }
 
 pub fn implements(t: Type, tr: &str) -> bool {
+    if !matches!(t, Type::Unknown) && has_rule(BLANKET_KEY, &[GArg::Type(t)], tr) {
+        return true;
+    }
     match t {
         Type::Unknown => true,
         Type::Param(id) => param_bounds(id).iter().any(|b| b == tr),

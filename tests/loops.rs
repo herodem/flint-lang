@@ -67,13 +67,13 @@ fn loops_example_runs() {
 
 #[test]
 fn for_counts() {
-    let out = run_ok("void fn main() { for (mut i := 0; i < 3; i++) { print(i); } }");
+    let out = run_ok("void fn main() { for (mut i := 0; i < 3; i++) { println(i); } }");
     assert_eq!(out, "0\n1\n2\n");
 }
 
 #[test]
 fn for_with_typed_variable_and_compound_step() {
-    let out = run_ok("void fn main() { for (mut i64 x = 1; x < 20; x *= 4) { print(x); } }");
+    let out = run_ok("void fn main() { for (mut i64 x = 1; x < 20; x *= 4) { println(x); } }");
     assert_eq!(out, "1\n4\n16\n");
 }
 
@@ -85,8 +85,8 @@ void fn main() {
     for (; i < 2; ) {
         i++;
     }
-    for (i = 10; i < 12; i++) { print(i); }
-    print(i);
+    for (i = 10; i < 12; i++) { println(i); }
+    println(i);
 }
 "#;
     assert_eq!(run_ok(src), "10\n11\n12\n");
@@ -101,7 +101,7 @@ void fn main() {
         if (i == 2) { continue; }
         count++;
     }
-    print(count);
+    println(count);
 }
 "#;
     assert_eq!(run_ok(src), "4\n");
@@ -114,7 +114,7 @@ void fn main() {
     for (mut a := 0; a < 3; a++) {
         for (mut b := 0; b < 10; b++) {
             if (b == 1) { break; }
-            print(a * 10 + b);
+            println(a * 10 + b);
         }
     }
 }
@@ -131,7 +131,7 @@ void fn main() {
         i++;
         if (i % 2 == 1) { continue; }
         if (i > 6) { break; }
-        print(i);
+        println(i);
     }
 }
 "#;
@@ -144,7 +144,7 @@ fn do_while_runs_at_least_once() {
 void fn main() {
     mut i := 10;
     do {
-        print(i);
+        println(i);
         i++;
     } while (i < 5);
     mut j := 0;
@@ -152,7 +152,7 @@ void fn main() {
         j++;
         if (j == 2) { continue; }
         if (j == 4) { break; }
-        print(j);
+        println(j);
     } while (j < 10);
 }
 "#;
@@ -174,7 +174,7 @@ i32 fn count() {
         if (n == 5) { return n; }
     }
 }
-void fn main() { print(find(10)); print(count()); }
+void fn main() { println(find(10)); println(count()); }
 "#;
     assert_eq!(run_ok(src), "4\n5\n");
 }
@@ -182,7 +182,7 @@ void fn main() { print(find(10)); print(count()); }
 #[test]
 fn loop_with_break_does_not_count_as_returning() {
     check_err(
-        "i32 fn f() { while (true) { break; } }\nvoid fn main() { print(f()); }",
+        "i32 fn f() { while (true) { break; } }\nvoid fn main() { println(f()); }",
         &["must return a value of type `i32` on every path"],
     );
 }
@@ -196,7 +196,7 @@ i32 fn f() {
     }
     return -1;
 }
-void fn main() { print(f()); }
+void fn main() { println(f()); }
 "#;
     assert_eq!(run_ok(src), "3\n");
 }
@@ -204,11 +204,11 @@ void fn main() { print(f()); }
 #[test]
 fn loop_variable_is_local_to_the_loop() {
     check_err(
-        "void fn main() { for (mut i := 0; i < 3; i++) { } print(i); }",
+        "void fn main() { for (mut i := 0; i < 3; i++) { } println(i); }",
         &["`i`"],
     );
     // ...so the same name can be used again afterwards
-    run_ok("void fn main() { for (mut i := 0; i < 1; i++) { } i := 5; print(i); }");
+    run_ok("void fn main() { for (mut i := 0; i < 1; i++) { } i := 5; println(i); }");
 }
 
 #[test]
@@ -251,7 +251,7 @@ void fn main() {
 #[test]
 fn moving_then_break_is_fine_but_value_is_gone_after() {
     run_ok(
-        r#"void fn take(own String s) { print(s); }
+        r#"void fn take(own String s) { println(s); }
 void fn main() {
     name := own String::from("Jan");
     while (true) { take(own name); break; }
@@ -262,7 +262,7 @@ void fn main() {
 void fn main() {
     name := own String::from("Jan");
     for (mut i := 0; i < 2; i++) { if (i == 1) { take(own name); break; } }
-    print(name);
+    println(name);
 }"#,
         &["may have been given away"],
     );
@@ -280,7 +280,7 @@ void fn main() {
         if (i == 1) { continue; }
     }
     a.x = 0;
-    print(a.x);
+    println(a.x);
 }"#,
     );
 }

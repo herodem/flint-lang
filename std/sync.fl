@@ -29,7 +29,7 @@ pub use std::core::Ordering;
 ///
 ///     static Atomic<i32> COUNT = own Atomic::new(0);
 ///     COUNT++;                                // or COUNT.fetchAdd(1, Ordering::Relaxed);
-///     print(COUNT);                           // or COUNT.load(Ordering::SeqCst)
+///     println(COUNT);                           // or COUNT.load(Ordering::SeqCst)
 pub struct Atomic<T> where T : Copy {
     T value;
 }
@@ -103,7 +103,7 @@ impl<T> Atomic<T> where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T> {
 }
 
 // Used like a plain value (C++ style), each use one `SeqCst` operation:
-// `x := c` / `print(c)`, `c = 5`, `c += 2`, `c -= 2`, `c &= m`, `c |= m`,
+// `x := c` / `println(c)`, `c = 5`, `c += 2`, `c -= 2`, `c &= m`, `c |= m`,
 // `c ^= m`, `c++;`, `c--;`.
 // The same `Atomic` twice in one statement (`c = c + 1`) is an error: another
 // thread could change it in between.
@@ -217,7 +217,7 @@ impl<T> OnceLock<T> {
 /// value (the first use calls the function, later uses only read).
 ///
 ///     static LazyLock<i32[256]> TABLE = own LazyLock::new(makeTable);
-///     print(TABLE[65]);                 // `makeTable` runs here, only once
+///     println(TABLE[65]);                 // `makeTable` runs here, only once
 pub struct LazyLock<T> {
     Atomic<u8> state;   // 0 = not made yet, 1 = being made, 2 = made
     own T fn() init;

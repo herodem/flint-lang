@@ -693,19 +693,13 @@ impl<'a> Interpreter<'a> {
         self.depth += 1;
         // The constant parameters of a generic function: from the call (`fill<5>`,
         // found by the checker), or from the lengths of `this` (methods).
-        let env = match self.next_env.take() {
-            Some(env) => env,
-            None => match self.info.generic_args.get(&(call_span.start, call_span.end)) {
-                Some(list) => list
-                    .iter()
-                    .map(|(n, a)| {
-                        let v = self.const_value(a);
-                        (n.clone(), v)
-                    })
-                    .collect(),
-                None => HashMap::new(),
-            },
-        };
+        let mut env = self.next_env.take().unwrap_or_default();
+        if let Some(list) = self.info.generic_args.get(&(call_span.start, call_span.end)) {
+            for (n, a) in list {
+                let v = self.const_value(a);
+                env.entry(n.clone()).or_insert(v);
+            }
+        }
         self.genv.push(env);
         // A `String` lent to a `string` parameter is read as its text.
         let args: Vec<Value> = f
@@ -1078,6 +1072,15 @@ impl<'a> Interpreter<'a> {
                     // The variable itself gets a new value or a new borrow;
                     // what it pointed to before is not touched.
                     std::mem::replace(&mut *self.slot_of(&target.root.0).borrow_mut(), v)
+                } else if self.info.kept_borrows.contains(&(value.1.start, value.1.end)) {
+                    // `e.p = mut other;` with `'a mut Player p;`: the field borrows `other` now.
+                    let Some(Seg::Field(f)) = target.path.last() else { unreachable!("checker guarantees a field") };
+                    let parent = Place { root: target.root.clone(), path: target.path[..target.path.len() - 1].to_vec() };
+                    let (s, mut path) = self.place_ref(&parent)?;
+                    let index = self.field_index(at(&s.borrow(), &path), &f.0);
+                    path.push(index);
+                    let old = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), v);
+                    old
                 } else {
                     // A field, an element, or the caller's variable behind a `mut` parameter.
                     let (s, path) = self.place_ref(target)?;
@@ -1338,7 +1341,12 @@ impl<'a> Interpreter<'a> {
     fn step(&self, (s, mut path): (Slot, Vec<usize>), field: &str) -> (Slot, Vec<usize>) {
         let index = self.field_index(at(&s.borrow(), &path), field);
         path.push(index);
-        (s, path)
+        // A field that keeps a borrow (`'a mut Player p;`): the borrowed data.
+        let kept = match at(&s.borrow(), &path) {
+            Value::Ref(s2, p2) => Some((s2.clone(), p2.clone())),
+            _ => None,
+        };
+        kept.unwrap_or((s, path))
     }
 
     /// Location of a place (`x`, `p.x`, `a[i]`); through a borrow it is the borrowed data.
@@ -1507,6 +1515,17 @@ impl<'a> Interpreter<'a> {
         }
         if let Some(name) = builtin_name(v) {
             return has(&name).then_some(name);
+        }
+        // An array in generic code with `impl<T, usize N> Trait for T[N]`.
+        if matches!(v, Value::Array(_)) {
+            let found = self.funcs.keys().find_map(|k| {
+                let (owner, m) = k.rsplit_once("::")?;
+                let inner = owner.strip_suffix(']')?.rsplit_once('[')?.1;
+                (!inner.is_empty() && (m == method.0 || m.starts_with(&format!("{}[", method.0)))).then_some(owner)
+            });
+            if let Some(o) = found {
+                return Some(Rc::from(o));
+            }
         }
         // A slice in generic code (`impl AsBytes for u8[]`): the type of its elements.
         let first = match v {
@@ -1858,14 +1877,20 @@ impl<'a> Interpreter<'a> {
                     VariantArgs::Tuple(items, _) => {
                         let mut values = Vec::with_capacity(items.len());
                         for item in items {
-                            values.push(deref(self.eval(item)?));
+                            let v = self.eval(item)?;
+                            // `Some(this.items[i])` in a function that keeps the borrow in the `Option`.
+                            let kept = matches!(v, Value::Ref(..)) && self.info.kept_borrows.contains(&(item.1.start, item.1.end));
+                            values.push(if kept { v } else { deref(v) });
                         }
                         values
                     }
                     VariantArgs::Named(fields) => {
                         let mut values: HashMap<&str, Value> = HashMap::new();
                         for (fname, v) in fields {
-                            values.insert(fname.0.as_str(), deref(self.eval(v)?));
+                            let x = self.eval(v)?;
+                            // `Right { p = mut a }` with `'a mut Player p`: the borrow itself.
+                            let kept = matches!(x, Value::Ref(..)) && self.info.kept_borrows.contains(&(v.1.start, v.1.end));
+                            values.insert(fname.0.as_str(), if kept { x } else { deref(x) });
                         }
                         let order = e.variants[i].fields.as_ref().expect("checker guarantees named fields");
                         order
@@ -2074,9 +2099,18 @@ impl<'a> Interpreter<'a> {
             },
             Expr::Call(callee, args) => {
                 if let Expr::Var(name) = &callee.0 {
-                    if (name == "print" || name == "panic") && args.len() > 1 && self.find_slot(name).is_none() {
+                    // `print` writes without a line end, `println` with one (like Rust).
+                    if (name == "print" || name == "println") && args.is_empty() && self.find_slot(name).is_none() {
+                        println!();
+                        return Ok(Value::Void);
+                    }
+                    if (name == "print" || name == "println" || name == "panic") && args.len() > 1 && self.find_slot(name).is_none() {
                         let text = self.format_args(args, span)?;
                         if name == "print" {
+                            print!("{text}");
+                            return Ok(Value::Void);
+                        }
+                        if name == "println" {
                             println!("{text}");
                             return Ok(Value::Void);
                         }
@@ -2084,10 +2118,14 @@ impl<'a> Interpreter<'a> {
                         d.label("the program stopped here");
                         return Err(d);
                     }
-                    if name == "print" && self.find_slot(name).is_none() {
+                    if (name == "print" || name == "println") && self.find_slot(name).is_none() {
                         let v = self.eval(&args[0])?;
                         let shown = self.show(deref(v.clone()), span)?;
-                        println!("{shown}");
+                        if name == "println" {
+                            println!("{shown}");
+                        } else {
+                            print!("{shown}");
+                        }
                         if is_fresh(&args[0].0) {
                             self.drop_value(v, span)?;
                         }
@@ -2169,7 +2207,39 @@ impl<'a> Interpreter<'a> {
         if let Some(param) = self.info.trait_statics.get(&(span.start, span.end)).cloned() {
             // `T::make()`: the function of the type `T` is here.
             let id = self.genv.last().and_then(|e| e.get(&param)).copied().unwrap_or(0);
-            let name = format!("{}::{}", self.info.rt_enums[id as usize], method.0);
+            let tname = self.info.rt_enums[id as usize].clone();
+            // `T[N]::default()` with `T = u8[3]`: the function of `impl<T, usize N> ... for T[N]`.
+            if let Some((elem, len)) = tname.strip_suffix(']').and_then(|t| t.rsplit_once('[')) {
+                let found = self.funcs.keys().find_map(|k| {
+                    let (owner, m) = k.rsplit_once("::")?;
+                    let (p, n) = owner.strip_suffix(']')?.rsplit_once('[')?;
+                    (!n.is_empty() && m == method.0).then(|| (k.to_string(), p.to_string(), n.to_string()))
+                });
+                if let Some((key, p, n)) = found {
+                    let mut env = HashMap::new();
+                    env.insert(n, len.parse::<i128>().unwrap_or(0));
+                    if let Some(i) = self.info.rt_enums.iter().position(|x| x == elem) {
+                        env.insert(p, i as i128);
+                    }
+                    self.next_env = Some(env);
+                    return self.call_value(Value::Func(FnRef::Named(key)), None, args, span);
+                }
+            }
+            // A generic struct (`List<i32>`): its functions are named without the
+            // type arguments, which the call gets in its environment.
+            let base = tname.split('<').next().unwrap_or(&tname).to_string();
+            if let (Some(inner), Some(params)) = (tname.strip_suffix('>').and_then(|t| t.split_once('<')).map(|x| x.1), self.info.type_params.get(&base)) {
+                let mut env = HashMap::new();
+                for (p, a) in params.iter().zip(split_top(inner)) {
+                    let v = match a.parse::<i128>() {
+                        Ok(n) => n,
+                        Err(_) => self.info.rt_enums.iter().position(|x| *x == a).unwrap_or(0) as i128,
+                    };
+                    env.insert(p.clone(), v);
+                }
+                self.next_env = Some(env);
+            }
+            let name = format!("{base}::{}", method.0);
             return self.call_value(Value::Func(FnRef::Named(name)), None, args, span);
         }
         if self.info.builtins.contains(&(span.start, span.end)) {
@@ -2230,6 +2300,8 @@ impl<'a> Interpreter<'a> {
                 Ok(name) => (name, Some((s, path)), None),
                 // `x.twice()` with `impl Twice for i32`.
                 Err(v) if self.impl_of_builtin(&v, method).is_some() => (self.impl_of_builtin(&v, method).unwrap(), Some((s, path)), None),
+                // A method of a blanket impl (`impl<T> Borrow<T> for T`) on a built-in type.
+                Err(v) if self.blanket_has(&method.0) && builtin_name(&v).is_some() => (builtin_name(&v).unwrap(), Some((s, path)), None),
                 // A built-in type in generic code (`a.compare(b)` with `T` = `i32`).
                 Err(v) => return self.builtin_trait_call(v, method, args, span),
             }
@@ -2241,6 +2313,7 @@ impl<'a> Interpreter<'a> {
                 Value::Enum(e, ..) if self.own_method(&v, &method.0) => Rc::<str>::from(e.name.as_str()),
                 _ => match self.impl_of_builtin(&v, method) {
                     Some(n) => n,
+                    None if self.blanket_has(&method.0) && builtin_name(&v).is_some() => builtin_name(&v).unwrap(),
                     None => return self.builtin_trait_call(v, method, args, span),
                 },
             };
@@ -2252,10 +2325,16 @@ impl<'a> Interpreter<'a> {
         };
 
         let mut key = format!("{struct_name}::{}", method.0);
+        let mut owner: Rc<str> = struct_name.clone();
         if !self.funcs.contains_key(key.as_str()) {
             // Generic code calling a method of a generic trait the type has
-            // several impls of (`x.scale(2.0)`): the impl's method (`scale[f64]`).
+            // several impls of (`x.scale(2.0)`): the impl's method (`scale[f64]`);
+            // or a method of a blanket impl (`T::borrow[T]`).
             if let Some(v) = self.method_variant(&struct_name, &method.0, span) {
+                let m = self.info.blanket_methods.iter().find(|(m, o)| v == format!("{o}::{m}"));
+                if let Some((_, o)) = m {
+                    owner = Rc::from(o.as_str());
+                }
                 key = v;
             }
         }
@@ -2282,7 +2361,12 @@ impl<'a> Interpreter<'a> {
 
         // How the method takes `this` is decided by its declaration; the checker
         // made sure the receiver fits.
-        let takes_ref = self.method_takes_ref(&struct_name, &method.0);
+        let mname = key[owner.len() + 2..].to_string();
+        let takes_ref = if self.receivers.contains_key(&(owner.to_string(), mname.clone())) {
+            self.method_takes_ref(&owner, &mname)
+        } else {
+            self.method_takes_ref(&struct_name, &method.0)
+        };
         let this = match (takes_ref, loc, value) {
             (true, Some((s, path)), _) => Value::Ref(s, path),
             (false, Some((s, path)), _) => {
@@ -2341,17 +2425,48 @@ impl<'a> Interpreter<'a> {
     /// the one for the trait arguments the checker knew there.
     fn method_variant(&self, type_name: &str, method: &str, span: &Span) -> Option<String> {
         let prefix = format!("{type_name}::{method}[");
-        let mut found: Vec<&str> = self.funcs.keys().map(|k| k.as_str()).filter(|k| k.starts_with(&prefix)).collect();
+        // (the function, the trait's arguments in its name)
+        let mut found: Vec<(String, String)> = self
+            .funcs
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .map(|k| (k.to_string(), k[prefix.len()..k.len() - 1].to_string()))
+            .collect();
         found.sort();
+        // Methods of blanket impls (`impl<T> Borrow<T> for T`), with `T` = this type.
+        let mut blanket: Vec<(String, String)> = self
+            .info
+            .blanket_methods
+            .iter()
+            .filter_map(|(m, owner)| {
+                let args = if m == method {
+                    String::new()
+                } else {
+                    m.strip_prefix(method)?.strip_prefix('[')?.strip_suffix(']')?.to_string()
+                };
+                Some((format!("{owner}::{m}"), replace_word(&args, owner, type_name)))
+            })
+            .collect();
+        blanket.sort();
+        found.extend(blanket);
         if let Some(hint) = self.info.variant_hints.get(&(span.start, span.end)) {
+            // Type parameters in the hint (`Q` of `K : Borrow<Q>`): their types here.
+            let mut hint = hint.clone();
+            if let Some(env) = self.genv.last() {
+                for (n, id) in env {
+                    if let Some(t) = self.info.rt_enums.get(*id as usize) {
+                        hint = replace_word(&hint, n, t);
+                    }
+                }
+            }
             let norm = |s: &str| s.replace(' ', "");
-            let want = norm(hint);
-            let last = |s: &str| s.split(", ").map(|p| p.rsplit("::").next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(",");
-            if let Some(k) = found.iter().find(|k| norm(&k[prefix.len()..k.len() - 1]) == want || last(&k[prefix.len()..k.len() - 1]).replace(' ', "") == last(hint).replace(' ', "")) {
-                return Some(k.to_string());
+            let want = norm(&hint);
+            let last = |s: &str| s.split(',').map(|p| p.trim().rsplit("::").next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(",");
+            if let Some((k, _)) = found.iter().find(|(_, a)| norm(a) == want || last(a).replace(' ', "") == last(&hint).replace(' ', "")) {
+                return Some(k.clone());
             }
         }
-        found.first().map(|k| k.to_string())
+        found.first().map(|(k, _)| k.clone())
     }
 
     /// Calls a trait method on a value: a struct's own method, or the
@@ -2527,14 +2642,19 @@ impl<'a> Interpreter<'a> {
                 let v = deref(self.eval(recv)?);
                 self.builtin_trait_call(v, method, args, span)
             }
-            "isSome" | "isNone" => match deref(self.eval(recv)?) {
-                Value::Enum(e, i, _) => Ok(Value::Bool((e.variants[i].name == "Some") == (method.0 == "isSome"))),
-                _ => unreachable!(),
-            },
-            "isOk" | "isErr" => match deref(self.eval(recv)?) {
-                Value::Result(ok, _) => Ok(Value::Bool(ok == (method.0 == "isOk"))),
-                _ => unreachable!(),
-            },
+            "isSome" | "isNone" | "isOk" | "isErr" => {
+                let v = self.eval(recv)?;
+                let r = match deref(v.clone()) {
+                    Value::Enum(e, i, _) => (e.variants[i].name == "Some") == (method.0 == "isSome"),
+                    Value::Result(ok, _) => ok == (method.0 == "isOk"),
+                    _ => unreachable!(),
+                };
+                // `map.take(k).isSome()`: the new value is cleaned up here.
+                if is_fresh(&recv.0) {
+                    self.drop_value(v, span)?;
+                }
+                Ok(Value::Bool(r))
+            }
             "or" => match deref(self.eval(recv)?) {
                 Value::Result(true, v) => Ok(*v),
                 Value::Enum(e, i, mut data) if e.variants[i].name == "Some" => Ok(data.swap_remove(0)),
@@ -2575,6 +2695,11 @@ impl<'a> Interpreter<'a> {
             Value::Enum(e, ..) => self.funcs.contains_key(format!("{}::{method}", e.name).as_str()),
             _ => false,
         }
+    }
+
+    /// Whether a blanket impl (`impl<T> Borrow<T> for T`) has a method `m` (or `m[...]`).
+    fn blanket_has(&self, m: &str) -> bool {
+        self.info.blanket_methods.keys().any(|k| k == m || k.strip_prefix(m).is_some_and(|r| r.starts_with('[')))
     }
 
     fn method_takes_ref(&self, struct_name: &str, method: &str) -> bool {
@@ -2842,6 +2967,26 @@ fn follow_ref(s: Slot, path: Vec<usize>) -> (Slot, Vec<usize>) {
 }
 
 /// The name of the type of a built-in value, as an `impl ... for` names it.
+/// `text` with the name `from` replaced by `to` where it stands as a whole word.
+fn replace_word(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        out.push_str(if word == from { to } else { word.as_str() });
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 fn builtin_name(v: &Value) -> Option<Rc<str>> {
     Some(match v {
         Value::Int(_, t) | Value::UInt(_, t) | Value::Float(_, t) => Rc::from(t.to_string().as_str()),
@@ -2945,4 +3090,25 @@ fn reinterpret(v: &Value, real: Type, shown: Type, span: &Span) -> RResult<Value
         }
         t => Value::UInt(bits, t),
     })
+}
+
+/// The parts of `a,B<c,d>,e` split at the commas that are not inside `< >`.
+fn split_top(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut cur = String::new();
+    for c in text.chars() {
+        match c {
+            '<' | '[' => depth += 1,
+            '>' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    out.push(cur);
+    out
 }

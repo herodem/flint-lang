@@ -61,7 +61,7 @@ impl ErrorKind {
 /// system's error number or an own text.
 ///
 ///     e := own Error::new(ErrorKind::InvalidData, "the header is too short");
-///     print(e);            // the header is too short
+///     println(e);            // the header is too short
 pub struct Error {
     ErrorKind k;
     /// The system's error number, 0 when the error does not come from the system.

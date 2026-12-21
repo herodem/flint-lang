@@ -89,13 +89,13 @@ const i32 fn cube(i32 x) { return x * x * x; }
 static i32 C = cube(B);
 
 void fn main() {
-    print(B);
-    print(LAST);
-    print(LEN);
-    print(HALF);
-    print(BIG);
-    print(PAIR.1);
-    print(C);
+    println(B);
+    println(LAST);
+    println(LEN);
+    println(HALF);
+    println(BIG);
+    println(PAIR.1);
+    println(C);
 }
 "#,
     );
@@ -117,11 +117,11 @@ struct Grid { i32[M][N] cells; }
 
 void fn main() {
     i32[N] a = [1, 2, 3];
-    print(sum(a));
+    println(sum(a));
     b := [7; N * 2];
-    print(b.len);
+    println(b.len);
     g := own Grid { cells = [0; M, N] };
-    print(g.cells[1].len);
+    println(g.cells[1].len);
 }
 "#,
     );
@@ -157,7 +157,7 @@ fn const_fn_rules() {
         "i32 fn f() { return 1; }\nconst i32 fn g() { return f(); }\nvoid fn main() {}",
         &["`f` is not a `const fn`, so it cannot be called in a `const fn`"],
     );
-    check_err("const i32 fn g() { print(1); return 1; }\nvoid fn main() {}", &["cannot print in a `const fn`"]);
+    check_err("const i32 fn g() { println(1); return 1; }\nvoid fn main() {}", &["cannot print in a `const fn`"]);
     check_err(
         "static mut i32 c = 0;\nconst i32 fn g() { return c; }\nvoid fn main() {}",
         &["`c` is a `static mut`, so it cannot be used in a `const fn`"],
@@ -208,12 +208,12 @@ const i32 G = weighted(2);
 static P ORIGIN = own P::origin();
 
 void fn main() {
-    print(F);
-    print(G);
-    print(ORIGIN.x);
+    println(F);
+    println(G);
+    println(ORIGIN.x);
     mut n := 3;
     n++;
-    print(fact(n));
+    println(fact(n));
 }
 "#,
     );
@@ -263,16 +263,16 @@ void fn main() {
     const i32 N = 3;
     const i32 M = N * 2 - 1;
     i32[M] a = [0; M];
-    print(a.len);
+    println(a.len);
     const i32 T = twice(M);
-    print(T);
+    println(T);
     const string NAME = "flint";
     s := NAME;
-    print(s);
+    println(s);
     if (true) {
         const i32 N2 = N * 10;
         i32[N2] b = [1; N2];
-        print(b.len);
+        println(b.len);
     }
 }
 "#,
@@ -311,20 +311,20 @@ void fn main() {
     tick();
     tick();
     unsafe {
-        print(counter);
+        println(counter);
         // Fields and elements are read and written directly ...
         stats.calls = stats.calls + 1;
         buf[2] = 5;
         // ... a method or a function that needs a borrow gets a pointer.
         p := &mut stats;
         (*p).note(7);
-        print(stats.calls);
-        print(stats.last);
+        println(stats.calls);
+        println(stats.last);
         b := &mut buf;
         (*b)[0] = 9;
-        print(buf);
+        println(buf);
         snap := buf;          // a copy of the whole array
-        print(snap[0] + snap[2]);
+        println(snap[0] + snap[2]);
     }
 }
 "#,
@@ -345,7 +345,7 @@ fn static_mut_is_never_borrowed() {
         ("f(mut buf);", "buf"),
         ("foreach (mut x in buf) { x = 1; }", "buf"),
         ("cur.grow();", "cur"),
-        ("print(cur.get());", "cur"),
+        ("println(cur.get());", "cur"),
     ] {
         check_err(&src(body), &[&format!("cannot borrow the `static mut` `{name}`"), "take a pointer"]);
     }
@@ -375,12 +375,12 @@ struct H { string s; }
 
 void fn main() {
     a := SHARED;          // a read borrow of the one stored value
-    print(a);
+    println(a);
     mut b := FRESH;       // a new value, owned by `b`
     b = SHARED;           // text is static: just another view of it
-    print(b);
+    println(b);
     h := own H { s = FRESH }; // no `own` / `.copy()` needed
-    print(h.s);
+    println(h.s);
 }
 "#,
     );
@@ -394,16 +394,16 @@ fn static_mut_needs_unsafe() {
         "static mut i32 c = 0;\nvoid fn main() { c++; }",
         &["`c` is a `static mut`, so it can be used only inside `unsafe { }`"],
     );
-    check_err("static mut i32 c = 0;\nvoid fn main() { print(c); }", &["can be used only inside `unsafe { }`"]);
+    check_err("static mut i32 c = 0;\nvoid fn main() { println(c); }", &["can be used only inside `unsafe { }`"]);
     check_err("static mut i32[2] b = [0; 2];\nvoid fn main() { foreach (mut x in b) { x = 1; } }", &["`b` is a `static mut`"]);
     check_err(
-        "struct S { i32 c; }\nimpl S { i32 fn get(this) { return this.c; } }\nstatic mut S s = S { c = 1 };\nvoid fn main() { print(s.get()); }",
+        "struct S { i32 c; }\nimpl S { i32 fn get(this) { return this.c; } }\nstatic mut S s = S { c = 1 };\nvoid fn main() { println(s.get()); }",
         &["`s` is a `static mut`"],
     );
     check_err("static mut i32 c = 0;\nvoid fn main() { p := &c; }", &["`c` is a `static mut`"]);
     // Inside `unsafe` it works; a `static` without `mut` needs no `unsafe`.
     let out = run_ok(
-        "static mut i32 c = 0;\nstatic i32 S = 5;\nvoid fn add(i32 n) { unsafe { c += n; } }\nvoid fn main() { add(S); add(2); unsafe { print(c); } }",
+        "static mut i32 c = 0;\nstatic i32 S = 5;\nvoid fn add(i32 n) { unsafe { c += n; } }\nvoid fn main() { add(S); add(2); unsafe { println(c); } }",
     );
     assert_eq!(out, "7\n");
 }
@@ -451,30 +451,30 @@ i32 fn pick(bool big) {
 void fn main() {
     i32 a;
     a = 5;
-    print(a);
-    print(pick(true) + pick(false));
+    println(a);
+    println(pick(true) + pick(false));
     string s;
     s = "text";
-    print(s);
+    println(s);
     P p;
     p = own P { x = 3 };
-    print(p.x);
+    println(p.x);
     mut i32 m;
     m = 1;
     m = m + 1;
-    print(m);
+    println(m);
     i32 k;
     while (true) {
         k = 7;
         break;
     }
-    print(k);
+    println(k);
     i32 r;
     match (i32::parse("42")) {
         Ok(v) => { r = v; }
         Err(e) => { r = -1; }
     }
-    print(r);
+    println(r);
 }
 "#,
     );
@@ -484,11 +484,11 @@ void fn main() {
 #[test]
 fn deferred_value_errors() {
     check_err(
-        "void fn main() { i32 x; print(x); }",
+        "void fn main() { i32 x; println(x); }",
         &["`x` is used before it gets a value", "declared here without a value"],
     );
     check_err(
-        "void fn main() { i32 x; if (true) { x = 1; } print(x); }",
+        "void fn main() { i32 x; if (true) { x = 1; } println(x); }",
         &["`x` may be used before it gets a value"],
     );
     check_err(

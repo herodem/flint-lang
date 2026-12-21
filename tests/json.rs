@@ -18,26 +18,26 @@ fn check_json(src: &str) -> (bool, String) {
 
 #[test]
 fn ok_program_gives_empty_array() {
-    let (ok, out) = check_json("void fn main() {\n    print(1);\n}\n");
+    let (ok, out) = check_json("void fn main() {\n    println(1);\n}\n");
     assert!(ok);
     assert_eq!(out, "[]");
 }
 
 #[test]
 fn error_has_zero_based_position() {
-    let (ok, out) = check_json("void fn main() {\n    print(nope);\n}\n");
+    let (ok, out) = check_json("void fn main() {\n    println(nope);\n}\n");
     assert!(!ok);
     assert!(out.starts_with("[{\"severity\":\"error\""), "{out}");
-    assert!(out.contains("\"start\":{\"line\":1,\"col\":10}"), "{out}");
-    assert!(out.contains("\"end\":{\"line\":1,\"col\":14}"), "{out}");
+    assert!(out.contains("\"start\":{\"line\":1,\"col\":12}"), "{out}");
+    assert!(out.contains("\"end\":{\"line\":1,\"col\":16}"), "{out}");
 }
 
 #[test]
 fn columns_count_utf16_units() {
-    let (ok, out) = check_json("void fn main() {\n    x := \"čau\"; print(nope);\n}\n");
+    let (ok, out) = check_json("void fn main() {\n    x := \"čau\"; println(nope);\n}\n");
     assert!(!ok);
-    // `nope` starts after `    x := "čau"; print(` = 22 UTF-16 units
-    assert!(out.contains("\"start\":{\"line\":1,\"col\":22}"), "{out}");
+    // `nope` starts after `    x := "čau"; println(` = 24 UTF-16 units
+    assert!(out.contains("\"start\":{\"line\":1,\"col\":24}"), "{out}");
 }
 
 #[test]

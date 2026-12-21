@@ -1,6 +1,6 @@
 //! Operators of user types through built-in traits (like `Deref` and `Index`):
 //!
-//! - `Get<T>` (`T fn get(this)`): the place read as a value (`x := c`, `print(c)`, `c > 5`),
+//! - `Get<T>` (`T fn get(this)`): the place read as a value (`x := c`, `println(c)`, `c > 5`),
 //! - `Set<T>` (`void fn set(this, T value)`): `c = 5`,
 //! - `AddAssign<T>`, `SubAssign<T>`, `MulAssign<T>`, `DivAssign<T>`, `RemAssign<T>`,
 //!   `BitAndAssign<T>`, `BitOrAssign<T>`, `BitXorAssign<T>`, `ShlAssign<T>`, `ShrAssign<T>`
@@ -244,7 +244,7 @@ impl Checker {
         self.op_sugar = sugar;
     }
 
-    /// `x := c`, `print(c)`, `c > 5` on a type with `Get<T>`: `c.get()`.
+    /// `x := c`, `println(c)`, `c > 5` on a type with `Get<T>`: `c.get()`.
     pub(super) fn op_get(&mut self, e: &Spanned<Expr>, expected: Option<Ty>) -> Option<Ty> {
         let t = self.op_place(e)?;
         if expected.is_some_and(|x| x.base == t || matches!(x.base, Type::Param(_))) {

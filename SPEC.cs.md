@@ -28,11 +28,11 @@ Flint je univerzální staticky typovaný programovací jazyk, který kombinuje:
 
 ```
 void fn main() {
-    print("Ahoj, Flinte!");
+    println("Ahoj, Flinte!");
 }
 
 i32 fn main() {          // varianta: návratová hodnota je návratový kód
-    print("Ahoj, Flinte!");
+    println("Ahoj, Flinte!");
     return 0;
 }
 ```
@@ -63,7 +63,7 @@ Blokové komentáře fungují jako v C#:
 
 Písmena, číslice a `_`, nesmí začínat číslicí. **Velká a malá písmena se rozlišují** (`count`, `Count` a `COUNT` jsou tři různá jména).
 
-Jména vestavěných typů (`i32`, `f64`, `bool`, `string`, ...) jsou rezervovaná: nesmí se jmenovat proměnná, parametr, funkce, struktura ani alias. Proto je `(f32)x` vždy přetypování (§12.1). Jménem struktury, enumu, traitu, aliasu typu ani typového parametru v dosahu se také nesmí jmenovat proměnná, parametr, globální proměnná ani funkce. Proto je i `(Status)n` přetypování (§9.4) a `Point { ... }` vždy hodnota struktury. Stejně jsou rezervovaná jména `Option`, `Some` a `None` (§11.1) a vestavěné funkce `print` a `panic` (§14.4).
+Jména vestavěných typů (`i32`, `f64`, `bool`, `string`, ...) jsou rezervovaná: nesmí se jmenovat proměnná, parametr, funkce, struktura ani alias. Proto je `(f32)x` vždy přetypování (§12.1). Jménem struktury, enumu, traitu, aliasu typu ani typového parametru v dosahu se také nesmí jmenovat proměnná, parametr, globální proměnná ani funkce. Proto je i `(Status)n` přetypování (§9.4) a `Point { ... }` vždy hodnota struktury. Stejně jsou rezervovaná jména `Option`, `Some` a `None` (§11.1) a vestavěné funkce `print`, `println` a `panic` (§12.2, §14.4).
 
 ### 3.3 Klíčová slova
 
@@ -115,7 +115,7 @@ Před hodnotou `&x` / `&mut x` získá adresu a `*p` čte přes ukazatel (kapito
 
 Vestavěné aliasy nejsou (žádné `int` ani `double`) a **nejsou ani implicitní převody**: `i32` a `i64` nejde míchat. Čísla se převádějí výslovně přetypováním, `(i64)x` (§12.1).
 
-**`char`** je `Copy`, `Equatable`, `Comparable` (podle svého čísla: `'a' < 'b'`) a `Printable` (`print(c)` ho vypíše v UTF-8, `c.toString()`). Není to číslo: `(u32)c` dá jeho číslo (do libovolného celočíselného typu; menší typ si nechá dolní bity, `(u8)'\u{1F600}'` je 0), a na `char` jde převést jen `u8`: `(char)b`, `(char)65` (literál je pak `u8`), jako v Rustu. Jiná čísla nemusí být znaky.
+**`char`** je `Copy`, `Equatable`, `Comparable` (podle svého čísla: `'a' < 'b'`) a `Printable` (`println(c)` ho vypíše v UTF-8, `c.toString()`). Není to číslo: `(u32)c` dá jeho číslo (do libovolného celočíselného typu; menší typ si nechá dolní bity, `(u8)'\u{1F600}'` je 0), a na `char` jde převést jen `u8`: `(char)b`, `(char)65` (literál je pak `u8`), jako v Rustu. Jiná čísla nemusí být znaky.
 
 ### 4.2 Další typy
 
@@ -194,7 +194,7 @@ Flint má dva druhy textu, jako Rust `str` a `String`:
 | `String<N>` | vlastní text o nejvýše `N` bajtech | uvnitř hodnoty, bez haldy (`std::heapless`, §17.6) |
 
 ```
-void fn greet(string name) { print("Ahoj, {0}!", name); }   // vezme jakýkoli text
+void fn greet(string name) { println("Ahoj, {0}!", name); }   // vezme jakýkoli text
 
 greet("Eva");                                  // literál
 mut name := own String::from("Jan");           // vlastní text na haldě
@@ -213,7 +213,7 @@ string fn size(i32 n) { return n > 10 ? "velký" : "malý"; }   // literál jde 
 - **Části a bajty, jako v Rustu:** `s.len()` je délka v **bajtech** UTF-8 (`"světe".len()` je 6). `s[a..b]`, `s[a..<b]` a `s[a..$]` dají část textu (`string`, který si půjčuje stejný text); `s[i]` dá bajt jako `u8`. Indexy počítají bajty. Část, která začíná nebo končí uprostřed znaku (`"světe"[0..2]` rozpůlí `ě`), ukončí program chybou *„byte 3 is inside a character"*, index mimo text chybou *„out of bounds"*. Nic z toho není zabudované v překladači: std::core píše `impl Len for string`, `impl Index<Range<usize>> for string` (a ostatní rozsahy) a `impl Index<usize> for string` jako obyčejný kód; `s[a..b]` je `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` je `s[Range { start = a, end = s.len() }]`. Chyba ukazuje do std/core.fl (Flint zatím nemá `#[track_caller]`).
 - **Metody textu** (jako `str` v Rustu), napsané ve std jako traity pro `string` (fungují i na `String` a `String<N>` přes `Deref`): trait `TextExt` ze std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, jeden impl pro každý druh rozsahu; `Option<string>`: `None` mimo text nebo uprostřed znaku, bez pádu), `find(p)` (`Option<usize>`, index bajtu), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (bílé znaky Unicode, jako Rust), `splitAt(i)` (`(string, string)`, uprostřed znaku spadne). Trait `AsciiCase` ze std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` dají nový `String` (mění se jen písmena ASCII, jako `to_ascii_uppercase` v Rustu). Znaky: trait `CharExt` ze std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` a `chars()` přijdou s iterátory.
 - `String` je **v prelude** (§17.2, bez `use`), kromě `--no-heap`; soubor, který deklaruje nebo importuje vlastní `String` (např. `use std::heapless::String;`), používá ten svůj. Hlášky ho nazývají jen `String`.
-- **Bez haldy** (`--no-heap`) jsou `toString()`, `string::format` a `+` na textu chyby (potřebují haldu); hodnoty vypište přímo přes `print("{0} a {1}", a, b)` nebo použijte `String<N>`. Ani hodnota `const`/`static` nemůže vytvořit nový text (při překladu žádná halda není); může držet literál: `const string NAME = "Flint";`.
+- **Bez haldy** (`--no-heap`) jsou `toString()`, `string::format` a `+` na textu chyby (potřebují haldu); hodnoty vypište přímo přes `println("{0} a {1}", a, b)` nebo použijte `String<N>`. Ani hodnota `const`/`static` nemůže vytvořit nový text (při překladu žádná halda není); může držet literál: `const string NAME = "Flint";`.
 
 ---
 
@@ -247,7 +247,7 @@ if (big) {
 } else {
     title = "Small";
 }
-print(title);                  // v pořádku: nastavená na každé cestě
+println(title);                  // v pořádku: nastavená na každé cestě
 
 i32 x;
 x = 1;
@@ -312,7 +312,7 @@ void fn tick() {
 - Staré tvary jsou chyby s nápovědou: globální proměnná bez `const`/`static` (`i32 X = 1;`, `mut i32 x = 0;`), `inline` (teď `const`) a `readonly` (zrušené).
 - **Globální proměnné vždy vlastní svou hodnotu.** `own NAME` a uložení `static` přesouvacího typu jinam (`take(own W)`, `H { s = W }`, `return W` z funkce vracející výpůjčku) jsou chyby: použij `NAME.copy()`. `g = hodnota;` do `static mut` potřebuje vlastněnou hodnotu, stejně jako pole struktury. Lokální proměnná ani parametr se nesmí jmenovat jako globální proměnná, globální proměnná ne jako funkce nebo typ.
 - **`static mut` potřebuje `unsafe`** (jako v Rustu): každé použití `static mut` – čtení, změna, adresa – mimo `unsafe { }` je chyba při překladu s nápovědou na `unsafe`. Každá funkce (a až Flint bude mít vlákna nebo přerušení, i každé vlákno) ji může kdykoli změnit, takže programátor označí místa, kde ověřil, že je to v pořádku. Bezpečný sdílený stav pro vlákna (atomické typy, mutex, hodnota nastavená jednou, data zabalená v typu, který je hlídá) přijde později ze standardní knihovny. `static` a `const` bez `mut` se nemění a `unsafe` nepotřebují.
-- **`static mut` se nikdy nepůjčuje** (jako v Rustu 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (přesouvací typ) a metody (`cur.grow()`, `cur.get()`) jsou chyby při překladu. Uvnitř `unsafe` se její hodnota čte a zapisuje přímo – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (kopie kopírovacího typu), `print(buf)` – nebo přes ukazatel: `p := &mut st; (*p).grow();`. Protože ji nic nemůže držet půjčenou, nemůže se `static mut` změnit pod výpůjčkou.
+- **`static mut` se nikdy nepůjčuje** (jako v Rustu 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (přesouvací typ) a metody (`cur.grow()`, `cur.get()`) jsou chyby při překladu. Uvnitř `unsafe` se její hodnota čte a zapisuje přímo – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (kopie kopírovacího typu), `println(buf)` – nebo přes ukazatel: `p := &mut st; (*p).grow();`. Protože ji nic nemůže držet půjčenou, nemůže se `static mut` změnit pod výpůjčkou.
 - Zatím ne: `static` uvnitř funkcí, bezpečnost `static mut` při vláknech / přerušeních, vracení výpůjčky globální proměnné z funkce, lambda jako hodnota globální proměnné.
 
 ---
@@ -361,7 +361,7 @@ void fn consume(own string s) { ... }
 
 name := "Flint";
 consume(own name);     // name je předané
-print(name);           // CHYBA: `name` was given away and cannot be used any more
+println(name);           // CHYBA: `name` was given away and cannot be used any more
 ```
 
 - `own x` předá hodnotu `x`: parametru `own`, proměnné (`b := own a;`), nebo do pole (`Person { name = own n }`). `own` označuje i volání funkce, která dává novou hodnotu: `own create(...)`, `own b.copy()`.
@@ -395,7 +395,7 @@ Výpůjčka umožňuje používat hodnotu, aniž by ji kód vlastnil. Pro čten�
 Klíčové slovo při volání musí odpovídat definici. Chybějící nebo přebývající slovo je chyba při kompilaci s nápovědou:
 
 ```
-void fn show(string s) { print(s); }
+void fn show(string s) { println(s); }
 void fn increment(mut i32 x) { x = x + 1; }
 
 show(name);              // OK
@@ -406,7 +406,7 @@ show(mut name);          // CHYBA: `show` only reads this argument; `mut` is not
 
 ### 7.2 Používání vypůjčených hodnot
 
-Vypůjčená hodnota se používá úplně stejně jako vlastněná: `print(s)`, `s + "!"`, `p.x`, `p.sum()`. Neexistuje operátor dereference ani `->`.
+Vypůjčená hodnota se používá úplně stejně jako vlastněná: `println(s)`, `s + "!"`, `p.x`, `p.sum()`. Neexistuje operátor dereference ani `->`.
 
 Uvnitř funkce:
 
@@ -482,9 +482,11 @@ own Player fn create(string name) {          // struct Player { String name; i32
 - Funkce `own` vrací novou hodnotu, lokálního vlastníka (`return result;`) nebo výsledek jiné funkce `own` (`return make();`); vrácení vypůjčeného parametru je chyba s nápovědou `x.copy()`.
 - Funkce `mut` vrací parametr `mut` nebo část `mut this` (`return this;`, `return a;`).
 - **`return` neopakuje nic, co už říká hlavička:** za `return` se nepíše `own` ani `mut` (`return this;`, `return p;`, `return Player { ... };`). Kompilátor přesto ověří, že hodnota odpovídá hlavičce. `return mut x;` / `return own x;` je chyba s nápovědou slovo smazat.
-- Při volání jsou `own` a `mut` povinné tam, kde se výsledek uchovává nebo předává dál (`:=`, `=`, argumenty parametrů `own` / `mut`, pole). Chybějící nebo přebývající označení je chyba s nápovědou. Když se výsledek jen čte – vypisuje, porovnává, předává parametru jen ke čtení, používá se jeho pole nebo metoda – označení není potřeba: `print(own_fn())`, `show(create("Jan"))`.
+- Při volání jsou `own` a `mut` povinné tam, kde se výsledek uchovává nebo předává dál (`:=`, `=`, argumenty parametrů `own` / `mut`, pole). Chybějící nebo přebývající označení je chyba s nápovědou. Když se výsledek jen čte – vypisuje, porovnává, předává parametru jen ke čtení, používá se jeho pole nebo metoda – označení není potřeba: `println(own_fn())`, `show(create("Jan"))`.
 - `own` není dovolené u jednoduchých návratových typů (čísla, `bool`, funkce, `copy struct`): ty se vždy kopírují.
-- `mut` u jednoduchého návratového typu (`mut i32 fn`) vrací **místo** hodnoty, do kterého se zapíše: `return this.values[i];`. Je určené pro `indexMut` a `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Použité jako hodnota (`x := c.at(0)`, `print(...)`) se číslo zkopíruje, bez značky. Půjčená jednoduchá hodnota (číslo, `bool`, jednoduchý enum) nikdy nezůstane v proměnné: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` i `mut r := mut *g` jsou chyby překladu. Zapiš do ní přímo na místě (`counts["a"] += 10;`, `*g += 1;`) nebo ji předej parametru `mut i32` (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); taková výpůjčka platí jen po dobu volání.
+- `mut` u jednoduchého návratového typu (`mut i32 fn`) vrací **místo** hodnoty, do kterého se zapíše: `return this.values[i];`. Je určené pro `indexMut` a `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Použité jako hodnota (`x := c.at(0)`, `println(...)`) se číslo zkopíruje, bez značky. Půjčená jednoduchá hodnota (číslo, `bool`, jednoduchý enum) nikdy nezůstane v proměnné: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` i `mut r := mut *g` jsou chyby překladu. Zapiš do ní přímo na místě (`counts["a"] += 10;`, `*g += 1;`) nebo ji předej parametru `mut i32` (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); taková výpůjčka platí jen po dobu volání.
+
+**`Option` s výpůjčkou.** Funkce bez `own`, která vrací `Option<T>` přesunovaného typu, vrací `None` nebo **výpůjčku** hodnoty uvnitř, jako Rustí `Option<&T>`: `Option<Player> fn find(this, string name) { ... return Some(this.items[i]); ... }` a `mut Option<Player> fn findMut(mut this, ...)` vrací `Some(mut this.items[i])` (Rustí `Option<&mut T>`). Volající ho čte jako každý `Option` (`match`, `unwrap()`, `isSome()`, `or(...)`); vazba `Some(p)` je výpůjčka a dokud žije, zdroj se nesmí měnit. `Some(x)` tam musí být místo (pole, prvek, parametr), ne nová hodnota ani lokální proměnná. U kopírovaného typu (`Option<i32> fn get(...)`) je `Option` jen pro čtení kopie jako dosud.
 
 Lifetimy jsou skryté a odvozují se, jako lifetime elision v Rustu. Platí to pro výpůjčky (`Player fn`) i pro výsledky, které výpůjčku jen **nesou** (`string fn`, struktura s polem `string`, `Option<string>`, §7.8):
 
@@ -503,7 +505,7 @@ Lifetimy jsou skryté a odvozují se, jako lifetime elision v Rustu. Platí to p
    ```
    mut text := "hello";
    view := text;
-   print(view);      // poslední použití view
+   println(view);      // poslední použití view
    text += "!";      // OK
    ```
 5. Výpůjčka předaná funkci je půjčená jen na dobu volání. Předat stejnou proměnnou dvakrát s `mut` v jednom volání je chyba.
@@ -523,7 +525,7 @@ t := own token(src);              // t si půjčuje src
 mut list := own List<Token>::new();
 list.push(own t);                 // teď si src půjčuje i list
 drop(own src);                    // chyba: `src` je vypůjčený
-print(list.len());                // ... protože list se tu ještě používá
+println(list.len());                // ... protože list se tu ještě používá
 ```
 
 - Dokud se taková hodnota používá, její zdroj nejde měnit ani předat; výpůjčka trvá do posledního použití jako v §7.7.
@@ -548,9 +550,31 @@ impl Lexer {
 
 - Pořadí se čte jako `&'a mut T` v Rustu: `'a mut Player p` (výpůjčka ke změně s lifetimem `'a`), `own 'a Token t` (vlastněná hodnota, která si půjčuje `'a`). `mut 'a Player p` a `'a own T` jsou chyby s opraveným tvarem. U proměnné je `mut` jako obvykle první: `mut 'a string s = t;`.
 - S lifetimem na výsledku si výsledek půjčuje jen z parametrů se stejným jménem; vrátit cokoli jiného je chyba. Lifetime polí struktury (`'src`) váže výsledek její metody na to, co `this` drží, takže metodu jde volat znovu, zatímco se výsledek používá (`a := lx.next(); b := lx.next();`).
-- Jméno použité v podpisu jen jednou je chyba (nic nesvazuje; zachytí překlepy), pokud to není lifetime struktury. Lifetime na něčem, co si nic nepůjčuje (`'a i32`), je chyba.
+- Jméno použité v podpisu jen jednou je chyba (nic nesvazuje; zachytí překlepy), pokud to není lifetime struktury. Lifetime na parametru nebo výsledku, který si nic nepůjčuje (`'a i32`), je chyba; na poli z pole udělá výpůjčku (§7.10).
 - `'static` je text, který žije po celý běh programu (literál, `const`, `static`): `Result<i32, 'static string> fn parse2(string a, string b)` smí vrátit jen takový text.
 - U lokální proměnné je lifetime povolený, ale zatím nic nepřidává; překladač ho odvodí.
+
+### 7.10 Pole, která si půjčují: `'a Player p;`
+
+Lifetime před typem pole (nebo dat varianty enumu) z něj udělá **výpůjčku**, jako `&'a T` / `&'a mut T` v Rustu; bez něj pole svou hodnotu vlastní:
+
+```
+struct View { 'a Player p; }                 // půjčuje si Player ke čtení (Rust: &'a Player)
+struct Edit { 'a mut Player p; i32 step; }   // půjčuje si ke změně (Rust: &'a mut Player)
+enum Pick { Left('a mut Player), Nobody }
+
+mut pl := own Player { name = own String::from("Ann"), score = 3 };
+v := own View { p = pl };                    // `pl` je vypůjčený, dokud se `v` používá
+mut e := own Edit { p = mut pl, step = 2 };  // půjčeno s `mut`; nic jiného zatím `pl` použít nesmí
+e.p.score += e.step;                         // zapisuje do `pl`; `e` musí být `mut`, jako v Rustu
+e.p = mut other;                             // pole si teď půjčuje `other` (`pl` se nemění)
+```
+
+- Hodnotou pole je místo (proměnná, `this.items[i]`, …), nikdy nová hodnota; pole s výpůjčkou ke změně chce `mut` (`p = mut pl`). Struktura si půjčuje to, co její pole (§7.8), takže platí běžná pravidla: zdroj nejde měnit (výpůjčka ke čtení) ani vůbec použít (výpůjčka `mut`), dokud se struktura používá, a struktura ho nesmí přežít.
+- Čtení `v.p` dá vypůjčenou hodnotu; měnit přes ni (`v.p.score = 1`, `v.p.bump()`, `mut v.p`) jde jen s polem `'a mut` a strukturou, kterou lze měnit (`mut e`, `mut this`, parametr `mut`).
+- Strukturu s výpůjčkou `mut` nejde kopírovat (`.copy()` je chyba, jako `&mut` v Rustu); předává se přes `own`. Struktura s výpůjčkami ke čtení je při kopii zkopíruje.
+- Metoda vrací výpůjčku toho, co si struktura půjčuje: bez lifetimu si výsledek půjčuje `this` (`mut Player fn get(mut this) { return this.p; }`). S lifetimem struktury si půjčuje přímo zdroj a `this` může skončit: `'a mut Player fn intoMut(own this) { return this.p; }`. Jako v Rustu to u struktury s výpůjčkou ke změně chce `own this` (přes `this` / `mut this` by vznikly dvě výpůjčky ke změně).
+- `match` na hodnotě půjčené jen ke čtení dá výpůjčku ke změně uvnitř jen ke čtení (Rustí `&&mut T`).
 
 ---
 
@@ -564,14 +588,14 @@ i32 fn add(i32 a, i32 b) {
 }
 
 void fn log(string text) {
-    print(text);
+    println(text);
 }
 ```
 
 - Tvar: `NávratovýTyp fn jméno(parametry) { tělo }`. `void` se píše explicitně.
 - Parametry: `[mut | own] Typ jméno` (kapitola 7.1). Obyčejný parametr je ve funkci jen ke čtení, i u kopírovacích typů; pro počítání se změněnou kopií si ho zkopírujte do lokální proměnné (`mut n := x;`).
 - `return` je povinný; funkce, která nevrací `void`, musí vracet hodnotu na každé cestě.
-- Vestavěná funkce `print(hodnota)` vypíše hodnotu (čísla, `bool`, text, enumy, pole, n-tice, struktury s `Printable`). S více argumenty je první formátovací text: `print("{0} + {1}", a, b)` (§12.2).
+- Vestavěná funkce `println(hodnota)` vypíše hodnotu (čísla, `bool`, text, enumy, pole, n-tice, struktury s `Printable`). S více argumenty je první formátovací text: `println("{0} + {1}", a, b)` (§12.2).
 - Vestavěná metoda každé hodnoty: `own x.copy()` (nová, nezávislá kopie). Struktura nemůže deklarovat metodu s tímto jménem.
 
 ### 8.2 Typy funkcí a funkce jako hodnoty
@@ -594,7 +618,7 @@ Parametr, jehož funkce dává novou hodnotu, se píše `own T fn() make` (např
 ```
 triple := i32 fn(i32 x) => x * 3;                  // krátký zápis
 check := bool fn(i32 x) => { return x > 0; };      // zápis s blokem
-hello := void fn() => { print("ahoj"); };
+hello := void fn() => { println("ahoj"); };
 ```
 
 Lambda nemůže používat lokální proměnné okolní funkce (zatím bez closure). Volat pojmenované funkce může.
@@ -732,7 +756,7 @@ f64 fn area(Shape s) {
 
 `n` může být libovolného celočíselného typu. Přetypování není dovolené u enumů s daty, mezi dvěma různými enumy a z/na desetinná čísla.
 
-**Výpis a porovnání.** `print(c)` a `c.toString()` (`String`) dají jméno varianty (`Green`) i s daty: `Circle(2.5)`, `Rect { w = 2, h = 3 }`. `==` a `!=` porovnají variantu i data. Obojí funguje, když data jde vypsat / porovnat (ne když varianta obsahuje strukturu nebo funkci).
+**Výpis a porovnání.** `println(c)` a `c.toString()` (`String`) dají jméno varianty (`Green`) i s daty: `Circle(2.5)`, `Rect { w = 2, h = 3 }`. `==` a `!=` porovnají variantu i data. Obojí funguje, když data jde vypsat / porovnat (ne když varianta obsahuje strukturu nebo funkci).
 
 **Pořadí varianty.** Varianty enumu bez dat se počítají od 0 v pořadí, v jakém jsou napsané – nezávisle na jejich číslech:
 
@@ -764,10 +788,10 @@ impl Shape {
 }
 
 s := own Shape::square(2.0);    // funkce enumu: `Enum::jméno(...)`, jako `Point::origin()`
-print(s.area());
+println(s.area());
 
 impl Comparable for Level { i32 fn compare(this, Level other) { return (i32)this - (i32)other; } }
-print(Level::Low < Level::High);   // `<` `>` teď fungují; `impl Printable` / `impl Equatable` nahradí vestavěný výpis / `==`
+println(Level::Low < Level::High);   // `<` `>` teď fungují; `impl Printable` / `impl Equatable` nahradí vestavěný výpis / `==`
 ```
 
 - `Shape::jméno` znamená variantu, když ji enum má, jinak funkci enumu; metoda nebo funkce se jménem varianty (nebo `from`) je chyba. `Shape::square` bez `( )` je funkce jako hodnota.
@@ -789,8 +813,8 @@ N-tice drží pevný počet hodnot, i různých typů, bez deklarace struktury. 
 q, r := divmod(7, 2);       // rozložení do nových proměnných
 _, rest := divmod(9, 4);    // `_` hodnotu zahodí
 t := divmod(7, 2);          // nebo celá n-tice
-print(t.0);                 // prvky jsou `.0`, `.1`, ...
-print(t);                   // (3, 1)
+println(t.0);                 // prvky jsou `.0`, `.1`, ...
+println(t);                   // (3, 1)
 mut a, b := (1, 2);         // `mut` u každého jména zvlášť
 ```
 
@@ -869,10 +893,10 @@ Option<i32> fn findBoth(i32[5] a, i32 x, i32 y) {
 }
 
 match (find(a, 16)) {
-    Some(i) => { print(i); }
-    None => { print("není tam"); }
+    Some(i) => { println(i); }
+    None => { println("není tam"); }
 }
-print(find(a, 42).or(-1));          // hodnota, nebo výchozí
+println(find(a, 42).or(-1));          // hodnota, nebo výchozí
 if (find(a, 8).isSome()) { ... }    // také `isNone()`
 ```
 
@@ -893,11 +917,11 @@ Implicitní převody nejsou; čísla a text se převádějí funkcemi knihovny (
 |--------|----------|
 | `x.toString()` | text tisknutelné hodnoty (`42`, `2.5`, `true`, `Green`, struktura s `Printable`); nový `String` (§4.5) |
 | `i32::parse(text)` | `Result<i32, string>`; funguje pro všechny celočíselné typy, `f32`, `f64` a `bool` (`u8::parse`, `f64::parse`, `bool::parse`) |
-| `string::format(text, hodnoty...)` | nový `String` s doplněnými hodnotami, jako `string.Format` v C# (oddíl 12.2); `print(text, hodnoty...)` stejný text rovnou vypíše |
+| `string::format(text, hodnoty...)` | nový `String` s doplněnými hodnotami, jako `string.Format` v C# (oddíl 12.2); `println(text, hodnoty...)` stejný text rovnou vypíše |
 
 ```
 s := own count.toString();
-print("Skóre: " + score.toString());   // nebo: print("Skóre: {0}", score)
+println("Skóre: " + score.toString());   // nebo: println("Skóre: {0}", score)
 n := i32::parse(vstup).or(0);
 ```
 
@@ -932,9 +956,10 @@ prumer := (f64)soucet / (f64)delka;
 
 ```
 s := own string::format("{0} má {1} let. Ahoj, {0}!", jmeno, vek);
-print("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, panic a out.format berou stejné argumenty
+println("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, panic a out.format berou stejné argumenty
 ```
 
+- **Výstup: `print` a `println`** (jako Rustí `print!` / `println!`). `print(x)` vypíše hodnotu bez konce řádku, `println(x)` ji vypíše a řádek ukončí, samotné `println()` jen ukončí řádek. Obě berou formátovací text s hodnotami (`println("{0} a {1}", a, b)`). Výstup jednoho volání se nikdy nepromíchá s výstupem jiných vláken (zapisuje se pod zámkem standardního výstupu).
 - **Zástupný symbol** `{index[,šířka][:formát]}`. Jednu hodnotu lze použít vícekrát a v libovolném pořadí (`"{1}{0}{1}"`). `{{` a `}}` dávají znaky `{` a `}`.
 - **Šířka** `{0,8}` doplní mezerami na 8 znaků, zarovnáno doprava; `{0,-8}` zarovnáno doleva. Delší text se nikdy neořízne.
 - **Formát** (jen pro čísla; písmena jako v C#, číslo za písmenem je nepovinné):
@@ -952,7 +977,7 @@ print("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, pani
 - Bez formátu se hodnota ukáže přesně jako u `print`: čísla, `bool`, text, enumy, n-tice, pole, řezy a struktury s `Printable`. Funkce a `Result` formátovat nelze (chyba při překladu, stejně jako u `print`).
 - `F`/`N`/`P` zaokrouhlují polovinu od nuly jako .NET (`{0:F2}` z 0.125 → `0.13`); desetinná tečka je vždy `.` a oddělovač `,` (nezávisle na jazyku systému, jako invariantní kultura v C#). NaN a nekonečna dají `NaN`, `Infinity`, `-Infinity`.
 - **Kontrola při překladu**, když je text řetězcový literál: rozbitý zástupný symbol (`{0`, osamělá `}`, `{x}`), neznámý formát, formát, který nesedí k hodnotě (`D`/`X` na desetinné číslo, jakýkoli formát na `string`/`bool`), číslo symbolu bez hodnoty a hodnota, kterou žádný symbol nepoužije – to vše jsou chyby překladu. Když text pochází z proměnné, jsou tytéž problémy chybami za běhu.
-- Výsledek je nový `String`, uchovává se tedy s `own` (jako `x.toString()`); hodnoty se jen čtou. `print(text, hodnoty...)`, `panic(text, hodnoty...)` a `out.format(text, hodnoty...)` (§16.7) formátují stejně, ale `String` nevytvářejí, takže fungují i s `--no-heap`.
+- Výsledek je nový `String`, uchovává se tedy s `own` (jako `x.toString()`); hodnoty se jen čtou. `println(text, hodnoty...)`, `panic(text, hodnoty...)` a `out.format(text, hodnoty...)` (§16.7) formátují stejně, ale `String` nevytvářejí, takže fungují i s `--no-heap`.
 - Zatím nepodporováno: vlastní formáty jako `"0.00"` nebo `"#,##0"`, `C` (měna), `R`, `G` s číslem, výstup podle jazyka systému a interpolace řetězců `$"..."`.
 
 ---
@@ -968,7 +993,7 @@ print("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, pani
     *g += 1;
 }                  // tady g končí: odemčeno
 ```
-- `using (deklarace) { ... }` je tentýž blok, jen má proměnnou v hlavičce, což se lépe čte. Hlavička je jedna deklarace jako u lokální proměnné (`mut g := own DATA.lock()`, `f := own File::open(...)`, `mut p := mut player`, `P t = ...`); proměnná existuje jen uvnitř a končí na `}` (vlastněná hodnota se uklidí, výpůjčka skončí). Uvnitř jde psát členy té proměnné s tečkou na začátku: `.x = 10;`, `.hp++;`, `.heal(5);`, `print(.sum());`. Tečka je povinná (samotné `x` je dál lokální proměnná, na rozdíl od `with` v Pascalu/JavaScriptu) a znamená vždy nejvnitřnější `using`; vnější se dosáhnou jménem. `using` bez jména (`using (DATA.lock())`) nebo `.` na začátku mimo `using` je chyba překladu.
+- `using (deklarace) { ... }` je tentýž blok, jen má proměnnou v hlavičce, což se lépe čte. Hlavička je jedna deklarace jako u lokální proměnné (`mut g := own DATA.lock()`, `f := own File::open(...)`, `mut p := mut player`, `P t = ...`); proměnná existuje jen uvnitř a končí na `}` (vlastněná hodnota se uklidí, výpůjčka skončí). Uvnitř jde psát členy té proměnné s tečkou na začátku: `.x = 10;`, `.hp++;`, `.heal(5);`, `println(.sum());`. Tečka je povinná (samotné `x` je dál lokální proměnná, na rozdíl od `with` v Pascalu/JavaScriptu) a znamená vždy nejvnitřnější `using`; vnější se dosáhnou jménem. `using` bez jména (`using (DATA.lock())`) nebo `.` na začátku mimo `using` je chyba překladu.
 
 ```
 using (mut d := own DATA.lock()) {   // zamčeno do }
@@ -1016,7 +1041,7 @@ for (mut i := 0; i < 10; i++) {
     if (i > 7) {
         break;               // opustí nejvnitřnější cyklus
     }
-    print(i);
+    println(i);
 }
 
 for (mut lo := 0, mut hi := 9; lo < hi; lo++, hi--) { ... }   // víc částí přes `,`
@@ -1041,7 +1066,7 @@ for (;;) { ... }                                              // nekonečný, do
 ```
 foreach (x in a) { total += x; }          // pole nebo slice: x je každý prvek
 foreach (mut x in a) { x *= 2; }          // x mění přímo prvek (a musí být `mut`)
-foreach (p in team[1..$]) { print(p.name); }
+foreach (p in team[1..$]) { println(p.name); }
 foreach (i in 1..10) { ... }              // čísla 1 až 10
 foreach (i in 0..<a.len) { ... }       // 0 až a.len - 1
 foreach (x in list) { ... }               // struktura se `Sliceable`, např. `List<T, N>`
@@ -1127,7 +1152,7 @@ const* const i32 r = &x;   // adresa, jen pro čtení – dovoleno kdekoli
 const* mut i32 w = &mut x; // adresa, přes kterou jde zapisovat (x musí být `mut`)
 unsafe {
     *w = 10;               // zápis přes ukazatel
-    print(*r);             // čtení přes ukazatel: 10
+    println(*r);             // čtení přes ukazatel: 10
 }
 ```
 
@@ -1184,7 +1209,7 @@ struct Buffer { * mut u8 data; i32 length; }
 - `*p` přečte hodnotu, `*p = v;` ji zapíše, dále `*p += 1;`, `(*p)++`, `++(*p)`.
 - Pole struktur a prvky přes ukazatel: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).len`; metody: `(*p).sum()`, `(*p).bump()` (metoda s `mut this` potřebuje ukazatel pro zápis).
 - `*` mimo `unsafe { ... }` je chyba při kompilaci. `unsafe` je potřeba i pro každé použití `static mut` (§5.3). Blok `unsafe` je obyčejný blok (s vlastními proměnnými) a může být uvnitř jakéhokoli příkazu.
-- Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`print(*p)`, `(*p).name.len()`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
+- Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`println(*p)`, `(*p).name.len()`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(* mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
 - `*x` na něčem, co není ukazatel, je chyba („vypůjčená hodnota se používá přímo“), kromě typu s `impl Deref` (`Box`, strážce `Mutex`): tam je `*b` bezpečné a `unsafe` nepotřebuje (§16.7).
 
 ### 15.4 Aritmetika ukazatelů
@@ -1211,7 +1236,7 @@ const* const u8 b = (* const u8)p;   // stejná adresa, čtená po bajtech
 usize a = (usize)p;                  // adresa jako číslo
 v := (* mut void)&mut x;             // např. pro kód v C, který bere `void*`
 unsafe {
-    print(*b);                       // 4 na little-endian stroji
+    println(*b);                       // 4 na little-endian stroji
     const* mut u32 m = (* mut u32)p; // const -> mut: jen uvnitř `unsafe`
 }
 ```
@@ -1257,9 +1282,9 @@ Generický kód se píše jednou pro mnoho typů. Flint se drží Rustu: generic
     return a > b ? a : b;
 }
 
-print(max(3, 7));          // T = i32, zjištěno z argumentů
-print(max("a", "b"));      // T = string
-print(max<f64>(1.5, 2.0)); // T napsané ručně
+println(max(3, 7));          // T = i32, zjištěno z argumentů
+println(max("a", "b"));      // T = string
+println(max<f64>(1.5, 2.0)); // T napsané ručně
 ```
 
 - Typové parametry se píšou do `<...>` hned za jméno. Obvyklá jména jsou velká písmena (`T`, `K`, `V`); nesmí to být jména typů ani traitů.
@@ -1361,7 +1386,7 @@ impl Shape for Circle {
     string fn name(this) { return "circle"; }
 }
 
-void fn describe<S>(S s) where S : Shape { print(s.area()); }
+void fn describe<S>(S s) where S : Shape { println(s.area()); }
 ```
 
 - Impl musí mít přesně metody traitu se stejným příjemcem, parametry a návratovým typem (`Self` nahrazené strukturou). Metody jsou zároveň běžné metody struktury (`c.area()`).
@@ -1399,6 +1424,12 @@ impl<T> Convert<T> for Wrap<T> where T : Copy { T fn convert(this) { return this
 f64 fn twice<X>(X x) where X : Convert<f64> { return x.convert() * 2.0; }
 ```
 
+**Blanket impl.** `impl<T> Trait for T` dá trait každému typu, nebo s `where` každému typu, který má jiné traity, jako blanket impl v Rustu: `impl<T> Describe for T where T : Printable { void fn describe(this) { println("value: {0}", this); } }`, pak `5.describe()`, `"hi".describe()`, i na strukturách a v generickém kódu. Takto lze dát jen trait (`impl<T> T { ... }` je chyba); orphan rule chce, aby trait byl váš. Typ může mít blanket impl i vlastní impl téhož generického traitu s jinými argumenty (`Borrow<T> for T` a `Borrow<string> for String`); volání vybírá podle argumentů traitu, vlastní impl typu má přednost. Omezení: dva blanket impl zatím nemohou mít metodu stejného jména.
+
+**Parametry impl použité jen traitem.** Parametr `impl<...>` se smí objevit jen v argumentech traitu, jako v Rustu: `impl<K, V, Q> Index<Q> for HashMap<K, V> where K : Borrow<Q> where Q : Hash, Equatable` zajistí, že `ages["Bob"]` funguje na `HashMap<String, i32>`. Takový parametr se stane typovým parametrem každé metody toho impl a volí se při každém použití podle argumentů (`Q = string`); číselný literál dostane typ, který `where` dovolí (`m[5]` na `HashMap<u64, V>` je `u64`). Parametr, který nepoužije typ ani argumenty traitu, je chyba, stejně jako druhý impl téhož traitu pro týž typ, který by mohl sedět na stejné argumenty.
+
+**Metoda může vyžadovat trait parametru svého impl**, jako Rust: `bool fn same<Q>(this, Q q) where T : Borrow<Q> where Q : Equatable` v `impl<T> Box2<T>`. Uvnitř metody `T` ten trait má; volání ho zkontroluje s `T` z příjemce a `Q` z argumentů (*"`same` needs `i32 : Borrow<string>` here"*). Smí to jen metoda s vlastními typovými parametry.
+
 **Metody bez `this`.** Metoda traitu nemusí mít `this` (`own Self fn make();`, `i32 fn size();`); impl ji dá jako každou funkci typu a generický kód ji volá na typovém parametru: `own T fn build<T>() where T : Make { return T::make(); }`. (Ve výchozím těle traitu `Self::make()` zatím nejde.)
 
 **Asociované typy.** Trait může nechat typ na každém impl, jako Rust: `type Output;` v traitu (jeho metody používají `Output` nebo `Self::Output`), `type Output = Vec2;` v každém impl (povinně, jako v Rustu, i když to už říká návratový typ metody). Generický kód ho píše `T::Output` (z traitu `T`, který ho má; když ho mají dva traity, je `T::Output` chyba).
@@ -1435,13 +1466,14 @@ Známé výjimky (k revizi): `Copy` a `Enum` přiděluje kompilátor (`copy stru
 | `Iterable` | `X fn iter(this)` (`X` = pole, slice, typ se `Sliceable` nebo `Iterator`) | `foreach (v in x)` prochází `x.iter()` (jen čtení) | – |
 | `Iterator` | `own Option<Item> fn next(mut this)` (`type Item = T;`) | `foreach (v in it)`: `next()` až do `None` (§13.2) | `fs::ReadDir` |
 | `AsRef<T>` | `T fn asRef(this)` (levná výpůjčka jako `T`) | jazyk nic: funkce berou `P path where P : AsRef<Path>` nebo `C data where C : AsRef<u8[]>` (jako Rust) | `string` a `u8[]` jako `u8[]`, každé pole `T[N]` jako `T[]`, `string` jako `string`; ve std i `String`, `List<T>` (jako `T[]`), `Path`, `PathBuf` |
+| `Default` | `own Self fn default()` | jazyk nic: generický kód volá `T::default()`, `entry(k).orDefault()` | čísla (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), pole `T[N]` z nich; v std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (prázdné). Vlastní typy ho píšou ručně (zatím bez `derive`). Rozdíly od Rustu: `Option` ho nemá (je vestavěný a zatím nemůže dostat `impl`) a `i32::default()` zatím nejde volat přímo na vestavěném typu (`T::default()` s `T = i32` funguje) |
 | `Enum` | `usize fn index(this)` (`E::count()` je taky `usize`) a `E::count()`, `E::fromIndex(i)` | pořadí varianty (§9.4) | každý enum bez dat; nikdy přes `impl`. Zahrnuje `Copy`, `Equatable`, `Printable` |
 | `Drop` | `void fn drop(mut this)` | spustí se samo, když vlastník hodnoty skončí | `Box`, `List`, `String` z `std::heap`, `MutexGuard` |
 | `Deref` | `T fn deref(this)` (výpůjčka hodnoty uvnitř) | `.pole` / `.metoda()` dosáhnou na hodnotu uvnitř (automatická dereference), `*b` je ta hodnota | `Box`, `MutexGuard` |
 | `DerefMut` | `mut T fn derefMut(mut this)` (stejné `T`) | změny přes `.pole` / metody s `mut this` / `*b = v`; potřebuje i `Deref` | `Box`, `MutexGuard` |
 | `Index<K>` | `T fn index(this, K key)` | `x[klíč]` s klíčem typu `K` (jeden impl pro každý typ klíče) | – |
 | `IndexMut<K>` | `mut T fn indexMut(mut this, K key)` (stejné `T`) | změny `x[klíč]`; potřebuje i `Index<K>` | – |
-| `Get<T>` | `T fn get(this)` (kopie, `T` je `Copy`) | místo čtené jako hodnota: `x := c`, `print(c)`, `c > 5` | `Atomic` |
+| `Get<T>` | `T fn get(this)` (kopie, `T` je `Copy`) | místo čtené jako hodnota: `x := c`, `println(c)`, `c > 5` | `Atomic` |
 | `Set<T>` | `void fn set(this nebo mut this, T value)` | `c = v` s hodnotou `T` (hodnota samotného typu je dál obyčejné přiřazení) | `Atomic` |
 | `AddAssign<T>`, `SubAssign<T>`, `MulAssign<T>`, `DivAssign<T>`, `RemAssign<T>` | `void fn addAssign(this nebo mut this, T value)` … | `c += v`, `-=`, `*=`, `/=`, `%=`; s celočíselným `T` i `c++;` / `c--;` (jen jako příkazy, nemají hodnotu) | `Atomic` (`AddAssign`, `SubAssign`) |
 | `BitAndAssign<T>`, `BitOrAssign<T>`, `BitXorAssign<T>`, `ShlAssign<T>`, `ShrAssign<T>` | `void fn bitAndAssign(this nebo mut this, T value)`, `bitOrAssign`, `bitXorAssign`, `shlAssign`, `shrAssign` | `c &= v`, `\|=`, `^=`, `<<=`, `>>=` (§14.5) | `Atomic` (první tři) |
@@ -1450,7 +1482,7 @@ Známé výjimky (k revizi): `Copy` a `Enum` přiděluje kompilátor (`copy stru
 | `Add<T>`, `Sub<T>`, `Mul<T>`, `Div<T>`, `Rem<T>`, `BitAnd<T>`, `BitOr<T>`, `BitXor<T>`, `Shl<T>`, `Shr<T>` | `R fn add(this, T other)`, `sub`, `mul`, `div`, `rem`, `bitAnd`, `bitOr`, `bitXor`, `shl`, `shr` | `a + b` s `b` typu `T` dá `R` (kopírovaný typ, nebo `own R fn` pro novou hodnotu přesouvaného typu); `T` je pravá strana | čísla (`Add<i32> for i32`..., `Shl`/`Shr` s libovolným celým číslem), `bool` (`BitAnd<bool>`...) |
 | `Neg`, `Not` | `R fn neg(this)`, `R fn not(this)` | `-a`, `!a` | celá čísla se znaménkem a desetinná (`Neg`), celá čísla a `bool` (`Not`) |
 
-Struktura s `impl Comparable` / `impl Equatable` / `impl Printable` může operátory a `print` používat přímo (`p < q`, `p == q`, `print(p)`, i uvnitř n-tic a polí). Metody existují i na vestavěných typech: `3.compare(5)`, `"a".equals(b)`, `own "x".toString()`. Aritmetické a bitové operátory jdou přes traity `Add`... níže.
+Struktura s `impl Comparable` / `impl Equatable` / `impl Printable` může operátory a `print` používat přímo (`p < q`, `p == q`, `println(p)`, i uvnitř n-tic a polí). Metody existují i na vestavěných typech: `3.compare(5)`, `"a".equals(b)`, `own "x".toString()`. Aritmetické a bitové operátory jdou přes traity `Add`... níže.
 
 **`InnerMut`** („vnitřní měnitelnost“, jako `UnsafeCell` v Rustu, jen trait místo zvláštního typu) je způsob, jak typ řekne, že se mění přes `this`. Je to jediný způsob: žádný typ knihovny nemá práva, která program nemá. Program si může napsat vlastní:
 
@@ -1486,7 +1518,7 @@ impl Printable for Point {
         out.format("({0}, {1})", this.x, this.y);   // nebo out.write(hodnota) pro jednu hodnotu
     }
 }
-print(p);                     // (1, 2)
+println(p);                     // (1, 2)
 t := own p.toString();        // stejný text jako nový `String`
 ```
 
@@ -1497,7 +1529,7 @@ t := own p.toString();        // stejný text jako nový `String`
 ```
 struct File { string name; }
 impl Drop for File {
-    void fn drop(mut this) { print("zavírám {0}", this.name); }
+    void fn drop(mut this) { println("zavírám {0}", this.name); }
 }
 ```
 
@@ -1505,7 +1537,7 @@ impl Drop for File {
 
 ```
 mut b := own Box::new(own Player { name = own String::from("Jan"), hp = 10 });
-print(b.hp);          // b.deref().hp
+println(b.hp);          // b.deref().hp
 b.hp = 20;            // b.derefMut().hp = 20
 b.heal(5);            // b.derefMut().heal(5)  (`heal` má `mut this`)
 foreach (i in b.items) { ... }
@@ -1535,11 +1567,11 @@ impl Index<i32> for Config {           // druhý indexer pro jiný typ klíče
     i32 fn index(this, i32 i) { return this.items[i].value; }
 }
 
-print(cfg["port"].value);   // index
+println(cfg["port"].value);   // index
 cfg["port"].value = 8080;   // indexMut (cfg musí být `mut`)
 cfg["log"].hist.push(5);    // metoda s `mut this`: indexMut
 e := cfg["port"];           // výpůjčka: cfg zůstává vypůjčené, dokud se e používá
-print(cfg[0]);
+println(cfg[0]);
 ```
 
 - Typ může mít jeden `Index<K>` pro každý typ klíče; `x[klíč]` vybere ten, jehož typ klíče odpovídá typu `klíč` (celočíselný literál se hodí k libovolnému celočíselnému klíči, když je jen jeden). Typ klíče bez indexeru je chyba, která vypíše možné typy klíčů.
@@ -1658,7 +1690,7 @@ Uvnitř kompilátoru má věc z modulu celé jméno: `shapes::Circle`, `std::mat
 
 Standardní knihovna je složka `std/` s obyčejnými soubory `.fl` napsanými ve Flintu. Kompilátor ji najde v proměnné prostředí `FLINT_STD`, nebo jako složku `std` vedle programu `flint` či v některé složce nad ním (takže `target/debug/flint` najde `std` svého projektu).
 
-Základní funkce zůstávají **vestavěné** a nepotřebují `use` (prelude): `print`, `panic`, `toString`, `T::parse`, `string::format`, `Result`, `Option`, `copy`, vestavěné traity, a přes prelude `std::prelude` (§17.2) typ `String` z `std::heap` (§4.5; ne s `--no-heap`) a funkce `drop(own x)` z `std::mem` (`std/mem.fl`, ukončí hodnotu hned, §16.7). Soubor, který deklaruje vlastní `drop` nebo `String`, používá ten svůj.
+Základní funkce zůstávají **vestavěné** a nepotřebují `use` (prelude): `print`, `println`, `panic`, `toString`, `T::parse`, `string::format`, `Result`, `Option`, `copy`, vestavěné traity, a přes prelude `std::prelude` (§17.2) typ `String` z `std::heap` (§4.5; ne s `--no-heap`) a funkce `drop(own x)` z `std::mem` (`std/mem.fl`, ukončí hodnotu hned, §16.7). Soubor, který deklaruje vlastní `drop` nebo `String`, používá ten svůj.
 
 `std::math` (`std/math.fl`):
 
@@ -1686,6 +1718,7 @@ Všechny funkce `std::math` jsou `const fn`, takže je jde použít v hodnotách
 |---|---|
 | `std::term` | `start()` (klávesy bez Enteru a bez vypisování, skrytý kurzor; na Windows zapne ANSI barvy a UTF-8), `stop()` (stane se i samo na konci programu, po chybě nebo Ctrl+C), `readKey()` → `Key` (nikdy nečeká: `Key::None`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Escape`, `Space`, `Backspace`, `Tab`, `Char(u8)`), `clear()`, `moveTo(col, row)` (od 0), `write(text)` (bez nového řádku), `flush()`, `color(fg, bg)` s `Color::Default`, `Black` … `White`, `Gray`, `BrightRed` … `BrightWhite`, `resetColor()`, `showCursor(bool)` |
 | `std::time` | `sleep(ms)`, `now()` → `i64` milisekundy hodin, které nikdy nejdou zpět; `Duration`, `SystemTime`, `UNIX_EPOCH` (§17.12) |
+| `std::hash` | `Hash`, `Hasher`, `DefaultHasher` (SipHash-1-3, jako Rust) (§17.13) |
 | `std::random` | `below(n)` → `0 .. n-1`, `between(lo, hi)` (obě včetně), `chance()` → `bool`, `seed(i64)` (pokaždé stejná čísla; bez něj se začíná od hodin). Park–Miller, napsaný ve Flintu; ne pro kryptografii |
 
 `std::term` a `std::time` jsou tenké funkce ve Flintu nad **funkcemi runtime**: standardní knihovna je deklaruje jako `extern "C" … fn flint_term_…;` a volá je v `unsafe`, takže uživatelský kód `unsafe` nepotřebuje. Nativní programy je mají z C runtime (`flint_rt.c`: termios na Linuxu/macOS, `_kbhit`/`_getch`/`Sleep` a režim VT na Windows), interpret má stejné funkce v Rustu. Jen C funkce deklarované v `std` smějí brát `string` (C dostane `const char *p, int64_t n`).
@@ -1705,7 +1738,7 @@ void fn main() {
         h := flint_thread_spawn(work, ptr::nullMut());
         flint_thread_join(h);
     }
-    print(HITS.load(Ordering::SeqCst));     // 1
+    println(HITS.load(Ordering::SeqCst));     // 1
 }
 ```
 
@@ -1723,11 +1756,11 @@ Tyto typy jsou obyčejný kód ve Flintu (`std/heapless.fl`) uložený **přímo
 mut List<i32, 16> temps = own List::new();       // prázdný (nová hodnota, proto `own`)
 list := own List<i32, 8>::of([3, 1, 4]);          // s kopiemi hodnot
 temps.push(21);                                  // plný seznam zastaví program (panic)
-match (temps.tryPush(5)) { Ok(_) => { } Err(v) => { print("plno"); } }   // nebo vrátí hodnotu
+match (temps.tryPush(5)) { Ok(_) => { } Err(v) => { println("plno"); } }   // nebo vrátí hodnotu
 temps[0] = 22; temps[$] += 1;                    // jako pole; index se kontroluje proti délce
-print(temps.len());                              // počet hodnot
+println(temps.len());                              // počet hodnot
 foreach (mut t in temps) { t -= 20; }
-print(total(temps));                             // předání tam, kde se čeká `i32[]`
+println(total(temps));                             // předání tam, kde se čeká `i32[]`
 part := temps[1..$];                             // slice
 ```
 
@@ -1753,9 +1786,9 @@ enum Day { Mon, Tue, Wed, Thu, Fri, Sat, Sun }
 weekend := Set::of([Day::Sat, Day::Sun]);          // Set<Day>
 mut Set<Day> gym = Set::new();
 gym.add(Day::Mon);
-print(weekend.has(Day::Sun));                    // true
-print(weekend.complement());                    // {Mon, Tue, Wed, Thu, Fri}
-foreach (d in gym.union(weekend)) { print(d); }  // v pořadí deklarace
+println(weekend.has(Day::Sun));                    // true
+println(weekend.complement());                    // {Mon, Tue, Wed, Thu, Fri}
+foreach (d in gym.union(weekend)) { println(d); }  // v pořadí deklarace
 ```
 
 | Funkce | Význam |
@@ -1771,7 +1804,7 @@ foreach (d in gym.union(weekend)) { print(d); }  // v pořadí deklarace
 ```
 mut String<16> name = own String::from("Jan");   // delší text než N: panic (`tryFrom` vrátí Result)
 name.append("ek");                               // nevejde se: panic
-print(name.tryAppend("...").isErr());            // nebo Result, nic se nezmění
+println(name.tryAppend("...").isErr());            // nebo Result, nic se nezmění
 greet(name);                                     // půjčí se tam, kde se čte `string`
 ```
 
@@ -1820,6 +1853,42 @@ Pole a metody hodnoty jde používat přímo na `Box` (automatická dereference,
 
 **`List<T>`** – seznam, který roste na haldě (Rustí `Vec`). Má metody seznamu bez haldy `List<T, N>` (§17.6) – `push` a `insert` zastaví program jen při plné haldě – a navíc `withCapacity(n)`; `capacity()` roste (4, 8, 16, ...). `new()` nic nealokuje až do první hodnoty; je to `const fn`, takže funguje `static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());` (i v interpretu). Dokud je část seznamu půjčená (`s := l[0..1]`), seznam se nedá měnit – růst by jeho hodnoty přesunul.
 
+Další metody `List` (jako Rustí `Vec`): `get(i)` / `getMut(i)` → `Option<T>` (výpůjčka, `None` mimo seznam), `first()`, `last()`, `firstMut()`, `lastMut()`, `swap(a, b)`, `swapRemove(i)` (na místo přijde poslední hodnota, rychlé), `truncate(len)`, `reverse()`.
+
+**`HashMap<K, V>`** a **`HashSet<T>`** – jako v Rustu (`use std::heap::{HashMap, HashSet};`). Klíče potřebují `Hash` a `Equatable` (§17.13). Hodnoty leží jedna za druhou a najde je tabulka (otevřené adresování; každá mapa má vlastní klíče hashe).
+
+| `HashMap<K, V>` | Význam |
+|---|---|
+| `new()`, `withCapacity(n)`, `len()`, `isEmpty()`, `clear()` | |
+| `insert(own K key, own V value)` → `own Option<V>` | stará hodnota klíče, nebo `None` |
+| `get(key)` → `Option<V>`, `getMut(key)` → `mut Option<V>` | výpůjčka hodnoty |
+| `containsKey(key)`, `remove(key)` → `own Option<V>`, `removeEntry(key)` → `own Option<KeyValue<K, V>>` | |
+| `getOrInsert(own K key, own V value)` → `mut V` | hodnota; když klíč chybí, nejdřív se vloží `value` |
+| `entry(own K key)` → `own Entry<K, V>` | místo klíče, viz níže |
+| `map[key]` | hodnota; chybějící klíč = panic; `key` je libovolné `Q` s `K : Borrow<Q>` (`ages["Bob"]`) |
+| `foreach (e in map)` | `e.key()`, `e.value` (`KeyValue<K, V>`) |
+| `print`, `==` | `{Bob: 31, Ann: 27}`; stejné klíče se stejnými hodnotami |
+
+`HashSet<T>`: `new()`, `withCapacity(n)`, `len()`, `isEmpty()`, `clear()`, `insert(own T v)` → `bool` (`false`, když tam byla; množina si nechá starou), `contains(v)`, `get(v)` → `Option<T>`, `remove(v)` → `bool`, `take(v)` → `own Option<T>`, `foreach`, `print` (`{a, b}`), `==`.
+
+Hledání bere libovolné `Q`, jako které jde klíč vypůjčit (trait `Borrow<Q>` z std::core, jako Rust): `ages.get("Bob")` funguje na `HashMap<String, i32>`, protože `String` má `Borrow<string>` a hashuje se jako svůj text; každý typ je `Borrow` sám sebe. Rozdíly od Rustu: bez vlastního typového parametru hasheru (`HashMap<K, V, S>`), klíče hashe nejsou ze systému, procházení dává `KeyValue` místo `(&K, &V)`.
+
+`map.entry(key)` (jako v Rustu) najde klíč jednou; mapa zůstává půjčená ke změně, dokud se entry používá. `Entry<K, V>` je `Occupied(OccupiedEntry)` nebo `Vacant(VacantEntry)`:
+
+| | |
+|---|---|
+| `Entry` | `key()`, `orInsert(own V v)` → `'a mut V`, `orDefault()` (s `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
+| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `mut V`, `intoMut()` → `'a mut V`, `insert(own V v)` → `own V` (stará), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
+| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a mut V` |
+
+```
+s := mut stats.entry(own name.copy()).orInsertWith(newStat);   // struktura: mění se přes `s`
+s.count += 1;
+counts.entry(own word.copy()).andModify(inc).orInsert(1);      // číslo: `void fn inc(mut i32 n) { n += 1; }`
+```
+
+Rozdíly od Rustu: `removeEntry` dává `KeyValue` místo `(K, V)` a číslo v mapě nejde změnit přes výpůjčku, kterou vrátí `orInsert` (v Rustu `*map.entry(k).or_insert(0) += 1`): čísla se do proměnné nikdy nepůjčují (§7.5), proto `andModify` nebo parametr `mut`.
+
 **`String`** – text, který roste na haldě (Rustí `String`): `String::new()` (nic nealokuje, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bajty), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`. `String::fromUtf8(bytes)` → `Result<String, Utf8Error>` zkontroluje UTF-8 (`e.validUpTo()`, jako Rust).
 
 **`string` a `String`** (§4.5). Vestavěný `string` je text, který se jen čte (literály, půjčený text), `String` je vlastní text. `String` jde předat každému parametru `string`, který **jen čte** (`void fn greet(string name)` vezme `"Eva"`, `String` i `String<16>`), takže funkce mají brát `string`. Nový text (`toString()`, `string::format`, `+`) je vždy `String`.
@@ -1866,7 +1935,7 @@ Knihovna je **stejná pro všechny procesory**. Nativní překladač převede at
 | `fetchAnd(v, o)`, `fetchOr(v, o)`, `fetchXor(v, o)` → stará hodnota | jen celá čísla a `bool` (`where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>`) |
 | `isLockFree()` | `true` pro číslo (do 64 bitů), `bool`, ukazatel nebo enum bez dat; jiné `T` (např. `copy struct`) se mění pod krátkým vnitřním zámkem runtime |
 
-**Použití jako obyčejná hodnota** (jako v C++): `Atomic` implementuje `Get`, `Set`, `AddAssign`, `SubAssign`, `BitAndAssign`, `BitOrAssign`, `BitXorAssign` (každý se `SeqCst`) a `OneAccessPerStatement` (§16.7), takže `x := c`, `print(c)`, `c = 5`, `c += n`, `c -= n`, `c &= m`, `c |= m`, `c ^= m`, `c++;`, `c--;` jsou každé jedna atomická operace a tentýž `Atomic` dvakrát v jednom příkazu (`c = c + 1`, `c += c`) je chyba: jiné vlákno nebo přerušení ho může mezi tím změnit (klasická past C++). `*=`, `/=`, `%=`, `<<=`, `>>=` nejsou k dispozici (chybí `MulAssign`, `ShlAssign`...); na ně je `compareExchange`.
+**Použití jako obyčejná hodnota** (jako v C++): `Atomic` implementuje `Get`, `Set`, `AddAssign`, `SubAssign`, `BitAndAssign`, `BitOrAssign`, `BitXorAssign` (každý se `SeqCst`) a `OneAccessPerStatement` (§16.7), takže `x := c`, `println(c)`, `c = 5`, `c += n`, `c -= n`, `c &= m`, `c |= m`, `c ^= m`, `c++;`, `c--;` jsou každé jedna atomická operace a tentýž `Atomic` dvakrát v jednom příkazu (`c = c + 1`, `c += c`) je chyba: jiné vlákno nebo přerušení ho může mezi tím změnit (klasická past C++). `*=`, `/=`, `%=`, `<<=`, `>>=` nejsou k dispozici (chybí `MulAssign`, `ShlAssign`...); na ně je `compareExchange`.
 
 **Pořadí paměti.** Jako v Rustu má každá metoda kromě `isLockFree` poslední parametr `Ordering order` (`use std::sync::{Atomic, Ordering};`); je to obyčejný parametr, žádná výchozí hodnota není. Operátory (`x := c`, `c = 5`, `c += 1`, `c++`) vždy používají `SeqCst`; pro jiné pořadí se volá metoda.
 
@@ -1916,7 +1985,7 @@ void fn log(i32 x) {
 own Config fn loadConfig() { ... }
 static LazyLock<Config> CONFIG = own LazyLock::new(loadConfig);
 
-print(CONFIG.level);            // tady proběhne loadConfig(), jen jednou
+println(CONFIG.level);            // tady proběhne loadConfig(), jen jednou
 c := *CONFIG;                   // výpůjčka hodnoty
 x := TABLE[3];                  // `[ ]` dosáhne i na pole uvnitř
 ```
@@ -1947,7 +2016,7 @@ void fn worker() { HITS += 1; }
 void fn main() {
     h := own thread::spawn(worker);   // spustí `worker` v novém vlákně systému
     h.join();                          // počká, až skončí
-    print(HITS.load(Ordering::SeqCst));   // 1
+    println(HITS.load(Ordering::SeqCst));   // 1
 }
 ```
 
@@ -1984,11 +2053,11 @@ void fn main() {
 
     foreach (item in fs::readDir("out").unwrap()) {
         entry := own item.unwrap();
-        print("{0} {1}", entry.fileName(), entry.fileType().isDir());
+        println("{0} {1}", entry.fileName(), entry.fileType().isDir());
     }
     match (fs::readToString("chybi.txt")) {
-        Ok(t) => { print(t); }
-        Err(e) => { print("{0} ({1})", e, e.kind()); }   // No such file or directory (os error 2) (NotFound)
+        Ok(t) => { println(t); }
+        Err(e) => { println("{0} ({1})", e, e.kind()); }   // No such file or directory (os error 2) (NotFound)
     }
 }
 ```
@@ -2025,6 +2094,22 @@ Každý parametr s cestou je generický, `P path where P : AsRef<Path>`, takže 
 
 ---
 
+
+### 17.13 Hashování: `std::hash`
+
+Jako Rustí `std::hash`: `trait Hash { void fn hash<H>(this, mut H state) where H : Hasher; }` – typ předá svá data `Hasher`u; `trait Hasher` má `finish()` → `u64`, `write(u8[])` a výchozí metody `writeU8` ... `writeU64`, `writeUsize`, `writeI8` ... `writeIsize`, `writeLengthPrefix(n)`, `writeStr(s)`. `DefaultHasher` je SipHash-1-3 jako v Rustu: `DefaultHasher::new()` (klíče 0, 0) dává stejná čísla jako Rustí `DefaultHasher::new()`, `DefaultHasher::withKeys(k0, k1)`.
+
+`Hash` mají všechna celá čísla, `bool`, `char`, `string`, `String` (stejně jako jeho text) a pevná pole hashovatelných hodnot. Struktura ho dostane ručně (`derive` zatím není): předá každé pole, které porovnává `==`.
+
+```
+impl Hash for Point {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        this.x.hash(mut state);
+        this.y.hash(mut state);
+    }
+}
+```
+
 ## 18. Implementace
 
 - Kompilátor je napsaný v Rustu a používá knihovny `logos` (lexer), `chumsky` (parser), `ariadne` (chybové hlášky) a `clap` (příkazová řádka).
@@ -2050,7 +2135,7 @@ flint run / flint build        bez souboru: hlavní soubor z flint.toml (18.4)
 - **Inkrementálně:** `build/cache.txt` drží pro každý modul hash zdrojáku, hash rozhraní (signatury jeho funkcí) a hashe rozhraní modulů, které `use`-uje. Modul se překládá znovu jen když se změnil jeho zdroják, chybí jeho `.o`, nebo modul, který používá, změnil rozhraní. Celý program se pořád pokaždé kontroluje; nakonec se slinkují všechny `.o`.
 - **Zatím podporováno (kroky 1–9):** `void fn main()` / `i32 fn main()` (návratový kód), funkce s parametry čísel/`bool` (`T x` se kopíruje, `mut T x` = proměnná volajícího, volání `f(mut x)`) vracející číslo, `bool` nebo `void`, rekurze, volání i mezi moduly (`modul::fn()`); (krok 4) struktury a `copy struct` s metodami (`impl`, `this`/`mut this`/`own this`, `Typ::fn()`), struktury jako parametry a výsledky (`own T fn` nová hodnota, `T fn` výpůjčka), n-tice (`t.0`, `a, b := t;`), pevná pole i 2D, `[v; n]`, indexování s kontrolou mezí, `$`, `.len`, slicy `a[1..3]`/`a[0..<2]` a parametry `i32[]`/`mut i32[]`, `foreach (x in a)`/`foreach (mut x in a)`, `.copy()`, výpůjčky `v := mut p` a jejich přesměrování; (krok 5) enumy s daty i bez dat (`: u8`, výchozí varianta, metody v `impl`), `match` (i `_`, krátké a pojmenované vzory), `(Status)n` a `(u8)s`, `==` a `print` enumů bez dat, `Option<T>` (`Some`/`None`), `Result<T, E>` (`Ok`/`Err`), `try`, `.or()`, `.unwrap()`, `.isSome()`/`.isNone()`/`.isOk()`/`.isErr()` (typ `None`/`Ok`/`Err` se bere z místa, kam hodnota jde); (krok 6) generické funkce, struktury a `impl`, i s číselnými parametry (`Stack<T, usize N>`, `sum<usize N>(i32[N] v)`), typové argumenty napsané nebo odvozené z hodnot, traity s `impl Trait for`, výchozí metody, `Comparable`/`Equatable` u struktur (`<`, `==`); (krok 7) ukazatele v `unsafe`: `&x`, `&mut x`, `&a[i]`, `*p`, zápis `*p = v`, `(*p).x`, `(*p)++`, `p + n`, `p - n`, `p++`, `==`/`!=`, pevné adresy `(* const u32)0x4000`, ukazatele v parametrech, výsledcích a polích struktur (`const* mut u8 buf`, `mut* mut u8 slot` s `f(mut p)`), pole ukazatelů; (krok 8) `string` (textové literály, parametry, výsledky, `==`, `<`, `+`), `String` (`String::from`, `append`, `len()`, `String` půjčený tam, kde se čte `string`), `Box<T>`, `List<T>` (`push`, `pop`, `insert`, `remove`, `clear`, `list[i]`, `list.len()`, výřezy, `foreach`, `List<T>::of`), `impl Drop`, `x.copy()` s novou pamětí na haldě, `toString()`, `string::format`, `print`/`panic` s formátovacím textem, `Printable` s `Writer`, `T::parse(text)`, `Status::from(n)`, výpis a `==` polí, n-tic, enumů s daty, `Option` a `Result`; (krok 9) `const`, `static`, `static mut` (v `unsafe`), `const fn`, typové aliasy, globální hodnoty nastavené před spuštěním `main` (v pořadí modulů), lambdy a funkce jako hodnoty (`f := i32 fn(i32 x) => x * 3;`, funkční parametry), `std::heapless` (`List<T, N>`, `String<N>`, `Set<E>`, `tryPush` …), `E::count()`, `E::fromIndex(i)`, `e.index()`, `[undefined; N]`, `Iterable`/`Sliceable` ve `foreach` a výřezech. Zatím ne: `? :` s hodnotami, které vlastní paměť na haldě. Paměť haldy se bere přes `malloc`; každá vlastněná hodnota se uklidí tam, kde ji uklidí interpret (konec bloku, `return`, `break`, přiřazení nové hodnoty; předaná hodnota se neuklidí dvakrát), ve stejném pořadí, takže `impl Drop` vypíše totéž. `std::heap` se překládá jako samostatný modul (`build/std.heap.o`). Generický kód se přeloží pro každou kombinaci typů v každém modulu, který ho používá (`linkonce_odr`, linker nechá jednu kopii); celočíselné typy do 64 bitů, `f32`, `f64`, `bool`, `char`; lokální proměnné (`x := …`, `i32 x = …`, nastavené později, lokální `const`), `=` a `+=` atd., `++`/`--`, všechny operátory včetně `? :` a zkráceného `&&`/`||`, přetypování; `if`/`else`, `while`, `do … while`, `for`, `foreach (i in a..b)`, `break`, `continue`, `return`; `print` textového literálu, čísla nebo `bool` (stejný výstup jako `flint run`). Přetečení a dělení nulou zastaví program hláškou `runtime error: … (at soubor:řádek:sloupec)` a kódem 1, jako interpret. Malý runtime v C (`build/flint_rt.c`) se přeloží jednou. Cokoli jiného je v `flint build` chyba „… is not yet supported by the native compiler“ (`flint run` pak použije interpret).
 - clang se hledá v `FLINT_CLANG`, pak v PATH, pak (Windows) v `C:\Program Files\LLVM\bin`.
-- **Nepoužitý kód se vynechá:** každá funkce a hodnota se překládá do vlastní sekce (`-ffunction-sections -fdata-sections`) a linker vyhodí ty, které nic nepoužívá (`--gc-sections` na Linuxu a pro čipy, `-dead_strip` na macOS, `/OPT:REF` na Windows s MSVC), jako Rust a C. Standardní knihovna tak stojí jen to, co program volá (program s `print("x")` nemá žádnou z textových metod `std::core`). Zůstanou i nepoužité: funkce a statické proměnné s `#[unsafe(export)]` (může je volat C nebo čip) a vše s `#[unsafe(section(...))]` (`@llvm.used`, jako Rustové `#[used]`). Vstupní bod určuje linker (`ENTRY(...)` ve skriptu linkeru). Startovací kód a vektory přerušení napsané přes `asm(".section ...")` zůstanou, když jejich sekci drží skript linkeru (`KEEP(*(.vectors))`, jako v C), a s nimi i to, kam skáčou. Textové literály sdílejí jednu sekci a zůstávají.
+- **Nepoužitý kód se vynechá:** každá funkce a hodnota se překládá do vlastní sekce (`-ffunction-sections -fdata-sections`) a linker vyhodí ty, které nic nepoužívá (`--gc-sections` na Linuxu a pro čipy, `-dead_strip` na macOS, `/OPT:REF` na Windows s MSVC), jako Rust a C. Standardní knihovna tak stojí jen to, co program volá (program s `println("x")` nemá žádnou z textových metod `std::core`). Zůstanou i nepoužité: funkce a statické proměnné s `#[unsafe(export)]` (může je volat C nebo čip) a vše s `#[unsafe(section(...))]` (`@llvm.used`, jako Rustové `#[used]`). Vstupní bod určuje linker (`ENTRY(...)` ve skriptu linkeru). Startovací kód a vektory přerušení napsané přes `asm(".section ...")` zůstanou, když jejich sekci drží skript linkeru (`KEEP(*(.vectors))`, jako v C), a s nimi i to, kam skáčou. Textové literály sdílejí jednu sekci a zůstávají.
 - **Přepínače:** `--release` překládá s `-O3` do `build/release/` (výchozí je ladicí překlad `-O0 -g` v `build/`); `--target=<triple>` (např. `--target=aarch64-linux-gnu`) překládá pro jinou platformu do `build/<triple>/` (clang potřebuje C knihovnu a linker té platformy). `-o soubor` pojmenuje program.
 - **`flint run`** používá stejnou složku a cache; spustitelný soubor jde do složky překladu (`build/main`, `build/release/main`). Každý soubor programu jiný než `main.fl` má vlastní složku `build/<jméno>/` (i u `flint build`), takže programy jedné složky (jako `examples/`) se navzájem nepřepisují.
 
@@ -2072,7 +2157,7 @@ void fn main() {
     mut p := own Pt { x = 2, y = 3 };
     mut name := own String::from("HOME");
     unsafe {                             // kód v C se nekontroluje: volání jen v `unsafe`
-        print(sqrt(2.0));
+        println(sqrt(2.0));
         grow(&mut p, 10);
         home := own String::fromC(getenv(name.cText()));
     }
@@ -2105,7 +2190,7 @@ extern "C" i32 fn byValue(const* const void a, const* const void b) {
 void fn main() {
     mut i32[5] v = [5, 3, 9, 1, 7];
     unsafe { qsort((* mut void)&mut v, 5, 4, byValue); }
-    print(v);                            // [1, 3, 5, 7, 9]
+    println(v);                            // [1, 3, 5, 7, 9]
 }
 ```
 - `...` na konci parametrů: mohou následovat další argumenty jako u `printf` v C: `extern "C" i32 fn printf(const* const u8 fmt, ...);`, `printf(f.cText(), n, 2.5, s.cText())`. Další argumenty jsou čísla, `bool` nebo ukazatele, rozšířené jako v C (malá celá čísla a `bool` na `int`, `f32` na `double`); text se předává přes `cText()`.
@@ -2130,7 +2215,7 @@ void fn main() {
     mut* mut sql::sqlite3 db = ptr::nullMut();
     mut name := own String::from(":memory:");
     unsafe {
-        print(math::sqrt(2.0));
+        println(math::sqrt(2.0));
         if (sql::sqlite3_open(name.cText(), &mut db) == sql::SQLITE_OK) { ... }
     }
 }
