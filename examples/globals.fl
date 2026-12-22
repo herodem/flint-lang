@@ -37,7 +37,7 @@ void fn main() {
     unsafe {
         println("{0}", counter);
         // A `static mut` is never borrowed: elements are written directly
-        // (a function that needs a borrow gets a pointer: `&mut buffer`).
+        // (a function that needs a borrow gets a pointer: `&raw mut buffer`).
         foreach (i in 0..<DOUBLE) {
             buffer[i] = 1;
         }

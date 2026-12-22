@@ -493,6 +493,9 @@ impl Checker {
         let names: Vec<&str> = params.iter().map(|p| p.0.as_str()).collect();
         let shown = format!("{name}<{}>", names.join(", "));
         let id = register_struct(&shown, s.copy);
+        if s.packed {
+            crate::types::set_packed(id);
+        }
         set_instance(id, id, args.clone());
         self.instances.insert((id, args), id);
         self.struct_ids.insert(name.clone(), id);
@@ -522,6 +525,9 @@ impl Checker {
             return None;
         }
         let id = register_struct(&name, crate::types::struct_is_copy(template));
+        if crate::types::is_packed(template) {
+            crate::types::set_packed(id);
+        }
         set_instance(id, template, args.clone());
         self.instances.insert((template, args), id);
         self.structs.insert(id, StructInfo { name, fields: Vec::new() });

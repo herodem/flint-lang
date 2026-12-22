@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-55";
+const CODEGEN_VERSION: &str = "flint-native-56";
 
 pub struct Options {
     /// Where the executable goes.
@@ -266,6 +266,8 @@ struct Ctx {
     structs: RefCell<HashMap<String, (bool, Vec<(String, Ty)>)>>,
     /// Fields that keep a borrow (`'a Player p;`): stored as the address.
     borrow_fields: HashSet<(String, String)>,
+    /// Structs marked `#[packed]` (without type arguments).
+    packed: HashSet<String>,
     /// Spans of variant data types that keep a borrow.
     borrow_types: HashSet<(usize, usize)>,
     /// Generic structs by name.
@@ -365,6 +367,9 @@ impl Ctx {
             Ty::Func(..) => "ptr".into(),
             Ty::Struct(n) => {
                 let fields: Vec<String> = self.sfields(n).iter().map(|(_, t)| self.ll(t)).collect();
+                if self.packed.contains(&self.template(n)) {
+                    return format!("<{{ {} }}>", fields.join(", "));
+                }
                 format!("{{ {} }}", fields.join(", "))
             }
             Ty::Tuple(items) => {
@@ -864,6 +869,8 @@ struct Gen<'a> {
     /// address, type and the `i1` that says whether it still must be cleaned up.
     temps: Vec<(String, Ty, String)>,
     /// The index of the last element (`$`) of the arrays being indexed, as i64.
+    /// Addresses (LLVM names) that lie in a packed struct.
+    unaligned: HashSet<String>,
     dollars: Vec<String>,
     sig: Sig,
     /// The type the next expression must have, when the place it goes to
@@ -1059,6 +1066,32 @@ impl<'a> Gen<'a> {
         Some((inst, sig))
     }
 
+    /// Follows addresses inside packed structs (`unaligned`): an address
+    /// computed from one is one too. Returns `true` for a `load` or `store` at
+    /// such an address; it must not count on the alignment of its type.
+    fn unaligned_line(&mut self, line: &str) -> bool {
+        if let Some((r, rest)) = line.split_once(" = getelementptr ") {
+            let base = rest.split(", ptr ").nth(1).and_then(|b| b.split(',').next()).unwrap_or("");
+            if rest.starts_with("<{") || self.unaligned.contains(base) {
+                self.unaligned.insert(r.to_string());
+            }
+            return false;
+        }
+        !self.unaligned.is_empty()
+            && (line.starts_with("store ") || line.contains(" = load "))
+            && line.rsplit_once(", ptr ").is_some_and(|(_, a)| self.unaligned.contains(a))
+    }
+
+    /// The value at `addr`, copied to an aligned address when it lies in a packed struct.
+    fn aligned(&mut self, addr: &str, t: &Ty) -> String {
+        if !self.unaligned.contains(addr) {
+            return addr.to_string();
+        }
+        let a = self.alloca(t, "aligned");
+        self.copy_mem(&a, addr, t);
+        a
+    }
+
     fn emit(&mut self, line: &str) {
         if self.terminated {
             // Code after `return`/`break`: a block nothing jumps to.
@@ -1067,6 +1100,9 @@ impl<'a> Gen<'a> {
         }
         self.body.push_str("  ");
         self.body.push_str(line);
+        if self.unaligned_line(line) {
+            self.body.push_str(", align 1");
+        }
         self.body.push('\n');
     }
 
@@ -1135,7 +1171,7 @@ impl<'a> Gen<'a> {
             return "0".into();
         }
         if t.is_mem() {
-            return addr.to_string();
+            return self.aligned(addr, t);
         }
         let r = self.tmp();
         let ll = self.ll(t);
@@ -1256,6 +1292,9 @@ impl<'a> Gen<'a> {
                 for (fname, ft) in self.ctx.sfields(n) {
                     let (_, fe) = fields.iter().find(|(f, _)| f.0 == fname)?;
                     parts.push(format!("{} {}", self.ll(&ft), self.const_value(fe, &ft, decls, depth + 1)?));
+                }
+                if self.ctx.packed.contains(&self.ctx.template(n)) {
+                    return Some(format!("<{{ {} }}>", parts.join(", ")));
                 }
                 Some(format!("{{ {} }}", parts.join(", ")))
             }
@@ -1548,6 +1587,8 @@ impl<'a> Gen<'a> {
         if !self.ctx.needs_drop(t) {
             return;
         }
+        // Out of a packed struct first, like Rust.
+        let addr = &self.aligned(addr, t);
         let name = self.helper("drop", t);
         self.emit(&format!("call void {name}(ptr {addr})"));
     }
@@ -1563,6 +1604,12 @@ impl<'a> Gen<'a> {
     fn deep_copy(&mut self, dst: &str, src: &str, t: &Ty) {
         if !self.ctx.needs_drop(t) {
             self.copy_mem(dst, src, t);
+            return;
+        }
+        if self.unaligned.contains(dst) || self.unaligned.contains(src) {
+            let (s, d) = (self.aligned(src, t), self.alloca(t, "aligned"));
+            self.deep_copy(&d, &s, t);
+            self.copy_mem(dst, &d, t);
             return;
         }
         let name = self.helper("copy", t);
@@ -5050,6 +5097,31 @@ impl<'a> Gen<'a> {
             self.emit(&format!("store volatile {ll} {v}, ptr {p}"));
             return Ok((String::new(), Ty::Void));
         }
+        if (method.0 == "readUnaligned" || method.0 == "writeUnaligned") && !path && self.info.builtins.contains(&(span.start, span.end)) {
+            let (p, pt) = self.expr(recv)?;
+            let Ty::Ptr(elem) = pt else { return self.fail(span, "this pointer") };
+            let value = match args.first() {
+                Some(a) => Some(self.expr_with(a, Some((*elem).clone()))?.0),
+                None => None,
+            };
+            let at = self.tmp();
+            self.emit(&format!("{at} = getelementptr i8, ptr {p}, i64 0"));
+            self.unaligned.insert(at.clone());
+            return Ok(match value {
+                Some(v) => {
+                    self.store(&at, &v, &elem);
+                    (String::new(), Ty::Void)
+                }
+                None => {
+                    // A new value of the caller, cleaned up like the result of a call.
+                    let v = self.load(&at, &elem);
+                    if elem.is_mem() {
+                        self.temp(&v, &elem);
+                    }
+                    (v, *elem)
+                }
+            });
+        }
         if method.0 == "isNull" && !path && self.info.builtins.contains(&(span.start, span.end)) {
             let (v, _) = self.expr(recv)?;
             let r = self.tmp();
@@ -5776,6 +5848,7 @@ fn new_gen<'a>(
         parts: HashMap::new(),
         temps: Vec::new(),
         dollars: Vec::new(),
+        unaligned: HashSet::new(),
         sig: sig.clone(),
         hint: None,
         recv_override: None,
@@ -6268,6 +6341,7 @@ fn interface(program: &Program, project: &Project, file: usize) -> String {
 fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet<usize>, errs: &mut Vec<Diag>) -> Ctx {
     let mut ctx = Ctx {
         structs: RefCell::new(HashMap::new()),
+        packed: program.structs.iter().filter(|s| s.packed).map(|s| s.name.0.clone()).collect(),
         borrow_fields: info.borrow_fields.clone(),
         borrow_types: info.borrow_types.clone(),
         gstructs: HashMap::new(),

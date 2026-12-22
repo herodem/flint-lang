@@ -393,10 +393,10 @@ fn mut_pointer_parameter_changes_the_callers_pointer() {
         r#"
 static mut i32[3] DATA = [1, 2, 3];
 void fn next(mut *const i32 p) { p++; }
-void fn point(mut *mut i32 out) { unsafe { out = &mut DATA[2]; } }
+void fn point(mut *mut i32 out) { out = &raw mut DATA[2]; }
 void fn main() {
     mut *const i32 p;
-    unsafe { p = &DATA[0]; }
+    p = &raw const DATA[0];
     next(mut p);
     next(mut p);
     unsafe { println("{0}", *p); }
@@ -547,7 +547,7 @@ fn pointer_to_pointer_per_level() {
 static mut u8[3] POOL = [0; 3];
 void fn setPtr(*mut *mut u8 pp) {
     unsafe {
-        *pp = &mut POOL[2];
+        *pp = &raw mut POOL[2];
         **pp = 7;
     }
 }
@@ -863,4 +863,41 @@ void fn main() {
 fn check_ok(src: &str) {
     let (ok, _, err) = flint("check", src);
     assert!(ok, "program was rejected:\n{err}");
+}
+
+/// `&x` / `&mut x` must respect active borrows, like in Rust.
+#[test]
+fn address_of_a_lent_variable() {
+    let p = "struct P { i32 x; i32 y; }\nvoid fn two(mut P a, *const i32 b) { a.x = 1; }\n";
+    let main = |body: &str| format!("{p}void fn main() {{ mut a := own P {{ x = 1, y = 2 }}; mut n := [1, 2, 3]; {body} }}");
+    let changing = "because it is lent for changing";
+    let reading = "because it is borrowed";
+    for (body, msg) in [
+        ("m := mut a; *mut P p = &mut a; m.x = 5;", changing),
+        ("m := mut a; p := &a; m.x = 5;", changing),
+        ("m := mut a; p := &a.y; m.x = 5;", changing),
+        ("m := mut a; p := &mut a.y; m.x = 5;", changing),
+        ("r := a; p := &mut a; println(\"{0}\", r.x);", reading),
+        ("r := a; p := &mut a.y; println(\"{0}\", r.x);", reading),
+        ("m := mut n; p := &n[1]; m[0] = 5;", changing),
+        ("s := n[0..1]; p := &mut n[2]; println(\"{0}\", s[0]);", reading),
+        ("two(mut a, &a.y);", changing),
+        ("m := mut a; while (m.x < 5) { p := &a; m.x = m.x + 1; }", changing),
+    ] {
+        check_err(&main(body), &["cannot take", "address of", msg]);
+    }
+    for body in [
+        // The borrow is not used any more.
+        "m := mut a; m.x = 5; p := &mut a; q := &a;",
+        "r := a; println(\"{0}\", r.x); p := &mut a;",
+        // Two readers.
+        "r := a; p := &a; println(\"{0}\", r.x);",
+        // Through the borrow itself.
+        "m := mut a; p := &mut m.x; m.y = 5;",
+        // The pointer itself is not tracked.
+        "p := &mut a; m := mut a; m.x = 5; unsafe { (*p).x = 6; }",
+        "p := &mut a; q := &mut a; r := &a;",
+    ] {
+        check_ok(&main(body));
+    }
 }

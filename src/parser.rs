@@ -1123,7 +1123,8 @@ where
         Mut,
         Try,
         Star,
-        Addr(bool),
+        /// `&` (`mut`, `raw`)
+        Addr(bool, bool),
         Cast(Spanned<String>),
         PtrCast(Spanned<TypeExpr>),
     }
@@ -1152,9 +1153,14 @@ where
     let unary_op = choice((
         cast,
         ptr_cast,
+        // `&raw const x`, `&raw mut x`; `raw` is an ordinary name elsewhere (`&raw`).
+        just(Token::Amp)
+            .ignore_then(select! { Token::Ident(name) if name == "raw" => () })
+            .ignore_then(just(Token::Const).to(false).or(just(Token::Mut).to(true)))
+            .map(|m| Prefix::Addr(m, true)),
         just(Token::Amp)
             .ignore_then(just(Token::Mut).or_not())
-            .map(|m| Prefix::Addr(m.is_some())),
+            .map(|m| Prefix::Addr(m.is_some(), false)),
         just(Token::Minus).to(Prefix::Op(UnOp::Neg)),
         just(Token::Bang).to(Prefix::Op(UnOp::Not)),
         just(Token::Tilde).to(Prefix::Op(UnOp::Tilde)),
@@ -1215,9 +1221,10 @@ where
                     },
                 },
                 Prefix::Star => (Expr::Deref(Box::new(rhs)), span),
-                Prefix::Addr(mutable) => (
+                Prefix::Addr(mutable, raw) => (
                     Expr::AddrOf {
                         mutable,
+                        raw,
                         inner: Box::new(rhs),
                     },
                     span,
@@ -1990,6 +1997,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             name,
             copy: copy.is_some(),
             c_layout: c.is_some(),
+            packed: false,
             generics: generics.unwrap_or_default(),
             wheres,
             fields,
@@ -2549,11 +2557,25 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
     let mut seen: Vec<String> = Vec::new();
     for a in attrs {
         let name = a.name.0.as_str();
-        if !matches!(name, "export" | "section" | "panicHandler") {
-            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]` and `#[panicHandler]`"));
+        if !matches!(name, "export" | "section" | "panicHandler" | "packed") {
+            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]` and `#[packed]`"));
             continue;
         }
         let written = if name == "section" { format!("section(\"{}\")", a.value.clone().unwrap_or_else(|| ".name".into())) } else { name.to_string() };
+        if name == "packed" {
+            if a.is_unsafe {
+                emit(a.span.clone(), "`packed` is not unsafe: write `#[packed]`".to_string());
+            }
+            if a.value.is_some() {
+                emit(a.span.clone(), "`packed` takes no value: `#[packed]`".to_string());
+            }
+            match &mut item {
+                Item::Struct(s) if s.packed => emit(a.span.clone(), "`packed` is written twice".to_string()),
+                Item::Struct(s) => s.packed = true,
+                _ => emit(a.span.clone(), "`#[packed]` is written before a struct: `#[packed] struct Header { u8 kind; u32 size; }`".to_string()),
+            }
+            continue;
+        }
         if name == "panicHandler" {
             if a.is_unsafe {
                 emit(a.span.clone(), "`panicHandler` is not unsafe: write `#[panicHandler]`".to_string());

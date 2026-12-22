@@ -497,6 +497,31 @@ pub fn register_struct(name: &str, copy: bool) -> usize {
     })
 }
 
+thread_local! {
+    /// The structs marked `#[packed]` (also instances of generic ones).
+    static PACKED: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
+}
+
+pub fn set_packed(id: usize) {
+    PACKED.with(|t| t.borrow_mut().insert(id));
+}
+
+pub fn is_packed(id: usize) -> bool {
+    PACKED.with(|t| t.borrow().contains(&id))
+}
+
+/// Whether a value of type `t` needs an address divisible by more than 1, so
+/// inside a packed struct it may lie at a wrong one. A type parameter may be
+/// any type, so it does.
+pub fn needs_alignment(t: Type) -> bool {
+    match t {
+        Type::I8 | Type::U8 | Type::Bool | Type::Void | Type::Unknown => false,
+        Type::Array(id) => needs_alignment(array_info(id).0),
+        Type::Struct(id) => !is_packed(id) && struct_fields(id).into_iter().any(needs_alignment),
+        _ => true,
+    }
+}
+
 pub fn struct_name(id: usize) -> String {
     STRUCTS.with(|table| table.borrow()[id].0.clone())
 }

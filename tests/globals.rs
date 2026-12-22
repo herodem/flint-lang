@@ -316,11 +316,11 @@ void fn main() {
         stats.calls = stats.calls + 1;
         buf[2] = 5;
         // ... a method or a function that needs a borrow gets a pointer.
-        p := &mut stats;
+        p := &raw mut stats;
         (*p).note(7);
         println("{0}", stats.calls);
         println("{0}", stats.last);
-        b := &mut buf;
+        b := &raw mut buf;
         (*b)[0] = 9;
         println("{0}", buf);
         snap := buf;          // a copy of the whole array

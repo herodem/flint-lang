@@ -46,7 +46,7 @@ i32 fn sum(*const i32 values, i32 count) {
 // `mut` in front of a parameter: the caller's pointer variable itself is
 // changed (called with `take(mut slot, ...)`).
 void fn take(mut *mut u8 out, usize offset) {
-    unsafe { out = &mut POOL[offset]; }   // `POOL` is a `static mut`
+    out = &raw mut POOL[offset];   // `POOL` is a `static mut`
 }
 
 void fn main() {

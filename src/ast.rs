@@ -151,6 +151,8 @@ pub struct StructDecl {
     /// `extern "C" struct` – fields laid out like in C, so a pointer to it
     /// can be given to C functions.
     pub c_layout: bool,
+    /// `#[packed]` – no unused bytes between the fields (Rust's `repr(packed)`).
+    pub packed: bool,
     pub generics: Vec<GenericParam>,
     pub wheres: Vec<WhereClause>,
     pub fields: Vec<FieldDecl>,
@@ -960,8 +962,11 @@ pub enum Expr {
         args: VariantArgs,
     },
     /// `&x`, `&mut x`, `&a[i]`, `&p.pos` – the address of a place (a raw pointer).
+    /// `raw`: `&raw const x`, `&raw mut x` – also for a `static mut`, `*p` and
+    /// fields of packed structs.
     AddrOf {
         mutable: bool,
+        raw: bool,
         inner: Box<Spanned<Expr>>,
     },
     /// `*p` – the value a pointer points to (only inside `unsafe`).

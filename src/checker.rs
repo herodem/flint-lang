@@ -272,6 +272,10 @@ enum Access {
     Move,
     Borrow,
     BorrowMut,
+    /// `&x`
+    Addr,
+    /// `&mut x`
+    AddrMut,
 }
 
 /// An active borrow of a local variable (a borrowed field counts as the whole variable).
@@ -465,6 +469,8 @@ struct PlaceInfo {
     /// The place is reached through a field that keeps a borrow
     /// (`e.p.score` with `'a mut Player p;`).
     via_borrow: bool,
+    /// The packed struct the place lies in, so its address may be unaligned.
+    packed: Option<Type>,
 }
 
 /// Saved ownership and borrow state, for branches and loops.
@@ -577,6 +583,10 @@ struct Checker {
     in_callee: bool,
     /// `extern "C"` structs (laid out like in C).
     c_structs: HashSet<String>,
+    /// The next place is only the operand of `&raw const` / `&raw mut`.
+    raw_place: bool,
+    /// The `*p` of `&raw const *p`, which needs no `unsafe`.
+    raw_deref: Option<(usize, usize)>,
     /// Type of every named function (and `Type::name` function), for use as a value.
     fn_types: HashMap<String, Ty>,
     /// Local variables of enclosing functions, inside a lambda.
@@ -921,6 +931,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         c_variadic: program.funcs.iter().filter(|f| f.c_abi && f.variadic).map(|f| f.name.0.clone()).collect(),
         variadic_call: false,
         c_structs: program.structs.iter().filter(|s| s.c_layout).map(|s| s.name.0.clone()).collect(),
+        raw_place: false,
+        raw_deref: None,
         fn_types: HashMap::new(),
         outer_names: HashSet::new(),
         scopes: Vec::new(),
@@ -1773,6 +1785,9 @@ impl Checker {
                     .help(format!("declare them after the name: `struct {name}<{}> where ...`", w.param.0));
             }
             let id = register_struct(name, s.copy);
+            if s.packed {
+                crate::types::set_packed(id);
+            }
             self.struct_names.insert(id, name.clone());
             self.struct_ids.insert(name.clone(), id);
             self.structs.insert(
@@ -3753,7 +3768,7 @@ impl Checker {
                 .label(format!("`{name}` would be {how} here"))
                 .note(decl, "declared here")
                 .help(format!(
-                    "a `static mut` can change at any time, so it is never borrowed (like Rust 2024); read or write its value directly (`{name}[i]`, `{name}.x`, `{name} = ...`), copy it, or take a pointer: `p := &mut {name};` and use `*p` inside `unsafe`"
+                    "a `static mut` can change at any time, so it is never borrowed (like Rust 2024); read or write its value directly (`{name}[i]`, `{name}.x`, `{name} = ...`), copy it, or take a pointer: `p := &raw mut {name};` and use `*p` inside `unsafe`"
                 ));
         }
         let conflict = self
@@ -3762,8 +3777,8 @@ impl Checker {
             .find(|l| {
                 l.target == id
                     && match kind {
-                        Access::Read | Access::Borrow => l.mutable,
-                        Access::Write | Access::Move | Access::BorrowMut => true,
+                        Access::Read | Access::Borrow | Access::Addr => l.mutable,
+                        Access::Write | Access::Move | Access::BorrowMut | Access::AddrMut => true,
                     }
             })
             .cloned();
@@ -3779,6 +3794,8 @@ impl Checker {
                 Access::Write => format!("cannot change `{name}` because {how}"),
                 Access::Move => format!("cannot give away `{name}` because {how}"),
                 Access::Borrow => format!("cannot lend `{name}` because {how}"),
+                Access::Addr => format!("cannot take the address of `{name}` because {how}"),
+                Access::AddrMut => format!("cannot take a writable address of `{name}` because {how}"),
                 Access::BorrowMut if loan.mutable => {
                     format!("cannot lend `{name}` for changing because it is already lent for changing")
                 }
@@ -4106,14 +4123,23 @@ impl Checker {
         if !self.check_part_not_moved(root, &part, span, assign) {
             return None;
         }
-        self.const_global_use(root, span);
+        // `&raw const C` only takes the address of a `static mut` (safe, like Rust).
+        if !std::mem::take(&mut self.raw_place) || self.const_ctx.is_some() {
+            self.const_global_use(root, span);
+        }
         let mut ty = Ty::value(self.vars[root].ty.base);
+        let mut packed = None;
         let mut through_read: Option<String> = None;
         let mut via_borrow = false;
         for (i, seg) in place.path.iter().enumerate() {
+            let of = ty.base;
             ty = match seg {
                 Seg::Field(f) => self.member_or_err(ty, f)?,
                 Seg::Index(i, _) => self.check_index(ty, i)?,
+            };
+            packed = match seg {
+                Seg::Field(f) => self.packed_field(packed, of, &f.0, ty),
+                Seg::Index(..) => packed.filter(|_| matches!(of, Type::Array(_))),
             };
             via_borrow |= ty.is_ref();
             if ty.reference == RefKind::Shared && matches!(seg, Seg::Field(_)) && through_read.is_none() {
@@ -4127,7 +4153,52 @@ impl Checker {
                 .help("let the struct borrow for changing: `'a mut T field;`, and lend the value with `mut`");
             return None;
         }
-        Some(PlaceInfo { root, ty, via_borrow })
+        Some(PlaceInfo { root, ty, via_borrow, packed })
+    }
+
+    /// The packed struct that field `f` (of type `ft`) of a value of type `of`
+    /// lies in; `outer` is the one `of` itself lies in.
+    fn packed_field(&self, outer: Option<Type>, of: Type, f: &str, ft: Ty) -> Option<Type> {
+        if ft.is_ref() {
+            return None; // the borrowed value lies elsewhere
+        }
+        let (mut of, mut outer) = (of, outer);
+        for _ in 0..32 {
+            let Type::Struct(id) = of else { return outer };
+            if self.structs.get(&id).is_some_and(|s| s.fields.iter().any(|x| x.0 == f)) {
+                return if crate::types::is_packed(id) { Some(of) } else { outer };
+            }
+            // Through a wrapper with `Deref`: the value lies elsewhere.
+            of = self.deref_cache.get(&id).copied().flatten()?;
+            outer = None;
+        }
+        None
+    }
+
+    /// The packed struct that the place `e` lies in, also behind a pointer (`(*p).size`).
+    fn packed_expr(&self, e: &Expr) -> Option<Type> {
+        match e {
+            Expr::Field { base, field } => {
+                let of = self.inner_mut_place(&base.0, &mut false)?;
+                let ft = self.member_of(of, &field.0)?;
+                self.packed_field(self.packed_expr(&base.0), of, &field.0, ft)
+            }
+            Expr::Index { base, .. } => {
+                let of = self.inner_mut_place(&base.0, &mut false)?;
+                self.packed_expr(&base.0).filter(|_| matches!(of, Type::Array(_)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reports a borrow or a `&` of a place in a packed struct whose address may
+    /// be wrong for its type. Returns `true` if it is an error.
+    fn unaligned(&mut self, packed: Option<Type>, t: Type, span: &Span, what: &str) -> bool {
+        let Some(p) = packed.filter(|_| crate::types::needs_alignment(t)) else { return false };
+        self.err(span, format!("cannot {what}: it lies in the packed struct `{p}`, so its address may be wrong for `{t}`"))
+            .label(format!("`{t}` needs an aligned address"))
+            .help("take its value or make a copy; for a pointer write `&raw const` / `&raw mut` and use `p.readUnaligned()` / `p.writeUnaligned(v)`");
+        true
     }
 
     /// The first field on the way to place `e` that keeps a borrow only for
@@ -4156,6 +4227,7 @@ impl Checker {
                     root,
                     ty: Ty::value(self.vars[root].ty.base),
                     via_borrow: false,
+                    packed: None,
                 })
             }
             Expr::Field { base, field } => {
@@ -4165,18 +4237,20 @@ impl Checker {
                     root: b.root,
                     ty,
                     via_borrow: b.via_borrow || ty.is_ref(),
+                    packed: self.packed_field(b.packed, b.ty.base, &field.0, ty),
                 })
             }
             Expr::Index { base, index } => {
                 let b = self.expr_place(&base.0)?;
                 if let Some(&out) = self.index_out.get(&(index.1.start, index.1.end)) {
                     // An element reached through an indexer (`index` / `indexMut`).
-                    return Some(PlaceInfo { root: b.root, ty: Ty::value(out), via_borrow: b.via_borrow });
+                    return Some(PlaceInfo { root: b.root, ty: Ty::value(out), via_borrow: b.via_borrow, packed: None });
                 }
                 Some(PlaceInfo {
                     root: b.root,
                     ty: Ty::value(b.ty.base.elem().or_else(|| self.cached_view(b.ty.base))?),
                     via_borrow: b.via_borrow,
+                    packed: b.packed.filter(|_| matches!(b.ty.base, Type::Array(_))),
                 })
             }
             // `*b` on a wrapper with `Deref` (not through a pointer).
@@ -4187,6 +4261,7 @@ impl Checker {
                     root: b.root,
                     ty: Ty::value(self.deref_cache.get(&sid).copied().flatten()?),
                     via_borrow: b.via_borrow,
+                    packed: None,
                 })
             }
             _ => None,
@@ -4308,6 +4383,7 @@ impl Checker {
             self.access(info.root, Access::Read, span);
             return plain(base);
         }
+        self.unaligned(info.packed, base, span, "borrow this value");
         self.borrows.insert((span.start, span.end));
         let root_ty = self.vars[info.root].ty;
         let origins = if info.via_borrow && self.vars[info.root].param.is_some() {
@@ -4969,7 +5045,7 @@ impl Checker {
 
     /// `*p` is allowed only inside `unsafe { ... }`.
     fn require_unsafe(&mut self, span: &Span) {
-        if self.unsafe_depth == 0 {
+        if self.unsafe_depth == 0 && self.raw_deref != Some((span.start, span.end)) {
             self.err(span, "reading or writing through a pointer (`*`) is only allowed inside `unsafe { ... }`")
                 .label("outside of `unsafe`")
                 .help("wrap the code in `unsafe { ... }`: the compiler cannot check that the pointer still points to a live value, so you take care of it");
@@ -5083,6 +5159,8 @@ impl Checker {
             return None;
         }
         let root = self.raw_ptr_root(e)?;
+        let packed = self.packed_expr(e);
+        self.unaligned(packed, t.base, span, "borrow this value");
         self.borrows.insert((span.start, span.end));
         self.access(root, Access::Read, span);
         let origins = if self.vars[root].ty.is_ref() {
@@ -5102,12 +5180,25 @@ impl Checker {
     }
 
     /// `&x`, `&mut x`, `&a[i]`, `&p.pos`, `&(*q).x`
-    fn addr_of(&mut self, mutable: bool, inner: &Spanned<Expr>, span: &Span) -> (Ty, Vec<Origin>) {
-        let amp = if mutable { "&mut" } else { "&" };
+    /// With `raw` (`&raw const x`, `&raw mut x`) like Rust: also in a packed
+    /// struct; a `static mut` and `*p` need no `unsafe`, as nothing is read.
+    fn addr_of(&mut self, mutable: bool, raw: bool, inner: &Spanned<Expr>, span: &Span) -> (Ty, Vec<Origin>) {
+        let amp = match (raw, mutable) {
+            (false, false) => "&",
+            (false, true) => "&mut",
+            (true, false) => "&raw const",
+            (true, true) => "&raw mut",
+        };
         if is_deref_place(&inner.0) {
+            self.raw_deref = (raw && matches!(inner.0, Expr::Deref(_))).then(|| (inner.1.start, inner.1.end));
             let t = self.deref_place_type(inner, mutable);
+            self.raw_deref = None;
             if t.is_unknown() {
                 return unknown();
+            }
+            if !raw {
+                let packed = self.packed_expr(&inner.0);
+                self.unaligned(packed, t.base, span, &format!("take the address of this place with `{amp}`"));
             }
             return plain(intern_ptr(t.base, mutable));
         }
@@ -5125,22 +5216,46 @@ impl Checker {
                     .help("a `const` is put in at every use; declare a `static` to store the value once and take its address");
                 return unknown();
             }
+            // Like Rust 2024: a `static mut` can change at any time, so only `&raw`.
+            if !raw && self.vars[id].global == Some(GlobalKind::Mut) {
+                let decl = self.vars[id].decl.clone();
+                let text = place_string(&place);
+                let gap = if mutable { " " } else { "" };
+                self.err(span, format!("cannot take `{amp}{gap}{text}`: `{}` is a `static mut`", place.root.0))
+                    .label("any function or thread can change it at any time")
+                    .note(decl, "declared here")
+                    .help(format!("write `&raw {} {text}`; it needs no `unsafe`, only using the pointer (`*p`) does", if mutable { "mut" } else { "const" }));
+                return unknown();
+            }
         }
-        let Some(info) = self.resolve_place(&place) else {
+        self.raw_place = raw;
+        let info = self.resolve_place(&place);
+        self.raw_place = false;
+        let Some(info) = info else {
             return unknown();
         };
         if info.ty.is_unknown() {
             return unknown();
+        }
+        if !raw {
+            let gap = if mutable { " " } else { "" };
+            self.unaligned(info.packed, info.ty.base, span, &format!("take the address `{amp}{gap}{}`", place_string(&place)));
         }
         if matches!(info.ty.base, Type::Slice(_)) {
             self.err(span, format!("cannot take the address of a slice `{}`", info.ty.base))
                 .help(format!("point to one of its elements instead, e.g. `{amp} {}[0]`", place_string(&place)));
             return unknown();
         }
-        if mutable {
-            let action = format!("take a writable address `&mut {}`", place_string(&place));
-            self.check_changeable(info.root, span, &action);
+        let raw_static = raw && self.vars[info.root].global == Some(GlobalKind::Mut);
+        if mutable && !raw_static {
+            let action = format!("take a writable address `{amp} {}`", place_string(&place));
+            if !self.check_changeable(info.root, span, &action) {
+                return plain(intern_ptr(info.ty.base, mutable));
+            }
         }
+        // Like Rust: making the pointer uses the variable, so it must not be
+        // lent in a conflicting way now. The pointer itself is not tracked.
+        self.access(info.root, if mutable { Access::AddrMut } else { Access::Addr }, span);
         plain(intern_ptr(info.ty.base, mutable))
     }
 
@@ -5557,6 +5672,10 @@ impl Checker {
                 vt = info.ty.base;
             }
             self.errors.truncate(errors);
+        }
+        if let (Type::Unknown, Some(info)) = (vt, self.expr_place(&value.0)) {
+            // The same for a value that cannot be lent for reading (in a packed struct).
+            vt = info.ty.base;
         }
         if let Type::Enum(id) = vt {
             return self.match_enum(value, arms, span, id);
@@ -7042,7 +7161,7 @@ impl Checker {
                 Some(t) => plain(t),
                 None => self.inc_dec(place, *increment, span),
             },
-            Expr::AddrOf { mutable, inner } => self.addr_of(*mutable, inner, span),
+            Expr::AddrOf { mutable, raw, inner } => self.addr_of(*mutable, *raw, inner, span),
             Expr::PtrCast { ty, inner } => self.ptr_cast(ty, inner, span),
             Expr::Deref(_) => {
                 let t = self.deref_place_type(e, false);
@@ -7333,6 +7452,11 @@ impl Checker {
     fn index_expr(&mut self, whole: &Spanned<Expr>, base: &Spanned<Expr>, index: &Spanned<Expr>, ctx: Ctx) -> (Ty, Vec<Origin>) {
         let bt = self.check_expr(base, None, Ctx::Read);
         self.take_origins();
+        if !matches!(bt.base, Type::Array(_)) {
+            // An indexer or a view of another type borrows the whole value.
+            let packed = self.packed_expr(&base.0);
+            self.unaligned(packed.filter(|_| matches!(bt.base, Type::Struct(_))), bt.base, &base.1, "borrow this value");
+        }
         let Some(elem) = self.check_index(bt, index) else {
             return unknown();
         };
@@ -7732,7 +7856,7 @@ impl Checker {
                 self.access(id, Access::Read, span);
                 (base, Vec::new())
             }
-            Ctx::Bind => self.bind_place(&PlaceInfo { root: id, ty: base, via_borrow: false }, span),
+            Ctx::Bind => self.bind_place(&PlaceInfo { root: id, ty: base, via_borrow: false, packed: None }, span),
             Ctx::Own | Ctx::Return => {
                 if base.is_copy() {
                     self.access(id, Access::Read, span);
@@ -8047,6 +8171,7 @@ impl Checker {
             };
             return (t, Vec::new());
         }
+        self.unaligned(info.packed, info.ty.base, span, &format!("lend `{text}` for changing"));
         let root = info.root;
         let root_ty = self.vars[root].ty;
         if info.via_borrow && self.vars[root].param.is_some() {
@@ -8665,6 +8790,37 @@ impl Checker {
                 }
                 return plain(Type::Void);
             }
+            // `p.readUnaligned()` / `p.writeUnaligned(v)`: like `ptr::read` / `ptr::write`
+            // (a bitwise copy, nothing is cleaned up), but `p` may be any address
+            // (a field of a packed struct, a place in a buffer), like Rust.
+            "readUnaligned" | "writeUnaligned" if !path && matches!(self.peek_type_in(recv, Ctx::Read).base, Type::Ptr(_)) => {
+                let t = self.check_expr(recv, None, Ctx::Read);
+                self.take_origins();
+                self.builtins.insert((span.start, span.end));
+                self.require_unsafe(&method.1);
+                let Some((elem, writable)) = t.base.ptr() else { return unknown() };
+                if method.0 == "readUnaligned" {
+                    if !args.is_empty() {
+                        self.err(span, "`readUnaligned()` takes no arguments");
+                        self.check_args_read(args);
+                    }
+                    return plain(elem);
+                }
+                if !writable {
+                    self.err(&method.1, "`writeUnaligned` needs a pointer through which data may be written (`*mut`)");
+                }
+                if args.len() != 1 {
+                    self.err(span, "`writeUnaligned` takes the value to write: `p.writeUnaligned(v)`");
+                    self.check_args_read(args);
+                } else {
+                    // The value now belongs to the place `p`.
+                    self.own_site(&args[0]);
+                    self.check_expr_expect(&args[0], Ty::value(elem), Ctx::Own);
+                    self.literal_own_check(&args[0], "{}");
+                    self.take_origins();
+                }
+                return plain(Type::Void);
+            }
             "drop" if !path && args.is_empty() => {
                 let t = self.peek_type_in(recv, Ctx::Read);
                 if !t.is_unknown() && crate::types::implements(t.base, "std::core::Drop") {
@@ -9043,6 +9199,10 @@ impl Checker {
                     if !ok {
                         return unknown();
                     }
+                    // Single values are read (copied); others are lent.
+                    if matches!(info.ty.base, Type::Struct(_) | Type::Array(_) | Type::Tuple(_) | Type::Enum(_) | Type::Result(_)) {
+                        self.unaligned(info.packed, info.ty.base, &recv.1, &format!("lend this value to `{m}`"));
+                    }
                     self.const_global_use(info.root, &recv.1);
                     let root_ty = self.vars[info.root].ty;
                     if root_ty.is_ref() {
@@ -9059,7 +9219,11 @@ impl Checker {
                     }
                 }
                 None => {
-                    let (_, o) = self.temp_receiver(recv);
+                    let (t, o) = self.temp_receiver(recv);
+                    if is_deref_place(&recv.0) && matches!(t.base, Type::Struct(_) | Type::Array(_) | Type::Tuple(_) | Type::Enum(_) | Type::Result(_)) {
+                        let packed = self.packed_expr(&recv.0);
+                        self.unaligned(packed, t.base, &recv.1, &format!("lend this value to `{m}`"));
+                    }
                     recv_origins = Self::with_mutability(o, false);
                 }
             },
@@ -9068,7 +9232,9 @@ impl Checker {
                 self.index_for_change(&recv.0);
                 if place.is_none() && is_deref_place(&recv.0) {
                     // `(*p).inc()` – changes the value through a pointer.
-                    self.deref_place_type(recv, true);
+                    let t = self.deref_place_type(recv, true);
+                    let packed = self.packed_expr(&recv.0);
+                    self.unaligned(packed, t.base, &recv.1, &format!("lend this value to `{m}` for changing"));
                     return self.call_with(fn_ty, args, span, what, Vec::new());
                 }
                 let Some(info) = place else {
@@ -9109,6 +9275,7 @@ impl Checker {
                 if !self.check_changeable(info.root, &recv.1, &format!("call `{m}` on `{text}` (it changes `this`)")) {
                     return self.call_with(fn_ty, args, span, what, Vec::new());
                 }
+                self.unaligned(info.packed, info.ty.base, &recv.1, &format!("lend `{text}` to `{m}` for changing"));
                 self.access(info.root, Access::BorrowMut, &recv.1);
                 if self.vars[info.root].ty.reference == RefKind::Mut {
                     recv_origins = Self::with_mutability(self.origins_of(info.root), true);
@@ -10253,7 +10420,7 @@ impl EffectNames<'_> {
             Expr::IncDec { place, .. } => self.place(place, eff),
             Expr::Deref(i) | Expr::PtrCast { inner: i, .. } => self.expr(&i.0, eff),
             Expr::DerefIncDec { target, .. } => self.expr(&target.0, eff),
-            Expr::AddrOf { mutable, inner } => {
+            Expr::AddrOf { mutable, inner, .. } => {
                 self.expr(&inner.0, eff);
                 if *mutable {
                     if let Some(r) = expr_root(&inner.0) {

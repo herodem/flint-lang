@@ -2553,10 +2553,10 @@ impl<'a> Interpreter<'a> {
                 let v = deref(self.eval(recv)?);
                 return Ok(Value::Bool(matches!(v, Value::Ptr(Ptr::Addr(0, _)))));
             }
-            if method.0 == "readVolatile" {
+            if method.0 == "readVolatile" || method.0 == "readUnaligned" {
                 return Ok(deref(self.eval(&(Expr::Deref(Box::new(recv.clone())), span.clone()))?));
             }
-            if method.0 == "writeVolatile" {
+            if method.0 == "writeVolatile" || method.0 == "writeUnaligned" {
                 let v = deref(self.eval(&args[0])?);
                 let (s, path) = self.expr_ref(&(Expr::Deref(Box::new(recv.clone())), span.clone()))?;
                 *at_mut(&mut s.borrow_mut(), &path) = v;

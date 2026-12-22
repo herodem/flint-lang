@@ -334,8 +334,8 @@ void fn tick() {
 - The value of a global (also the start value of a `static mut`) follows the rules for compile-time values (§5.2). A value computed while the program runs (reading a file, asking the user) belongs in a variable in `main` that is passed on. **[OPEN]** a once-initialised global like Rust's `OnceLock` may come later in the standard library.
 - The old forms are errors with a hint: a global without `const`/`static` (`i32 X = 1;`, `mut i32 x = 0;`), `inline` (now `const`) and `readonly` (removed).
 - **Globals always own their values.** `own NAME` and storing a move-type `static` somewhere (`take(own W)`, `H { s = W }`, `return W` from a function returning a borrow) are errors: use `NAME.copy()`. `g = value;` on a `static mut` needs an owned value, like a struct field. A local variable or a parameter cannot have the name of a global, a global not the name of a function or a type.
-- **`static mut` needs `unsafe`** (like Rust): every use of a `static mut` – reading, changing, taking its address – outside `unsafe { }` is a compile error that suggests `unsafe`. Any function (and, once Flint has threads or interrupts, any thread) can change it at any time, so the programmer marks the places where they have checked that this is fine. Safe shared state for threads (atomics, a mutex, a value set once, data wrapped in a type that guards it) will come from the standard library later. `static` and `const` without `mut` never change and need no `unsafe`.
-- **A `static mut` is never borrowed** (like Rust 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (a move type), and methods (`cur.grow()`, `cur.get()`) are compile errors. Inside `unsafe` its value is read and written directly – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (a copy of a copy type), `println("{0}", buf)` – or through a pointer: `p := &mut st; (*p).grow();`. Because nothing can hold a borrow of it, a `static mut` can never change under a borrow.
+- **`static mut` needs `unsafe`** (like Rust): reading or changing a `static mut` outside `unsafe { }` is a compile error that suggests `unsafe`. Only its address (`&raw mut st`) may be taken anywhere. Any function (and, once Flint has threads or interrupts, any thread) can change it at any time, so the programmer marks the places where they have checked that this is fine. Safe shared state for threads (atomics, a mutex, a value set once, data wrapped in a type that guards it) will come from the standard library later. `static` and `const` without `mut` never change and need no `unsafe`.
+- **A `static mut` is never borrowed** (like Rust 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (a move type), and methods (`cur.grow()`, `cur.get()`) are compile errors. Inside `unsafe` its value is read and written directly – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (a copy of a copy type), `println("{0}", buf)` – or through a pointer: `p := &raw mut st; (*p).grow();`. `&st` and `&mut st` (also `&buf[i]`, `&st.x`) are errors inside `unsafe` too: write `&raw const` / `&raw mut` (§15.8). Because nothing can hold a borrow of it, a `static mut` can never change under a borrow.
 - Not yet: `static` inside functions, thread / interrupt safety of `static mut`, returning a borrow of a global from a function, a lambda as the value of a global.
 
 ---
@@ -1192,6 +1192,7 @@ unsafe {
 - Examples: `*const i32`, `*mut u8`, `*mut *const i32` (a pointer to a pointer variable), `*const i32[4]` (a pointer to an array: the `*` applies to everything on its right), `(*mut i32)[4]` (an array of 4 pointers – the parentheses are needed).
 - For a Rust programmer: `let mut pp: *mut *mut i32` is `mut *mut *mut i32 pp`. For a C programmer: `const int *const p` is `*const i32 p`, read in the other direction.
 - `&x` takes the address of a variable, a field or an array element: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (an element of a slice). Taking an address is **safe** and allowed anywhere.
+- Taking an address uses the variable, so it must respect active borrows, like in Rust: `&x` is an error while `x` is lent for changing, `&mut x` while `x` is lent at all, if that borrow is still used later. A field or an element counts as the whole variable (§8). The pointer itself is not tracked after it is made: `p := &mut x; m := mut x;` is allowed.
 - `&` needs something stored in a variable: `&f()` or `&(1 + 2)` is a compile error ("store the value in a variable first"). A `const` has no address.
 - A pointer is a simple value: it is copied (`q := p`), can be stored in variables, fields, arrays and tuples, compared with `==` / `!=`, but not printed.
 - There is no `null`. A pointer variable needs a starting value like every variable; a pointer that may be missing is an `Option<*mut u8>` (§11.1).
@@ -1233,7 +1234,7 @@ struct Buffer { *mut u8 data; i32 length; }
 
 - `*p` reads the value, `*p = v;` writes it, also `*p += 1;`, `(*p)++`, `++(*p)`.
 - Fields and elements through a pointer: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).len`; methods: `(*p).sum()`, `(*p).bump()` (a `mut this` method needs a writable pointer).
-- `*` outside of `unsafe { ... }` is a compile error. `unsafe` is also needed for every use of a `static mut` (§5.3). An `unsafe` block is an ordinary block (with its own variables); it can be nested in any statement.
+- `*` outside of `unsafe { ... }` is a compile error. `unsafe` is also needed to read or change a `static mut` (§5.3). An `unsafe` block is an ordinary block (with its own variables); it can be nested in any statement.
 - A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`println("{0}", *p)`, `(*p).name.len()`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(*mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
 - `*x` on something that is not a pointer is an error ("a borrowed value is used directly"), except on a type with `impl Deref` (`Box`, the guard of a `Mutex`): there `*b` is safe and needs no `unsafe` (§16.7).
 
@@ -1295,6 +1296,36 @@ unsafe {
 - `own a[i]` (outside `unsafe` an error: "an element cannot be taken out of an array") takes the element of a changeable array out; the array must not be read there until a new value is written.
 
 ---
+
+### 15.8 `&raw const` / `&raw mut` and `#[packed]` structs
+
+`&raw const x` gives `*const T`, `&raw mut x` gives `*mut T`, like in Rust. The same rules about borrows, starting values, moves and `mut` apply as for `&x` / `&mut x` (§15.1). They differ in three things:
+
+- **`static mut`**: `&raw mut C` may be written outside `unsafe` too (only the address is taken, nothing is read). `&C` / `&mut C` is always an error, also for fields and elements.
+- **Behind a pointer**: `&raw const *p` needs no `unsafe`; `&raw const (*p).field` does.
+- **Packed structs**: only `&raw` may give the address of a field that may be unaligned.
+
+`raw` is not a keyword: `&raw` is still the address of a variable `raw`.
+
+`#[packed]` before a struct (Rust's `#[repr(packed)]`) leaves out the unused bytes between the fields, e.g. for the header of a file or a network packet:
+
+```
+#[packed]
+copy struct Header { u8 kind; u32 size; }      // 5 bytes, 8 without #[packed]
+
+void fn main() {
+    mut h := Header { kind = 1, size = 70000 };
+    h.size += 1;                               // reading and writing the value works directly
+    p := &raw mut h.size;                      // &mut h.size would be an error
+    unsafe { p.writeUnaligned(p.readUnaligned() + 1); }
+    println("{0}", h.size);                    // 70002
+}
+```
+
+- A field whose type needs alignment cannot be borrowed (`r := h.inner`, `mut h.size`, a slice, a method with `this` on a struct), nor can `&` / `&mut` be taken of it: a compile error. Fields of type `u8`, `i8`, `bool`, arrays of them and other packed structs need no alignment, so everything works there.
+- `p.readUnaligned()` / `p.writeUnaligned(v)` reads and writes through a pointer with any address (Rust's `read_unaligned` / `write_unaligned`), also into a buffer of bytes. Only inside `unsafe`, for every type. Like `ptr::read` / `ptr::write` it is a bitwise copy and nothing is cleaned up: for a type that is not copied (`s := own p.readUnaligned();`, `p.writeUnaligned(own s);`) only one of the two copies may be used afterwards. A plain `*p` at an unaligned address is undefined behavior.
+- A field that owns memory is moved to an aligned place before it is cleaned up, like in Rust.
+- `#[packed]` works together with `copy`, type parameters and `extern "C"` (`#[packed] extern "C" struct` = a `packed` struct in C).
 
 ## 16. Generics and traits
 

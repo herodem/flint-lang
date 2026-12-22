@@ -334,8 +334,8 @@ void fn tick() {
 - Hodnota globální proměnné (i počáteční hodnota `static mut`) se řídí pravidly pro hodnoty známé při překladu (§5.2). Hodnota spočítaná za běhu (načtení souboru, dotaz na uživatele) patří do proměnné v `main`, která se předává dál. **[OTEVŘENÉ]** globální proměnná nastavená jednou za běhu, jako `OnceLock` v Rustu, může přijít později ve standardní knihovně.
 - Staré tvary jsou chyby s nápovědou: globální proměnná bez `const`/`static` (`i32 X = 1;`, `mut i32 x = 0;`), `inline` (teď `const`) a `readonly` (zrušené).
 - **Globální proměnné vždy vlastní svou hodnotu.** `own NAME` a uložení `static` přesouvacího typu jinam (`take(own W)`, `H { s = W }`, `return W` z funkce vracející výpůjčku) jsou chyby: použij `NAME.copy()`. `g = hodnota;` do `static mut` potřebuje vlastněnou hodnotu, stejně jako pole struktury. Lokální proměnná ani parametr se nesmí jmenovat jako globální proměnná, globální proměnná ne jako funkce nebo typ.
-- **`static mut` potřebuje `unsafe`** (jako v Rustu): každé použití `static mut` – čtení, změna, adresa – mimo `unsafe { }` je chyba při překladu s nápovědou na `unsafe`. Každá funkce (a až Flint bude mít vlákna nebo přerušení, i každé vlákno) ji může kdykoli změnit, takže programátor označí místa, kde ověřil, že je to v pořádku. Bezpečný sdílený stav pro vlákna (atomické typy, mutex, hodnota nastavená jednou, data zabalená v typu, který je hlídá) přijde později ze standardní knihovny. `static` a `const` bez `mut` se nemění a `unsafe` nepotřebují.
-- **`static mut` se nikdy nepůjčuje** (jako v Rustu 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (přesouvací typ) a metody (`cur.grow()`, `cur.get()`) jsou chyby při překladu. Uvnitř `unsafe` se její hodnota čte a zapisuje přímo – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (kopie kopírovacího typu), `println("{0}", buf)` – nebo přes ukazatel: `p := &mut st; (*p).grow();`. Protože ji nic nemůže držet půjčenou, nemůže se `static mut` změnit pod výpůjčkou.
+- **`static mut` potřebuje `unsafe`** (jako v Rustu): každé čtení nebo změna `static mut` mimo `unsafe { }` je chyba při překladu s nápovědou na `unsafe`. Jen adresu (`&raw mut st`) jde vzít kdekoli. Každá funkce (a až Flint bude mít vlákna nebo přerušení, i každé vlákno) ji může kdykoli změnit, takže programátor označí místa, kde ověřil, že je to v pořádku. Bezpečný sdílený stav pro vlákna (atomické typy, mutex, hodnota nastavená jednou, data zabalená v typu, který je hlídá) přijde později ze standardní knihovny. `static` a `const` bez `mut` se nemění a `unsafe` nepotřebují.
+- **`static mut` se nikdy nepůjčuje** (jako v Rustu 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (přesouvací typ) a metody (`cur.grow()`, `cur.get()`) jsou chyby při překladu. Uvnitř `unsafe` se její hodnota čte a zapisuje přímo – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (kopie kopírovacího typu), `println("{0}", buf)` – nebo přes ukazatel: `p := &raw mut st; (*p).grow();`. `&st` a `&mut st` (i `&buf[i]`, `&st.x`) jsou chyby i uvnitř `unsafe`: napiš `&raw const` / `&raw mut` (§15.8). Protože ji nic nemůže držet půjčenou, nemůže se `static mut` změnit pod výpůjčkou.
 - Zatím ne: `static` uvnitř funkcí, bezpečnost `static mut` při vláknech / přerušeních, vracení výpůjčky globální proměnné z funkce, lambda jako hodnota globální proměnné.
 
 ---
@@ -1192,6 +1192,7 @@ unsafe {
 - Příklady: `*const i32`, `*mut u8`, `*mut *const i32` (ukazatel na proměnnou s ukazatelem), `*const i32[4]` (ukazatel na pole: `*` platí na všechno napravo od ní), `(*mut i32)[4]` (pole 4 ukazatelů – závorky jsou nutné).
 - Pro programátora v Rustu: `let mut pp: *mut *mut i32` je `mut *mut *mut i32 pp`. Pro programátora v C: `const int *const p` je `*const i32 p`, čteno opačným směrem.
 - `&x` získá adresu proměnné, pole struktury nebo prvku pole: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (prvek slicu). Získat adresu je **bezpečné** a jde to kdekoli.
+- Získat adresu znamená proměnnou použít, takže to musí respektovat platné výpůjčky jako v Rustu: `&x` je chyba, dokud je `x` půjčené pro změnu, `&mut x`, dokud je `x` půjčené jakkoli, pokud se ta výpůjčka ještě později použije. Pole struktury nebo prvek pole se počítá jako celá proměnná (§8). Samotný ukazatel se po vytvoření nesleduje: `p := &mut x; m := mut x;` projde.
 - `&` potřebuje něco uloženého v proměnné: `&f()` nebo `&(1 + 2)` je chyba při kompilaci („nejdřív hodnotu ulož do proměnné“). `const` adresu nemá.
 - Ukazatel je jednoduchá hodnota: kopíruje se (`q := p`), jde ho uložit do proměnných, polí struktur, polí a n-tic, porovnat pomocí `==` / `!=`, ale ne vypsat.
 - `null` neexistuje. Proměnná s ukazatelem potřebuje počáteční hodnotu jako každá proměnná; ukazatel, který může chybět, je `Option<*mut u8>` (§11.1).
@@ -1233,7 +1234,7 @@ struct Buffer { *mut u8 data; i32 length; }
 
 - `*p` přečte hodnotu, `*p = v;` ji zapíše, dále `*p += 1;`, `(*p)++`, `++(*p)`.
 - Pole struktur a prvky přes ukazatel: `(*p).x`, `(*p).x = 5;`, `(*row)[2]`, `(*p).len`; metody: `(*p).sum()`, `(*p).bump()` (metoda s `mut this` potřebuje ukazatel pro zápis).
-- `*` mimo `unsafe { ... }` je chyba při kompilaci. `unsafe` je potřeba i pro každé použití `static mut` (§5.3). Blok `unsafe` je obyčejný blok (s vlastními proměnnými) a může být uvnitř jakéhokoli příkazu.
+- `*` mimo `unsafe { ... }` je chyba při kompilaci. `unsafe` je potřeba i pro každé čtení a změnu `static mut` (§5.3). Blok `unsafe` je obyčejný blok (s vlastními proměnnými) a může být uvnitř jakéhokoli příkazu.
 - Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`println("{0}", *p)`, `(*p).name.len()`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(*mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
 - `*x` na něčem, co není ukazatel, je chyba („vypůjčená hodnota se používá přímo“), kromě typu s `impl Deref` (`Box`, strážce `Mutex`): tam je `*b` bezpečné a `unsafe` nepotřebuje (§16.7).
 
@@ -1295,6 +1296,36 @@ unsafe {
 - `own a[i]` (mimo `unsafe` chyba „an element cannot be taken out of an array“) vyjme prvek z měnitelného pole; to místo se nesmí číst, dokud se do něj nezapíše nová hodnota.
 
 ---
+
+### 15.8 `&raw const` / `&raw mut` a `#[packed]` struktury
+
+`&raw const x` dá `*const T`, `&raw mut x` dá `*mut T`, jako v Rustu. Platí pro ně stejná pravidla o půjčení, počáteční hodnotě, předání a `mut` jako pro `&x` / `&mut x` (§15.1). Liší se ve třech věcech:
+
+- **`static mut`**: `&raw mut C` jde napsat i mimo `unsafe` (jen se vezme adresa, nic se nečte). `&C` / `&mut C` je vždy chyba, i pro pole struktury a prvky.
+- **Za ukazatelem**: `&raw const *p` nepotřebuje `unsafe`; `&raw const (*p).pole` ano.
+- **Packed struktury**: jen `&raw` smí dát adresu pole, které nemusí být zarovnané.
+
+`raw` není klíčové slovo: `&raw` je dál adresa proměnné `raw`.
+
+`#[packed]` před strukturou (v Rustu `#[repr(packed)]`) vynechá volná místa mezi poli, např. pro hlavičku souboru nebo síťového paketu:
+
+```
+#[packed]
+copy struct Header { u8 kind; u32 size; }      // 5 bajtů, bez #[packed] 8
+
+void fn main() {
+    mut h := Header { kind = 1, size = 70000 };
+    h.size += 1;                               // čtení a zápis hodnoty funguje přímo
+    p := &raw mut h.size;                      // &mut h.size by byla chyba
+    unsafe { p.writeUnaligned(p.readUnaligned() + 1); }
+    println("{0}", h.size);                    // 70002
+}
+```
+
+- Pole, jehož typ potřebuje zarovnání, nejde půjčit (`r := h.inner`, `mut h.size`, slice, metoda s `this` na struktuře) ani z něj vzít `&` / `&mut`: chyba při kompilaci. Pole s typy `u8`, `i8`, `bool`, jejich pole a jiné packed struktury zarovnání nepotřebují, takže u nich jde všechno.
+- `p.readUnaligned()` / `p.writeUnaligned(v)` čte a zapisuje přes ukazatel s libovolnou adresou (v Rustu `read_unaligned` / `write_unaligned`), i do bufferu bajtů. Jen uvnitř `unsafe`, pro každý typ. Jako `ptr::read` / `ptr::write` jde o bitovou kopii, nic se neuklízí: u typu, který se nekopíruje (`s := own p.readUnaligned();`, `p.writeUnaligned(own s);`), smí být dál použita jen jedna z obou kopií. Obyčejné `*p` na nezarovnané adrese je nedefinované chování.
+- Pole, které vlastní paměť, se před úklidem přesune na zarovnané místo, jako v Rustu.
+- `#[packed]` jde spojit s `copy`, s typovými parametry i s `extern "C"` (`#[packed] extern "C" struct` = `packed` struktura v C).
 
 ## 16. Generika a traity
 
