@@ -332,3 +332,90 @@ void fn main() {
         &["`D` has the trait `Drop`, so it is cleaned up as a whole"],
     );
 }
+
+#[test]
+fn return_gives_a_field_away() {
+    runs(
+        &format!("{HOLDER}
+struct Cell<T> {{ T value; }}
+impl<T> Cell<T> {{
+    own Cell<T> fn new(own T value) {{ return Cell<T> {{ value = own value }}; }}
+    own T fn intoInner(own this) {{ return this.value; }}
+}}
+struct Loud {{ String s; }}
+impl Drop for Loud {{ void fn drop(mut this) {{ println(\"drop {{0}}\", this.s); }} }}
+struct Pair {{ Loud a; Loud b; }}
+own Loud fn loud(string s) {{ return Loud {{ s = own String::from(s) }}; }}
+own Pair fn pair(string a, string b) {{ return Pair {{ a = own loud(a), b = own loud(b) }}; }}
+impl Pair {{
+    own Loud fn first(own this) {{ return this.a; }}
+    own (Loud, Loud) fn swap(own this) {{ return (this.b, this.a); }}
+    own Option<Loud> fn maybe(own this, bool yes) {{
+        if (yes) {{ return Some(this.b); }}
+        return None;
+    }}
+}}
+own String fn deep(own Holder h) {{ return h.a.s; }}
+void fn main() {{
+    c := own Cell<i32>::new(5);
+    println(\"{{0}}\", c.intoInner());
+    s := own Cell<String>::new(own String::from(\"text\"));
+    t := own s.intoInner();
+    println(\"{{0}}\", t);
+    println(\"{{0}}\", deep(own holder(\"A\")));
+    {{ f := own pair(\"a\", \"b\").first(); println(\"got {{0}}\", f.s); }}
+    {{ x := own pair(\"c\", \"d\").swap(); println(\"got {{0}} {{1}}\", x.0.s, x.1.s); }}
+    {{ m := own pair(\"e\", \"f\").maybe(true); println(\"{{0}}\", m.isSome()); }}
+    {{ n := own pair(\"g\", \"h\").maybe(false); println(\"{{0}}\", n.isSome()); }}
+}}"),
+        "5\ntext\nA\ndrop b\ngot a\ndrop a\ngot d c\ndrop d\ndrop c\ndrop e\ntrue\ndrop f\ndrop g\ndrop h\nfalse",
+    );
+}
+
+#[test]
+fn return_of_a_field_that_cannot_be_given_away() {
+    let types = "
+struct N { String s; }
+struct P { N a; N b; }
+struct Q { P[2] ps; }
+struct D { N a; }
+impl Drop for D { void fn drop(mut this) {} }
+struct W { P p; }
+impl Deref for W { type Target = P; P fn deref(this) { return this.p; } }
+void fn main() {}
+";
+    for (f, msg) in [
+        ("impl P { own N fn f(this) { return this.a; } }", "cannot give away `this.a`: `this` is only borrowed"),
+        ("impl P { own N fn f(mut this) { return this.a; } }", "cannot give away `this.a`: `this` is only borrowed"),
+        ("own N fn f(P p) { return p.a; }", "return a copy: `return p.a.copy();`"),
+        ("own N fn f(own P p) { return own p.a; }", "`own` is not written at `return`"),
+        ("own N fn f(own Q q) { return q.ps[0].a; }", "it is inside an array or behind a pointer"),
+        ("own N fn f(own D d) { return d.a; }", "`D` has the trait `Drop`, so it is cleaned up as a whole"),
+        ("own N fn f(own W w) { return w.a; }", "`W` only lends it through `Deref`"),
+        ("void fn f(own W w) { v := own w.a; }", "cannot give away `w.a`: `W` only lends it through `Deref`"),
+        ("impl N { void fn eat(own this) {} } void fn f(own W w) { w.a.eat(); }", "`W` only lends it through `Deref`"),
+        ("own (N, N) fn f(own P p) { return (p.a, p.a); }", "`p.a` was given away and cannot be used any more"),
+    ] {
+        check_err(&format!("{types}{f}\n"), &[msg]);
+    }
+}
+
+#[test]
+fn a_tuple_taken_apart_is_cleaned_up_once() {
+    runs(
+        r#"
+struct Loud { String s; }
+impl Drop for Loud { void fn drop(mut this) { println("drop {0}", this.s); } }
+own Loud fn loud(string s) { return Loud { s = own String::from(s) }; }
+own (Loud, i32, Loud) fn two(string a, string b) { return (own loud(a), 7, own loud(b)); }
+own (String, String) fn texts() { return (own String::from("x"), own String::from("y")); }
+void fn main() {
+    { a, n, b := own two("a", "b"); println("{0} {1} {2}", a.s, n, b.s); }
+    { _, _, c := own two("u", "c"); println("kept {0}", c.s); }
+    { t := own two("d", "e"); d, _, _ := own t; println("kept {0}", d.s); }
+    for (mut i := 0; i < 2; i++) { x, _ := own texts(); println("{0}", x); }
+    { mut p, _, q := own two("f", "g"); p = own loud("h"); println("{0} {1}", p.s, q.s); }
+}"#,
+        "a 7 b\ndrop b\ndrop a\ndrop u\nkept c\ndrop c\ndrop e\nkept d\ndrop d\nx\nx\ndrop f\nh g\ndrop g\ndrop h",
+    );
+}

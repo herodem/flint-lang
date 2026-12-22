@@ -3,21 +3,5 @@ use std::heap::List;
 
 
 void fn main() {
-    mut List<i32> l = own List<i32>::new();
-    for (mut i32 i = 1; i < 11; i++)
-    {
-        l.push(i);
-    }
-    //
-    mut Option<i32> o = l.getMut(1);
-    match (o)
-    {
-        Option::Some(v)=> { v = 100; }
-        _=> {}
-    }
-    l.remove(5);
-    //
-    foreach (x in l) {
-        println("{0}", x);
-    }
+    return;
 }

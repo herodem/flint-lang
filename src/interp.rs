@@ -1246,10 +1246,17 @@ impl<'a> Interpreter<'a> {
                     unreachable!("checker guarantees a tuple")
                 };
                 let scope = self.scopes.last_mut().unwrap();
+                let mut unnamed = Vec::new();
                 for ((_, name), v) in names.iter().zip(items) {
                     if name.0 != "_" {
                         scope.insert(name.0.clone(), slot(v));
+                    } else {
+                        unnamed.push(v);
                     }
+                }
+                // Nobody keeps the elements taken as `_`: they are cleaned up at once.
+                for v in unnamed {
+                    self.drop_value(v, &value.1)?;
                 }
             }
             Stmt::Match { value, arms } => {
@@ -1933,9 +1940,9 @@ impl<'a> Interpreter<'a> {
                 *at_mut(&mut s.borrow_mut(), &path) = Value::Void;
                 Ok(v)
             }
-            // `own p.name` takes the field out; `p` no longer cleans it up.
-            Expr::Own(inner) if matches!(inner.0, Expr::Field { .. }) && self.info.moves.contains(&(inner.1.start, inner.1.end)) => {
-                let (s, path) = self.expr_ref(inner)?;
+            // `own p.name` and `return p.name` take the field out; `p` no longer cleans it up.
+            Expr::Field { .. } if self.info.moves.contains(&(span.start, span.end)) => {
+                let (s, path) = self.expr_ref(e)?;
                 let v = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), Value::Void);
                 Ok(deref(v))
             }

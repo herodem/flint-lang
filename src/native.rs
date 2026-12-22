@@ -1684,13 +1684,18 @@ impl<'a> Gen<'a> {
             Stmt::LetTuple { names, value } => {
                 let (addr, t) = self.expr(value)?;
                 let Ty::Tuple(items) = t else { return self.fail(&value.1, "this value") };
-                let tl = self.ll(&Ty::Tuple(items.clone()));
+                let whole = Ty::Tuple(items.clone());
+                let tl = self.ll(&whole);
+                // The names own the elements now, not the tuple.
+                self.claim(&addr, &whole);
+                let mut unnamed = Vec::new();
                 for (i, ((_, name), it)) in names.iter().zip(&items).enumerate() {
-                    if name.0 == "_" {
-                        continue;
-                    }
                     let a = self.tmp();
                     self.emit(&format!("{a} = getelementptr {tl}, ptr {addr}, i32 0, i32 {i}"));
+                    if name.0 == "_" {
+                        unnamed.push((a, it));
+                        continue;
+                    }
                     if it.is_mem() {
                         let var = self.declare_mem(&name.0, it);
                         self.bind_mem(&var, &a, false);
@@ -1699,6 +1704,10 @@ impl<'a> Gen<'a> {
                         let slot = self.declare(&name.0, it);
                         self.store(&slot, &v, it);
                     }
+                }
+                // Nobody keeps the elements taken as `_`.
+                for (a, it) in unnamed {
+                    self.drop_at(&a, it);
                 }
             }
             Stmt::Asm { template, operands } => self.inline_asm(template, operands)?,
@@ -4203,7 +4212,10 @@ impl<'a> Gen<'a> {
             }
             Expr::Field { base, field } if !self.info.builtins.contains(&(e.1.start, e.1.end)) => {
                 let (b, t) = self.addr_of(base)?;
-                self.field_addr(&b, &t, field)
+                let r = self.field_addr(&b, &t, field)?;
+                // `own p.name`, `return p.name`: the field is given away.
+                self.part_moved(e);
+                Ok(r)
             }
             Expr::Index { base, index } if self.info.index_calls.contains_key(&(index.1.start, index.1.end)) => {
                 let (b, t) = self.addr_of(base)?;
@@ -4309,11 +4321,6 @@ impl<'a> Gen<'a> {
             Expr::Field { .. } | Expr::Index { .. } => {
                 let (a, t) = self.addr_of(e)?;
                 Ok((self.load(&a, &t), t))
-            }
-            Expr::Own(inner) if matches!(inner.0, Expr::Field { .. }) => {
-                let r = self.expr_with(inner, hint)?;
-                self.part_moved(inner);
-                Ok(r)
             }
             Expr::Own(inner) | Expr::MutOf(inner) => self.expr_with(inner, hint),
             Expr::MutRef(place) => {

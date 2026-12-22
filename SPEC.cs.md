@@ -388,7 +388,7 @@ println("{0}", name);           // CHYBA: `name` was given away and cannot be us
 ```
 
 - `own x` předá hodnotu `x`: parametru `own`, proměnné (`b := own a;`), nebo do pole (`Person { name = own n }`). `own` označuje i volání funkce, která dává novou hodnotu: `own create(...)`, `own b.copy()`.
-- `return x;` předá lokálního vlastníka implicitně (stejně končí).
+- `return x;` předá lokálního vlastníka implicitně (stejně končí) a `return this.value;` jeho pole; ostatní pole se uklidí.
 - Předat hodnotu může jen vlastník. Výpůjčka to nejde: `own x.copy()` vytvoří nezávislou kopii.
 - Přesunutá `mut` proměnná může dostat novou hodnotu a dál se používat.
 - Přesun v jedné větvi `if` nebo v cyklu udělá z proměnné „možná přesunutou“; její použití je pak chyba.

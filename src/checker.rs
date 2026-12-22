@@ -3908,8 +3908,10 @@ impl Checker {
     /// `own p.name` / `p.name.intoBytes()` with `own this`: a field is given
     /// away out of a variable that owns its value, like a partial move in Rust.
     /// Returns whether it is allowed (errors are reported).
-    fn move_field(&mut self, e: &Spanned<Expr>, span: &Span) -> bool {
+    fn move_field(&mut self, e: &Spanned<Expr>, span: &Span, at_return: bool) -> bool {
         let text = place_text(&e.0).unwrap_or_default();
+        // At `return` no `own` is written.
+        let copy = if at_return { format!("return a copy: `return {text}.copy();`") } else { format!("give away a copy: `own {text}.copy()`") };
         let Some((vspan, path)) = field_chain(&e.0) else { return false };
         let plain_fields = {
             let mut cur = &e.0;
@@ -3929,7 +3931,7 @@ impl Checker {
         let Some(id) = self.lookup(&root_name) else { return false };
         if !plain_fields || path.is_empty() {
             self.err(span, format!("cannot give away `{text}`: it is inside an array or behind a pointer"))
-                .help(format!("give away a copy: `own {text}.copy()`"));
+                .help(copy);
             return false;
         }
         if !self.check_part_not_moved(id, &path, &vspan, false) {
@@ -3938,13 +3940,13 @@ impl Checker {
         let v = &self.vars[id];
         if v.global.is_some() {
             self.err(span, format!("cannot give away `{text}`: `{root_name}` is a global variable"))
-                .help(format!("give away a copy: `own {text}.copy()`"));
+                .help(copy);
             return false;
         }
         if v.ty.is_ref() {
             self.err(span, format!("cannot give away `{text}`: `{root_name}` is only borrowed"))
                 .label("borrowed, not owned")
-                .help(format!("give away a copy: `own {text}.copy()`"));
+                .help(copy);
             return false;
         }
         // A value with `Drop` cleans itself up as a whole, so no part can be taken out (like Rust).
@@ -3952,7 +3954,13 @@ impl Checker {
         for f in &path {
             if crate::types::implements(t.base, "std::core::Drop") {
                 self.err(span, format!("cannot give away `{text}`: `{}` has the trait `Drop`, so it is cleaned up as a whole", t.base))
-                    .help(format!("give away a copy: `own {text}.copy()`"));
+                    .help(copy);
+                return false;
+            }
+            if matches!(t.base, Type::Struct(sid) if self.read_field_ty(sid, f).is_none()) && self.member_of(t.base, f).is_some() {
+                // `f` is a field of the value `Deref` lends, not of `t` itself (like Rust).
+                self.err(span, format!("cannot give away `{text}`: `{}` only lends it through `Deref`", t.base))
+                    .help(copy);
                 return false;
             }
             match self.member_of(t.base, f) {
@@ -8046,7 +8054,7 @@ impl Checker {
                         self.err(span, format!("`own` is not needed: `{t}` is copied automatically"))
                             .help(format!("write just `{text}`"));
                     } else {
-                        self.move_field(inner, span);
+                        self.move_field(inner, span, false);
                     }
                 }
                 return (Ty::value(t.base), Vec::new());
@@ -8606,6 +8614,12 @@ impl Checker {
                 self.err(&whole.1, "cannot borrow a field of a temporary value")
                     .help("store the value in a variable first");
                 unknown()
+            }
+            (Ctx::Return, Some(_)) if !ft.is_ref() && !ft.is_unknown() => {
+                // `return this.value;` gives the field away like `own this.value`:
+                // the signature already says `own`.
+                self.move_field(whole, &whole.1, true);
+                (ft, Vec::new())
             }
             _ => {
                 let help = match text {
@@ -9326,7 +9340,7 @@ impl Checker {
                         // `p.name.intoBytes()`: the field is given away, the other
                         // fields of `p` stay usable (a partial move, like Rust).
                         self.peek_type_in(recv, Ctx::Read);
-                        self.move_field(recv, &recv.1);
+                        self.move_field(recv, &recv.1, false);
                     }
                     (_, Some(_)) => {
                         let text = place_text(&recv.0).unwrap_or_default();

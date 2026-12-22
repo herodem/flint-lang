@@ -388,7 +388,7 @@ println("{0}", name);           // ERROR: `name` was given away and cannot be us
 ```
 
 - `own x` gives the value of `x` away: to an `own` parameter, to a variable (`b := own a;`), or into a field (`Person { name = own n }`). `own` also marks the call of a function that gives a new value: `own create(...)`, `own b.copy()`.
-- `return x;` gives a local owner away implicitly (it ends anyway).
+- `return x;` gives a local owner away implicitly (it ends anyway), and `return this.value;` a field of one; the other fields are cleaned up.
 - Only an owner can give its value away. A borrow cannot: use `own x.copy()` to get an independent copy.
 - A moved `mut` variable can be assigned a new value and used again.
 - A move in one branch of `if`, or in a loop, makes the variable "maybe moved" afterwards; using it is an error.
