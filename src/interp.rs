@@ -224,6 +224,7 @@ struct Interpreter<'a> {
     lambdas: HashMap<(usize, usize), &'a Func>,
     /// Field names of every struct, in declaration order.
     struct_fields: HashMap<&'a str, Vec<&'a str>>,
+    copy_structs: HashSet<&'a str>,
     /// Every enum by name.
     enums: HashMap<String, Rc<EnumRt>>,
     /// For every method: does it borrow `this` (`this` / `mut this`)?
@@ -341,6 +342,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         funcs,
         lambdas,
         struct_fields,
+        copy_structs: program.structs.iter().filter(|s| s.copy).map(|s| s.name.0.as_str()).collect(),
         enums: info.enums.iter().map(|(n, e)| (n.clone(), Rc::new(e.clone()))).collect(),
         receivers,
         info,
@@ -1841,8 +1843,14 @@ impl<'a> Interpreter<'a> {
             };
             if let Some(en) = en {
                 let n = format!("{en}[]");
-                return has(&n).then(|| Rc::from(n.as_str()));
+                if has(&n) {
+                    return Some(Rc::from(n.as_str()));
+                }
             }
+        }
+        // `impl<T> X for T[]`: for every slice.
+        if let Some(o) = self.info.slice_owners.iter().find(|o| has(o)) {
+            return Some(Rc::from(o.as_str()));
         }
         // An empty slice: the one slice type with this method.
         let mut found = self.funcs.keys().filter_map(|k| {
@@ -1880,6 +1888,22 @@ impl<'a> Interpreter<'a> {
         }
         path.push(start + i as usize);
         Ok((s, path))
+    }
+
+    /// `Some(this[i])` in a function that lends its result: a value that is
+    /// copied (a number, a `copy struct`) is given as a copy; with `mut` it is
+    /// always the place.
+    fn lent_as_copy(&self, e: &Spanned<Expr>, v: &Value) -> bool {
+        if matches!(e.0, Expr::MutRef(_) | Expr::MutOf(_)) {
+            return false;
+        }
+        let Value::Ref(s, path) = v else { return false };
+        match at(&s.borrow(), path) {
+            Value::Int(..) | Value::UInt(..) | Value::Float(..) | Value::Bool(_) | Value::Char(_) | Value::Str(_) => true,
+            Value::Struct(name, _) => self.copy_structs.contains(&**name),
+            Value::Enum(_, _, data) => data.is_empty(),
+            _ => false,
+        }
     }
 
     fn is_borrow_site(&self, span: &Span) -> bool {
@@ -2177,7 +2201,7 @@ impl<'a> Interpreter<'a> {
                             let v = self.eval(item)?;
                             // `Some(this.items[i])` in a function that keeps the borrow in the `Option`.
                             let kept = matches!(v, Value::Ref(..)) && self.info.kept_borrows.contains(&(item.1.start, item.1.end));
-                            values.push(if kept { v } else { deref(v) });
+                            values.push(if kept && !self.lent_as_copy(item, &v) { v } else { deref(v) });
                         }
                         values
                     }
@@ -2602,6 +2626,18 @@ impl<'a> Interpreter<'a> {
                     (name, None, Some(v))
                 }
             }
+        } else if let Some(owner) = self.info.slice_methods.get(&(method.1.start, method.1.end)).filter(|o| o.ends_with("[]")).cloned() {
+            // A slice; what is lent as one (a `List` given to a `T[]` parameter)
+            // is seen as its elements.
+            let base = if is_place {
+                let (s, path) = self.expr_ref(recv)?;
+                Value::Ref(s, path)
+            } else {
+                let v = self.eval(recv)?;
+                if is_fresh(&recv.0) { self.lend_temp(v) } else { v }
+            };
+            let (s, path, start, len) = self.value_window(base, span)?;
+            (Rc::from(owner.as_str()), None, Some(Value::Slice(s, path, start, len)))
         } else if is_place {
             let (s, path) = self.expr_ref(recv)?;
             let found = match at(&s.borrow(), &path) {
@@ -2862,6 +2898,8 @@ impl<'a> Interpreter<'a> {
     fn eq_values(&mut self, a: &Value, b: &Value, span: &Span) -> RResult<bool> {
         match (a, b) {
             (Value::Ref(..), _) | (_, Value::Ref(..)) => self.eq_values(&deref(a.clone()), &deref(b.clone()), span),
+            (Value::Slice(..), _) if slice_elems(a).is_some() => self.eq_values(&Value::Array(slice_elems(a).unwrap()), b, span),
+            (_, Value::Slice(..)) if slice_elems(b).is_some() => self.eq_values(a, &Value::Array(slice_elems(b).unwrap()), span),
             (Value::Struct(..), _) => {
                 let r = self.call_trait_method(a.clone(), "equals", vec![b.clone()], span)?;
                 Ok(matches!(r, Value::Bool(true)))
@@ -2969,6 +3007,11 @@ impl<'a> Interpreter<'a> {
             "or" => match deref(self.eval(recv)?) {
                 Value::Result(true, v) => Ok(*v),
                 Value::Enum(e, i, mut data) if e.variants[i].name == "Some" => Ok(data.swap_remove(0)),
+                // `m.get(k).or(other)`: a borrow of `other`.
+                Value::Enum(..) if self.info.kept_borrows.contains(&(span.start, span.end)) => {
+                    let v = self.eval(&args[0])?;
+                    Ok(if self.lent_as_copy(&args[0], &v) { deref(v) } else { v })
+                }
                 Value::Enum(..) => Ok(deref(self.eval(&args[0])?)),
                 Value::Result(false, _) => Ok(deref(self.eval(&args[0])?)),
                 _ => unreachable!(),
@@ -3075,7 +3118,17 @@ fn has_struct(v: &Value) -> bool {
         // An enum may have its own `toString` / `equals` (`impl ... for Shape`).
         Value::Enum(..) => true,
         Value::Tuple(items) | Value::Array(items) => items.iter().any(has_struct),
+        Value::Slice(..) => slice_elems(v).is_some_and(|items| items.iter().any(has_struct)),
         _ => false,
+    }
+}
+
+/// The elements of a slice (`Some(a[1..3])` holds one).
+fn slice_elems(v: &Value) -> Option<Vec<Value>> {
+    let Value::Slice(s, path, start, len) = v else { return None };
+    match at(&s.borrow(), path) {
+        Value::Array(items) => Some(items[*start..start + len].to_vec()),
+        _ => None,
     }
 }
 
@@ -3099,6 +3152,8 @@ fn builtin_trait_value(v: &Value, method: &str, other: Option<&Value>) -> RResul
 
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
+        (Value::Slice(..), _) if slice_elems(a).is_some() => values_equal(&Value::Array(slice_elems(a).unwrap()), b),
+        (_, Value::Slice(..)) if slice_elems(b).is_some() => values_equal(a, &Value::Array(slice_elems(b).unwrap())),
         (Value::Tuple(x), Value::Tuple(y)) | (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(a, b)| values_equal(a, b))
         }
@@ -3260,6 +3315,8 @@ fn value_kind_name(v: &Value) -> &'static str {
 fn is_fresh(e: &Expr) -> bool {
     match e {
         Expr::Call(..) | Expr::MethodCall { .. } | Expr::StructLit { .. } | Expr::Variant { .. } | Expr::Binary(..) => true,
+        // `f([own String::from("a")])`, `f((own String::from("a"), 1))`
+        Expr::Array(_) | Expr::ArrayRepeat { .. } | Expr::Tuple(_) => true,
         Expr::Own(inner) => matches!(inner.0, Expr::Call(..) | Expr::MethodCall { .. }),
         _ => false,
     }

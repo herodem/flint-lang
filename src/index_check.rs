@@ -102,7 +102,7 @@ impl Checker {
             }
         }
         // `impl<K, V, Q> Index<Q> for HashMap<K, V>`: `Q` from the key (like a method's own parameter).
-        let own_gp = type_key(t).and_then(|k| self.method_generics.get(&(k, name.clone())).map(|g| g.0.clone()));
+        let own_gp = self.method_key(t, &name).and_then(|k| self.method_generics.get(&(k, name.clone())).map(|g| g.0.clone()));
         if let Some(gp) = own_gp {
             let args = std::slice::from_ref(index);
             let Some(mut env) = self.infer_generic_env(&gp, &sig.params, sig.ret, args, &span, None, "the indexer", &name) else {

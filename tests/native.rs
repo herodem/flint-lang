@@ -77,15 +77,15 @@ fn modules_and_incremental_rebuild() {
     ]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.hash, std.sync, std.ptr;"), "{out}");
+    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.hash, std.sync;"), "{out}");
     assert_eq!(run(&dir).1, "main\nhello\n");
 
     // Nothing changed: nothing is compiled again.
-    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.hash, std.sync"));
+    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.hash, std.sync"));
 
     // Only the body of `greet` changed: only `greet` is compiled again.
     std::fs::write(dir.join("greet.fl"), "pub void fn hello() { println(\"hi\"); }\n").unwrap();
-    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.hash, std.sync"));
+    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.hash, std.sync"));
     assert_eq!(run(&dir).1, "main\nhi\n");
 
     // The interface of `greet` changed: `main`, which uses it, is compiled too.

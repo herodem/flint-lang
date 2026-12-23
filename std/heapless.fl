@@ -146,21 +146,15 @@ impl<T, usize N> List<T, N> {
     }
 }
 
-impl<T, usize N> List<T, N> where T : Equatable {
-    /// Whether some value of the list equals `value`.
-    pub bool fn contains(this, T value) {
-        return this.indexOf(value).isSome();
-    }
+/// A list is lent as the slice of its values, so it has all the methods of
+/// slices (`first`, `get`, `swap`...): like Rust's `impl Deref for Vec`.
+impl<T, usize N> Deref for List<T, N> {
+    type Target = T[];
+    T[] fn deref(this) { return this.slice(); }
+}
 
-    /// The index of the first value equal to `value`, or `None`.
-    pub Option<usize> fn indexOf(this, T value) {
-        foreach (i in 0..<this.count) {
-            if (this.items[i] == value) {
-                return Some(i);
-            }
-        }
-        return None;
-    }
+impl<T, usize N> DerefMut for List<T, N> {
+    mut T[] fn derefMut(mut this) { return this[0..$]; }
 }
 
 // The values of a list are the first `count` elements of `items`.

@@ -4,6 +4,7 @@
 
 pub use std::mem::drop;
 pub use std::fmt::WriteFormat;
+use std::ptr;
 
 // ----- The traits of the language -------------------------------------------
 // The compiler knows these traits by their path `std::core::...` and gives
@@ -564,33 +565,6 @@ impl Index<usize> for string {
     u8 fn index(this, usize i) { unsafe { return textByte(this, i); } }
 }
 
-/// Methods of text (like Rust's `str`). Indexes are byte indexes (UTF-8).
-pub trait TextExt {
-    /// Whether the text has no bytes.
-    bool fn isEmpty(this);
-    /// The bytes of the text (UTF-8).
-    u8[] fn bytes(this);
-    /// Whether byte `i` starts a character (also `i == len()`).
-    bool fn isCharBoundary(this, usize i);
-    /// The byte index of the first `pattern` in the text, or `None`.
-    Option<usize> fn find(this, string pattern);
-    /// Whether `pattern` is in the text.
-    bool fn contains(this, string pattern);
-    /// Whether the text starts with `prefix`.
-    bool fn startsWith(this, string prefix);
-    /// Whether the text ends with `suffix`.
-    bool fn endsWith(this, string suffix);
-    /// The text without white space (Unicode `White_Space`) at both ends.
-    string fn trim(this);
-    /// The text without white space at the start.
-    string fn trimStart(this);
-    /// The text without white space at the end.
-    string fn trimEnd(this);
-    /// The text cut in two at byte `mid` (`(s[0..<mid], s[mid..$])`); stops
-    /// the program when `mid` is outside the text or inside a character.
-    (string, string) fn splitAt(this, usize mid);
-}
-
 // Whether `code` is Unicode white space (the `White_Space` property, like Rust).
 bool fn isSpaceCode(u32 code) {
     return (code >= 9 && code <= 13) || code == 32 || code == 0x85 || code == 0xA0 || code == 0x1680
@@ -620,17 +594,22 @@ bool fn bytesAt(string text, usize at, string pattern) {
     return true;
 }
 
-impl TextExt for string {
-    bool fn isEmpty(this) { return this.len() == 0; }
+/// Methods of text (like Rust's `str`). Indexes are byte indexes (UTF-8).
+impl string {
+    /// Whether the text has no bytes.
+    pub bool fn isEmpty(this) { return this.len() == 0; }
 
-    u8[] fn bytes(this) { unsafe { return textBytes(this); } }
+    /// The bytes of the text (UTF-8).
+    pub u8[] fn bytes(this) { unsafe { return textBytes(this); } }
 
-    bool fn isCharBoundary(this, usize i) {
+    /// Whether byte `i` starts a character (also `i == len()`).
+    pub bool fn isCharBoundary(this, usize i) {
         if (i == 0 || i == this.len()) { return true; }
         return i < this.len() && (this[i] & 0xC0) != 0x80;
     }
 
-    Option<usize> fn find(this, string pattern) {
+    /// The byte index of the first `pattern` in the text, or `None`.
+    pub Option<usize> fn find(this, string pattern) {
         if (pattern.len() > this.len()) { return None; }
         foreach (i in 0..this.len() - pattern.len()) {
             if (bytesAt(this, i, pattern)) { return Some(i); }
@@ -638,18 +617,23 @@ impl TextExt for string {
         return None;
     }
 
-    bool fn contains(this, string pattern) { return this.find(pattern).isSome(); }
+    /// Whether `pattern` is in the text.
+    pub bool fn contains(this, string pattern) { return this.find(pattern).isSome(); }
 
-    bool fn startsWith(this, string prefix) { return bytesAt(this, 0, prefix); }
+    /// Whether the text starts with `prefix`.
+    pub bool fn startsWith(this, string prefix) { return bytesAt(this, 0, prefix); }
 
-    bool fn endsWith(this, string suffix) {
+    /// Whether the text ends with `suffix`.
+    pub bool fn endsWith(this, string suffix) {
         if (suffix.len() > this.len()) { return false; }
         return bytesAt(this, this.len() - suffix.len(), suffix);
     }
 
-    string fn trim(this) { return this.trimStart().trimEnd(); }
+    /// The text without white space (Unicode `White_Space`) at both ends.
+    pub string fn trim(this) { return this.trimStart().trimEnd(); }
 
-    string fn trimStart(this) {
+    /// The text without white space at the start.
+    pub string fn trimStart(this) {
         mut i := 0;
         while (i < this.len()) {
             code, size := charAt(this, i);
@@ -659,7 +643,8 @@ impl TextExt for string {
         return this[i..<this.len()];
     }
 
-    string fn trimEnd(this) {
+    /// The text without white space at the end.
+    pub string fn trimEnd(this) {
         mut end := this.len();
         while (end > 0) {
             mut start := end - 1;
@@ -671,7 +656,9 @@ impl TextExt for string {
         return this[0..<end];
     }
 
-    (string, string) fn splitAt(this, usize mid) {
+    /// The text cut in two at byte `mid` (`(s[0..<mid], s[mid..$])`); stops
+    /// the program when `mid` is outside the text or inside a character.
+    pub (string, string) fn splitAt(this, usize mid) {
         return (this[0..<mid], this[mid..<this.len()]);
     }
 }
@@ -721,35 +708,179 @@ impl TextGet<RangeFull> for string {
     Option<string> fn get(this, RangeFull r) { return Some(this); }
 }
 
-/// Methods of characters (like Rust's `char`).
-pub trait CharExt {
-    /// Whether the character is white space (Unicode `White_Space`).
-    bool fn isWhitespace(this);
-    /// `0` to `9`.
-    bool fn isAsciiDigit(this);
-    /// `a` to `z` or `A` to `Z`.
-    bool fn isAsciiAlphabetic(this);
-    /// `A` to `Z`.
-    bool fn isAsciiUppercase(this);
-    /// `a` to `z`.
-    bool fn isAsciiLowercase(this);
-    /// `a` to `z` made `A` to `Z`; other characters stay.
-    char fn toAsciiUppercase(this);
-    /// `A` to `Z` made `a` to `z`; other characters stay.
-    char fn toAsciiLowercase(this);
-    /// How many bytes the character takes in UTF-8 (1 to 4).
-    usize fn lenUtf8(this);
+/// Methods of slices (like Rust's `[T]`). Arrays have them too, and every type
+/// that gives a slice through `Deref` (`List`).
+impl<T> T[] {
+    /// Whether the slice has no elements.
+    pub bool fn isEmpty(this) { return this.len == 0; }
+
+    /// The first element, or `None` when the slice is empty.
+    pub Option<T> fn first(this) {
+        if (this.len == 0) { return None; }
+        return Some(this[0]);
+    }
+
+    /// The last element, or `None` when the slice is empty.
+    pub Option<T> fn last(this) {
+        if (this.len == 0) { return None; }
+        return Some(this[$]);
+    }
+
+    /// The first element lent for changing, or `None` when the slice is empty.
+    pub mut Option<T> fn firstMut(mut this) {
+        if (this.len == 0) { return None; }
+        return Some(mut this[0]);
+    }
+
+    /// The last element lent for changing, or `None` when the slice is empty.
+    pub mut Option<T> fn lastMut(mut this) {
+        if (this.len == 0) { return None; }
+        return Some(mut this[$]);
+    }
+
+    /// Swaps two elements. An index outside the slice stops the program.
+    pub void fn swap(mut this, usize a, usize b) {
+        unsafe {
+            pa := &mut this[a];
+            pb := &mut this[b];
+            tmp := own ptr::read(pa);
+            ptr::write(pa, own ptr::read(pb));
+            ptr::write(pb, own tmp);
+        }
+    }
+
+    /// Turns the order of the elements around.
+    pub void fn reverse(mut this) {
+        n := this.len;
+        foreach (i in 0..<n / 2) {
+            this.swap(i, n - 1 - i);
+        }
+    }
 }
 
-impl CharExt for char {
-    bool fn isWhitespace(this) { return isSpaceCode((u32)this); }
-    bool fn isAsciiDigit(this) { return this >= '0' && this <= '9'; }
-    bool fn isAsciiAlphabetic(this) { return this.isAsciiUppercase() || this.isAsciiLowercase(); }
-    bool fn isAsciiUppercase(this) { return this >= 'A' && this <= 'Z'; }
-    bool fn isAsciiLowercase(this) { return this >= 'a' && this <= 'z'; }
-    char fn toAsciiUppercase(this) { return this.isAsciiLowercase() ? (char)((u8)this - 32) : this; }
-    char fn toAsciiLowercase(this) { return this.isAsciiUppercase() ? (char)((u8)this + 32) : this; }
-    usize fn lenUtf8(this) {
+impl<T> T[] where T : Equatable {
+    /// Whether some element equals `value`.
+    pub bool fn contains(this, T value) { return this.indexOf(value).isSome(); }
+
+    /// The index of the first element equal to `value`, or `None`.
+    pub Option<usize> fn indexOf(this, T value) {
+        foreach (i in 0..<this.len) {
+            if (this[i] == value) { return Some(i); }
+        }
+        return None;
+    }
+}
+
+/// The element at an index (`a.get(2)`) or the part in a range (`a.get(1..<3)`),
+/// or `None` when it is outside the slice (like Rust's `slice::get`; one impl
+/// for each kind of index).
+pub trait SliceGet<R> {
+    type Output;
+    Option<Output> fn get(this, R index);
+    /// The same lent for changing.
+    mut Option<Output> fn getMut(mut this, R index);
+}
+
+impl<T> SliceGet<usize> for T[] {
+    type Output = T;
+    Option<T> fn get(this, usize index) {
+        if (index >= this.len) { return None; }
+        return Some(this[index]);
+    }
+    mut Option<T> fn getMut(mut this, usize index) {
+        if (index >= this.len) { return None; }
+        return Some(mut this[index]);
+    }
+}
+
+impl<T> SliceGet<Range<usize>> for T[] {
+    type Output = T[];
+    Option<T[]> fn get(this, Range<usize> r) {
+        if (r.start > r.end || r.end > this.len) { return None; }
+        return Some(this[r.start..<r.end]);
+    }
+    mut Option<T[]> fn getMut(mut this, Range<usize> r) {
+        if (r.start > r.end || r.end > this.len) { return None; }
+        return Some(mut this[r.start..<r.end]);
+    }
+}
+
+impl<T> SliceGet<RangeInclusive<usize>> for T[] {
+    type Output = T[];
+    Option<T[]> fn get(this, RangeInclusive<usize> r) {
+        if (r.end >= this.len || r.start > r.end + 1) { return None; }
+        return Some(this[r.start..<r.end + 1]);
+    }
+    mut Option<T[]> fn getMut(mut this, RangeInclusive<usize> r) {
+        if (r.end >= this.len || r.start > r.end + 1) { return None; }
+        return Some(mut this[r.start..<r.end + 1]);
+    }
+}
+
+impl<T> SliceGet<RangeFrom<usize>> for T[] {
+    type Output = T[];
+    Option<T[]> fn get(this, RangeFrom<usize> r) {
+        if (r.start > this.len) { return None; }
+        return Some(this[r.start..<this.len]);
+    }
+    mut Option<T[]> fn getMut(mut this, RangeFrom<usize> r) {
+        if (r.start > this.len) { return None; }
+        return Some(mut this[r.start..<this.len]);
+    }
+}
+
+impl<T> SliceGet<RangeTo<usize>> for T[] {
+    type Output = T[];
+    Option<T[]> fn get(this, RangeTo<usize> r) {
+        if (r.end > this.len) { return None; }
+        return Some(this[0..<r.end]);
+    }
+    mut Option<T[]> fn getMut(mut this, RangeTo<usize> r) {
+        if (r.end > this.len) { return None; }
+        return Some(mut this[0..<r.end]);
+    }
+}
+
+impl<T> SliceGet<RangeToInclusive<usize>> for T[] {
+    type Output = T[];
+    Option<T[]> fn get(this, RangeToInclusive<usize> r) {
+        if (r.end >= this.len) { return None; }
+        return Some(this[0..<r.end + 1]);
+    }
+    mut Option<T[]> fn getMut(mut this, RangeToInclusive<usize> r) {
+        if (r.end >= this.len) { return None; }
+        return Some(mut this[0..<r.end + 1]);
+    }
+}
+
+impl<T> SliceGet<RangeFull> for T[] {
+    type Output = T[];
+    Option<T[]> fn get(this, RangeFull r) {
+        return Some(this[0..$]);
+    }
+    mut Option<T[]> fn getMut(mut this, RangeFull r) {
+        return Some(mut this[0..$]);
+    }
+}
+
+/// Methods of characters (like Rust's `char`).
+impl char {
+    /// Whether the character is white space (Unicode `White_Space`).
+    pub bool fn isWhitespace(this) { return isSpaceCode((u32)this); }
+    /// `0` to `9`.
+    pub bool fn isAsciiDigit(this) { return this >= '0' && this <= '9'; }
+    /// `a` to `z` or `A` to `Z`.
+    pub bool fn isAsciiAlphabetic(this) { return this.isAsciiUppercase() || this.isAsciiLowercase(); }
+    /// `A` to `Z`.
+    pub bool fn isAsciiUppercase(this) { return this >= 'A' && this <= 'Z'; }
+    /// `a` to `z`.
+    pub bool fn isAsciiLowercase(this) { return this >= 'a' && this <= 'z'; }
+    /// `a` to `z` made `A` to `Z`; other characters stay.
+    pub char fn toAsciiUppercase(this) { return this.isAsciiLowercase() ? (char)((u8)this - 32) : this; }
+    /// `A` to `Z` made `a` to `z`; other characters stay.
+    pub char fn toAsciiLowercase(this) { return this.isAsciiUppercase() ? (char)((u8)this + 32) : this; }
+    /// How many bytes the character takes in UTF-8 (1 to 4).
+    pub usize fn lenUtf8(this) {
         code := (u32)this;
         return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
     }

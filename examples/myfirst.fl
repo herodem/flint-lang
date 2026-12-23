@@ -1,7 +1,32 @@
 use std::heap::List;
 
-
+struct Node { pub i32 Val; }
 
 void fn main() {
-    return;
+    mut l1 := own List<i32>::new();
+    foreach (i in 1..5)
+    {
+        l1.push(i);
+        //println("{0}", i);
+    }
+    //
+    mut l2 := own List<Node>::new();
+    foreach (i in 1..5)
+    {
+        l2.push(own Node { Val = i });
+        //println("{0}", i);
+    }
+    //
+    l1[1] = 88;
+    l2[3].Val = 100;
+    //
+    foreach (mut i in l1)
+    {
+        println("{0}", i);
+    }
+    //
+    foreach (mut i in l2)
+    {
+        println("{0}", i.Val);
+    }
 }

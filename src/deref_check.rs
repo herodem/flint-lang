@@ -22,6 +22,16 @@ impl Checker {
         r
     }
 
+    /// The next type a method is looked for on: the value inside a wrapper, or
+    /// the slice of all elements of an array (Rust's unsizing), so that
+    /// `arr.first()` finds the method of `T[]`.
+    pub(super) fn method_step(&mut self, t: Type) -> Option<Type> {
+        match t {
+            Type::Array(_) => t.elem().map(crate::types::intern_slice),
+            _ => self.deref_target(t),
+        }
+    }
+
     /// Whether `.name` is a field (or tuple element) of the type itself, without dereference.
     pub(super) fn direct_member(&self, t: Type, name: &str) -> bool {
         match t {
@@ -37,14 +47,14 @@ impl Checker {
         let mut steps = Vec::new();
         let mut cur = t;
         while steps.len() < MAX_DEREFS {
-            let next = self.deref_target(cur)?;
+            let next = self.method_step(cur)?;
             steps.push(cur);
             cur = next;
             if found(self, cur) {
                 let write = self.deref_write;
                 let mut muts = Vec::new();
                 for &w in &steps {
-                    if write && !has_impl(w, "std::core::DerefMut") {
+                    if write && !matches!(w, Type::Array(_)) && !has_impl(w, "std::core::DerefMut") {
                         let wn = self.base_type_name(w);
                         self.err(key, format!("cannot change the `{cur}` inside `{w}`: `{w}` has `Deref` but not `DerefMut`"))
                             .label("a change goes through `derefMut`")
@@ -119,11 +129,11 @@ impl Checker {
     /// A method that only the value inside a wrapper has (`b.heal(5)` on a
     /// `Box<Player>`): the type that has it, with the `deref` calls recorded.
     pub(super) fn deref_for_method(&mut self, t: Type, method: &Spanned<String>) -> Option<Type> {
-        let has = |c: &Self, t: Type| type_key(t).is_some_and(|k| c.methods.contains_key(&(k, method.0.clone())));
+        let has = |c: &Self, t: Type| c.method_at(t, &method.0).is_some() || c.own_variant(t, &method.0).is_some();
         let mut cur = t;
         let mut inner = None;
         for _ in 0..MAX_DEREFS {
-            match self.deref_target(cur) {
+            match self.method_step(cur) {
                 Some(n) if has(self, n) => {
                     inner = Some(n);
                     break;
@@ -133,7 +143,8 @@ impl Checker {
             }
         }
         let inner = inner?;
-        let receiver = self.methods.get(&(type_key(inner)?, method.0.clone())).and_then(|m| m.receiver);
+        let name = if self.method_at(inner, &method.0).is_some() { method.0.clone() } else { self.own_variant(inner, &method.0)? };
+        let receiver = self.methods.get(&(self.method_key(inner, &name)?, name)).and_then(|m| m.receiver);
         if receiver == Some(Mode::Own) {
             self.err(&method.1, format!("`{}` takes `own this`, so it cannot be called on the `{inner}` inside `{t}`", method.0))
                 .label("it would take the value out of its wrapper")
@@ -156,6 +167,10 @@ impl Checker {
                 if let Some(p) = self.expr_place(&base.0) {
                     if matches!(p.ty.base, Type::Struct(_) | Type::Enum(_)) && !self.index_calls.contains_key(&(index.1.start, index.1.end)) {
                         self.pick_indexer(p.ty.base, index, false);
+                    }
+                    // `rows[0].swap(0, 1)`: the element of a type with `Sliceable`.
+                    if matches!(p.ty.base, Type::Struct(_)) && !self.index_calls.contains_key(&(index.1.start, index.1.end)) {
+                        self.view_elem(p.ty.base);
                     }
                 }
             }

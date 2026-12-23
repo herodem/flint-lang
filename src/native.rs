@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-56";
+const CODEGEN_VERSION: &str = "flint-native-57";
 
 pub struct Options {
     /// Where the executable goes.
@@ -278,6 +278,8 @@ struct Ctx {
     gfns: HashMap<String, GenFn>,
     /// `Circle::describe` → `Named::describe`: methods that use a trait's default body.
     defaults: HashMap<String, String>,
+    /// The targets of impls for every slice as written (`T[]` of `impl<T> X for T[]`).
+    slice_owners: Vec<String>,
     /// Methods of impls for built-in types (`i32::twice`) → the module (file) they are in.
     builtin_impls: HashMap<String, usize>,
     /// The type parameters of generic traits (`Convert` → `[T]`).
@@ -573,9 +575,13 @@ impl Ctx {
         let base = match t {
             Ty::Struct(n) => self.insts.borrow().get(n).map(|i| i.0.clone()).unwrap_or(n.clone()),
             Ty::Enum(n, _) => n.clone(),
-            _ => return None,
+            t => mangle(t),
         };
-        let all = self.impl_assoc.get(&(base, tr.to_string(), name.to_string()))?;
+        let mut bases = vec![base];
+        if let Ty::Slice(_) = t {
+            bases.extend(self.slice_owners.iter().cloned());
+        }
+        let all = bases.into_iter().find_map(|b| self.impl_assoc.get(&(b, tr.to_string(), name.to_string())))?;
         for (ips, target, at, targs) in all {
             let mut ienv = Vec::new();
             unify(self, target, t, ips, &mut ienv);
@@ -787,10 +793,10 @@ fn signature(ctx: &Ctx, f: &Func, receiver: Option<(Mode, Ty)>, env: &[(String, 
     // `Option<V> fn get(this, ...)` without `own`: a new `Option` that keeps the
     // address of a `V` (a copied `V` is kept as a copy unless it is `mut`).
     let ret = match ret {
-        Ty::Enum(n, a) if n == "Option" && a.len() == 1 && mark != Mode::Own && (mark == Mode::Mut || !ctx.is_copy(&a[0])) => Ty::Enum(n, vec![Ty::Ptr(Box::new(a[0].clone()))]),
+        Ty::Enum(n, a) if n == "Option" && a.len() == 1 && mark != Mode::Own && !matches!(a[0], Ty::Slice(_)) && (mark == Mode::Mut || !ctx.is_copy(&a[0])) => Ty::Enum(n, vec![Ty::Ptr(Box::new(a[0].clone()))]),
         t => t,
     };
-    let how = if matches!(&ret, Ty::Enum(n, a) if n == "Option" && matches!(a.first(), Some(Ty::Ptr(_)))) && mark != Mode::Own { Ret::Sret } else { ctx.ret_how(&ret, mark) };
+    let how = if matches!(&ret, Ty::Enum(n, a) if n == "Option" && matches!(a.first(), Some(Ty::Ptr(_) | Ty::Slice(_)))) && mark != Mode::Own { Ret::Sret } else { ctx.ret_how(&ret, mark) };
     let mut params: Vec<(Mode, Ty)> = receiver.into_iter().collect();
     for p in &f.params {
         if p.pack {
@@ -954,9 +960,18 @@ impl<'a> Gen<'a> {
             Ty::Struct(n) => (n.clone(), self.ctx.insts.borrow().get(n).map(|i| i.0.clone())),
             Ty::Enum(n, a) => (n.clone(), (!a.is_empty()).then(|| n.clone())),
             // `impl Twice for i32`, `impl Index<Range> for string`.
-            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Writer => (mangle(t), None),
+            Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Writer => (mangle(t), None),
+            Ty::Slice(_) => {
+                // `impl X for u8[]`, else `impl<T> X for T[]`.
+                return std::iter::once(mangle(t)).chain(self.ctx.slice_owners.iter().cloned()).find_map(|n| self.named_method_target(t, method, n, None));
+            }
             _ => return None,
         };
+        self.named_method_target(t, method, name, template)
+    }
+
+    /// The method of `t` whose `impl` names the type `name` (or the generic `template`).
+    fn named_method_target(&self, t: &Ty, method: &str, name: String, template: Option<String>) -> Option<(String, Vec<(String, Ty)>)> {
         let plain = format!("{name}::{method}");
         if template.is_none() && self.ctx.fns.contains_key(&plain) {
             return Some((plain, Vec::new()));
@@ -1828,6 +1843,9 @@ impl<'a> Gen<'a> {
                     let (x, t) = if self.sig.how == Ret::Borrow && !self.sig.ret.is_mem() {
                         // `return this.values[i];` in a `mut i32 fn`: its address.
                         self.ret_addr(e)?
+                    } else if let t @ Ty::Slice(_) = self.sig.ret.clone() {
+                        // `return this.items;` in a `T[] fn`: the slice of the array.
+                        (self.slice_value(e, &t)?, t)
                     } else {
                         self.expr_with(e, Some(self.sig.ret.clone()))?
                     };
@@ -2213,6 +2231,11 @@ impl<'a> Gen<'a> {
                     continue;
                 }
             }
+            if let Some(s @ Ty::Slice(_)) = &h {
+                // `Some(list)` in an `Option<T[]>`: the slice of its elements.
+                vals.push((self.slice_value(e, s)?, s.clone()));
+                continue;
+            }
             vals.push(self.expr_with(e, h)?);
         }
         if t.is_none() {
@@ -2526,7 +2549,19 @@ impl<'a> Gen<'a> {
                 let from_a = self.cur.clone();
                 self.br(&end);
                 self.start(&no);
-                let (vb, _) = self.expr_with(&args[0], Some(vt.clone()))?;
+                // `m.get(k).or(other)` of an `Option` that keeps a borrow: where `other` is.
+                let kept = self.info.kept_borrows.contains(&(span.start, span.end));
+                let vb = match &vt {
+                    Ty::Ptr(_) if kept => {
+                        let place = match &args[0].0 {
+                            Expr::MutOf(x) => (**x).clone(),
+                            _ => args[0].clone(),
+                        };
+                        self.addr_of(&place)?.0
+                    }
+                    Ty::Slice(_) => self.slice_value(&args[0], &vt)?,
+                    _ => self.expr_with(&args[0], Some(vt.clone()))?.0,
+                };
                 if self.ctx.needs_drop(&vt) {
                     if !owned {
                         return self.fail(span, "`or` on a borrowed value");
@@ -2539,6 +2574,13 @@ impl<'a> Gen<'a> {
                 let r = self.tmp();
                 let ll = self.ctx.val_ll(&vt);
                 self.emit(&format!("{r} = phi {ll} [ {va}, %{from_a} ], [ {vb}, %{from_b} ]"));
+                if let (Ty::Ptr(inner), true) = (&vt, kept) {
+                    let inner = (**inner).clone();
+                    if inner.is_mem() {
+                        return Ok((r, inner));
+                    }
+                    return Ok((self.load(&r, &inner), inner));
+                }
                 if vt.is_mem() {
                     // The result lives in one place, whichever value it is.
                     let a = self.alloca(&vt, "or");
@@ -2807,6 +2849,11 @@ impl<'a> Gen<'a> {
                 let p = self.enum_name_ptr(v, t);
                 self.rt("declare void @flint_str_pushz(ptr, ptr)");
                 self.emit(&format!("call void @flint_str_pushz(ptr {out}, ptr {p})"));
+            }
+            // An `Option` that keeps a borrow (`list.first()`): the borrowed value.
+            Ty::Ptr(inner) => {
+                let x = self.load(v, inner);
+                self.write_value(out, &x, inner, span)?;
             }
             Ty::Slice(_) => {
                 let a = self.alloca(t, "slice");
@@ -3544,27 +3591,6 @@ impl<'a> Gen<'a> {
                     self.temp(&res, &el);
                 }
                 Ok((self.load(&res, &el), el))
-            }
-            (H_LIST, "swap") => {
-                let el = el.unwrap();
-                let (x, xt) = self.expr(&args[0])?;
-                let x = self.to_i64(&x, &xt);
-                let (y, yt) = self.expr(&args[1])?;
-                let y = self.to_i64(&y, &yt);
-                let len = self.load_field(&a, 1);
-                self.list_check("swap", &x, &len, false, span);
-                self.list_check("swap", &y, &len, false, span);
-                let data = self.load_field(&a, 0);
-                let ell = self.ll(&el);
-                let (px, py) = (self.tmp(), self.tmp());
-                self.emit(&format!("{px} = getelementptr {ell}, ptr {data}, i64 {x}"));
-                self.emit(&format!("{py} = getelementptr {ell}, ptr {data}, i64 {y}"));
-                let t = self.alloca(&el, "swap");
-                let size = self.size_of(&el);
-                self.memmove(&t, &px, &size);
-                self.memmove(&px, &py, &size);
-                self.memmove(&py, &t, &size);
-                void
             }
             (H_LIST, "clear") => {
                 let el = el.unwrap();
@@ -4787,6 +4813,21 @@ impl<'a> Gen<'a> {
             found.sort();
             found.dedup();
         }
+        if let Ty::Slice(e) = t {
+            // `impl<T> AsRef<T[]> for T[]`: with `T` = the type of the elements.
+            for o in &self.ctx.slice_owners {
+                let prefix = format!("{o}::{method}[");
+                let mut all: Vec<(String, String)> = self
+                    .ctx
+                    .gfns
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .map(|k| (k[o.len() + 2..].to_string(), replace_word(&k[prefix.len()..k.len() - 1], o.trim_end_matches("[]"), &mangle(e))))
+                    .collect();
+                all.sort();
+                found.extend(all);
+            }
+        }
         // Methods of blanket impls (`impl<T> Borrow<T> for T`), with `T` = this type.
         let tn = name.unwrap_or_else(|| mangle(t));
         let mut blanket: Vec<(String, String)> = self
@@ -5235,7 +5276,7 @@ impl<'a> Gen<'a> {
             // The receiver is lent (or given) without `mut`/`own` written at the call.
             let (a, rt) = self.addr_of(recv)?;
             let (a, _) = self.open_derefs(a, rt, &method.1)?;
-            if m != Mode::Mut && !t.is_mem() && matches!(t, Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_)) {
+            if matches!(t, Ty::Slice(_)) || m != Mode::Mut && matches!(t, Ty::Int(..) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::Str) {
                 // A built-in type (`impl Twice for i32`) is passed as its value.
                 let v = self.load(&a, &t);
                 vals.push(format!("{} {v}", self.ll(&t)));
@@ -5252,6 +5293,12 @@ impl<'a> Gen<'a> {
             vals.push(self.arg(a, *m, t)?);
         }
         self.emit_call(&name, &sig, vals)
+    }
+
+    /// What is lent as the slice `t`: a slice, an array, a `List`.
+    fn slice_value(&mut self, e: &Spanned<Expr>, t: &Ty) -> R<String> {
+        let v = self.arg(e, Mode::Read, t)?;
+        Ok(v.trim_start_matches("{ ptr, i64 } ").to_string())
     }
 
     /// One argument of a call, as `type value`.
@@ -5783,6 +5830,12 @@ fn unify(ctx: &Ctx, te: &TypeExpr, t: &Ty, params: &[String], env: &mut Vec<(Str
             unify(ctx, &elem.0, e, params, env);
         }
         (TypeExpr::Array { elem, len: None, .. }, Ty::Array(e, _) | Ty::Slice(e)) => unify(ctx, &elem.0, e, params, env),
+        // What `impl Sliceable` lends as a slice (`f(list)` with a `T[]` parameter).
+        (TypeExpr::Array { elem, len: None, .. }, Ty::Struct(_)) => {
+            if let Some(e) = ctx.assoc_ty(t, "std::core::Sliceable", "Item", None) {
+                unify(ctx, &elem.0, &e, params, env);
+            }
+        }
         (TypeExpr::Ptr { elem, .. }, Ty::Ptr(e)) => unify(ctx, &elem.0, e, params, env),
         (TypeExpr::Tuple { elems, .. }, Ty::Tuple(ts)) => {
             for (a, b) in elems.iter().zip(ts) {
@@ -6344,6 +6397,22 @@ fn interface(program: &Program, project: &Project, file: usize) -> String {
     lines.join("\n")
 }
 
+/// The type an `impl` is for, as a type: `T[N]`, `T[]`, `u8[]`, `Pair<A, B>`, `Player`.
+fn impl_target(imp: &ImplBlock) -> TypeExpr {
+    if let Some((elem, len)) = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')) {
+        return TypeExpr::Array {
+            elem: Box::new((TypeExpr::Named { name: elem.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
+            len: (!len.is_empty()).then(|| (len.to_string(), 0..0)),
+            mark: Mode::Read,
+        };
+    }
+    if imp.target_args.is_empty() {
+        TypeExpr::Named { name: imp.target.0.clone(), mark: Mode::Read, legacy: None }
+    } else {
+        TypeExpr::Generic { name: imp.target.0.clone(), args: imp.target_args.clone(), mark: Mode::Read }
+    }
+}
+
 /// The structs and function signatures of the compiled modules.
 fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet<usize>, errs: &mut Vec<Diag>) -> Ctx {
     let mut ctx = Ctx {
@@ -6355,6 +6424,11 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
         insts: RefCell::new(HashMap::new()),
         gfns: HashMap::new(),
         defaults: info.default_methods.iter().cloned().collect(),
+        slice_owners: {
+            let mut v: Vec<String> = info.slice_owners.iter().cloned().collect();
+            v.sort();
+            v
+        },
         builtin_impls: program
             .impls
             .iter()
@@ -6370,11 +6444,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
             .filter(|i| !i.trait_args.is_empty())
             .filter_map(|i| {
                 let tr = i.trait_name.as_ref()?.0.clone();
-                let target = if i.target_args.is_empty() {
-                    TypeExpr::Named { name: i.target.0.clone(), mark: Mode::Read, legacy: None }
-                } else {
-                    TypeExpr::Generic { name: i.target.0.clone(), args: i.target_args.clone(), mark: Mode::Read }
-                };
+                let target = impl_target(i);
                 Some(((i.target.0.clone(), tr), (i.generics.iter().map(|g| g.name.0.clone()).collect(), target, i.trait_args.clone())))
             })
             .collect(),
@@ -6385,11 +6455,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
             .iter()
             .flat_map(|i| {
                 let tr = i.trait_name.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-                let target = if i.target_args.is_empty() {
-                    TypeExpr::Named { name: i.target.0.clone(), mark: Mode::Read, legacy: None }
-                } else {
-                    TypeExpr::Generic { name: i.target.0.clone(), args: i.target_args.clone(), mark: Mode::Read }
-                };
+                let target = impl_target(i);
                 let gs: Vec<String> = i.generics.iter().map(|g| g.name.0.clone()).collect();
                 let targs: Vec<TypeExpr> = i.trait_args.iter().map(|a| a.0.clone()).collect();
                 i.assoc.iter().map(move |(a, te)| ((i.target.0.clone(), tr.clone(), a.0.clone()), (gs.clone(), target.clone(), te.0.clone(), targs.clone())))
@@ -6524,19 +6590,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
     }
     for imp in program.impls.iter().filter(|i| ours(&i.target.1)) {
         let generic = !imp.generics.is_empty();
-        let array = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')).filter(|(_, l)| !l.is_empty());
-        let owner = if let Some((elem, len)) = array {
-            // `impl<T, usize N> ... for T[N]`.
-            TypeExpr::Array {
-                elem: Box::new((TypeExpr::Named { name: elem.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
-                len: Some((len.to_string(), 0..0)),
-                mark: Mode::Read,
-            }
-        } else if imp.target_args.is_empty() {
-            TypeExpr::Named { name: imp.target.0.clone(), mark: Mode::Read, legacy: None }
-        } else {
-            TypeExpr::Generic { name: imp.target.0.clone(), args: imp.target_args.clone(), mark: Mode::Read }
-        };
+        let owner = impl_target(imp);
         for m in imp.methods.iter().filter(|m| m.has_body && !m.is_extern && (generic || !m.func.generics.is_empty())) {
             let params = imp.generics.iter().chain(&m.func.generics).map(|g| g.name.0.clone()).collect();
             let key = format!("{}::{}", imp.target.0, m.func.name.0);

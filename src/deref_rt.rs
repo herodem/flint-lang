@@ -12,6 +12,14 @@ impl Interpreter<'_> {
         };
         let mut cur = this;
         for m in steps {
+            // `arr.first()`: an array is used as the slice of all its elements.
+            let array = match &cur {
+                Value::Ref(s, path) => matches!(at(&s.borrow(), path), Value::Array(_)),
+                v => matches!(v, Value::Array(_)),
+            };
+            if array {
+                continue;
+            }
             let this = match cur {
                 Value::Ref(..) => cur,
                 // A value nobody owns here (a fresh one was lent by the caller).

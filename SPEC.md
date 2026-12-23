@@ -211,7 +211,7 @@ string fn size(i32 n) { return n > 10 ? "big" : "small"; }   // a literal can be
 - A function returning `string` may return a parameter (or a part of it) or a literal / `const` / `static` (it lives as long as the program).
 - `==`, `!=`, `<`, `>` compare any two texts (`s == "abc"`); `print` and `string::format` show them.
 - **Parts and bytes, like Rust:** `s.len()` is the length in **bytes** of UTF-8 (`"světe".len()` is 6). `s[a..b]`, `s[a..<b]` and `s[a..$]` give a part of the text (a `string` borrowing the same text); `s[i]` gives the byte as `u8`. Indexes count bytes. A part that starts or ends inside a character (`"světe"[0..2]` cuts `ě` in half) stops the program with *"byte 3 is inside a character"*, an index outside the text with *"out of bounds"*. None of this is built into the compiler: std::core writes `impl Len for string`, `impl Index<Range<usize>> for string` (and the other ranges) and `impl Index<usize> for string` as ordinary code; `s[a..b]` is `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` is `s[Range { start = a, end = s.len() }]`. The error points into std/core.fl (Flint has no `#[track_caller]` yet).
-- **Methods of text** (like Rust's `str`), written in std as traits for `string` (they work on `String` and `String<N>` too, through `Deref`): trait `TextExt` of std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, one impl per kind of range; `Option<string>`: `None` outside the text or inside a character, no panic), `find(p)` (`Option<usize>`, a byte index), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (Unicode white space, like Rust), `splitAt(i)` (`(string, string)`, panics inside a character). Trait `AsciiCase` of std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` give a new `String` (only ASCII letters change, like Rust's `to_ascii_uppercase`). Characters: trait `CharExt` of std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` and `chars()` come with iterators.
+- **Methods of text** (like Rust's `str`), written in std as `impl string` (they work on `String` and `String<N>` too, through `Deref`): `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, one impl per kind of range; `Option<string>`: `None` outside the text or inside a character, no panic), `find(p)` (`Option<usize>`, a byte index), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (Unicode white space, like Rust), `splitAt(i)` (`(string, string)`, panics inside a character). `toAsciiUppercase()` / `toAsciiLowercase()` (in std::heap) give a new `String` (only ASCII letters change, like Rust's `to_ascii_uppercase`). Characters (`impl char`): `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` and `chars()` come with iterators.
 - `String` is **in the prelude** (§17.2, no `use` needed), except with `--no-heap`; a file that declares or imports its own `String` (e.g. `use std::heapless::String;`) uses that one. Messages call it just `String`.
 - **Without the heap** (`--no-heap`) `toString()`, `string::format` and `+` on text are errors (they need the heap); print values directly with `println("{0} and {1}", a, b)` or use `String<N>`. A `const`/`static` value cannot make new text either (there is no heap while compiling); it can hold a literal: `const string NAME = "Flint";`.
 
@@ -1450,7 +1450,7 @@ void fn describe<S>(S s) where S : Shape { println("{0}", s.area()); }
 - Enums get traits the same way (section 9.5).
 - Trait methods take `this`/`mut this`/`own this`.
 
-**Traits for built-in types.** Any code may implement a trait for a number type, `bool`, `char`, `string`, a slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; the impl is for every slice of that element type) or every fixed array (`impl<T, usize N> AsRef<T[]> for T[N]`, like Rust's `impl<T, const N: usize> ... for [T; N]`: always for every element type and length, bounds in `where`; `N` is the length inside the methods), like Rust: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, then `5.twice()`, `x.twice()`. `impl string { ... }` without a trait is an error (Rust has no inherent impls on `str` outside core either; std writes text methods as traits in std::core too). **Orphan rule, like Rust:** the trait or the type must come from your own code. `impl Equatable for string` is an error (both from the standard library); `impl Index<MyKey> for string` is fine (a type in the trait's arguments is yours); `impl Printable for Point[]` is fine when `Point` is yours. "Your own code" means everything outside `std` (Flint has no packages yet).
+**Traits for built-in types.** Any code may implement a trait for a number type, `bool`, `char`, `string`, a slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; the impl is for every slice of that element type), all slices (`impl<T> Twice for T[]`, like Rust's `impl<T> ... for [T]`; it cannot stand beside an impl of the same trait for one slice type) or every fixed array (`impl<T, usize N> AsRef<T[]> for T[N]`, like Rust's `impl<T, const N: usize> ... for [T; N]`: always for every element type and length, bounds in `where`; `N` is the length inside the methods), like Rust: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, then `5.twice()`, `x.twice()`. `impl string { ... }`, `impl char { ... }` or `impl<T> T[] { ... }` without a trait is an error outside `std`: only the standard library gives built-in types methods of their own, like Rust (a deliberate exception from the rule that every program can do what std does); your own methods go through a trait. **Orphan rule, like Rust:** the trait or the type must come from your own code. `impl Equatable for string` is an error (both from the standard library); `impl Index<MyKey> for string` is fine (a type in the trait's arguments is yours); `impl Printable for Point[]` is fine when `Point` is yours. "Your own code" means everything outside `std` (Flint has no packages yet).
 
 **Default bodies.** A trait method may have a body. An `impl` that leaves the method out gets this default; an `impl` that writes it replaces it:
 
@@ -1635,6 +1635,28 @@ println("{0}", cfg[0]);
 - `indexMut` may give a number: `mut i32 fn indexMut(mut this, string key) { return this.values[this.find(key)]; }`, so `counts["a"] += 1`, `counts["a"] = 5`, `counts["a"]++` and `inc(mut counts["a"])` write into the collection with one lookup (like Rust). `x := counts["a"]` is a copy. The read `counts["a"]` in `counts["a"] += 1` also goes through `indexMut`.
 - Through a wrapper (`Box`, the guard of a `Mutex`, a type with `Deref`) the indexer of the value inside is used: `g["a"] += 1`. `index` / `indexMut` are used only through `[ ]`.
 - Indexers come before `Sliceable`: a type with both uses its indexers for `[ ]`.
+
+**Methods of slices** (like Rust's `[T]`), written once in `std/core.fl` as `impl<T> T[]`:
+
+| Method | Meaning |
+|---|---|
+| `isEmpty()` | whether there are no elements (the length is the property `.len`) |
+| `first()`, `last()`, `firstMut()`, `lastMut()` → `Option<T>` | a borrow of the element, `None` when empty |
+| `get(i)`, `getMut(i)` → `Option<T>` | the element, `None` outside the slice |
+| `get(a..<b)`, `getMut(a..<b)` → `Option<T[]>` | a part (any kind of range), `None` outside the slice |
+| `swap(a, b)`, `reverse()` | change the order in place |
+| `contains(v)`, `indexOf(v)` → `Option<usize>` | search (when `T` is `Equatable`) |
+
+An array has them too (`[3, 1].first()`: like in Rust, a method is looked up on the type itself, then through `Deref`, and an array at last as a slice of all its elements). So does every type whose `Deref` leads to a slice: `List` of both libraries, and your own:
+
+```
+struct Bag { List<i32> items; }
+impl Deref for Bag { type Target = i32[]; i32[] fn deref(this) { return this.items.slice(); } }
+impl DerefMut for Bag { mut i32[] fn derefMut(mut this) { return this.items[0..$]; } }
+// bag.first(), bag.get(1..<3), bag.reverse()
+```
+
+`Sliceable` alone gives `x[i]` and `foreach`, not these methods. `get` is the trait `SliceGet<R>` with an impl for `usize` and for each kind of range. An `Option<T[]>` keeps a borrow: the source cannot change while it is used.
 
 **`Sliceable` and `Iterable`** let a struct of the program be used like an array. `slice()` returns the elements as a slice of the struct's own data (`return this.items[0..<this.count];`); the compiler then treats `list[i] = v` like a change of `list` itself (so `list` must be `mut`), and `list[i]` is checked against the length of the slice. `iter()` may build a new value (e.g. a `List` of the members of a `Set`). Both are used for concrete types only; `where T : Sliceable` in generic code does not give `[ ]` yet – take a `T[]` parameter instead.
 
@@ -1873,7 +1895,7 @@ part := temps[1..$];                             // a slice
 | `insert(i32 i, own T v)`, `tryInsert(i32 i, own T v)` → `Result<void, T>` | puts `v` at `i` (0 to `len()`), the rest move on; full: panic / `Err(v)` |
 | `remove(i32 i)` → `T` | takes the value at `i` out, the rest move back (index outside: panic) |
 | `clear()` | removes all values |
-| `contains(T v)`, `indexOf(T v)` → `Option<i32>` | search (when `T` is `Equatable`) |
+| `first()`, `get(i)`, `get(a..b)`, `swap(a, b)`, `reverse()`, `contains(v)`… | the methods of slices (§16.7), through `Deref` |
 | `l[i]`, `l[$]`, `l[a..b]`, `foreach`, `T[]` | through `Sliceable` (§16.7) |
 
 A list is a move type (like a struct): `b := a` borrows, `own a` gives it away, `own a.copy()` copies it. It can be printed (`[1, 2, 3]`) and compared with `==` when `T` can.
@@ -1952,7 +1974,7 @@ Fields and methods of the value can be used directly on the `Box` (automatic der
 
 **`List<T>`** – a list that grows on the heap (Rust's `Vec`). It has the methods of the heapless `List<T, N>` (§17.6) – `push` and `insert` only stop the program when the heap is full – plus `withCapacity(n)`; `capacity()` grows (4, 8, 16, ...). `new()` allocates nothing until the first value; it is a `const fn`, so `static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());` works (also in the interpreter). While a part of the list is borrowed (`s := l[0..1]`), the list cannot be changed – growing would move its values.
 
-More `List` methods (like Rust's `Vec`): `get(i)` / `getMut(i)` → `Option<T>` (a borrow, `None` outside the list), `first()`, `last()`, `firstMut()`, `lastMut()`, `swap(a, b)`, `swapRemove(i)` (the last value takes its place, fast), `truncate(len)`, `reverse()`.
+More `List` methods (like Rust's `Vec`): `swapRemove(i)` (the last value takes its place, fast), `truncate(len)`. The methods of slices (`first()`, `get(i)`, `get(a..b)`, `swap(a, b)`, `reverse()`, `contains(v)`…, §16.7) work through `impl Deref for List<T>` with `Target = T[]`.
 
 **`HashMap<K, V>`** and **`HashSet<T>`** – like Rust's (`use std::heap::{HashMap, HashSet};`). Keys need `Hash` and `Equatable` (§17.13). Values are kept one after another and a table finds them (open addressing; every map gets its own hash keys).
 

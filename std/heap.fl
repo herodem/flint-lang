@@ -134,86 +134,23 @@ impl<T> List<T> {
     /// (fast, but the order changes). An index outside the list stops the program.
     pub extern own T fn swapRemove(mut this, usize index);
 
-    /// Swaps two values. An index outside the list stops the program.
-    pub extern void fn swap(mut this, usize a, usize b);
-
-    /// The value at `index`, or `None` when the list is shorter.
-    pub Option<T> fn get(this, usize index) {
-        if (index < this.len()) {
-            return Some(this[index]);
-        }
-        return None;
-    }
-
-    /// The value at `index` lent for changing, or `None` when the list is shorter.
-    pub mut Option<T> fn getMut(mut this, usize index) {
-        if (index < this.len()) {
-            return Some(mut this[index]);
-        }
-        return None;
-    }
-
-    /// The first value, or `None` when the list is empty.
-    pub Option<T> fn first(this) {
-        return this.get(0);
-    }
-
-    /// The last value, or `None` when the list is empty.
-    pub Option<T> fn last(this) {
-        if (this.isEmpty()) {
-            return None;
-        }
-        return this.get(this.len() - 1);
-    }
-
-    /// The first value lent for changing, or `None` when the list is empty.
-    pub mut Option<T> fn firstMut(mut this) {
-        return this.getMut(0);
-    }
-
-    /// The last value lent for changing, or `None` when the list is empty.
-    pub mut Option<T> fn lastMut(mut this) {
-        if (this.isEmpty()) {
-            return None;
-        }
-        n := this.len() - 1;
-        return this.getMut(n);
-    }
-
     /// Keeps only the first `len` values (the others are cleaned up).
     pub void fn truncate(mut this, usize len) {
         while (this.len() > len) {
             this.pop();
         }
     }
-
-    /// Turns the order of the values around.
-    pub void fn reverse(mut this) {
-        n := this.len();
-        mut usize i = 0;
-        while (i < n / 2) {
-            this.swap(i, n - 1 - i);
-            i += 1;
-        }
-    }
 }
 
-impl<T> List<T> where T : Equatable {
-    /// Whether some value of the list equals `value`.
-    pub bool fn contains(this, T value) {
-        return this.indexOf(value).isSome();
-    }
+/// A list is lent as the slice of its values, so it has all the methods of
+/// slices (`first`, `get`, `swap`...): like Rust's `impl Deref for Vec`.
+impl<T> Deref for List<T> {
+    type Target = T[];
+    T[] fn deref(this) { return this.slice(); }
+}
 
-    /// The index of the first value equal to `value`, or `None`.
-    pub Option<usize> fn indexOf(this, T value) {
-        items := this.slice();
-        foreach (i in 0..<items.len) {
-            if (items[i] == value) {
-                return Some(i);
-            }
-        }
-        return None;
-    }
+impl<T> DerefMut for List<T> {
+    mut T[] fn derefMut(mut this) { return this[0..$]; }
 }
 
 impl<T> Sliceable for List<T> {
@@ -473,15 +410,9 @@ own String fn expFromDecimal(string text) {
     return out;
 }
 
-/// Text with ASCII letters changed (like Rust's `str::to_ascii_uppercase`);
-/// other characters stay as they are. The result is a new `String`.
-pub trait AsciiCase {
-    own String fn toAsciiUppercase(this);
-    own String fn toAsciiLowercase(this);
-}
-
-impl AsciiCase for string {
-    own String fn toAsciiUppercase(this) {
+impl string {
+    /// The text with `a` to `z` made `A` to `Z` in a new `String`; other characters stay.
+    pub own String fn toAsciiUppercase(this) {
         mut bytes := own List<u8>::withCapacity(this.len());
         foreach (b in this.bytes()) {
             bytes.push(b >= 97 && b <= 122 ? b - 32 : b);
@@ -492,7 +423,8 @@ impl AsciiCase for string {
         }
     }
 
-    own String fn toAsciiLowercase(this) {
+    /// The text with `A` to `Z` made `a` to `z` in a new `String`; other characters stay.
+    pub own String fn toAsciiLowercase(this) {
         mut bytes := own List<u8>::withCapacity(this.len());
         foreach (b in this.bytes()) {
             bytes.push(b >= 65 && b <= 90 ? b + 32 : b);

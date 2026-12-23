@@ -11,6 +11,10 @@ impl Gen<'_> {
 
     /// What `deref()` of a `t` gives.
     pub(super) fn deref_ty(&self, t: &Ty) -> Option<Ty> {
+        if let Ty::Array(e, _) = t {
+            // `arr.first()`: the slice of all its elements.
+            return Some(Ty::Slice(e.clone()));
+        }
         let (key, env) = self.method_target(t, "deref")?;
         self.peek_sig(&key, &env).map(|s| s.ret)
     }
@@ -56,6 +60,13 @@ impl Gen<'_> {
 
     /// One `deref` (`m`: `derefMut`) of the value at `addr`: the address of the value inside.
     pub(super) fn deref_step(&mut self, addr: String, t: Ty, m: bool, key: &Span) -> R<(String, Ty)> {
+        if let Ty::Array(e, n) = &t {
+            let st = Ty::Slice(e.clone());
+            let a = self.alloca(&st, "slice");
+            self.emit(&format!("store {{ ptr, i64 }} {{ ptr undef, i64 {n} }}, ptr {a}"));
+            self.emit(&format!("store ptr {addr}, ptr {a}"));
+            return Ok((a, st));
+        }
         if let Some((H_BOX, Some(el))) = self.ctx.heap_kind(&t) {
             // A `Box` holds a pointer to its value.
             let b = self.tmp();

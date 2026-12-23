@@ -703,6 +703,9 @@ pub const SLICE_KEY: usize = 1 << 50;
 pub const ARRAY_KEY: usize = 1 << 51;
 /// The key of `impl<T> Trait for T` (a "blanket" impl for every type that fits its bounds).
 pub const BLANKET_KEY: usize = 1 << 52;
+/// The key of `impl<T> ... T[]`: every slice, with its element type as the argument.
+/// (`impl MyTrait for u8[]` has the key of that one slice type, `SLICE_KEY + id`.)
+pub const SLICES_KEY: usize = 1 << 53;
 
 /// The built-in types an `impl Trait for ...` may name.
 pub const IMPL_BUILTINS: [Type; 18] = [
@@ -748,13 +751,23 @@ pub fn key_and_args(t: Type) -> Option<(usize, Vec<GArg>)> {
     Some((key, args))
 }
 
+/// Every key the methods and impls of a type may be under, the most exact
+/// first: a slice `u8[]` has its own (`impl X for u8[]`) and the one of all
+/// slices (`impl<T> X for T[]`); other types have one.
+pub fn keys_and_args(t: Type) -> Vec<(usize, Vec<GArg>)> {
+    let mut v: Vec<_> = key_and_args(t).into_iter().collect();
+    if let Type::Slice(id) = t {
+        v.push((SLICES_KEY, vec![GArg::Type(slice_elem(id))]));
+    }
+    v
+}
+
 /// Whether a struct or an enum has the trait through an `impl ... for`.
 pub fn has_impl(t: Type, tr: &str) -> bool {
     if has_rule(BLANKET_KEY, &[GArg::Type(t)], tr) {
         return true;
     }
-    let Some((key, args)) = key_and_args(t) else { return false };
-    has_rule(key, &args, tr)
+    keys_and_args(t).iter().any(|(key, args)| has_rule(*key, args, tr))
 }
 
 /// Whether the type parameter `p` occurs in `t` (`Q`, `List<Q>`, `Q[]`).

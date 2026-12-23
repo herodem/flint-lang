@@ -211,7 +211,7 @@ string fn size(i32 n) { return n > 10 ? "velký" : "malý"; }   // literál jde 
 - Funkce vracející `string` smí vrátit parametr (nebo jeho část) nebo literál / `const` (žije po celou dobu běhu programu).
 - `==`, `!=`, `<`, `>` porovnají libovolné dva texty (`s == "abc"`); `print` a `string::format` je vypíšou.
 - **Části a bajty, jako v Rustu:** `s.len()` je délka v **bajtech** UTF-8 (`"světe".len()` je 6). `s[a..b]`, `s[a..<b]` a `s[a..$]` dají část textu (`string`, který si půjčuje stejný text); `s[i]` dá bajt jako `u8`. Indexy počítají bajty. Část, která začíná nebo končí uprostřed znaku (`"světe"[0..2]` rozpůlí `ě`), ukončí program chybou *„byte 3 is inside a character"*, index mimo text chybou *„out of bounds"*. Nic z toho není zabudované v překladači: std::core píše `impl Len for string`, `impl Index<Range<usize>> for string` (a ostatní rozsahy) a `impl Index<usize> for string` jako obyčejný kód; `s[a..b]` je `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` je `s[Range { start = a, end = s.len() }]`. Chyba ukazuje do std/core.fl (Flint zatím nemá `#[track_caller]`).
-- **Metody textu** (jako `str` v Rustu), napsané ve std jako traity pro `string` (fungují i na `String` a `String<N>` přes `Deref`): trait `TextExt` ze std::core: `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, jeden impl pro každý druh rozsahu; `Option<string>`: `None` mimo text nebo uprostřed znaku, bez pádu), `find(p)` (`Option<usize>`, index bajtu), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (bílé znaky Unicode, jako Rust), `splitAt(i)` (`(string, string)`, uprostřed znaku spadne). Trait `AsciiCase` ze std::heap: `toAsciiUppercase()` / `toAsciiLowercase()` dají nový `String` (mění se jen písmena ASCII, jako `to_ascii_uppercase` v Rustu). Znaky: trait `CharExt` ze std::core: `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` a `chars()` přijdou s iterátory.
+- **Metody textu** (jako `str` v Rustu), napsané ve std jako `impl string` (fungují i na `String` a `String<N>` přes `Deref`): `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, jeden impl pro každý druh rozsahu; `Option<string>`: `None` mimo text nebo uprostřed znaku, bez pádu), `find(p)` (`Option<usize>`, index bajtu), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (bílé znaky Unicode, jako Rust), `splitAt(i)` (`(string, string)`, uprostřed znaku spadne). `toAsciiUppercase()` / `toAsciiLowercase()` (ve std::heap) dají nový `String` (mění se jen písmena ASCII, jako `to_ascii_uppercase` v Rustu). Znaky (`impl char`): `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` a `chars()` přijdou s iterátory.
 - `String` je **v prelude** (§17.2, bez `use`), kromě `--no-heap`; soubor, který deklaruje nebo importuje vlastní `String` (např. `use std::heapless::String;`), používá ten svůj. Hlášky ho nazývají jen `String`.
 - **Bez haldy** (`--no-heap`) jsou `toString()`, `string::format` a `+` na textu chyby (potřebují haldu); hodnoty vypište přímo přes `println("{0} a {1}", a, b)` nebo použijte `String<N>`. Ani hodnota `const`/`static` nemůže vytvořit nový text (při překladu žádná halda není); může držet literál: `const string NAME = "Flint";`.
 
@@ -1450,7 +1450,7 @@ void fn describe<S>(S s) where S : Shape { println("{0}", s.area()); }
 - Enumy dostávají traity stejně (kapitola 9.5).
 - Metody traitu berou `this`/`mut this`/`own this`.
 
-**Traity pro vestavěné typy.** Jakýkoli kód smí implementovat trait pro číselný typ, `bool`, `char`, `string`, slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; impl platí pro každý slice toho typu prvků) nebo každé pevné pole (`impl<T, usize N> AsRef<T[]> for T[N]`, jako Rustí `impl<T, const N: usize> ... for [T; N]`: vždy pro každý typ prvků a délku, omezení ve `where`; `N` je uvnitř metod délka), jako v Rustu: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, pak `5.twice()`, `x.twice()`. `impl string { ... }` bez traitu je chyba (Rust nemá vlastní impl na `str` mimo core; std píše metody textu taky jako traity ve std::core). **Pravidlo sirotka, jako v Rustu:** trait nebo typ musí být z vašeho kódu. `impl Equatable for string` je chyba (obojí je ze standardní knihovny); `impl Index<MyKey> for string` je v pořádku (typ v argumentech traitu je váš); `impl Printable for Point[]` je v pořádku, když je `Point` váš. „Váš kód" znamená vše mimo `std` (Flint zatím nemá balíčky).
+**Traity pro vestavěné typy.** Jakýkoli kód smí implementovat trait pro číselný typ, `bool`, `char`, `string`, slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; impl platí pro každý slice toho typu prvků), všechny slicy (`impl<T> Twice for T[]`, jako Rustí `impl<T> ... for [T]`; nesmí stát vedle implu téhož traitu pro jeden typ slicu) nebo každé pevné pole (`impl<T, usize N> AsRef<T[]> for T[N]`, jako Rustí `impl<T, const N: usize> ... for [T; N]`: vždy pro každý typ prvků a délku, omezení ve `where`; `N` je uvnitř metod délka), jako v Rustu: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, pak `5.twice()`, `x.twice()`. `impl string { ... }`, `impl char { ... }` nebo `impl<T> T[] { ... }` bez traitu je mimo `std` chyba: vlastní metody dává vestavěným typům jen standardní knihovna, jako v Rustu (vědomá výjimka z pravidla, že každý program umí totéž co std); vaše metody jdou přes trait. **Pravidlo sirotka, jako v Rustu:** trait nebo typ musí být z vašeho kódu. `impl Equatable for string` je chyba (obojí je ze standardní knihovny); `impl Index<MyKey> for string` je v pořádku (typ v argumentech traitu je váš); `impl Printable for Point[]` je v pořádku, když je `Point` váš. „Váš kód" znamená vše mimo `std` (Flint zatím nemá balíčky).
 
 **Výchozí těla.** Metoda traitu může mít tělo. `impl`, který metodu vynechá, dostane toto výchozí tělo; `impl`, který ji napíše, ho nahradí:
 
@@ -1635,6 +1635,28 @@ println("{0}", cfg[0]);
 - `indexMut` smí vrátit číslo: `mut i32 fn indexMut(mut this, string key) { return this.values[this.find(key)]; }`, takže `counts["a"] += 1`, `counts["a"] = 5`, `counts["a"]++` a `inc(mut counts["a"])` zapíšou do kolekce s jedním vyhledáním (jako Rust). `x := counts["a"]` je kopie. Čtení `counts["a"]` v `counts["a"] += 1` jde také přes `indexMut`.
 - Přes obal (`Box`, strážce `Mutex`, typ s `Deref`) se použije indexer hodnoty uvnitř: `g["a"] += 1`. `index` / `indexMut` se používají jen přes `[ ]`.
 - Indexery mají přednost před `Sliceable`: typ, který má obojí, použije pro `[ ]` indexery.
+
+**Metody sliců** (jako Rustí `[T]`), napsané jednou v `std/core.fl` jako `impl<T> T[]`:
+
+| Metoda | Význam |
+|---|---|
+| `isEmpty()` | zda nemá žádné prvky (délka je vlastnost `.len`) |
+| `first()`, `last()`, `firstMut()`, `lastMut()` → `Option<T>` | výpůjčka prvku, `None` když je prázdný |
+| `get(i)`, `getMut(i)` → `Option<T>` | prvek, `None` mimo slice |
+| `get(a..<b)`, `getMut(a..<b)` → `Option<T[]>` | část (jakýkoli druh rozsahu), `None` mimo slice |
+| `swap(a, b)`, `reverse()` | změní pořadí na místě |
+| `contains(v)`, `indexOf(v)` → `Option<usize>` | hledání (když je `T` `Equatable`) |
+
+Má je i pole (`[3, 1].first()`: jako v Rustu se metoda hledá na samotném typu, pak přes `Deref` a pole nakonec jako slice všech svých prvků). A každý typ, jehož `Deref` vede na slice: `List` z obou knihoven i vaše vlastní:
+
+```
+struct Bag { List<i32> items; }
+impl Deref for Bag { type Target = i32[]; i32[] fn deref(this) { return this.items.slice(); } }
+impl DerefMut for Bag { mut i32[] fn derefMut(mut this) { return this.items[0..$]; } }
+// bag.first(), bag.get(1..<3), bag.reverse()
+```
+
+Samotný `Sliceable` dá `x[i]` a `foreach`, ne tyto metody. `get` je trait `SliceGet<R>` s implem pro `usize` a pro každý druh rozsahu. `Option<T[]>` drží výpůjčku: dokud se používá, zdroj se nesmí změnit.
 
 **`Sliceable` a `Iterable`** dovolí používat strukturu programu jako pole. `slice()` vrátí prvky jako slice vlastních dat struktury (`return this.items[0..<this.count];`); kompilátor pak bere `list[i] = v` jako změnu samotného `list` (takže `list` musí být `mut`) a `list[i]` se kontroluje proti délce slicu. `iter()` smí vytvořit novou hodnotu (např. `List` prvků `Setu`). Obojí funguje jen pro konkrétní typy; `where T : Sliceable` v generickém kódu zatím `[ ]` nedává – místo toho použijte parametr `T[]`.
 
@@ -1873,7 +1895,7 @@ part := temps[1..$];                             // slice
 | `insert(i32 i, own T v)`, `tryInsert(i32 i, own T v)` → `Result<void, T>` | vloží `v` na `i` (0 až `len()`), zbytek se posune; plno: panic / `Err(v)` |
 | `remove(i32 i)` → `T` | vyjme hodnotu na `i`, zbytek se posune zpět (index mimo: panic) |
 | `clear()` | odstraní všechny hodnoty |
-| `contains(T v)`, `indexOf(T v)` → `Option<i32>` | hledání (když je `T` `Equatable`) |
+| `first()`, `get(i)`, `get(a..b)`, `swap(a, b)`, `reverse()`, `contains(v)`… | metody sliců (§16.7), přes `Deref` |
 | `l[i]`, `l[$]`, `l[a..b]`, `foreach`, `T[]` | přes `Sliceable` (§16.7) |
 
 Seznam je přesouvací typ (jako struktura): `b := a` půjčuje, `own a` ho předá, `own a.copy()` ho zkopíruje. Jde vypsat (`[1, 2, 3]`) a porovnat `==`, když to jde s `T`.
@@ -1952,7 +1974,7 @@ Pole a metody hodnoty jde používat přímo na `Box` (automatická dereference,
 
 **`List<T>`** – seznam, který roste na haldě (Rustí `Vec`). Má metody seznamu bez haldy `List<T, N>` (§17.6) – `push` a `insert` zastaví program jen při plné haldě – a navíc `withCapacity(n)`; `capacity()` roste (4, 8, 16, ...). `new()` nic nealokuje až do první hodnoty; je to `const fn`, takže funguje `static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());` (i v interpretu). Dokud je část seznamu půjčená (`s := l[0..1]`), seznam se nedá měnit – růst by jeho hodnoty přesunul.
 
-Další metody `List` (jako Rustí `Vec`): `get(i)` / `getMut(i)` → `Option<T>` (výpůjčka, `None` mimo seznam), `first()`, `last()`, `firstMut()`, `lastMut()`, `swap(a, b)`, `swapRemove(i)` (na místo přijde poslední hodnota, rychlé), `truncate(len)`, `reverse()`.
+Další metody `List` (jako Rustí `Vec`): `swapRemove(i)` (na místo přijde poslední hodnota, rychlé), `truncate(len)`. Metody sliců (`first()`, `get(i)`, `get(a..b)`, `swap(a, b)`, `reverse()`, `contains(v)`…, §16.7) fungují přes `impl Deref for List<T>` s `Target = T[]`.
 
 **`HashMap<K, V>`** a **`HashSet<T>`** – jako v Rustu (`use std::heap::{HashMap, HashSet};`). Klíče potřebují `Hash` a `Equatable` (§17.13). Hodnoty leží jedna za druhou a najde je tabulka (otevřené adresování; každá mapa má vlastní klíče hashe).
 

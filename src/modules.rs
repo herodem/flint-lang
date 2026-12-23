@@ -1676,7 +1676,9 @@ impl Renamer<'_> {
                     // marker gets the span of the value: it was not written).
                     if self.ret_mut.last() == Some(&true) {
                         let span = v.1.clone();
-                        if let Some(place) = expr_to_place(v) {
+                        if let Expr::Slice { mutable, .. } = &mut v.0 {
+                            *mutable = true;
+                        } else if let Some(place) = expr_to_place(v) {
                             *v = (Expr::MutRef(place), span);
                         } else if matches!(v.0, Expr::Deref(_) | Expr::Field { .. } | Expr::Index { .. }) {
                             let inner = std::mem::replace(v, (Expr::Undefined, span.clone()));

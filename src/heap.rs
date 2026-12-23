@@ -610,23 +610,6 @@ impl Interpreter<'_> {
                 items.swap(i as usize, last);
                 Ok(std::mem::replace(&mut items[last], Value::Void))
             }
-            (LIST, "swap") => {
-                let (x, y) = (int(arg()), int(arg()));
-                let id = handle(&this_fields());
-                let len = self.block(id, span)?.len;
-                for i in [x, y] {
-                    if i < 0 || i >= len as i128 {
-                        let mut d = runtime_error(span, format!("panic: List::swap: index {i} is out of bounds (length {len})"));
-                        d.label("the program stopped here");
-                        return Err(d);
-                    }
-                }
-                let b = self.heap.blocks.get_mut(&id).unwrap();
-                let mut data = b.data.borrow_mut();
-                let Value::Array(items) = &mut *data else { unreachable!() };
-                items.swap(x as usize, y as usize);
-                Ok(Value::Void)
-            }
             (LIST, "clear") => {
                 let id = handle(&this_fields());
                 let items = {
