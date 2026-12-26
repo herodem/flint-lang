@@ -142,7 +142,7 @@ void fn main() {
     unsafe {
         println("{0} {1}", twice(4), S::mk(3).raw());
         mut arr := [1, 2, 3, 4, 5];
-        p := &mut arr[0];
+        p := &raw mut arr[0];
         ptr::copy(p, p + 1, 4);
         println("{0}", arr);
     }
@@ -181,7 +181,7 @@ void fn main() {
     mm[0].x = 5;
     println("{0}", v.all()[0].x);
     mut nums := [1, 2, 3, 4];
-    p := &mut nums[0];
+    p := &raw mut nums[0];
     unsafe {
         println("{0}", sum(p[1..2]));
         w := mut p[2..<4];
@@ -217,9 +217,9 @@ void fn main() {
     arr := own [Line { a = 1 }, Line { a = 2 }];
     h := own Hold { x = 1, l = Line { a = 7 }, o = Some(Line { a = 9 }), e = En::A(5) };
     g := own G<u8> { v = 3 };
-    chk((usize)&l, 64, "l"); chk((usize)&arr[1], 64, "arr1"); chk((usize)&arr[1] - (usize)&arr[0], 128, "stride");
-    chk((usize)&h.l, 64, "h.l"); chk((usize)&h.e, 32, "h.e"); chk((usize)&g, 16, "g"); chk((usize)&GL, 64, "GL");
-    match (h.o) { Some(x) => { chk((usize)&x, 64, "opt"); println("{0}", x.a); } None => {} }
+    chk((usize)&raw const l, 64, "l"); chk((usize)&raw const arr[1], 64, "arr1"); chk((usize)&raw const arr[1] - (usize)&raw const arr[0], 128, "stride");
+    chk((usize)&raw const h.l, 64, "h.l"); chk((usize)&raw const h.e, 32, "h.e"); chk((usize)&raw const g, 16, "g"); chk((usize)&raw const GL, 64, "GL");
+    match (h.o) { Some(x) => { chk((usize)&raw const x, 64, "opt"); println("{0}", x.a); } None => {} }
     unsafe {
         foreach (i in 0..<5) {
             mut p := alloc::alloc<Line>(3);
@@ -332,7 +332,7 @@ fn unsafe_errors() {
     // The body of an `unsafe fn` is not `unsafe` by itself.
     let err = error("unsafe i32 fn f() { return 1; }\nunsafe i32 fn g() { return f(); }\nvoid fn main() { }\n");
     assert!(err.contains("`f` is an `unsafe fn`"), "{err}");
-    let err = error("void fn main() { a := [1, 2]; p := &a[0]; s := p[0..<2]; }\n");
+    let err = error("void fn main() { a := [1, 2]; p := &raw const a[0]; s := p[0..<2]; }\n");
     assert!(err.contains("making a slice from a pointer is only allowed inside `unsafe { ... }`"), "{err}");
     let err = error("trait T { void fn f(this); }\nstruct S { i32 x; }\nimpl T for S { unsafe void fn f(this) { } }\nvoid fn main() { }\n");
     assert!(err.contains("method `f` cannot be `unsafe`: it is not `unsafe` in trait `T`"), "{err}");

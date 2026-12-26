@@ -59,9 +59,9 @@ impl<T> Box<T> {
         unsafe { return *this.data; }
     }
 
-    /// The value, for changing: `v := mut b.getMut(); v.x = 5;`
-    pub mut T fn getMut(mut this) {
-        unsafe { return *this.data; }
+    /// The value, for changing: `v := b.getMut(); v.x = 5;`, `*b.getMut() += 1;`
+    pub &mut T fn getMut(mut this) {
+        unsafe { return &mut *this.data; }
     }
 
     /// Puts a new value in; the old one is cleaned up.
@@ -945,11 +945,11 @@ impl<K, V> HashMap<K, V> where K : Hash, Equatable {
     }
 
     /// The value of `key` lent for changing, or `None`.
-    pub mut Option<V> fn getMut<Q>(mut this, Q key) where K : Borrow<Q> where Q : Hash, Equatable {
+    pub Option<&mut V> fn getMut<Q>(mut this, Q key) where K : Borrow<Q> where Q : Hash, Equatable {
         match (this.slot(key, this.index.hashOf(key))) {
             Some(s) => {
                 e := this.index.table[s] - 1;
-                return Some(mut this.entries[e].value);
+                return Some(&mut this.entries[e].value);
             }
             None => { return None; }
         }
@@ -986,7 +986,7 @@ impl<K, V> HashMap<K, V> where K : Hash, Equatable {
     /// value with one search (like Rust's `entry`): the map stays lent for
     /// changing while the entry (or a value it gives) is used.
     ///
-    ///     counts.entry(own word.copy()).orInsert(0) += 1;
+    ///     *counts.entry(own word.copy()).orInsert(0) += 1;
     pub own Entry<K, V> fn entry(mut this, own K key) {
         hash := this.index.hashOf(key);
         match (this.slot(key, hash)) {
@@ -1001,19 +1001,19 @@ impl<K, V> HashMap<K, V> where K : Hash, Equatable {
 
     /// The value of `key`; when the map does not have it, `value` is put in first
     /// (like Rust's `entry(key).or_insert(value)`).
-    pub mut V fn getOrInsert(mut this, own K key, own V value) {
+    pub &mut V fn getOrInsert(mut this, own K key, own V value) {
         hash := this.index.hashOf(key);
         match (this.slot(key, hash)) {
             Some(s) => {
                 e := this.index.table[s] - 1;
-                return this.entries[e].value;
+                return &mut this.entries[e].value;
             }
             None => {}
         }
         this.index.add(hash);
         this.entries.push(own KeyValue<K, V> { k = own key, value = own value });
         n := this.entries.len() - 1;
-        return this.entries[n].value;
+        return &mut this.entries[n].value;
     }
 }
 
@@ -1034,7 +1034,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
     }
 
     /// The value; `value` is put in first when the key is missing.
-    pub 'a mut V fn orInsert(own this, own V value) {
+    pub 'a &mut V fn orInsert(own this, own V value) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => { return v.insert(own value); }
@@ -1042,7 +1042,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
     }
 
     /// The value; when the key is missing, `make()` gives the value put in first.
-    pub 'a mut V fn orInsertWith(own this, own V fn() make) {
+    pub 'a &mut V fn orInsertWith(own this, own V fn() make) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => { return v.insert(own make()); }
@@ -1050,7 +1050,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
     }
 
     /// The value; when the key is missing, `make(key)` gives the value put in first.
-    pub 'a mut V fn orInsertWithKey(own this, own V fn(K) make) {
+    pub 'a &mut V fn orInsertWithKey(own this, own V fn(K) make) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => {
@@ -1075,7 +1075,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
 
 impl<K, V> Entry<K, V> where K : Hash, Equatable where V : Default {
     /// The value; `V::default()` is put in first when the key is missing.
-    pub 'a mut V fn orDefault(own this) {
+    pub 'a &mut V fn orDefault(own this) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => { return v.insert(own V::default()); }
@@ -1102,13 +1102,13 @@ impl<K, V> OccupiedEntry<K, V> where K : Hash, Equatable {
     }
 
     /// The value, lent for changing while the entry is.
-    pub mut V fn getMut(mut this) {
-        return this.map.entries[this.at].value;
+    pub &mut V fn getMut(mut this) {
+        return &mut this.map.entries[this.at].value;
     }
 
     /// The value, lent for changing as long as the map is (the entry is used up).
-    pub 'a mut V fn intoMut(own this) {
-        return this.map.entries[this.at].value;
+    pub 'a &mut V fn intoMut(own this) {
+        return &mut this.map.entries[this.at].value;
     }
 
     /// Puts in a new value; the old one comes back.
@@ -1161,13 +1161,13 @@ impl<K, V> VacantEntry<K, V> where K : Hash, Equatable {
     }
 
     /// Puts the key with `value` in; the value comes back, lent for changing as long as the map is.
-    pub 'a mut V fn insert(own this, own V value) {
+    pub 'a &mut V fn insert(own this, own V value) {
         hash := this.hash;
         key := own this.k;
         this.map.index.add(hash);
         this.map.entries.push(own KeyValue<K, V> { k = own key, value = own value });
         n := this.map.entries.len() - 1;
-        return this.map.entries[n].value;
+        return &mut this.map.entries[n].value;
     }
 }
 

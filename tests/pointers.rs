@@ -105,7 +105,7 @@ fn inferred_pointer_variables() {
         r#"
 void fn main() {
     mut x := 1;
-    p := &mut x;
+    p := &raw mut x;
     unsafe { *p = 2; }
     q := p;
     unsafe { println("{0}", *q); }
@@ -118,7 +118,7 @@ void fn main() {
 #[test]
 fn deref_needs_unsafe() {
     check_err(
-        "void fn main() { mut x := 1; p := &mut x; println(\"{0}\", *p); *p = 2; }",
+        "void fn main() { mut x := 1; p := &raw mut x; println(\"{0}\", *p); *p = 2; }",
         &["only allowed inside `unsafe { ... }`", "outside of `unsafe`"],
     );
 }
@@ -134,14 +134,14 @@ fn deref_of_a_non_pointer_is_explained() {
 #[test]
 fn address_of_a_temporary_is_an_error() {
     check_err(
-        "i32 fn one() { return 1; }\nvoid fn main() { p := &one(); q := &(1 + 2); }",
+        "i32 fn one() { return 1; }\nvoid fn main() { *const i32 p = &one(); q := &raw const (1 + 2); }",
         &["`&` needs a variable, a field or an array element", "store the value in a variable first"],
     );
 }
 
 #[test]
 fn pointers_cannot_be_printed() {
-    check_err("void fn main() { x := 1; println(\"{0}\", &x); }", &["does not have the trait `Printable`"]);
+    check_err("void fn main() { x := 1; println(\"{0}\", &raw const x); }", &["does not have the trait `Printable`"]);
 }
 
 // ----- `*mut` (data) and `mut` in front (the variable) ---------------------------
@@ -149,7 +149,7 @@ fn pointers_cannot_be_printed() {
 #[test]
 fn read_only_pointer_cannot_write() {
     check_err(
-        "void fn main() { mut x := 1; p := &x; unsafe { *p = 2; } }",
+        "void fn main() { mut x := 1; p := &raw const x; unsafe { *p = 2; } }",
         &["cannot write through `p`: it is a read-only pointer `*const i32`", "`*mut i32 p = &mut x;`"],
     );
 }
@@ -157,8 +157,8 @@ fn read_only_pointer_cannot_write() {
 #[test]
 fn writable_address_needs_mut_variable() {
     check_err(
-        "void fn main() { y := 1; p := &mut y; }",
-        &["cannot take a writable address `&mut y` because `y` is not `mut`"],
+        "void fn main() { y := 1; p := &raw mut y; }",
+        &["cannot take a writable address `&raw mut y` because `y` is not `mut`"],
     );
 }
 
@@ -487,7 +487,7 @@ void fn main() {
     );
     assert_eq!(out, "31\n11\n");
     check_err(
-        "struct P { i32 x; }\nimpl P { void fn bump(mut this) { this.x++; } }\nvoid fn main() { mut a := own P { x = 1 }; p := &a; unsafe { (*p).bump(); } }",
+        "struct P { i32 x; }\nimpl P { void fn bump(mut this) { this.x++; } }\nvoid fn main() { mut a := own P { x = 1 }; p := &raw const a; unsafe { (*p).bump(); } }",
         &["cannot write through `p`"],
     );
 }
@@ -531,7 +531,7 @@ void fn main() {
     }
     mut a := [1, 2, 3];
     s := mut a[1..2];
-    q := &mut s[0];
+    q := &raw mut s[0];
     unsafe { *(q + 1) = 30; }
     println("{0}", a);
 }
@@ -575,7 +575,7 @@ void fn main() {
 #[test]
 fn wrong_pointer_operators() {
     check_err(
-        "void fn main() { x := 1; p := &x; a := p + p; b := p < p; c := p - p; d := 1 + p; }",
+        "void fn main() { x := 1; p := &raw const x; a := p + p; b := p < p; c := p - p; d := 1 + p; }",
         &[
             "cannot apply `+` to `*const i32` and `*const i32`",
             "cannot apply `<` to `*const i32` and `*const i32`",
@@ -588,12 +588,12 @@ fn wrong_pointer_operators() {
 #[test]
 fn values_behind_pointers_are_not_borrowed() {
     check_err(
-        "void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { t := own *p; } }",
+        "void fn main() { s := own String::from(\"hi\"); p := &raw const s; unsafe { t := own *p; } }",
         &["a `String` behind a pointer cannot be borrowed or given away", "own (*p).copy()"],
     );
     // Inside `unsafe` it can be borrowed: the borrow counts as one of the pointer `p`
     // (or of the parameter it comes from, which a method may return: see `MutexGuard`).
-    assert_eq!(run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { t := *p; println(\"{0}\", t); } }"), "hi\n");
+    assert_eq!(run_ok("void fn main() { s := own String::from(\"hi\"); p := &raw const s; unsafe { t := *p; println(\"{0}\", t); } }"), "hi\n");
     check_err(
         "struct B { String s; } B fn get(*const B p) { unsafe { return *p; } } void fn main() { }",
         &["cannot return a borrow of local variable `p`"],
@@ -606,7 +606,7 @@ fn values_behind_pointers_are_not_borrowed() {
         ),
         "in\n"
     );
-    let out = run_ok("void fn main() { s := own String::from(\"hi\"); p := &s; unsafe { println(\"{0}\", *p); t := own (*p).copy(); println(\"{0}\", t + \"!\"); } }");
+    let out = run_ok("void fn main() { s := own String::from(\"hi\"); p := &raw const s; unsafe { println(\"{0}\", *p); t := own (*p).copy(); println(\"{0}\", t + \"!\"); } }");
     assert_eq!(out, "hi\nhi!\n");
 }
 
@@ -626,7 +626,7 @@ void fn main() {
 "#,
     );
     assert_eq!(out, "true\ntrue\n");
-    check_ok("void fn main() { x := 1; p := &x; i32 n = (i32)p; *const f64 q = (*const f64)p; }");
+    check_ok("void fn main() { x := 1; p := &raw const x; i32 n = (i32)p; *const f64 q = (*const f64)p; }");
 }
 
 // ----- runtime errors (the interpreter has no real memory) -----------------------------
@@ -663,11 +663,11 @@ void fn main() {
 #[test]
 fn leaving_the_array_is_a_runtime_error() {
     run_err(
-        "void fn main() { i32[3] a = [1, 2, 3]; p := &a[1]; unsafe { println(\"{0}\", *(p + 2)); } }",
+        "void fn main() { i32[3] a = [1, 2, 3]; p := &raw const a[1]; unsafe { println(\"{0}\", *(p + 2)); } }",
         &["the pointer is outside of the array `a`: element 3, but it has 3 elements"],
     );
     run_err(
-        "void fn main() { x := 1; p := &x; unsafe { println(\"{0}\", *(p + 1)); } }",
+        "void fn main() { x := 1; p := &raw const x; unsafe { println(\"{0}\", *(p + 1)); } }",
         &["the pointer was moved 1 element away from `x`, which is not an array element"],
     );
 }
@@ -717,7 +717,7 @@ void fn main() {
 #[test]
 fn inferred_pointer_types_read_left_to_right() {
     check_err(
-        "void fn main() { mut x := 1; p := &x; mut q := &mut x; i32 a = p; i32 b = q; pp := &q; i32 c = pp; }",
+        "void fn main() { mut x := 1; p := &raw const x; mut q := &raw mut x; i32 a = p; i32 b = q; pp := &raw const q; i32 c = pp; }",
         &["found `*const i32`", "found `*mut i32`", "found `*const *mut i32`"],
     );
 }
@@ -771,22 +771,22 @@ void fn main() {
 #[test]
 fn pointer_casts_check_rights() {
     check_err(
-        "void fn main() { x := 1; p := &x; q := (*mut i32)p; }",
+        "void fn main() { x := 1; p := &raw const x; q := (*mut i32)p; }",
         &["casting `*const i32` to `*mut i32` makes read-only data writable, so it is allowed only inside `unsafe { ... }`"],
     );
     check_err(
-        "void fn main() { x := 1; p := &x; pp := &p; q := (*const *mut i32)pp; }",
+        "void fn main() { x := 1; p := &raw const x; pp := &raw const p; q := (*const *mut i32)pp; }",
         &["makes read-only data writable"],
     );
     check_err(
-        "void fn main() { x := 1; p := &x; f64 a = (f64)p; bool b = (bool)p; }",
+        "void fn main() { x := 1; p := &raw const x; f64 a = (f64)p; bool b = (bool)p; }",
         &["a pointer can be cast only to an integer type (its address) or to another pointer type"],
     );
     // Safe: another type, fewer rights, the address.
-    check_ok("void fn main() { mut x := 1; p := &mut x; b := (*const u8)p; c := (*const i32)p; usize a = (usize)p; u8 s = (u8)p; }");
+    check_ok("void fn main() { mut x := 1; p := &raw mut x; b := (*const u8)p; c := (*const i32)p; usize a = (usize)p; u8 s = (u8)p; }");
     // Adding `mut` in `unsafe` needs data inside a type with `InnerMut`.
     check_err(
-        "void fn main() { x := 1; p := &x; unsafe { q := (*mut i32)p; } }",
+        "void fn main() { x := 1; p := &raw const x; unsafe { q := (*mut i32)p; } }",
         &["makes read-only data writable, but it is not inside a type with `InnerMut`"],
     );
     check_err(
@@ -838,7 +838,7 @@ fn pointer_casts_in_the_interpreter() {
         r#"
 void fn main() {
     mut x := 5;
-    p := &mut x;
+    p := &raw mut x;
     v := (*mut void)p;
     q := (*mut i32)v;
     unsafe { *q = 6; }
@@ -855,7 +855,7 @@ void fn main() {
         &["the pointer to `x` was cast to point to `u8`, but `x` holds `i32`"],
     );
     run_err(
-        "void fn main() { x := 5; p := &x; println(\"{0}\", (usize)p); }",
+        "void fn main() { x := 5; p := &raw const x; println(\"{0}\", (usize)p); }",
         &["the interpreter has no real address of `x`"],
     );
 }
@@ -874,29 +874,29 @@ fn address_of_a_lent_variable() {
     let reading = "because it is borrowed";
     for (body, msg) in [
         ("m := mut a; *mut P p = &mut a; m.x = 5;", changing),
-        ("m := mut a; p := &a; m.x = 5;", changing),
-        ("m := mut a; p := &a.y; m.x = 5;", changing),
-        ("m := mut a; p := &mut a.y; m.x = 5;", changing),
-        ("r := a; p := &mut a; println(\"{0}\", r.x);", reading),
-        ("r := a; p := &mut a.y; println(\"{0}\", r.x);", reading),
-        ("m := mut n; p := &n[1]; m[0] = 5;", changing),
-        ("s := n[0..1]; p := &mut n[2]; println(\"{0}\", s[0]);", reading),
+        ("m := mut a; p := &raw const a; m.x = 5;", changing),
+        ("m := mut a; p := &raw const a.y; m.x = 5;", changing),
+        ("m := mut a; p := &raw mut a.y; m.x = 5;", changing),
+        ("r := a; p := &raw mut a; println(\"{0}\", r.x);", reading),
+        ("r := a; p := &raw mut a.y; println(\"{0}\", r.x);", reading),
+        ("m := mut n; p := &raw const n[1]; m[0] = 5;", changing),
+        ("s := n[0..1]; p := &raw mut n[2]; println(\"{0}\", s[0]);", reading),
         ("two(mut a, &a.y);", changing),
-        ("m := mut a; while (m.x < 5) { p := &a; m.x = m.x + 1; }", changing),
+        ("m := mut a; while (m.x < 5) { p := &raw const a; m.x = m.x + 1; }", changing),
     ] {
         check_err(&main(body), &["cannot take", "address of", msg]);
     }
     for body in [
         // The borrow is not used any more.
-        "m := mut a; m.x = 5; p := &mut a; q := &a;",
-        "r := a; println(\"{0}\", r.x); p := &mut a;",
+        "m := mut a; m.x = 5; p := &raw mut a; q := &raw const a;",
+        "r := a; println(\"{0}\", r.x); p := &raw mut a;",
         // Two readers.
-        "r := a; p := &a; println(\"{0}\", r.x);",
+        "r := a; p := &raw const a; println(\"{0}\", r.x);",
         // Through the borrow itself.
-        "m := mut a; p := &mut m.x; m.y = 5;",
+        "m := mut a; p := &raw mut m.x; m.y = 5;",
         // The pointer itself is not tracked.
-        "p := &mut a; m := mut a; m.x = 5; unsafe { (*p).x = 6; }",
-        "p := &mut a; q := &mut a; r := &a;",
+        "p := &raw mut a; m := mut a; m.x = 5; unsafe { (*p).x = 6; }",
+        "p := &raw mut a; q := &raw mut a; r := &raw const a;",
     ] {
         check_ok(&main(body));
     }

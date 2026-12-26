@@ -43,7 +43,7 @@ void fn main() {
     increment(mut w);  // `w` is not `mut`
 
     mut count := 1;
-    alias := mut count;  // simple values are always copied, never borrowed
+    alias := mut count;  // a copied value is borrowed with `&mut count`
 
     owner := own Named { name = own String::from("x") };
     other := own Named { name = owner.name };   // a field cannot be given away
@@ -63,6 +63,8 @@ string fn dangling(string p) {
     return local;      // borrow of a local variable
 }
 
-void fn old_style(&string s) {        // the old `&` syntax is explained
-    println("{0}", *s);
+i32 fn one() { return 1; }
+
+&i32 fn counted() {
+    return &one();       // borrow of a value that ends with the function
 }

@@ -330,7 +330,7 @@ fn star_on_a_pointer_still_needs_unsafe() {
     let err = check_err(r#"
 void fn main() {
     mut x := 1;
-    p := &mut x;
+    p := &raw mut x;
     *p = 2;
 }
 "#);

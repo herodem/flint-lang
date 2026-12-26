@@ -94,6 +94,10 @@ impl Checker {
             self.deref_peeked = Some(t);
             return None;
         }
+        if let Some((elem, mutable)) = t.base.amp() {
+            self.check_ref_deref(p, star, elem, mutable, write);
+            return Some(Ty::value(elem));
+        }
         let Some(target) = (if t.base.ptr().is_some() { None } else { self.deref_target(t.base) }) else {
             self.deref_peeked = Some(t);
             return None;

@@ -216,7 +216,7 @@ i32 fn main() {
     mut List<i32, 8> l = own List::of([3, 1, 2]);
     l.reverse(); l.swap(0, 2);
     println("{0} {1} {2} {3}", l, l.first(), l.get(1..), l.contains(2));
-    match (l.firstMut()) { Some(x) => { println("{0}", x); } None => {} }
+    match (l.firstMut()) { Some(x) => { println("{0}", *x); } None => {} }
     println("{0}", l.indexOf(2));
     return 0;
 }
@@ -620,7 +620,7 @@ fn mut_slice_parameters() {
 use std::heap::{List};
 void fn go(mut i32[] a) {
     a.swap(0, 1);
-    match (a.lastMut()) { Some(x) => { println("{0}", x); } None => {} }
+    match (a.lastMut()) { Some(x) => { println("{0}", *x); } None => {} }
     a[1..$].reverse();
 }
 i32 fn main() {

@@ -34,13 +34,13 @@ i32 fn main() {
     println("{0}", sum(&numbers[0], 5));
     mut Point pt = own Point { x = 1, y = 2 };
     unsafe {
-        pp := &mut pt;
+        pp := &raw mut pt;
         (*pp).x = 40;
         mut i32 w = 7;
-        q := &mut w;
+        q := &raw mut w;
         (*q)++;
         println("{0}", w);
-        mut cur := &numbers[0];
+        mut cur := &raw const numbers[0];
         cur = cur + 4;
         println("{0}", cur == &numbers[4]);
         println("{0}", *cur);

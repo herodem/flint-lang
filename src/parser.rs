@@ -145,11 +145,10 @@ fn mut_word() -> impl Parser<Token, (), Error = PErr> + Clone {
 /// `i32`, `Count`, `own string`, `i32 fn(i32, mut i32)`, `i32 fn(i32) fn(bool)`
 fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
     recursive(|ty| {
-        // `own T` / `mut T` (return types only). `&T`, `&mut T`, `ref T` and
-        // `ref mut T` are old syntax, parsed only to report a helpful error.
+        // `own T` / `mut T` (return types only). `ref T` and `ref mut T` are old
+        // syntax, parsed only to report a helpful error.
         let old = just(Token::Ref)
             .to(OldType::Ref)
-            .or(just(Token::Amp).to(OldType::Amp))
             .then(just(Token::Mut).or_not())
             .map(|(old, m)| (if m.is_some() { Mode::Mut } else { Mode::Read }, Some(old)));
         // `mut` in front of a type.
@@ -227,7 +226,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 let legacy = !stars1.is_empty() || !stars2.is_empty();
                 let mut t = (t, base_span.clone());
                 for (writable, s) in stars1 {
-                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, old: None }, base_span.start..s.end);
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, amp: false, mark: Mode::Read, old: None }, base_span.start..s.end);
                 }
                 // `i32[2][3]` = 2 arrays of `i32[3]`: the last dimension is the innermost.
                 let mut inner = t;
@@ -244,7 +243,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 }
                 let mut t = inner;
                 for (writable, s) in stars2 {
-                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, old: None }, base_span.start..s.end);
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, amp: false, mark: Mode::Read, old: None }, base_span.start..s.end);
                 }
                 if legacy {
                     if let TypeExpr::Ptr { old, .. } = &mut t.0 {
@@ -262,7 +261,19 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .or(just(Token::Mut).to(true))
             .map_with_span(|m, span: Span| (m, span));
         let star = just(Token::Star).map_with_span(|_, s: Span| s);
-        let level = star.clone().then(qual.clone());
+        // (the place of the `*` or `&`, whether the data may change, where that is
+        // written, whether it is a borrow)
+        let ptr_level = star.clone().then(qual.clone()).map(|(s, (m, q))| vec![(s, (m, q), false)]);
+        // `&i32`, `&mut i32`: a borrow, like in Rust; `&&i32` is a borrow of a borrow.
+        let amp_level = just(Token::Amp)
+            .to(1)
+            .or(just(Token::AndAnd).to(2))
+            .map_with_span(|n, s: Span| (n, s))
+            .then(just(Token::Mut).or_not())
+            .map(|((n, s), m): ((usize, Span), Option<Token>)| {
+                (0..n).map(|i| (s.start + i..s.end, (m.is_some() && i + 1 == n, s.end..s.end), true)).collect::<Vec<_>>()
+            });
+        let level = ptr_level.or(amp_level);
         // The old `const* mut i32 p` / `mut* mut i32 p`, parsed only to explain it.
         let old_first = qual.then(old_star().rewind()).try_map(|((m, q), star), span: Span| {
             if q.end == star.start {
@@ -273,8 +284,8 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
         });
         // A `*` without `const` / `mut` behind it is a type only after another
         // part of a pointer type: `(*p)[2]` and `(*p).x` are expressions.
-        let new_ptr = level.clone().repeated().at_least(1).then(star.clone().or_not()).map(|(l, s)| (None, l, s));
-        let old_ptr = old_first.then(level.repeated()).then(star.or_not()).map(|((o, l), s)| (Some(o), l, s));
+        let new_ptr = level.clone().repeated().at_least(1).then(star.clone().or_not()).map(|(l, s)| (None, l.concat(), s));
+        let old_ptr = old_first.then(level.repeated()).then(star.or_not()).map(|((o, l), s)| (Some(o), l.concat(), s));
         let prefix_ptr = old_ptr
             .or(new_ptr)
             .then(core.clone())
@@ -290,13 +301,13 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 }
                 (old, levels, core)
             })
-            .map(|(old, levels, core): (Option<(bool, Span)>, Vec<(Span, (bool, Span))>, Spanned<TypeExpr>)| {
+            .map(|(old, levels, core): (Option<(bool, Span)>, Vec<(Span, (bool, Span), bool)>, Spanned<TypeExpr>)| {
                 let end = core.1.end;
                 let start = old.as_ref().map(|o| o.1.start);
-                let spaced = levels.iter().any(|(star, (_, q))| star.end != q.start);
+                let spaced = levels.iter().any(|(star, (_, q), _)| star.end != q.start);
                 let mut t = core;
-                for (star, (writable, _)) in levels.into_iter().rev() {
-                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, mark: Mode::Read, old: None }, star.start..end);
+                for (star, (writable, _), amp) in levels.into_iter().rev() {
+                    t = (TypeExpr::Ptr { elem: Box::new(t), writable, amp, mark: Mode::Read, old: None }, star.start..end);
                 }
                 if let TypeExpr::Ptr { old: o, .. } = &mut t.0 {
                     *o = match old {
@@ -1148,7 +1159,8 @@ where
     let ptr_cast = type_expr()
         .delimited_by(just(Token::LParen), just(Token::RParen))
         .try_map(|t: Spanned<TypeExpr>, span: Span| match t.0 {
-            TypeExpr::Ptr { .. } => Ok(t),
+            // (`(&x)` is the borrow of `x` in parentheses, not a cast.)
+            TypeExpr::Ptr { amp: false, .. } => Ok(t),
             _ => Err(Simple::expected_input_found(span, None, None)),
         })
         .map(Prefix::PtrCast);

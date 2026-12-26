@@ -295,7 +295,7 @@ fn numbers_are_never_borrowed_into_variables() {
         (r#"mut r := mut c["a"]; r += 10;"#, "cannot be borrowed"),
         ("mut r := mut c.at(0); r += 1;", "cannot be borrowed into a variable"),
         ("mut b := own Box::new(5); mut r := mut *b; r += 1;", "cannot be borrowed into a variable"),
-        ("mut b := own Box::new(5); mut r := mut b.getMut(); r += 1;", "cannot be borrowed into a variable"),
+        ("mut b := own Box::new(5); mut r := mut b.getMut(); r += 1;", "`&mut *r` to keep a borrow"),
     ] {
         let err = check_err(&format!("{COUNTS}void fn main() {{\n    mut c := own newCounts();\n    c[\"a\"] = 1;\n    {code}\n}}\n"));
         assert!(err.contains(msg), "{code}:\n{err}");

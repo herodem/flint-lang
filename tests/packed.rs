@@ -71,7 +71,7 @@ void fn main() {
         q.writeUnaligned(99);
     }
     println("{0}", h.inner.b);
-    k := &h.kind;
+    k := &raw const h.kind;
     unsafe { println("{0}", *k); }
     mut n := own Named { a = 1, name = own String::from("Jan"), b = 2 };
     n.name = own String::from("Petr");
@@ -85,7 +85,7 @@ void fn main() {
     unsafe { println("{0}", *r); }
     println("{0}", TW.b);
     raw := 5;
-    z := &raw;
+    z := &raw const raw;
     unsafe { println("{0}", *z); }
     x := h.arr;
     println("{0}", x[2]);
@@ -113,7 +113,7 @@ copy struct Plain { u8 a; u32 b; }
 void fn main() {
     a := [Two { a = 1, b = 2 }, Two { a = 3, b = 4 }];
     b := [Plain { a = 1, b = 2 }, Plain { a = 3, b = 4 }];
-    println("{0} {1} {2}", (usize)&a[1] - (usize)&a[0], (usize)&b[1] - (usize)&b[0], (usize)&raw const a[0].b - (usize)&a[0]);
+    println("{0} {1} {2}", (usize)&raw const a[1] - (usize)&raw const a[0], (usize)&raw const b[1] - (usize)&raw const b[0], (usize)&raw const a[0].b - (usize)&raw const a[0]);
 }
 "##);
     assert_eq!(out, "5 8 1\n");

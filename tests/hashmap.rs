@@ -265,7 +265,7 @@ void fn main() {
     key := own String::from("Ann");
     println("{0}", ages.get(key).or(0));
     println("{0}", ages.containsKey("Cyd"));
-    match (ages.getMut("Bob")) { Some(v) => { println("{0}", v); } None => {} }
+    match (ages.getMut("Bob")) { Some(v) => { println("{0}", *v); } None => {} }
     println("{0}", ages.remove("Ann").or(0));
     println("{0}", ages.len());
     println("{0}", ages);

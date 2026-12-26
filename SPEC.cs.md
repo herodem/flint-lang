@@ -12,7 +12,7 @@ Body označené **[OTEVŘENÉ]** zatím nejsou rozhodnuté. Kapitola 20 obsahuje
 Flint je univerzální staticky typovaný programovací jazyk, který kombinuje:
 
 - **Bezpečnost paměti bez garbage collectoru** – vlastnictví, přesuny a výpůjčky se kontrolují při kompilaci. Žádný garbage collector, žádný null. Hodí se pro skriptování GUI aplikací i pro operační systémy a embedded zařízení.
-- **Kód, který se čte jako C#, Java nebo Python** – typ před jménem, bloky `{ }`, `;` za příkazy, hodnoty se používají přímo (žádné `&`, `*` ani `->`; ukazatele existují jen pro nízkoúrovňový kód, kapitola 15).
+- **Kód, který se čte jako C#, Java nebo Python** – typ před jménem, bloky `{ }`, `;` za příkazy, hodnoty se používají přímo (`&` a `*` jen pro uložené výpůjčky, §7.5, a pro ukazatele v nízkoúrovňovém kódu, kapitola 15).
 - **Pravidla paměti jsou neviditelná, dokud se neporuší** – čtení hodnoty se nikdy neoznačuje. Píšou se jen dvě věci, na kterých záleží, a to v definici i při volání: `mut` (volaný mění moji hodnotu) a `own` (svoji hodnotu předávám). Porušené pravidlo dá chybovou hlášku, která řekne, jak ho opravit.
 - **Jednoduchost na prvním místě** – lifetimy se odvozují a píšou se jen tam, kde by to nebylo jednoznačné.
 
@@ -96,7 +96,7 @@ if else while do for break continue return mut own true false type fn struct cop
 
 `::` se používá na všechno, co patří **typu** nebo **modulu**: funkce struktury (`Point::origin()`, `List<u8, 16>::new()`), varianty enumu (`Color::Red`, `Shape::Circle(2.5)`, i ve vzorech), funkce enumů (`Status::from(n)`, `Color::count()`), vestavěné funkce typů (`i32::parse(s)`) a funkce, které vestavěnému typu dá `impl` traitu (`string::format(...)`, `i32::default()`), funkce typového parametru (`E::count()`) a věci z jiných modulů (`use std::heapless::List;`, `physics::Body`, `m::sqrt(x)`, kapitola 17). `.` je jen pro **hodnoty**: pole a metody (`p.x`, `p.sum()`, `c.index()`) a prvky n-tice (`t.0`). Staré zápisy `Point.origin()`, `Color.Red`, `i32.parse(s)`, `use std.math;` a `m.sqrt(x)` dají chybu s nápovědou napsat `::`; `::` za hodnotou (`p::sum()`) dá nápovědu napsat `.`.
 
-Před hodnotou `&x` / `&mut x` získá adresu a `*p` čte přes ukazatel (kapitola 15). Mezi dvěma hodnotami je `&` bitový AND (§14.5). Starý zápis výpůjček (`&T` v typech, `r->x`, `@x`, `ref T`) už neplatí; kompilátor ho pozná a vysvětlí nový zápis a nápovědu dostane i `&x` předané tam, kde se čeká výpůjčka, nebo `*x` na něčem, co není ukazatel.
+Před hodnotou `&x` / `&mut x` vytvoří výpůjčku a `*r` je hodnota za ní (§7.5); u ukazatelů získá adresu a čte přes ni (kapitola 15). Mezi dvěma hodnotami je `&` bitový AND (§14.5). Starý zápis výpůjček (`r->x`, `@x`, `ref T`) už neplatí; kompilátor ho pozná a vysvětlí nový zápis a nápovědu dostane i `&x` předané tam, kde se čeká výpůjčka, nebo `*x` na něčem, co není ukazatel.
 
 ---
 
@@ -182,7 +182,8 @@ void fn clear(mut i32[] s) { ... }    // smí měnit prvky: clear(mut b), clear(
 - Rozsahy smí indexovat jakýkoli typ: `impl Index<Range<usize>> for Row`, `impl Index<RangeInclusive<usize>> for Row` …; std::core to dělá pro `string` (všech šest druhů).
 - Slice dodržuje pravidla výpůjček z kapitoly 7: dokud se slice používá, pole nejde měnit (u `mut` slicu ani číst); dva `mut` slicy jednoho pole nejde používat současně.
 - Parametr `i32[] s` čte, `mut i32[] s` mění prvky volajícího; volání se značí jako obvykle: `sum(a)`, `clear(mut a)`. Pole kopírovacích prvků se při předání jako slice půjčí (nekopíruje). Funkce smí vrátit část parametru: `i32[] fn inner(i32[] s) { return s[1..$ - 1]; }`.
-- `T[]` existuje jen jako výpůjčka: ne jako pole struktury, prvek n-tice, `own` parametr ani `own` návratový typ. Ve 2D smí být otevřený jen první rozměr: `i32[][3]` je slice řádků po 3.
+- **`&T[]` a `&mut T[]` jsou stejná výpůjčka zapsaná s `&`** (v Rustu `&[T]` a `&mut [T]`, §7.5): `i32 fn sum(&i32[] s)` se volá `sum(&a)`, `void fn clear(&mut i32[] s)` se volá `clear(&mut b)` nebo `clear(&mut b[2..$])`.
+- `T[]` bez `&` nemůže být pole struktury, prvek n-tice, typový argument, `own` parametr ani `own` návratový typ. Kde se má slice uložit, píše se `&T[]`: `struct Parser { &u8[] data; }`, `List<&i32[]>`, `Option<&mut i32[]>`. Ve 2D smí být otevřený jen první rozměr: `i32[][3]` je slice řádků po 3.
 - Slice má `.len`, `s[i]` a dá se dál krájet; nejde ho zkopírovat přes `.copy()` (jeho délka není při překladu známá).
 
 ### 4.5 Text: `string` a `String`
@@ -280,7 +281,7 @@ void fn main() {
 }
 ```
 
-- **Každé použití `const` je nová hodnota**, jako by tam byl napsaný literál (jako `const` v Rustu): `h := own H { s = NAME }`, `mut s := NAME;` vlastní svůj text; `own NAME` není potřeba. `const` nemá adresu (`&NAME` je chyba) a nikdy se nemění.
+- **Každé použití `const` je nová hodnota**, jako by tam byl napsaný literál (jako `const` v Rustu): `h := own H { s = NAME }`, `mut s := NAME;` vlastní svůj text; `own NAME` není potřeba. `const` nemá vlastní adresu (`&NAME` si půjčí novou hodnotu, §7.5) a nikdy se nemění.
 - **Hodnota známá při překladu** smí používat literály, operátory, přetypování, pole, n-tice, struktury, hodnoty výčtů, jiné `const` a `static` (v libovolném pořadí, ale ne v kruhu) a volání funkcí **`const fn`** a vestavěných funkcí (`T::parse`, `copy`, ...; ne `toString`, `string::format` ani `+` na textu, které potřebují haldu, §4.5). Proměnná, `static mut`, `print`, lambda, funkce jako hodnota nebo `try` tam je chyba při překladu.
 - **Délky polí a počty** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) potřebují celočíselnou `const` spočítanou z čísel a jiných celočíselných `const` (volání `const fn` se pro délky zatím nepočítá). V typu je dovolené jen číslo nebo jméno (`i32[MAX]`, ne `i32[MAX * 2]`). `static` nebo obyčejná proměnná jako délka je chyba s nápovědou na `const`.
 - **`const fn`** (`const i32 fn f(...)`, i metody `const i32 fn sum(this)`, `pub const ...`) je funkce, která smí běžet při překladu. Její tělo smí volat jen jiné `const fn` a vestavěné funkce a nesmí vypisovat, používat `static mut` (číst ani zapisovat), volat funkci předanou jako hodnotu ani volat metody traitů u typového parametru kromě vestavěných `compare` / `equals` / `toString`. Smí používat cykly, lokální proměnné (i `mut`), `const`, `static` a `panic`. `const fn` jde volat i normálně za běhu programu. Funkce z `std::math` jsou `const fn`.
@@ -472,9 +473,49 @@ v = own b;           // převezme b
 - Po `if` / cyklu se proměnná, která se mohla v jedné větvi stát výpůjčkou, bere jako výpůjčka.
 - Výjimkou je parametr `mut`: je to proměnná volajícího, takže `=` na něm mění hodnotu volajícího (7.2).
 
-### 7.5 Jednoduché hodnoty se nepůjčují
+### 7.5 Výpůjčky s `&`: `&T`, `&mut T`
 
-Čísla, `bool`, funkce a hodnoty `copy struct` se vždy kopírují. Lokální proměnná si je nemůže půjčit: `v := counter` je kopie a `v := mut counter` je chyba. Funkce mění jednoduchou hodnotu volajícího přes parametr `mut` (`increment(mut counter)`). Pro vzácné nízkoúrovňové případy, kdy je potřeba víc, jsou ukazatele (kapitola 15).
+Čísla, `bool`, `string`, funkce a hodnoty `copy struct` se kopírují: `v := counter` je kopie a `v := mut counter` je chyba. Kdo si chce výpůjčku takové hodnoty nechat, píše ji jako v Rustu, s `&`. Stejný zápis funguje i pro všechny ostatní typy (`&Player`, `&mut List<i32>`):
+
+```
+mut a := 5;
+mut b := 7;
+&mut i32 r = &mut a;    // nebo: r := &mut a;
+*r += 1;                // změní `a`: hodnota se čte a zapisuje pomocí `*`
+println("{0}", r);      // 6
+mut p := &mut a;        // `mut` vpředu: `p` si později může půjčit něco jiného
+p = &mut b;
+*p = 0;                 // změní `b`
+```
+
+- `&T` jen čte, `&mut T` i mění. Typ se píše všude stejně: u proměnných, parametrů, výsledků, polí struktur, v `List<&i32>`, `Option<&mut Player>`, `void fn(&mut i32)`. `T` může být i slice, viz níže.
+- `*r` je hodnota: `*r = 5`, `x := *r`, `*r == 3`, `*q = own Player { ... }`. Hvězdička není potřeba u polí struktury, prvků a metod (`q.hp += 1`, `r[0]`, `r.toString()`), při výpisu a formátování (`println("{0}", r)`), v `match (r)` a `foreach (x in r)` a při porovnání dvou výpůjček (`r == s` porovná hodnoty). `r == 5` je chyba jako v Rustu; píše se `*r == 5`.
+- **Hodnotu volajícího mění dva druhy parametrů.** Kde je v typu `&mut`, zapisuje se číslo přes `*`; kde je jen `mut`, hvězdička se nepíše. Volání se píše jako parametr:
+
+```
+void fn inc(&mut i32 p) { *p += 1; }           // inc(&mut a);
+void fn inc2(mut i32 p) { p += 1; }            // inc2(mut a);
+void fn heal(&mut Player p) { p.hp += 1; }     // heal(&mut player);
+void fn heal2(mut Player p) { p.hp += 1; }     // heal2(mut player);
+```
+
+- Existující výpůjčka se předá svým jménem, `inc(r)`, `heal(q)`, a po volání jde dál používat (v Rustu reborrow). Hodí se i do druhého druhu parametru: `inc2(mut r)`, `heal2(mut q)` a `show(q)` pro `Player p`. Stejně do sebe zapadají `Option<&mut Player>` a výsledek funkce `mut Option<Player> fn` (§7.6). Kopie hodnoty hvězdičku potřebuje dál: `i32 x = *r;`.
+- Pravidla z §7.7 platí jako u každé výpůjčky: dokud se `r` později používá, `a` se nesmí měnit (u `&mut` ani číst), `r` nesmí přežít `a` a funkce vrací jen výpůjčku toho, co půjčily její parametry (§7.6, §7.9). `&T` se kopíruje; `&mut T` se předá pomocí `own r`.
+- **Půjčit jde i novou hodnotu:** `show(&5)`, `inc(&mut count())`, `&MAX` u `const`. Hodnota žije do konce příkazu, u `r := &count();` do konce bloku, jako v Rustu. `r = &count();` do starší proměnné a `return &count();` jsou chyby. `static mut` si půjčit nejde.
+- **Výpůjčka konstantní hodnoty platí po celý běh programu**, jako v Rustu: `return &5;`, `return &MAX;`, `r = &(2 * MAX);`, `list.push(&5)`. Hodnota se musí skládat jen z literálů, `const` (globálních i deklarovaných uvnitř funkce), operátorů na celých číslech a polí, n-tic, struktur a hodnot enumu z nich, nebo to může být pole struktury či prvek (`&TABLE[1]`) z `const`, a nesmí potřebovat úklid. Platí to jen pro čtení: `return &mut 5;` je chyba.
+- **`&mut` na `const` si půjčí dočasnou kopii**, takže `inc(&mut MAX)` hodnotu `MAX` nezmění. Překladač na to upozorní varováním; program se přesto spustí.
+- **Slicy:** `&i32[]` je v Rustu `&[i32]` a `&mut i32[]` je `&mut [i32]`. Vznikne z části pole, `&a[1..3]`, `&mut a[0..<2]`, a kde se slice čeká, i z celého pole, `List` nebo slicu: `sum(&a)`, `clear(&mut list)`, `&i32[] all = &a;`. Používá se jako každý slice (`s[0] = 1`, `s.len`, `foreach (mut x in s)`), bez `*`. Starší `i32[]` / `mut i32[]` znamená stejnou výpůjčku a volá se bez `&` (`sum(a)`, `clear(mut a)`); hodnota jedné podoby se hodí do parametru druhé: `old(s)`, `oldClear(mut s)`, `sum(&t)`. `&mut &i32[]` si půjčí samotnou proměnnou se slicem (v Rustu `&mut &[i32]`): `*s = &(*s)[1..$];` ji posune dál.
+- **V generickém kódu fungují `&T` a `&mut T` pro každé `T`** a volání vypadá stejně u čísel i struktur:
+
+```
+struct Slot<T> { &mut T r; }
+void fn put<T>(&mut T place, own T value) { *place = own value; }
+put(&mut n, 7);                         // T = i32
+put(&mut player, own newPlayer());      // T = Player
+```
+
+  Takže `match (list.getMut(0)) { Some(x) => { ... } None => { } }` dá u `List<i32>` jméno `&mut i32 x` (`*x += 1`) a u `List<Player>` jméno `&mut Player x` (`x.hp += 1`). Výpůjčka `&T` je sama `Printable`, když je `T`, ale není `Equatable`: `f<T>(T a, T b) where T : Equatable` s výpůjčkami zavolat nejde.
+- Kde se čeká ukazatel, `&x` ho vytvoří: `*mut i32 p = &mut x;` (kapitola 15).
 
 ### 7.6 Co funkce vrací
 
@@ -511,7 +552,7 @@ own Player fn create(string name) {          // struct Player { String name; i32
 - `own` není dovolené u jednoduchých návratových typů (čísla, `bool`, funkce, `copy struct`): ty se vždy kopírují.
 - `mut` u jednoduchého návratového typu (`mut i32 fn`) vrací **místo** hodnoty, do kterého se zapíše: `return this.values[i];`. Je určené pro `indexMut` a `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Použité jako hodnota (`x := c.at(0)`, `println("{0}", ...)`) se číslo zkopíruje, bez značky. Půjčená jednoduchá hodnota (číslo, `bool`, jednoduchý enum) nikdy nezůstane v proměnné: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` i `mut r := mut *g` jsou chyby překladu. Zapiš do ní přímo na místě (`counts["a"] += 10;`, `*g += 1;`) nebo ji předej parametru `mut i32` (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); taková výpůjčka platí jen po dobu volání.
 
-**`Option` s výpůjčkou.** Funkce bez `own`, která vrací `Option<T>` přesunovaného typu, vrací `None` nebo **výpůjčku** hodnoty uvnitř, jako Rustí `Option<&T>`: `Option<Player> fn find(this, string name) { ... return Some(this.items[i]); ... }` a `mut Option<Player> fn findMut(mut this, ...)` vrací `Some(mut this.items[i])` (Rustí `Option<&mut T>`). Volající ho čte jako každý `Option` (`match`, `unwrap()`, `isSome()`, `or(...)`); vazba `Some(p)` je výpůjčka a dokud žije, zdroj se nesmí měnit. `Some(x)` tam musí být místo (pole, prvek, parametr), ne nová hodnota ani lokální proměnná. U kopírovaného typu (`Option<i32> fn get(...)`) je `Option` jen pro čtení kopie jako dosud.
+**`Option` s výpůjčkou.** Funkce bez `own`, která vrací `Option<T>` přesunovaného typu, vrací `None` nebo **výpůjčku** hodnoty uvnitř, jako Rustí `Option<&T>`: `Option<Player> fn find(this, string name) { ... return Some(this.items[i]); ... }` a `mut Option<Player> fn findMut(mut this, ...)` vrací `Some(mut this.items[i])` (Rustí `Option<&mut T>`). U kopírovaného nebo generického typu se to píše s `&mut`, které funguje pro každý typ: `Option<&mut i32> fn` / `Option<&mut T> fn` a `Some(&mut this.items[i])` (§7.5). Volající ho čte jako každý `Option` (`match`, `unwrap()`, `isSome()`, `or(...)`); vazba `Some(p)` je výpůjčka a dokud žije, zdroj se nesmí měnit. `Some(x)` tam musí být místo (pole, prvek, parametr), ne nová hodnota ani lokální proměnná. U kopírovaného typu (`Option<i32> fn get(...)`) je `Option` jen pro čtení kopie jako dosud.
 
 Lifetimy jsou skryté a odvozují se, jako lifetime elision v Rustu. Platí to pro výpůjčky (`Player fn`) i pro výsledky, které výpůjčku jen **nesou** (`string fn`, struktura s polem `string`, `Option<string>`, §7.8):
 
@@ -596,7 +637,7 @@ e.p.score += e.step;                         // zapisuje do `pl`; `e` musí být
 e.p = mut other;                             // pole si teď půjčuje `other` (`pl` se nemění)
 ```
 
-- Hodnotou pole je místo (proměnná, `this.items[i]`, …), nikdy nová hodnota; pole s výpůjčkou ke změně chce `mut` (`p = mut pl`). Struktura si půjčuje to, co její pole (§7.8), takže platí běžná pravidla: zdroj nejde měnit (výpůjčka ke čtení) ani vůbec použít (výpůjčka `mut`), dokud se struktura používá, a struktura ho nesmí přežít.
+- Hodnotou pole je místo (proměnná, `this.items[i]`, …), nikdy nová hodnota; pole s výpůjčkou ke změně chce `mut` (`p = mut pl`). Struktura si půjčuje to, co její pole (§7.8), takže platí běžná pravidla: zdroj nejde měnit (výpůjčka ke čtení) ani vůbec použít (výpůjčka `mut`), dokud se struktura používá, a struktura ho nesmí přežít. Zápis `&Player p;` / `&mut Player p;` (§7.5) znamená totéž, jen se výpůjčka píše `&pl` / `&mut pl`.
 - Čtení `v.p` dá vypůjčenou hodnotu; měnit přes ni (`v.p.score = 1`, `v.p.bump()`, `mut v.p`) jde jen s polem `'a mut` a strukturou, kterou lze měnit (`mut e`, `mut this`, parametr `mut`).
 - Strukturu s výpůjčkou `mut` nejde kopírovat (`.copy()` je chyba, jako `&mut` v Rustu); předává se přes `own`. Struktura s výpůjčkami ke čtení je při kopii zkopíruje.
 - Metoda vrací výpůjčku toho, co si struktura půjčuje: bez lifetimu si výsledek půjčuje `this` (`mut Player fn get(mut this) { return this.p; }`). S lifetimem struktury si půjčuje přímo zdroj a `this` může skončit: `'a mut Player fn intoMut(own this) { return this.p; }`. Jako v Rustu to u struktury s výpůjčkou ke změně chce `own this` (přes `this` / `mut this` by vznikly dvě výpůjčky ke změně).
@@ -765,7 +806,7 @@ f64 fn area(Shape s) {
 - Vzory: `Shape::Circle(r)` pojmenuje hodnoty popořadě (`_` jednu přeskočí, počet musí sedět); `Shape::Rect { w, h }` pojmenuje pole (libovolnou část, v libovolném pořadí); `Shape::Empty` nebo `Shape::Circle` bez jmen, když data nepotřebuješ; `_` pro všechny ostatní varianty (musí být poslední). Jméno enumu jde vynechat: `Circle(r) => ...`.
 - Chyba je varianta ošetřená dvakrát, chybějící varianta (bez `_`) a větev za `_`.
 - `match` si hodnotu **půjčí**: jména čtou data varianty (kopírovací typy se zkopírují) a hodnotu jde po `match` dál používat. Dokud jméno drží vypůjčenou část (např. `string`), enum nejde změnit ani předat. Nová hodnota (`match (make()) { ... }`) patří větvím, takže tam jsou její data vlastní.
-- **`match (mut x)`** si hodnotu půjčí ke změně (jako `match` na `&mut` v Rustu): jména dat, která se nekopírují (`List`, `String`, struktury), jsou výpůjčky ke změně, takže `A(items) => { items.push(1); }` změní seznam uvnitř `x`. Čísla, `bool` a jiná kopírovací data jsou dál kopie (Flint číslo nikdy nepůjčuje); kdo je chce změnit, dá po `match` na místo novou variantu. `x` musí jít měnit (proměnná `mut`, `mut this`, parametr `mut`) a dokud jména žijí, nic jiného ho nesmí použít. Metoda s `mut this` takovou výpůjčku smí vrátit: `mut Option<List<i32>> fn items(mut this) { match (mut this) { A(l) => { return Some(mut l); } _ => { return None; } } }`.
+- **`match (mut x)`** si hodnotu půjčí ke změně (jako `match` na `&mut` v Rustu): jména dat, která se nekopírují (`List`, `String`, struktury), jsou výpůjčky ke změně, takže `A(items) => { items.push(1); }` změní seznam uvnitř `x`. Čísla, `bool` a jiná kopírovací data jsou dál kopie (`match` je nepůjčuje); kdo je chce změnit, dá po `match` na místo novou variantu. `x` musí jít měnit (proměnná `mut`, `mut this`, parametr `mut`) a dokud jména žijí, nic jiného ho nesmí použít. Metoda s `mut this` takovou výpůjčku smí vrátit: `mut Option<List<i32>> fn items(mut this) { match (mut this) { A(l) => { return Some(mut l); } _ => { return None; } } }`.
 - `match` na `Result` zůstává jako v kapitole 11 (`Ok(v)` / `Err(e)`).
 
 **Kopie, nebo přesun.** Enum **bez dat** (jen varianty jako `Red`) se kopíruje jako číslo. Enum **s daty** se řídí pravidly struktur (kapitola 9.1): nikdy se nekopíruje sám – ve výchozím stavu se půjčuje a pomocí `own` přesouvá; `copy enum Pos { At(i32, i32), Nowhere }` z něj udělá kopírovací typ, ale jen když jsou všechna jeho data kopírovací. `copy` u enumu bez dat je chyba („není potřeba“).
@@ -1223,9 +1264,9 @@ unsafe {
 - `const`, které stojí samostatně, je vždy klíčové slovo konstanty nebo `const fn` (§5.3): `const *const u8 P = ...;` je konstanta typu `*const u8`, `const *const T fn null<T>()` je `const fn`, která vrací `*const T`.
 - Příklady: `*const i32`, `*mut u8`, `*mut *const i32` (ukazatel na proměnnou s ukazatelem), `*const i32[4]` (ukazatel na pole: `*` platí na všechno napravo od ní), `(*mut i32)[4]` (pole 4 ukazatelů – závorky jsou nutné).
 - Pro programátora v Rustu: `let mut pp: *mut *mut i32` je `mut *mut *mut i32 pp`. Pro programátora v C: `const int *const p` je `*const i32 p`, čteno opačným směrem.
-- `&x` získá adresu proměnné, pole struktury nebo prvku pole: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (prvek slicu). Získat adresu je **bezpečné** a jde to kdekoli.
-- Získat adresu znamená proměnnou použít, takže to musí respektovat platné výpůjčky jako v Rustu: `&x` je chyba, dokud je `x` půjčené pro změnu, `&mut x`, dokud je `x` půjčené jakkoli, pokud se ta výpůjčka ještě později použije. Pole struktury nebo prvek pole se počítá jako celá proměnná (§8). Samotný ukazatel se po vytvoření nesleduje: `p := &mut x; m := mut x;` projde.
-- `&` potřebuje něco uloženého v proměnné: `&f()` nebo `&(1 + 2)` je chyba při kompilaci („nejdřív hodnotu ulož do proměnné“). `const` adresu nemá.
+- Kde se čeká ukazatel (`*const i32 p = &x;`, parametr, pole struktury, přetypování `(*mut T)&mut x`), `&x` získá adresu proměnné, pole struktury nebo prvku pole. Všude jinde vytvoří výpůjčku (§7.5); `&raw const x` / `&raw mut x` dá vždy ukazatel (§15.8). Příklady: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (prvek slicu). Získat adresu je **bezpečné** a jde to kdekoli.
+- Získat adresu znamená proměnnou použít, takže to musí respektovat platné výpůjčky jako v Rustu: `&x` je chyba, dokud je `x` půjčené pro změnu, `&mut x`, dokud je `x` půjčené jakkoli, pokud se ta výpůjčka ještě později použije. Pole struktury nebo prvek pole se počítá jako celá proměnná (§8). Samotný ukazatel se po vytvoření nesleduje: `p := &raw mut x; m := mut x;` projde.
+- Adresa na rozdíl od výpůjčky (§7.5) potřebuje něco uloženého v proměnné: s ukazatelem vlevo nebo s `&raw` `&f()` nebo `&(1 + 2)` je chyba při kompilaci („nejdřív hodnotu ulož do proměnné“). `const` adresu nemá.
 - Ukazatel je jednoduchá hodnota: kopíruje se (`q := p`), jde ho uložit do proměnných, polí struktur, polí a n-tic, porovnat pomocí `==` / `!=`, ale ne vypsat.
 - `null` neexistuje. Proměnná s ukazatelem potřebuje počáteční hodnotu jako každá proměnná; ukazatel, který může chybět, je `Option<*mut u8>` (§11.1).
 - Staré zápisy jsou chyby při kompilaci, jejichž nápověda ukáže nový tvar: kvalifikátor před `*` (`const* mut i32 p`, `mut* mut i32 p`), mezera za `*` (`* const i32`) a `*` za typem (`i32*`, `i32* mut`, `mut u8* p`). Chybou je i typ ukazatele bez `const` / `mut` za `*`.
@@ -1241,7 +1282,7 @@ unsafe {
 
 - `mut` vpředu znamená totéž co u každé jiné proměnné (`mut i32 x`); `const` / `mut` za `*` mluví o datech.
 - **Rozhoduje typ.** `*const i32 p = &mut x;` je ukazatel jen pro čtení (ukazatel pro zápis jde vždy použít tam, kde se čeká ukazatel pro čtení). `*mut i32 q = &x;` je chyba: `&x` jen čte („tento ukazatel je jen pro čtení, ale tady se přes něj musí zapisovat“).
-- Bez typu rozhoduje adresa: `p := &x;` je `*const i32`, `mut q := &mut x;` je `mut *mut i32` (`mut` před odvozenou proměnnou zůstává jako u každé jiné proměnné).
+- Bez typu je `p := &x;` výpůjčka `&i32` (§7.5). Ukazatel bez napsaného typu je `p := &raw const x;` (`*const i32`) nebo `mut q := &raw mut x;` (`mut *mut i32`). Výpůjčka se změní na ukazatel tam, kde se čeká: `*const i32 p = r;`.
 - `&mut x` potřebuje proměnnou, kterou jde měnit (lokální `mut`, globální `mut`, parametr `mut`, výpůjčku `mut`).
 - Úrovně musí přesně sedět: proměnnou `mut *const u8` nejde předat tam, kde se čeká `*mut *mut u8`, jinak by šlo z ukazatele pro čtení udělat ukazatel pro zápis. Práva smí ubrat jen vnější úroveň (`*mut i32` tam, kde se čeká `*const i32`).
 
@@ -1312,7 +1353,7 @@ unsafe {
 Interpret nemá skutečnou paměť, takže si ukazatel pamatuje proměnnou a místo v ní. To funguje pro adresy proměnných, polí struktur a prvků pole, včetně aritmetiky uvnitř jednoho pole. Následující případy zastaví program **chybou za běhu** (v kompilovaném programu by šlo o nedefinované chování):
 
 - použití ukazatele na proměnnou, která už neexistuje (funkce skončila, blok skončil) – „visící ukazatel“;
-- posun ukazatele mimo jeho pole (`*(p + 3)` na poli o 3 prvcích) nebo jakýkoli posun ukazatele na samostatnou proměnnou (`*(&x + 1)`);
+- posun ukazatele mimo jeho pole (`*(p + 3)` na poli o 3 prvcích) nebo jakýkoli posun ukazatele na samostatnou proměnnou (`*(&raw const x + 1)`);
 - použití pevné adresy s `*` (`(*const u32)0x40021000` jde uložit, posunout a porovnat, ale ne číst ani zapisovat);
 - čtení místa, ve kterém není hodnota (`MaybeUninit`, §15.7), a čtení pole unionu jako jiného typu kromě stejně velkých čísel (§9.6).
 
@@ -1362,13 +1403,14 @@ impl<T, usize N> Drop for Stack<T, N> {
 
 ### 15.8 `&raw const` / `&raw mut` a `#[packed]` struktury
 
-`&raw const x` dá `*const T`, `&raw mut x` dá `*mut T`, jako v Rustu. Platí pro ně stejná pravidla o půjčení, počáteční hodnotě, předání a `mut` jako pro `&x` / `&mut x` (§15.1). Liší se ve třech věcech:
+`&raw const x` dá `*const T`, `&raw mut x` dá `*mut T`, jako v Rustu. Platí pro ně stejná pravidla o půjčení, počáteční hodnotě, předání a `mut` jako pro `&x` / `&mut x` (§15.1). Liší se ve čtyřech věcech:
 
+- **Je to vždy ukazatel**, i když typ ukazatele napsaný není: `p := &raw mut x;`.
 - **`static mut`**: `&raw mut C` jde napsat i mimo `unsafe` (jen se vezme adresa, nic se nečte). `&C` / `&mut C` je vždy chyba, i pro pole struktury a prvky.
 - **Za ukazatelem**: `&raw const *p` nepotřebuje `unsafe`; `&raw const (*p).pole` ano.
 - **Packed struktury**: jen `&raw` smí dát adresu pole, které nemusí být zarovnané.
 
-`raw` není klíčové slovo: `&raw` je dál adresa proměnné `raw`.
+`raw` není klíčové slovo: `&raw` je dál výpůjčka proměnné `raw`.
 
 `#[packed]` před strukturou (v Rustu `#[repr(packed)]`) vynechá volná místa mezi poli, např. pro hlavičku souboru nebo síťového paketu:
 
@@ -1796,8 +1838,8 @@ println("{0}", cfg[0]);
 |---|---|
 | `isEmpty()` | zda nemá žádné prvky (délka je vlastnost `.len`) |
 | `first()`, `last()`, `firstMut()`, `lastMut()` → `Option<T>` | výpůjčka prvku, `None` když je prázdný |
-| `get(i)`, `getMut(i)` → `Option<T>` | prvek, `None` mimo slice |
-| `get(a..<b)`, `getMut(a..<b)` → `Option<T[]>` | část (jakýkoli druh rozsahu), `None` mimo slice |
+| `get(i)` → `Option<T>`, `getMut(i)` → `Option<&mut T>` | prvek, `None` mimo slice |
+| `get(a..<b)` → `Option<T[]>`, `getMut(a..<b)` → `Option<&mut T[]>` | část (jakýkoli druh rozsahu), `None` mimo slice |
 | `swap(a, b)`, `reverse()` | změní pořadí na místě |
 | `contains(v)`, `indexOf(v)` → `Option<usize>` | hledání (když je `T` `Equatable`) |
 
@@ -2120,7 +2162,7 @@ i32 fn eval(Expr e) {
 | Funkce | Význam |
 |---|---|
 | `Box<T>::new(own T v)`, `Box<T>::tryNew(own T v)` → `Result<Box<T>, T>` | přesune `v` na haldu (plná halda: panic / `Err(v)`) |
-| `get()` → `T` (výpůjčka), `getMut()` → `mut T` | hodnota: `b.get().x`, `v := mut b.getMut(); v.x = 5;` |
+| `get()` → `T` (výpůjčka), `getMut()` → `&mut T` | hodnota: `b.get().x`, `v := b.getMut(); v.x = 5;`, `*b.getMut() = own v;` |
 | `set(own T v)` | vloží novou hodnotu, stará se uklidí |
 | `take()` (`own this`) → `T` | vyjme hodnotu, paměť se uvolní |
 | `print`, `==`, `own b.copy()` | když je `T` `Printable` / `Equatable` / `Clone`; kopie dostane vlastní paměť na haldě |
@@ -2137,7 +2179,7 @@ Další metody `List` (jako Rustí `Vec`): `swapRemove(i)` (na místo přijde po
 |---|---|
 | `new()`, `withCapacity(n)`, `len()`, `isEmpty()`, `clear()` | |
 | `insert(own K key, own V value)` → `own Option<V>` | stará hodnota klíče, nebo `None` |
-| `get(key)` → `Option<V>`, `getMut(key)` → `mut Option<V>` | výpůjčka hodnoty |
+| `get(key)` → `Option<V>`, `getMut(key)` → `Option<&mut V>` | výpůjčka hodnoty |
 | `containsKey(key)`, `remove(key)` → `own Option<V>`, `removeEntry(key)` → `own Option<KeyValue<K, V>>` | |
 | `getOrInsert(own K key, own V value)` → `mut V` | hodnota; když klíč chybí, nejdřív se vloží `value` |
 | `entry(own K key)` → `own Entry<K, V>` | místo klíče, viz níže |
@@ -2153,17 +2195,18 @@ Hledání bere libovolné `Q`, jako které jde klíč vypůjčit (trait `Borrow<
 
 | | |
 |---|---|
-| `Entry` | `key()`, `orInsert(own V v)` → `'a mut V`, `orDefault()` (s `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
-| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `mut V`, `intoMut()` → `'a mut V`, `insert(own V v)` → `own V` (stará), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
-| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a mut V` |
+| `Entry` | `key()`, `orInsert(own V v)` → `'a &mut V`, `orDefault()` (s `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
+| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `&mut V`, `intoMut()` → `'a &mut V`, `insert(own V v)` → `own V` (stará), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
+| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a &mut V` |
 
 ```
 s := mut stats.entry(own name.copy()).orInsertWith(newStat);   // struktura: mění se přes `s`
 s.count += 1;
-counts.entry(own word.copy()).andModify(inc).orInsert(1);      // číslo: `void fn inc(mut i32 n) { n += 1; }`
+*counts.entry(own word.copy()).orInsert(0) += 1;               // číslo: přes `*`
+counts.entry(own word.copy()).andModify(inc).orInsert(1);      // `void fn inc(mut i32 n) { n += 1; }`
 ```
 
-Rozdíly od Rustu: `removeEntry` dává `KeyValue` místo `(K, V)` a číslo v mapě nejde změnit přes výpůjčku, kterou vrátí `orInsert` (v Rustu `*map.entry(k).or_insert(0) += 1`): čísla se do proměnné nikdy nepůjčují (§7.5), proto `andModify` nebo parametr `mut`.
+Rozdíly od Rustu: `removeEntry` dává `KeyValue` místo `(K, V)`.
 
 **`String`** – text, který roste na haldě (Rustí `String`): `String::new()` (nic nealokuje, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bajty), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`. `String::fromUtf8(bytes)` → `Result<String, Utf8Error>` zkontroluje UTF-8 (`e.validUpTo()`, jako Rust).
 
@@ -2458,7 +2501,7 @@ foreach (item in l.incoming()) {
 flint run soubor.fl      zkontroluje, přeloží a spustí (návratový kód: 0, hodnota z `i32 fn main()`, nebo 1 při chybě)
 flint run --interp soubor.fl   zkontroluje a spustí v interpretu
 flint run --release soubor.fl  optimalizovaný nativní překlad
-flint check soubor.fl    jen zkontroluje (návratový kód 0 nebo 1)
+flint check soubor.fl    jen zkontroluje (návratový kód 0 nebo 1; varování ho nemění)
 flint build soubor.fl    přeloží do nativního programu (viz 18.1); -o VÝSTUP ho pojmenuje
 flint run / flint build        bez souboru: hlavní soubor z flint.toml (18.4)
 --no-heap                (run, check) `std::heap` nejde použít

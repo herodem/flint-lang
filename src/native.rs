@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-66";
+const CODEGEN_VERSION: &str = "flint-native-70";
 
 pub struct Options {
     /// Where the executable goes.
@@ -361,6 +361,19 @@ fn const_int(e: &Expr, consts: &HashMap<String, i128>) -> Option<i128> {
     }
 }
 
+/// What `P.x` is written as, for a global `P` given by a struct literal.
+fn const_field<'d>(e: &'d Spanned<Expr>, decls: &HashMap<&str, &'d GlobalDecl>, depth: u32) -> Option<&'d Spanned<Expr>> {
+    match &e.0 {
+        Expr::Var(n) if depth < 64 => const_field(decls.get(n.as_str())?.value.as_ref()?, decls, depth + 1),
+        Expr::Field { base, field } => match &const_field(base, decls, depth)?.0 {
+            Expr::StructLit { fields, .. } => const_field(&fields.iter().find(|(f, _)| f.0 == field.0)?.1, decls, depth),
+            Expr::Tuple(items) => const_field(items.get(field.0.parse::<usize>().ok()?)?, decls, depth),
+            _ => None,
+        },
+        _ => Some(e),
+    }
+}
+
 /// An LLVM constant (type and value) made of these parts one after another.
 fn const_struct(parts: &[(String, String)], packed: bool) -> (String, String) {
     let types: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();
@@ -490,6 +503,8 @@ impl Ctx {
             }
             Ty::Result(ok, err) => format!("{{ i1, {}, {} }}", self.ll_field(ok), self.ll_field(err)),
             Ty::Num(_) => "i64".into(),
+            // `&T[]`: the slice itself.
+            Ty::Ptr(e) if matches!(**e, Ty::Slice(_)) => self.ll(e),
             Ty::Ptr(_) => "ptr".into(),
         }
     }
@@ -1438,13 +1453,21 @@ impl<'a> Gen<'a> {
     /// The LLVM constant for the value of a `const`/`static` (`decls`: all globals by
     /// name), if it can be data in the program image, with its LLVM type before it. The
     /// type is that of `t`, except that a union shows the field that is set.
-    fn const_value(&self, e: &Spanned<Expr>, t: &Ty, decls: &HashMap<&str, &GlobalDecl>, depth: u32) -> Option<(String, String)> {
+    fn const_value(&mut self, e: &Spanned<Expr>, t: &Ty, decls: &HashMap<&str, &GlobalDecl>, depth: u32) -> Option<(String, String)> {
         if depth > 64 {
             return None;
         }
         if let Expr::Var(n) = &e.0 {
-            let d = decls.get(n.as_str())?;
+            let d = *decls.get(n.as_str())?;
             return self.const_value(d.value.as_ref()?, t, decls, depth + 1);
+        }
+        if let Expr::Field { .. } = &e.0 {
+            // `ORIGIN.x`: the value written for the field.
+            let v = const_field(e, decls, 0)?;
+            return self.const_value(v, t, decls, depth + 1);
+        }
+        if let (Ty::Str, Expr::Str(text)) = (t, &e.0) {
+            return Some((self.ll(t), self.str_const(text)));
         }
         let float = |e: &Expr| -> Option<f64> {
             match e {
@@ -2408,7 +2431,12 @@ impl<'a> Gen<'a> {
                         _ => (*e).clone(),
                     };
                     let (a, t) = self.addr_of(&place)?;
-                    vals.push((a, Ty::Ptr(Box::new(t))));
+                    if h.as_ref() == Some(&t) {
+                        // `Some(this.vals[i])` with `V` = `&i32`: copied, it is a borrow itself.
+                        vals.push((self.load(&a, &t), t));
+                    } else {
+                        vals.push((a, Ty::Ptr(Box::new(t))));
+                    }
                     continue;
                 }
             }
@@ -2421,17 +2449,14 @@ impl<'a> Gen<'a> {
         }
         if t.is_none() {
             // `Some(5)`: the type parameters from the data.
-            let mut env: Vec<Option<Ty>> = vec![None; decl.generics.len()];
+            let params: Vec<String> = decl.generics.iter().map(|g| g.name.0.clone()).collect();
+            let mut env = Vec::new();
             if let VariantData::Tuple(ts) = &vdecl.data {
                 for (te, (_, vt)) in ts.iter().zip(&vals) {
-                    if let TypeExpr::Named { name, .. } = &te.0 {
-                        if let Some(i) = decl.generics.iter().position(|g| g.name.0 == *name) {
-                            env[i] = Some(vt.clone());
-                        }
-                    }
+                    unify(self.ctx, &te.0, vt, &params, &mut env);
                 }
             }
-            match env.into_iter().collect::<Option<Vec<_>>>() {
+            match params.iter().map(|p| env.iter().find(|(n, _)| n == p).map(|(_, t)| t.clone())).collect::<Option<Vec<_>>>() {
                 Some(a) => t = Some(Ty::Enum(ty.0.clone(), a)),
                 None => return self.fail(span, "a value whose type is not written (write it: `Option<i32> x = None;`)"),
             }
@@ -2971,7 +2996,7 @@ impl<'a> Gen<'a> {
             }
             // An `Option` that keeps a borrow (`list.first()`): the borrowed value.
             Ty::Ptr(inner) => {
-                let x = self.load(v, inner);
+                let x = self.behind(v, inner);
                 self.write_value(out, &x, inner, span)?;
             }
             Ty::Slice(_) => {
@@ -3242,7 +3267,12 @@ impl<'a> Gen<'a> {
             match p {
                 crate::format::Piece::Text(t) => self.push_lit(out, &t),
                 crate::format::Piece::Hole { index, align, spec } => {
-                    let Some((v, t)) = vals.get(index).cloned() else { return self.fail(&first.1, "this format text") };
+                    let Some((mut v, mut t)) = vals.get(index).cloned() else { return self.fail(&first.1, "this format text") };
+                    // A borrow `&T` prints its value.
+                    while let Ty::Ptr(inner) = t {
+                        v = self.behind(&v, &inner);
+                        t = *inner;
+                    }
                     let start = if align != 0 { Some(self.load_field(out, 1)) } else { None };
                     match (spec, &t) {
                         (None, _) => self.write_value(out, &v, &t, span)?,
@@ -3634,7 +3664,12 @@ impl<'a> Gen<'a> {
             }
             "writeValue" => {
                 let (o, _) = self.addr_of(&var("out"))?;
-                let (v, t) = self.expr(&var("value"))?;
+                let (mut v, mut t) = self.expr(&var("value"))?;
+                // A borrow `&T` is written as its value.
+                while let Ty::Ptr(inner) = t {
+                    v = self.behind(&v, &inner);
+                    t = *inner;
+                }
                 let plain = self.new_label("plain");
                 let spec = self.new_label("spec");
                 let c = self.tmp();
@@ -4040,6 +4075,11 @@ impl<'a> Gen<'a> {
         Ok((a, vt))
     }
 
+    /// The value (of type `t`) behind the borrow `v`; a `&T[]` is the slice itself.
+    fn behind(&mut self, v: &str, t: &Ty) -> String {
+        if let Ty::Slice(_) = t { v.to_string() } else { self.load(v, t) }
+    }
+
     /// The address of the value of `e`; values not in memory are put into a temporary.
     fn addr_of(&mut self, e: &Spanned<Expr>) -> R<(String, Ty)> {
         match &e.0 {
@@ -4075,6 +4115,11 @@ impl<'a> Gen<'a> {
                 // `*p`: the place the pointer points to.
                 let (p, t) = self.expr(inner)?;
                 match t {
+                    Ty::Ptr(el) if matches!(*el, Ty::Slice(_)) => {
+                        let a = self.alloca(&el, "slice");
+                        self.store(&a, &p, &el);
+                        Ok((a, *el))
+                    }
                     Ty::Ptr(el) => Ok((p, *el)),
                     _ => self.fail(&e.1, "`*` on this value"),
                 }
@@ -4451,8 +4496,19 @@ impl<'a> Gen<'a> {
                 Ok((a, t))
             }
             Expr::AddrOf { inner, .. } => {
-                let (a, t) = self.addr_of(inner)?;
-                Ok((a, Ty::Ptr(Box::new(t))))
+                let (mut a, t) = self.addr_of(inner)?;
+                if self.info.const_copies.contains(&(inner.1.start, inner.1.end)) {
+                    // `&mut MAX`: a copy of the `const` is lent.
+                    if self.ctx.needs_drop(&t) {
+                        return self.fail(span, "a borrow of a `const` of this type");
+                    }
+                    let copy = self.alloca(&t, "const");
+                    self.copy_mem(&copy, &a, &t);
+                    a = copy;
+                }
+                // `&s`, `&a[0..2]`: a `&T[]` is the slice itself.
+                let v = if let Ty::Slice(_) = t { self.load(&a, &t) } else { a };
+                Ok((v, Ty::Ptr(Box::new(t))))
             }
             Expr::Deref(_) => {
                 let (a, t) = self.addr_of(e)?;
@@ -4698,7 +4754,17 @@ impl<'a> Gen<'a> {
             Expr::MethodCall { recv, method, path, args } => self.method_target_of(recv, method, *path, args)?,
             _ => return None,
         };
-        self.peek_sig(&key, &env)
+        self.peek_sig(&key, &env).map(|s| self.lent_sig(s, &e.1))
+    }
+
+    /// `&mut T fn` of generic code called for a `T` that is borrowed without a
+    /// type of its own: the call at `span` gives a `mut Player`. The code is the same.
+    fn lent_sig(&self, mut sig: Sig, span: &Span) -> Sig {
+        if let (Ty::Ptr(t), true) = (&sig.ret, self.info.ref_rets.contains(&(span.start, span.end))) {
+            sig.ret = (**t).clone();
+            sig.how = Ret::Borrow;
+        }
+        sig
     }
 
     /// The type of a place expression without generating code (for method names).
@@ -5239,7 +5305,8 @@ impl<'a> Gen<'a> {
             let at = self.at(if span.end == 0 { own } else { span });
             vals.push(format!("ptr {at}"));
         }
-        self.emit_call_to(&symbol(name), sig, vals)
+        let (v, _) = self.emit_call_to(&symbol(name), sig, vals)?;
+        Ok((v, self.lent_sig(sig.clone(), span).ret))
     }
 
     /// Declares a function of another module (or an instance made elsewhere) before it is used.
@@ -5666,6 +5733,8 @@ fn unify(ctx: &Ctx, te: &TypeExpr, t: &Ty, params: &[String], env: &mut Vec<(Str
             }
         }
         (TypeExpr::Ptr { elem, .. }, Ty::Ptr(e)) => unify(ctx, &elem.0, e, params, env),
+        // `&mut T p` given a struct, which is lent without a type of its own (`f(mut player)`).
+        (TypeExpr::Ptr { elem, amp: true, .. }, _) => unify(ctx, &elem.0, t, params, env),
         (TypeExpr::Tuple { elems, .. }, Ty::Tuple(ts)) => {
             for (a, b) in elems.iter().zip(ts) {
                 unify(ctx, &a.0, b, params, env);
@@ -5922,7 +5991,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     let mut data: HashMap<String, (String, String)> = HashMap::new();
     {
         let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None };
-        let g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
+        let mut g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
         for &i in &mine {
             let decl = &program.globals[i];
             let (t, _) = &ctx.globals[&decl.name.0];

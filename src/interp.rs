@@ -980,6 +980,16 @@ impl<'a> Interpreter<'a> {
             .zip(args)
             .map(|(p, v)| if p.mode == Mode::Own || p.pack { v } else { self.unowned(v) })
             .collect();
+        // `&mut T p` keeps a pointer, `mut T p` the caller's variable.
+        let mut args = args;
+        for (p, v) in f.params.iter().zip(&mut args) {
+            let x = std::mem::replace(v, Value::Void);
+            *v = match &p.ty.0 {
+                TypeExpr::Ptr { amp: true, .. } => self.as_ptr(x, &p.name.0),
+                _ if p.mode == Mode::Mut => self.as_ref(x, call_span)?,
+                _ => x,
+            };
+        }
         let this = match this {
             Some(t) if !self.own_receivers.contains(&(f as *const Func)) => Some(self.unowned(t)),
             t => t,
@@ -1177,7 +1187,7 @@ impl<'a> Interpreter<'a> {
         }
         loop {
             if let Some(c) = cond {
-                if !self.eval_bool(c)? {
+                if !self.eval_cond(c)? {
                     break;
                 }
             }
@@ -1374,6 +1384,14 @@ impl<'a> Interpreter<'a> {
                                 }
                                 data[index].clone()
                             };
+                            let key = (name.1.start, name.1.end);
+                            let bound = if self.info.amp_uses.contains(&key) {
+                                self.as_ptr(bound, &name.0)
+                            } else if self.info.kept_borrows.contains(&key) {
+                                self.as_ref(bound, &name.1)?
+                            } else {
+                                bound
+                            };
                             scope.insert(name.0.clone(), slot(bound));
                         }
                         arm
@@ -1428,14 +1446,14 @@ impl<'a> Interpreter<'a> {
                 then_block,
                 else_block,
             } => {
-                if self.eval_bool(cond)? {
+                if self.eval_cond(cond)? {
                     return self.exec_block(then_block);
                 } else if let Some(b) = else_block {
                     return self.exec_block(b);
                 }
             }
             Stmt::While { cond, body } => {
-                while self.eval_bool(cond)? {
+                while self.eval_cond(cond)? {
                     match self.exec_block(body)? {
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         Flow::Break => break,
@@ -1449,7 +1467,7 @@ impl<'a> Interpreter<'a> {
                     Flow::Break => break,
                     Flow::Normal | Flow::Continue => {}
                 }
-                if !self.eval_bool(cond)? {
+                if !self.eval_cond(cond)? {
                     break;
                 }
             },
@@ -1523,8 +1541,11 @@ impl<'a> Interpreter<'a> {
     /// Where a pointer points: a runtime error when the variable no longer
     /// exists, the pointer left its array, or it holds a fixed address.
     fn ptr_target(&self, p: Value, span: &Span) -> RResult<(Slot, Vec<usize>)> {
-        let Value::Ptr(p) = deref(p) else {
-            unreachable!("checker guarantees a pointer")
+        let p = match deref(p) {
+            Value::Ptr(p) => p,
+            // `*s` with a `&T[]`: the slice itself.
+            v @ Value::Slice(..) => return Ok((slot(v), Vec::new())),
+            _ => unreachable!("checker guarantees a pointer"),
         };
         match p {
             Ptr::Addr(a, _) => {
@@ -2234,6 +2255,14 @@ impl<'a> Interpreter<'a> {
         self.info.borrows.contains(&(span.start, span.end))
     }
 
+    /// A condition of `if` and loops: the new values it made end with it.
+    fn eval_cond(&mut self, e: &Spanned<Expr>) -> RResult<bool> {
+        let mark = self.temps.len();
+        let v = self.eval_bool(e)?;
+        self.drop_temps(mark)?;
+        Ok(v)
+    }
+
     fn eval_bool(&mut self, e: &Spanned<Expr>) -> RResult<bool> {
         match self.eval(e)? {
             Value::Bool(b) => Ok(b),
@@ -2241,7 +2270,48 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// A borrow `&T` as the interpreter keeps it: a pointer. In generic code a
+    /// struct comes lent without a type of its own (`f(mut player)`).
+    fn as_ptr(&self, v: Value, name: &str) -> Value {
+        let Value::Ref(s, path) = v else { return v };
+        let inside = at(&s.borrow(), &path).clone();
+        match inside {
+            Value::Ptr(_) | Value::Slice(..) => inside,
+            _ => self.ptr_to((s, path), name.into()),
+        }
+    }
+
+    /// The other way: a pointer from generic code (`Option<&mut T>`) used as a
+    /// lent struct.
+    fn as_ref(&self, v: Value, span: &Span) -> RResult<Value> {
+        match v {
+            Value::Ptr(_) => {
+                let (s, path) = self.ptr_target(v, span)?;
+                Ok(Value::Ref(s, path))
+            }
+            v => Ok(v),
+        }
+    }
+
     fn eval(&mut self, e: &Spanned<Expr>) -> RResult<Value> {
+        let key = (e.1.start, e.1.end);
+        if self.info.amp_uses.contains(&key) {
+            let name = expr_text(&e.0).unwrap_or_else(|| "the value".to_string());
+            if matches!(e.0, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. }) && !self.info.moves.contains(&key) {
+                let (s, path) = self.expr_ref(e)?;
+                return Ok(self.as_ptr(Value::Ref(s, path), &name));
+            }
+            let v = self.eval_inner(e)?;
+            return Ok(self.as_ptr(v, &name));
+        }
+        let v = self.eval_inner(e)?;
+        if self.info.ref_rets.contains(&key) || (matches!(v, Value::Ptr(_)) && matches!(e.0, Expr::MethodCall { .. }) && self.info.kept_borrows.contains(&key)) {
+            return self.as_ref(v, &e.1);
+        }
+        Ok(v)
+    }
+
+    fn eval_inner(&mut self, e: &Spanned<Expr>) -> RResult<Value> {
         let (expr, span) = e;
         match expr {
             Expr::Spread(_) => unreachable!("a pack is given on only in a call"),
@@ -2700,6 +2770,11 @@ impl<'a> Interpreter<'a> {
                 let v = at(&s.borrow(), &path).clone();
                 Ok(v)
             }
+            // `&s`, `&a[0..2]` as a `&T[]`: the slice itself.
+            Expr::AddrOf { inner, .. } if self.info.slice_refs.contains(&(span.start, span.end)) => {
+                let (s, path, start, len) = self.view(inner)?;
+                Ok(Value::Slice(s, path, start, len))
+            }
             Expr::AddrOf { mutable, inner, .. } => {
                 if is_deref_place(&inner.0) {
                     let loc = self.expr_ref(inner)?;
@@ -2712,7 +2787,21 @@ impl<'a> Interpreter<'a> {
                         .unwrap_or("the pointed value".to_string());
                     return Ok(self.ptr_to(loc, name.into()));
                 }
-                let place = expr_to_place(inner).expect("checker guarantees a place");
+                // (`&mut MAX`: a copy of the `const`)
+                let known = expr_to_place(inner).filter(|_| !self.info.const_copies.contains(&(inner.1.start, inner.1.end)));
+                let stored = known.as_ref().is_some_and(|p| self.find_slot(&p.root.0).is_some());
+                let Some(place) = known.filter(|_| stored) else {
+                    // `&5`, `&count()`, `&MAX`: the value lives to the end of the statement.
+                    let loc = match self.eval(inner)? {
+                        Value::Ref(s, path) => (s, path),
+                        v => {
+                            let s = slot(v);
+                            self.temps.push(s.clone());
+                            (s, Vec::new())
+                        }
+                    };
+                    return Ok(self.ptr_to(loc, "a new value".into()));
+                };
                 let loc = self.place_ref(&place)?;
                 if *mutable {
                     self.union_written(&loc.0, &loc.1);
@@ -2878,7 +2967,16 @@ impl<'a> Interpreter<'a> {
                 continue;
             }
             let v = self.eval(a)?;
-            values.push(if is_fresh(&a.0) && p.mode != Mode::Own { self.lend_temp(v) } else { v });
+            values.push(match v {
+                // The function may give a borrow of a part of it, so it lives for the statement.
+                v @ (Value::Array(_) | Value::Struct(..) | Value::Tuple(_)) if is_fresh(&a.0) && p.mode != Mode::Own => {
+                    let s = slot(v);
+                    self.temps.push(s.clone());
+                    Value::Ref(s, Vec::new())
+                }
+                v if is_fresh(&a.0) && p.mode != Mode::Own => self.lend_temp(v),
+                v => v,
+            });
         }
         Ok(values)
     }
@@ -3252,6 +3350,11 @@ impl<'a> Interpreter<'a> {
     fn show(&mut self, v: Value, span: &Span) -> RResult<Value> {
         Ok(match v {
             Value::Ref(..) => return self.show(deref(v), span),
+            // A borrow `&T` prints its value (the checker lets no raw pointer here).
+            Value::Ptr(_) => {
+                let (s, path) = self.ptr_target(v, span)?;
+                return self.show(Value::Ref(s, path), span);
+            }
             Value::Struct(..) if self.is_text_value(&v) => self.as_text(v)?,
             Value::Struct(..) => self.write_text(v, span)?,
             Value::Tuple(items) if items.iter().any(has_struct) => {
@@ -3511,6 +3614,8 @@ fn has_struct(v: &Value) -> bool {
         Value::Ref(..) => has_struct(&deref(v.clone())),
         // An enum may have its own `toString` / `equals` (`impl ... for Shape`).
         Value::Enum(..) => true,
+        // A borrow `&T`.
+        Value::Ptr(_) => true,
         Value::Tuple(items) | Value::Array(items) => items.iter().any(has_struct),
         Value::Slice(..) => slice_elems(v).is_some_and(|items| items.iter().any(has_struct)),
         _ => false,
@@ -3787,7 +3892,12 @@ impl Interpreter<'_> {
             "writerLen" => Ok(Value::UInt(text(&out).len() as u128, Type::Usize)),
             "writerAlign" | "writeValue" => {
                 let piece = if name == "writeValue" {
-                    let v = deref(args.next().expect("checker guarantees the value"));
+                    let mut v = deref(args.next().expect("checker guarantees the value"));
+                    // A borrow `&T` is written as its value.
+                    while matches!(v, Value::Ptr(_)) {
+                        let (s, path) = self.ptr_target(v, span)?;
+                        v = deref(Value::Ref(s, path));
+                    }
                     let letter = index_value(deref(args.next().expect("letter"))) as u8;
                     let digits = index_value(deref(args.next().expect("digits")));
                     if letter == 0 {

@@ -12,7 +12,7 @@ Items marked **[OPEN]** are not decided yet. Section 20 lists what is planned bu
 Flint is a general-purpose, statically typed programming language that combines:
 
 - **Memory safety without a garbage collector** – ownership, moves and borrowing are checked at compile time. No garbage collector, no null. Usable for GUI scripting as well as for operating systems and embedded devices.
-- **Code that reads like C#, Java or Python** – type before the name, `{ }` blocks, `;` after statements, values are used directly (no `&`, `*` or `->`; raw pointers exist only for low-level code, section 15).
+- **Code that reads like C#, Java or Python** – type before the name, `{ }` blocks, `;` after statements, values are used directly (`&` and `*` only for kept borrows, §7.5, and for raw pointers in low-level code, section 15).
 - **Memory rules that stay invisible until they are broken** – reading a value is never marked. Only the two things that matter are written, both at the definition and at the call: `mut` (the callee changes my value) and `own` (I give my value away). A broken rule gives an error message that says how to fix it.
 - **Simplicity first** – lifetimes are inferred and written only where it would be ambiguous.
 
@@ -96,7 +96,7 @@ A number literal has no fixed type; it takes the type its place requires (`u8 x 
 
 `::` reaches everything that belongs to a **type** or a **module**: functions of a struct (`Point::origin()`, `List<u8, 16>::new()`), enum variants (`Color::Red`, `Shape::Circle(2.5)`, also in patterns), functions of enums (`Status::from(n)`, `Color::count()`), built-in functions of types (`i32::parse(s)`) and functions that an `impl` of a trait gives a built-in type (`string::format(...)`, `i32::default()`), functions of a type parameter (`E::count()`) and items of other modules (`use std::heapless::List;`, `physics::Body`, `m::sqrt(x)`, §17). `.` is only for **values**: fields and methods (`p.x`, `p.sum()`, `c.index()`) and tuple elements (`t.0`). The old forms `Point.origin()`, `Color.Red`, `i32.parse(s)`, `use std.math;` and `m.sqrt(x)` give an error with a hint to write `::`; `::` after a value (`p::sum()`) gives a hint to write `.`.
 
-In front of a value, `&x` / `&mut x` takes an address and `*p` reads through a pointer (section 15). Between two values, `&` is bitwise AND (§14.5). The old borrowing syntax (`&T` in types, `r->x`, `@x`, `ref T`) is no longer valid; the compiler recognises it and explains the new form, and `&x` passed where a borrow is expected or `*x` on a non-pointer get a hint as well.
+In front of a value, `&x` / `&mut x` makes a borrow and `*r` is the value behind it (§7.5); with raw pointers they take an address and read through it (section 15). Between two values, `&` is bitwise AND (§14.5). The old borrowing syntax (`r->x`, `@x`, `ref T`) is no longer valid; the compiler recognises it and explains the new form, and `&x` passed where a borrow is expected or `*x` on a non-pointer get a hint as well.
 
 ---
 
@@ -182,7 +182,8 @@ void fn clear(mut i32[] s) { ... }    // may change the elements: clear(mut b), 
 - Any type can be indexed with ranges: `impl Index<Range<usize>> for Row`, `impl Index<RangeInclusive<usize>> for Row` …; std::core does it for `string` (all six kinds).
 - A slice follows the borrowing rules of section 7: while a slice is used, its array cannot be changed (a `mut` slice: not even read); two `mut` slices of one array cannot be used at the same time.
 - A parameter `i32[] s` reads, `mut i32[] s` changes the caller's elements, the call is marked as usual: `sum(a)`, `clear(mut a)`. An array of copy elements is borrowed (not copied) when it is passed as a slice. A function may return a part of a parameter: `i32[] fn inner(i32[] s) { return s[1..$ - 1]; }`.
-- `T[]` exists only as a borrow: not as a struct field, tuple element, `own` parameter or `own` return type. In 2D only the first dimension can be open: `i32[][3]` is a slice of rows of 3.
+- **`&T[]` and `&mut T[]` are the same borrow written with `&`** (Rust's `&[T]` and `&mut [T]`, §7.5): `i32 fn sum(&i32[] s)` is called `sum(&a)`, `void fn clear(&mut i32[] s)` is called `clear(&mut b)` or `clear(&mut b[2..$])`.
+- `T[]` without `&` cannot be a struct field, a tuple element, a type argument, an `own` parameter or an `own` return type. Where a slice is to be stored, write `&T[]`: `struct Parser { &u8[] data; }`, `List<&i32[]>`, `Option<&mut i32[]>`. In 2D only the first dimension can be open: `i32[][3]` is a slice of rows of 3.
 - A slice has `.len`, `s[i]` and can be sliced again; it cannot be copied with `.copy()` (its length is not known when compiling).
 
 ### 4.5 Text: `string` and `String`
@@ -280,7 +281,7 @@ void fn main() {
 }
 ```
 
-- **Each use of a `const` is a new value**, like a literal written there (Rust's `const`): `h := own H { s = NAME }`, `mut s := NAME;` owns its text; `own NAME` is not needed. A `const` has no address (`&NAME` is an error) and never changes.
+- **Each use of a `const` is a new value**, like a literal written there (Rust's `const`): `h := own H { s = NAME }`, `mut s := NAME;` owns its text; `own NAME` is not needed. A `const` has no address of its own (`&NAME` borrows a new value, §7.5) and never changes.
 - **A compile-time value** may use literals, operators, casts, arrays, tuples, structs, enum values, other `const`s and `static`s (in any order, but not in a cycle) and calls of **`const fn`** functions and of built-in functions (`T::parse`, `copy`, ...; not `toString`, `string::format` or `+` on text, which need the heap, §4.5). A variable, a `static mut`, `print`, a lambda, a function value or `try` there is a compile error.
 - **Array lengths and counts** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) need an integer `const` computed from numbers and other integer `const`s (calls of `const fn` are not evaluated for lengths yet). Inside a type only a number or a name is allowed (`i32[MAX]`, not `i32[MAX * 2]`). A `static` or a normal variable as a length is an error that suggests `const`.
 - **`const fn`** (`const i32 fn f(...)`, also methods `const i32 fn sum(this)`, `pub const ...`) is a function that may run while compiling. Its body may only call other `const fn` functions and built-in functions, and it may not print, use a `static mut` (read or write), call a function value, or call trait methods of a type parameter other than the built-in `compare` / `equals` / `toString`. It may use loops, local variables (also `mut`), `const`s, `static`s and `panic`. A `const fn` can also be called normally while the program runs. The functions of `std::math` are `const fn`.
@@ -472,9 +473,49 @@ v = own b;           // takes b over
 - After `if` / a loop, a variable that may have become a borrow in one branch is treated as a borrow.
 - A `mut` parameter is the exception: it is the caller's variable, so `=` on it changes the caller's value (7.2).
 
-### 7.5 Simple values are never borrowed
+### 7.5 Borrows with `&`: `&T`, `&mut T`
 
-Numbers, `bool`, function values and `copy struct` values are always copied. A local variable cannot borrow them: `v := counter` is a copy, and `v := mut counter` is an error. A function changes the caller's simple value through a `mut` parameter (`increment(mut counter)`). For the rare low-level cases that need more there are raw pointers (section 15).
+Numbers, `bool`, `string`, function values and `copy struct` values are copied: `v := counter` is a copy, and `v := mut counter` is an error. To keep a borrow of such a value, write it as in Rust, with `&`. The same form works for every other type too (`&Player`, `&mut List<i32>`):
+
+```
+mut a := 5;
+mut b := 7;
+&mut i32 r = &mut a;    // or: r := &mut a;
+*r += 1;                // changes `a`: the value is read and written with `*`
+println("{0}", r);      // 6
+mut p := &mut a;        // `mut` in front: `p` may borrow something else later
+p = &mut b;
+*p = 0;                 // changes `b`
+```
+
+- `&T` only reads, `&mut T` also changes. The type is written the same way everywhere: variables, parameters, results, fields, `List<&i32>`, `Option<&mut Player>`, `void fn(&mut i32)`. `T` may be a slice as well, see below.
+- `*r` is the value: `*r = 5`, `x := *r`, `*r == 3`, `*q = own Player { ... }`. No `*` is needed for fields, elements and methods (`q.hp += 1`, `r[0]`, `r.toString()`), for printing and formatting (`println("{0}", r)`), for `match (r)` and `foreach (x in r)`, and for comparing two borrows (`r == s` compares the values). `r == 5` is an error, like in Rust; write `*r == 5`.
+- **Two kinds of parameters change a value of the caller.** With `&mut` in the type, a number is written through `*`; with just `mut` it is not. The call is written like the parameter:
+
+```
+void fn inc(&mut i32 p) { *p += 1; }           // inc(&mut a);
+void fn inc2(mut i32 p) { p += 1; }            // inc2(mut a);
+void fn heal(&mut Player p) { p.hp += 1; }     // heal(&mut player);
+void fn heal2(mut Player p) { p.hp += 1; }     // heal2(mut player);
+```
+
+- A borrow that exists is passed by its name, `inc(r)`, `heal(q)`, and can be used again after the call (Rust's reborrow). It also fits the other kind of parameter: `inc2(mut r)`, `heal2(mut q)`, and `show(q)` for `Player p`. In the same way `Option<&mut Player>` and the result of a `mut Option<Player> fn` (§7.6) fit each other. A copy of the value still needs `*`: `i32 x = *r;`.
+- The rules of §7.7 hold as for every borrow: while `r` is used later, `a` cannot be changed (with `&mut` not even read), `r` cannot outlive `a`, and a function returns only a borrow of what its parameters lend (§7.6, §7.9). `&T` is copied; `&mut T` is given away with `own r`.
+- **A new value may be borrowed too:** `show(&5)`, `inc(&mut count())`, `&MAX` with a `const`. The value lives to the end of the statement, with `r := &count();` to the end of the block, like in Rust. `r = &count();` for an older variable and `return &count();` are errors. A `static mut` cannot be borrowed.
+- **A borrow of a constant value lasts for the whole program**, like in Rust: `return &5;`, `return &MAX;`, `r = &(2 * MAX);`, `list.push(&5)`. The value must be made only of literals, `const`s (global ones and those declared inside a function), operators on whole numbers, arrays, tuples, structs and enum values of them, or be a field or an element (`&TABLE[1]`) of a `const`, and need no cleanup. It holds only for reading: `return &mut 5;` is an error.
+- **`&mut` of a `const` borrows a temporary copy**, so `inc(&mut MAX)` does not change `MAX`. The compiler reports it as a warning; the program still runs.
+- **Slices:** `&i32[]` is Rust's `&[i32]` and `&mut i32[]` is `&mut [i32]`. It is made from a part of an array, `&a[1..3]`, `&mut a[0..<2]`, and where a slice is expected also from the whole array, `List` or slice: `sum(&a)`, `clear(&mut list)`, `&i32[] all = &a;`. Used like any slice (`s[0] = 1`, `s.len`, `foreach (mut x in s)`), without `*`. The older `i32[]` / `mut i32[]` means the same borrow and is called without `&` (`sum(a)`, `clear(mut a)`); a value of either form fits a parameter of the other: `old(s)`, `oldClear(mut s)`, `sum(&t)`. `&mut &i32[]` borrows the slice variable itself (Rust's `&mut &[i32]`): `*s = &(*s)[1..$];` moves it on.
+- **In generic code `&T` and `&mut T` work for every `T`**, and the call looks the same for numbers and structs:
+
+```
+struct Slot<T> { &mut T r; }
+void fn put<T>(&mut T place, own T value) { *place = own value; }
+put(&mut n, 7);                         // T = i32
+put(&mut player, own newPlayer());      // T = Player
+```
+
+  So `match (list.getMut(0)) { Some(x) => { ... } None => { } }` gives `&mut i32 x` for a `List<i32>` (`*x += 1`) and `&mut Player x` for a `List<Player>` (`x.hp += 1`). A borrow `&T` itself is `Printable` when `T` is, but it is not `Equatable`: `f<T>(T a, T b) where T : Equatable` cannot be called with borrows.
+- Where a raw pointer is expected, `&x` makes one: `*mut i32 p = &mut x;` (section 15).
 
 ### 7.6 What a function returns
 
@@ -511,7 +552,7 @@ own Player fn create(string name) {          // struct Player { String name; i32
 - `own` is not allowed on simple return types (numbers, `bool`, functions, `copy struct`): they are always copied.
 - `mut` on a simple return type (`mut i32 fn`) returns the **place** of the value, to write into: `return this.values[i];`. It is meant for `indexMut` and `derefMut` (`counts["a"] += 1`, `*c += 1`, `inc(mut counts["a"])`). Used as a value (`x := c.at(0)`, `println("{0}", ...)`) the number is copied, without a marker. A borrowed simple value (number, `bool`, simple enum) is never kept in a variable: `mut r := mut counts["a"]`, `mut r := mut c.at(0)` and `mut r := mut *g` are compile errors. Write to it in place (`counts["a"] += 10;`, `*g += 1;`) or pass it to a `mut i32` parameter (`bump(mut counts["a"], 10)`, `inc(mut *g)`, `inc(mut c.at(0))`); that borrow lasts only for the call.
 
-**`Option` of a borrow.** A function without `own` that returns `Option<T>` of a move type returns `None` or a **borrow** of the value inside, like Rust's `Option<&T>`: `Option<Player> fn find(this, string name) { ... return Some(this.items[i]); ... }`, and `mut Option<Player> fn findMut(mut this, ...)` returns `Some(mut this.items[i])` (Rust's `Option<&mut T>`). The caller reads it like any `Option` (`match`, `unwrap()`, `isSome()`, `or(...)`); a `Some(p)` binding is a borrow, and while it lives the source cannot change. `Some(x)` there must be a place (a field, an element, a parameter), not a new value and not a local variable. For a copy type (`Option<i32> fn get(...)`) a read-only `Option` is a copy, as before.
+**`Option` of a borrow.** A function without `own` that returns `Option<T>` of a move type returns `None` or a **borrow** of the value inside, like Rust's `Option<&T>`: `Option<Player> fn find(this, string name) { ... return Some(this.items[i]); ... }`, and `mut Option<Player> fn findMut(mut this, ...)` returns `Some(mut this.items[i])` (Rust's `Option<&mut T>`). For a copied or a generic type this is written with `&mut`, which works for every type: `Option<&mut i32> fn` / `Option<&mut T> fn` and `Some(&mut this.items[i])` (§7.5). The caller reads it like any `Option` (`match`, `unwrap()`, `isSome()`, `or(...)`); a `Some(p)` binding is a borrow, and while it lives the source cannot change. `Some(x)` there must be a place (a field, an element, a parameter), not a new value and not a local variable. For a copy type (`Option<i32> fn get(...)`) a read-only `Option` is a copy, as before.
 
 Lifetimes are hidden and inferred, like Rust's lifetime elision. This holds for borrows (`Player fn`) and for results that only **carry** a borrow (`string fn`, a struct with a `string` field, `Option<string>`, §7.8):
 
@@ -596,7 +637,7 @@ e.p.score += e.step;                         // writes into `pl`; `e` must be `m
 e.p = mut other;                             // the field now borrows `other` (`pl` is not touched)
 ```
 
-- The value of the field is a place (a variable, `this.items[i]`, …), never a new value; a field that borrows for changing needs `mut` (`p = mut pl`). The struct borrows what its fields borrow (§7.8), so the usual rules hold: the source cannot be changed (read borrow) or used at all (`mut` borrow) while the struct is used, and the struct cannot outlive it.
+- The value of the field is a place (a variable, `this.items[i]`, …), never a new value; a field that borrows for changing needs `mut` (`p = mut pl`). The struct borrows what its fields borrow (§7.8), so the usual rules hold: the source cannot be changed (read borrow) or used at all (`mut` borrow) while the struct is used, and the struct cannot outlive it. The form `&Player p;` / `&mut Player p;` (§7.5) means the same, with the borrow written `&pl` / `&mut pl`.
 - Reading `v.p` gives the borrowed value; changing through it (`v.p.score = 1`, `v.p.bump()`, `mut v.p`) needs a field with `'a mut` and a struct that may be changed (`mut e`, `mut this`, a `mut` parameter).
 - A struct with a `mut` borrow cannot be copied (`.copy()` is an error, like Rust's `&mut`); it is given away with `own`. A struct with read borrows copies the borrows.
 - A method returns a borrow of what the struct borrows: without a lifetime the result borrows `this` (`mut Player fn get(mut this) { return this.p; }`). With the struct's lifetime it borrows the source itself and `this` may end: `'a mut Player fn intoMut(own this) { return this.p; }`. Like Rust, this needs `own this` when the struct borrows for changing (through `this` / `mut this` it would give two borrows for changing).
@@ -765,7 +806,7 @@ f64 fn area(Shape s) {
 - Patterns: `Shape::Circle(r)` names the values in order (`_` skips one, the count must match); `Shape::Rect { w, h }` names fields (any subset, in any order); `Shape::Empty` or `Shape::Circle` without names when the data is not needed; `_` for every other variant (it must be the last arm). The enum name may be left out: `Circle(r) => ...`.
 - A variant handled twice, a missing variant (without `_`) and an arm after `_` are errors.
 - `match` **borrows** the value: the names read the data of the variant (copy types are copied) and the value can be used again after `match`. While a name holds a borrowed part (e.g. a `string`), the enum cannot be changed or given away. A new value (`match (make()) { ... }`) belongs to the arms, so its data is owned there.
-- **`match (mut x)`** lends the value for changing (like Rust's `match` on `&mut`): the names of data that is not copied (`List`, `String`, structs) are borrows for changing, so `A(items) => { items.push(1); }` changes the list inside `x`. Numbers, `bool` and other copy data are still copies (Flint never lends a number); to change one, put a new variant in its place after the `match`. `x` must allow changes (a `mut` variable, `mut this`, a `mut` parameter), and nothing else may use it while the names live. A method with `mut this` can return such a borrow: `mut Option<List<i32>> fn items(mut this) { match (mut this) { A(l) => { return Some(mut l); } _ => { return None; } } }`.
+- **`match (mut x)`** lends the value for changing (like Rust's `match` on `&mut`): the names of data that is not copied (`List`, `String`, structs) are borrows for changing, so `A(items) => { items.push(1); }` changes the list inside `x`. Numbers, `bool` and other copy data are still copies (`match` does not lend them); to change one, put a new variant in its place after the `match`. `x` must allow changes (a `mut` variable, `mut this`, a `mut` parameter), and nothing else may use it while the names live. A method with `mut this` can return such a borrow: `mut Option<List<i32>> fn items(mut this) { match (mut this) { A(l) => { return Some(mut l); } _ => { return None; } } }`.
 - `match` on a `Result` stays as in section 11 (`Ok(v)` / `Err(e)`).
 
 **Copy or move.** An enum **without data** (only variants like `Red`) is copied like a number. An enum **with data** follows the struct rules (section 9.1): it is never copied implicitly – it is borrowed by default and moved with `own`; `copy enum Pos { At(i32, i32), Nowhere }` makes it a copy type, allowed only when all its data are copy types. `copy` on an enum without data is an error ("not needed").
@@ -1223,9 +1264,9 @@ unsafe {
 - A `const` that stands alone is always the keyword of a constant or a `const fn` (§5.3): `const *const u8 P = ...;` is a constant whose type is `*const u8`, `const *const T fn null<T>()` is a `const fn` that returns `*const T`.
 - Examples: `*const i32`, `*mut u8`, `*mut *const i32` (a pointer to a pointer variable), `*const i32[4]` (a pointer to an array: the `*` applies to everything on its right), `(*mut i32)[4]` (an array of 4 pointers – the parentheses are needed).
 - For a Rust programmer: `let mut pp: *mut *mut i32` is `mut *mut *mut i32 pp`. For a C programmer: `const int *const p` is `*const i32 p`, read in the other direction.
-- `&x` takes the address of a variable, a field or an array element: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (an element of a slice). Taking an address is **safe** and allowed anywhere.
-- Taking an address uses the variable, so it must respect active borrows, like in Rust: `&x` is an error while `x` is lent for changing, `&mut x` while `x` is lent at all, if that borrow is still used later. A field or an element counts as the whole variable (§8). The pointer itself is not tracked after it is made: `p := &mut x; m := mut x;` is allowed.
-- `&` needs something stored in a variable: `&f()` or `&(1 + 2)` is a compile error ("store the value in a variable first"). A `const` has no address.
+- Where a raw pointer is expected (`*const i32 p = &x;`, a parameter, a field, a cast `(*mut T)&mut x`), `&x` takes the address of a variable, a field or an array element. Everywhere else it makes a borrow (§7.5); `&raw const x` / `&raw mut x` always makes a pointer (§15.8). Examples: `&x`, `&p.pos`, `&a[i]`, `&m[1][0]`, `&s[0]` (an element of a slice). Taking an address is **safe** and allowed anywhere.
+- Taking an address uses the variable, so it must respect active borrows, like in Rust: `&x` is an error while `x` is lent for changing, `&mut x` while `x` is lent at all, if that borrow is still used later. A field or an element counts as the whole variable (§8). The pointer itself is not tracked after it is made: `p := &raw mut x; m := mut x;` is allowed.
+- An address needs something stored in a variable, unlike a borrow (§7.5): with a pointer on the left or `&raw`, `&f()` or `&(1 + 2)` is a compile error ("store the value in a variable first"). A `const` has no address.
 - A pointer is a simple value: it is copied (`q := p`), can be stored in variables, fields, arrays and tuples, compared with `==` / `!=`, but not printed.
 - There is no `null`. A pointer variable needs a starting value like every variable; a pointer that may be missing is an `Option<*mut u8>` (§11.1).
 - The old forms are compile errors whose help shows the new one: a qualifier in front of the `*` (`const* mut i32 p`, `mut* mut i32 p`), a space after the `*` (`* const i32`) and the `*` behind the type (`i32*`, `i32* mut`, `mut u8* p`). A pointer type without `const` / `mut` behind the `*` is an error too.
@@ -1241,7 +1282,7 @@ unsafe {
 
 - `mut` in front means the same as for every other variable (`mut i32 x`); the `const` / `mut` behind the `*` is about the data.
 - **The type decides.** `*const i32 p = &mut x;` is a read-only pointer (a writable one may always be used where a read-only one is expected). `*mut i32 q = &x;` is an error: `&x` only reads ("this pointer is read-only, but data must be written through it here").
-- Without a type the address decides: `p := &x;` is `*const i32`, `mut q := &mut x;` is `mut *mut i32` (`mut` in front of an inferred variable stays as for every other variable).
+- Without a type `p := &x;` is a borrow `&i32` (§7.5). A pointer without writing its type is `p := &raw const x;` (`*const i32`) or `mut q := &raw mut x;` (`mut *mut i32`). A borrow turns into a pointer where one is expected: `*const i32 p = r;`.
 - `&mut x` needs a variable that can be changed (a `mut` local, a `mut` global, a `mut` parameter, a `mut` borrow).
 - The levels must match exactly: a `mut *const u8` variable cannot be passed where `*mut *mut u8` is expected, otherwise a read-only pointer could be turned into a writable one. Only the outermost level may drop rights (`*mut i32` where `*const i32` is expected).
 
@@ -1312,7 +1353,7 @@ unsafe {
 The interpreter has no real memory, so a pointer remembers a variable and the place inside it. This works for addresses of variables, struct fields and array elements, including arithmetic inside one array. The following stop the program with a **runtime error** (in a compiled program they would be undefined behaviour):
 
 - using a pointer to a variable that no longer exists (the function returned, the block ended) – "dangling pointer";
-- moving a pointer outside its array (`*(p + 3)` on an array of 3) or moving a pointer to a single variable at all (`*(&x + 1)`);
+- moving a pointer outside its array (`*(p + 3)` on an array of 3) or moving a pointer to a single variable at all (`*(&raw const x + 1)`);
 - using a fixed address with `*` (`(*const u32)0x40021000` can be stored, moved and compared, but not read or written);
 - reading room that has no value (`MaybeUninit`, §15.7), and reading a field of a union as another type, except numbers of the same size (§9.6).
 
@@ -1362,13 +1403,14 @@ impl<T, usize N> Drop for Stack<T, N> {
 
 ### 15.8 `&raw const` / `&raw mut` and `#[packed]` structs
 
-`&raw const x` gives `*const T`, `&raw mut x` gives `*mut T`, like in Rust. The same rules about borrows, starting values, moves and `mut` apply as for `&x` / `&mut x` (§15.1). They differ in three things:
+`&raw const x` gives `*const T`, `&raw mut x` gives `*mut T`, like in Rust. The same rules about borrows, starting values, moves and `mut` apply as for `&x` / `&mut x` (§15.1). They differ in four things:
 
+- **It is always a pointer**, also where no pointer type is written: `p := &raw mut x;`.
 - **`static mut`**: `&raw mut C` may be written outside `unsafe` too (only the address is taken, nothing is read). `&C` / `&mut C` is always an error, also for fields and elements.
 - **Behind a pointer**: `&raw const *p` needs no `unsafe`; `&raw const (*p).field` does.
 - **Packed structs**: only `&raw` may give the address of a field that may be unaligned.
 
-`raw` is not a keyword: `&raw` is still the address of a variable `raw`.
+`raw` is not a keyword: `&raw` is still a borrow of a variable `raw`.
 
 `#[packed]` before a struct (Rust's `#[repr(packed)]`) leaves out the unused bytes between the fields, e.g. for the header of a file or a network packet:
 
@@ -1796,8 +1838,8 @@ println("{0}", cfg[0]);
 |---|---|
 | `isEmpty()` | whether there are no elements (the length is the property `.len`) |
 | `first()`, `last()`, `firstMut()`, `lastMut()` → `Option<T>` | a borrow of the element, `None` when empty |
-| `get(i)`, `getMut(i)` → `Option<T>` | the element, `None` outside the slice |
-| `get(a..<b)`, `getMut(a..<b)` → `Option<T[]>` | a part (any kind of range), `None` outside the slice |
+| `get(i)` → `Option<T>`, `getMut(i)` → `Option<&mut T>` | the element, `None` outside the slice |
+| `get(a..<b)` → `Option<T[]>`, `getMut(a..<b)` → `Option<&mut T[]>` | a part (any kind of range), `None` outside the slice |
 | `swap(a, b)`, `reverse()` | change the order in place |
 | `contains(v)`, `indexOf(v)` → `Option<usize>` | search (when `T` is `Equatable`) |
 
@@ -2120,7 +2162,7 @@ i32 fn eval(Expr e) {
 | Function | Meaning |
 |---|---|
 | `Box<T>::new(own T v)`, `Box<T>::tryNew(own T v)` → `Result<Box<T>, T>` | moves `v` to the heap (a full heap: panic / `Err(v)`) |
-| `get()` → `T` (borrow), `getMut()` → `mut T` | the value: `b.get().x`, `v := mut b.getMut(); v.x = 5;` |
+| `get()` → `T` (borrow), `getMut()` → `&mut T` | the value: `b.get().x`, `v := b.getMut(); v.x = 5;`, `*b.getMut() = own v;` |
 | `set(own T v)` | puts a new value in, the old one is cleaned up |
 | `take()` (`own this`) → `T` | takes the value out, frees the memory |
 | `print`, `==`, `own b.copy()` | when `T` is `Printable` / `Equatable` / `Clone`; a copy gets its own heap memory |
@@ -2137,7 +2179,7 @@ More `List` methods (like Rust's `Vec`): `swapRemove(i)` (the last value takes i
 |---|---|
 | `new()`, `withCapacity(n)`, `len()`, `isEmpty()`, `clear()` | |
 | `insert(own K key, own V value)` → `own Option<V>` | the old value of the key, or `None` |
-| `get(key)` → `Option<V>`, `getMut(key)` → `mut Option<V>` | a borrow of the value |
+| `get(key)` → `Option<V>`, `getMut(key)` → `Option<&mut V>` | a borrow of the value |
 | `containsKey(key)`, `remove(key)` → `own Option<V>`, `removeEntry(key)` → `own Option<KeyValue<K, V>>` | |
 | `getOrInsert(own K key, own V value)` → `mut V` | the value; `value` is put in first when the key is missing |
 | `entry(own K key)` → `own Entry<K, V>` | the place of the key, below |
@@ -2153,17 +2195,18 @@ Lookups take any `Q` the key can be borrowed as (trait `Borrow<Q>` of std::core,
 
 | | |
 |---|---|
-| `Entry` | `key()`, `orInsert(own V v)` → `'a mut V`, `orDefault()` (with `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
-| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `mut V`, `intoMut()` → `'a mut V`, `insert(own V v)` → `own V` (the old one), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
-| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a mut V` |
+| `Entry` | `key()`, `orInsert(own V v)` → `'a &mut V`, `orDefault()` (with `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
+| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `&mut V`, `intoMut()` → `'a &mut V`, `insert(own V v)` → `own V` (the old one), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
+| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a &mut V` |
 
 ```
 s := mut stats.entry(own name.copy()).orInsertWith(newStat);   // a struct value: change it through `s`
 s.count += 1;
-counts.entry(own word.copy()).andModify(inc).orInsert(1);      // a number: `void fn inc(mut i32 n) { n += 1; }`
+*counts.entry(own word.copy()).orInsert(0) += 1;               // a number: through `*`
+counts.entry(own word.copy()).andModify(inc).orInsert(1);      // `void fn inc(mut i32 n) { n += 1; }`
 ```
 
-Differences from Rust: `removeEntry` gives a `KeyValue` instead of `(K, V)`, and a number in the map cannot be changed through the borrow that `orInsert` returns (`*map.entry(k).or_insert(0) += 1` in Rust): numbers are never borrowed in a variable (§7.5), so use `andModify` or a `mut` parameter.
+Differences from Rust: `removeEntry` gives a `KeyValue` instead of `(K, V)`.
 
 **`String`** – text that grows on the heap (Rust's `String`): `String::new()` (allocates nothing, `const fn`), `String::withCapacity(n)`, `String::from(text)`, `append(text)`, `tryAppend(text)` → `Result<void, string>`, `len()` (bytes), `capacity()`, `isEmpty()`, `clear()`, `print`, `==`, `own s.copy()`. `String::fromUtf8(bytes)` → `Result<String, Utf8Error>` checks UTF-8 (`e.validUpTo()`, like Rust).
 
@@ -2458,7 +2501,7 @@ foreach (item in l.incoming()) {
 flint run file.fl      check, compile and run (exit code: 0, the value of `i32 fn main()`, or 1 on an error)
 flint run --interp file.fl   check and run in the interpreter
 flint run --release file.fl  optimized native build
-flint check file.fl    only check (exit code 0 or 1)
+flint check file.fl    only check (exit code 0 or 1; a warning does not change it)
 flint build file.fl    compile to a native executable (see 18.1); -o OUT names it
 flint run / flint build      without a file: the main file of flint.toml (18.4)
 --no-heap              (run, check) `std::heap` cannot be used

@@ -225,10 +225,10 @@ use std::heap::List;
 enum E { A(List<i32>), B }
 impl E {
     mut Option<List<i32>> fn lm(mut this) { match (mut this) { A(l) => { return Some(mut l); } _ => { return None; } } }
-    mut Option<i32> fn first(mut this) { match (mut this) { A(l) => { return l.getMut(0); } _ => { return None; } } }
+    Option<&mut i32> fn first(mut this) { match (mut this) { A(l) => { return l.getMut(0); } _ => { return None; } } }
 }
 struct S { List<i32> l; }
-impl S { mut Option<i32> fn first(mut this) { x := mut this.l; return x.getMut(0); } }
+impl S { Option<&mut i32> fn first(mut this) { x := mut this.l; return x.getMut(0); } }
 void fn main() {
     mut e := own E::A(own List<i32>::new());
     match (e.lm()) { Some(l) => { l.push(4); } None => {} }
@@ -373,7 +373,7 @@ void fn main() {
 use std::ptr;
 void fn main() {
     mut a := 1;
-    p := &mut a;
+    p := &raw mut a;
     b := ptr::read(p);
 }
 "#, &["only inside `unsafe { }`"]);

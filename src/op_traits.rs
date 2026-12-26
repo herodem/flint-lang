@@ -40,6 +40,77 @@ pub enum OpUse {
     /// `foreach (x in it)` over an `Iterator` (`true`: through `Iterable::iter()`),
     /// recorded under `iter_key` of the expression after `in`; see `iter_loop`.
     IterLoop(bool, bool),
+    /// `*next() += 1` (recorded under the target): see `assign_once`.
+    Once,
+    /// `r := &count();` (recorded under `&count()`): see `keep_temp`.
+    /// `true`: the value is given to it with `own`.
+    KeepTemp(bool),
+    /// `&a` (or a borrow `r` of `a`) where `&T[]` is expected: `&a[0..$]`
+    /// (`&(*r)[0..$]`); `true`: `&mut`.
+    AsSlice(bool),
+    /// `5` of `&5`, `MAX` of `&MAX` (recorded under the value): the value is
+    /// stored once for the whole program, in a hidden `static` of this type.
+    Promote(Type),
+}
+
+/// `const`s declared inside functions that a kept value (`Promote`) uses, by the
+/// span of their name: each gets a hidden global `const` of this type.
+pub type KeptConsts = HashMap<(usize, usize), Type>;
+
+/// The hidden `static` of a value lent with `&5`.
+fn promoted(value: Spanned<Expr>, ty: Type) -> GlobalDecl {
+    let ty = crate::types::type_expr(ty, &value.1);
+    let name = (format!("__p{}_{}", value.1.start, value.1.end), value.1.clone());
+    GlobalDecl { kind: GlobalKind::Static, ty, name, value: Some(value), bad: None, export: false, section: None }
+}
+
+/// Puts the hidden globals in for the names of the `const`s of a function (the
+/// forms that `const_names` in `ref_check` lets through).
+fn global_names(e: &mut Spanned<Expr>, names: &[(String, String)]) {
+    match &mut e.0 {
+        Expr::Var(n) => {
+            if let Some((_, global)) = names.iter().rev().find(|(name, _)| name == n) {
+                *n = global.clone();
+            }
+        }
+        Expr::Unary(_, x) | Expr::Cast { inner: x, .. } | Expr::Field { base: x, .. } | Expr::Own(x) => global_names(x, names),
+        Expr::Binary(l, _, r) | Expr::Index { base: l, index: r } => {
+            global_names(l, names);
+            global_names(r, names);
+        }
+        Expr::Ternary(a, b, c) => [a, b, c].into_iter().for_each(|x| global_names(x, names)),
+        Expr::Array(items) | Expr::Tuple(items) | Expr::Call(_, items) => items.iter_mut().for_each(|x| global_names(x, names)),
+        Expr::ArrayRepeat { value, counts } => {
+            global_names(value, names);
+            counts.iter_mut().for_each(|x| global_names(x, names));
+        }
+        Expr::StructLit { fields, .. } | Expr::Variant { args: VariantArgs::Named(fields), .. } => fields.iter_mut().for_each(|(_, x)| global_names(x, names)),
+        Expr::Variant { args: VariantArgs::Tuple(items, _), .. } => items.iter_mut().for_each(|x| global_names(x, names)),
+        // An operator of a trait, already lowered to its method.
+        Expr::MethodCall { recv, args, .. } => {
+            global_names(recv, names);
+            args.iter_mut().for_each(|x| global_names(x, names));
+        }
+        _ => {}
+    }
+}
+
+/// `&a[0..$]` for `&a`, `&(*r)[0..$]` for a borrow `r`.
+fn as_slice(e: Spanned<Expr>, mutable: bool) -> Spanned<Expr> {
+    let span = e.1.clone();
+    let at = |k: usize| span.end..span.end + k;
+    let base = match e.0 {
+        Expr::AddrOf { inner, raw: false, .. } => inner,
+        x => Box::new((Expr::Deref(Box::new((x, span.clone()))), span.start..span.end + 30)),
+    };
+    let slice = Expr::Slice {
+        base,
+        lo: Box::new((Expr::Int("0".to_string()), at(31))),
+        hi: Box::new((Expr::Dollar, at(32))),
+        inclusive: true,
+        mutable,
+    };
+    (Expr::AddrOf { mutable, raw: false, inner: Box::new((slice, span.start..span.end + 33)) }, span.start..span.end + 34)
 }
 
 /// The key of `OpUse::IterLoop`: the span of the expression after `in` turned
@@ -549,6 +620,66 @@ fn method_of(tr: &str) -> &'static str {
     VALUE_TRAITS.iter().find(|(n, _)| *n == tr).map(|(_, m)| *m).unwrap_or("addAssign")
 }
 
+/// `*next() += 1;`: `{ __d := next(); *__d = *__d + 1; }`, so that the call runs once.
+pub fn assign_once(target: &Spanned<Expr>, value: &Spanned<Expr>) -> Stmt {
+    fn root(e: &mut Expr) -> Option<&mut Spanned<Expr>> {
+        match e {
+            Expr::Deref(p) => Some(p),
+            Expr::Field { base, .. } | Expr::Index { base, .. } => root(&mut base.0),
+            _ => None,
+        }
+    }
+    let end = target.1.end;
+    let at = |k: usize| end..end + k;
+    let name = format!("__d{}", target.1.start);
+    let (mut target, mut value) = (target.clone(), value.clone());
+    let mut place = (Expr::Undefined, 0..0);
+    if let Some(p) = root(&mut target.0) {
+        place = std::mem::replace(p, (Expr::Var(name.clone()), at(21)));
+    }
+    target.1 = at(25);
+    if let Expr::Binary(l, ..) = &mut value.0 {
+        l.1 = at(25);
+        if let Some(p) = root(&mut l.0) {
+            *p = (Expr::Var(name.clone()), at(21));
+        }
+    }
+    let decl = Stmt::Let { mutable: false, ty: None, name: (name, at(22)), value: place, colon_eq_with_type: None };
+    Stmt::Block(vec![(decl, at(23)), (Stmt::DerefAssign { target, value }, at(24))])
+}
+
+/// `r := &count();`: `__t := count(); r := &__t;`, so that the value lives as long
+/// as `r` (Rust's temporary lifetime extension).
+pub fn keep_temp(s: &Stmt, span: &Span, own: bool) -> Vec<Spanned<Stmt>> {
+    let Stmt::Let { ty, value, .. } = s else { unreachable!("only a declaration") };
+    let Expr::AddrOf { mutable, inner, raw } = &value.0 else { unreachable!("only `&x`") };
+    let end = value.1.end;
+    let at = |k: usize| end..end + k;
+    let name = format!("__t{}", value.1.start);
+    // `&u8 r = &5;`: the value is a `u8`.
+    let ty = match ty.as_ref().map(|t| &t.0) {
+        // `&u8[] r = &[1, 2];`: the value is an array `u8[2]`.
+        Some(TypeExpr::Ptr { elem, amp: true, .. }) => match &elem.0 {
+            TypeExpr::Array { elem: of, len: None, mark } => match &inner.0 {
+                Expr::Array(items) => Some((TypeExpr::Array { elem: of.clone(), len: Some((items.len().to_string(), elem.1.clone())), mark: *mark }, elem.1.clone())),
+                Expr::ArrayRepeat { counts, .. } => match counts.as_slice() {
+                    [(Expr::Int(n), at)] => Some((TypeExpr::Array { elem: of.clone(), len: Some((n.clone(), at.clone())), mark: *mark }, elem.1.clone())),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => Some((**elem).clone()),
+        },
+        _ => None,
+    };
+    let decl = Stmt::Let { mutable: *mutable, ty, name: (name.clone(), at(26)), value: if own { (Expr::Own(inner.clone()), at(25)) } else { (**inner).clone() }, colon_eq_with_type: None };
+    let mut borrow = s.clone();
+    if let Stmt::Let { value, .. } = &mut borrow {
+        *value = (Expr::AddrOf { mutable: *mutable, raw: *raw, inner: Box::new((Expr::Var(name), at(27))) }, at(28));
+    }
+    vec![(decl, at(29)), (borrow, span.clone())]
+}
+
 /// The receiver of a method made from a use: an empty span at its start, so
 /// that it differs from the call's span.
 fn recv_of(e: Spanned<Expr>) -> Box<Spanned<Expr>> {
@@ -569,8 +700,8 @@ fn call(recv: Spanned<Expr>, method: &str, name_span: Span, args: Vec<Spanned<Ex
 }
 
 /// Rewrites the recorded uses to the methods of the operator traits.
-pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>, coerce: &HashMap<(usize, usize), (usize, bool)>) -> Program {
-    let mut l = Lower { ops, coerce };
+pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>, coerce: &HashMap<(usize, usize), (usize, bool)>, kept: &KeptConsts) -> Program {
+    let mut l = Lower { ops, coerce, opened_iters: HashSet::new(), promoted: Vec::new(), kept, names: Vec::new() };
     for f in &mut program.funcs {
         l.block(&mut f.body);
     }
@@ -589,12 +720,25 @@ pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>, coerce:
             l.expr(v);
         }
     }
+    for g in l.promoted {
+        // (the code of a trait's default method is there once for every impl)
+        if !program.globals.iter().any(|x| x.name.0 == g.name.0) {
+            program.globals.push(g);
+        }
+    }
     program
 }
 
 struct Lower<'a> {
     ops: &'a HashMap<(usize, usize), OpUse>,
     coerce: &'a HashMap<(usize, usize), (usize, bool)>,
+    /// `*r` of `foreach (x in r)`, already lowered.
+    opened_iters: HashSet<(usize, usize)>,
+    /// The hidden globals of `&5` (see `OpUse::Promote`).
+    promoted: Vec<GlobalDecl>,
+    kept: &'a KeptConsts,
+    /// The kept `const`s of the function that can be seen here, with their global names.
+    names: Vec<(String, String)>,
 }
 
 impl Lower<'_> {
@@ -603,9 +747,35 @@ impl Lower<'_> {
     }
 
     fn block(&mut self, b: &mut Block) {
+        for k in (0..b.len()).rev() {
+            if let Stmt::Let { value, .. } = &b[k].0 {
+                if let Some(OpUse::KeepTemp(own)) = self.op(&value.1) {
+                    let two = keep_temp(&b[k].0, &b[k].1, own);
+                    b.splice(k..=k, two);
+                }
+            }
+        }
+        let outer = self.names.len();
         for s in b.iter_mut() {
             self.stmt(s);
+            if let Stmt::Const { name, value, .. } = &s.0 {
+                self.keep_const(name, value);
+            }
         }
+        self.names.truncate(outer);
+    }
+
+    /// `const i32 K = 5;` in a function with a kept `&K`: a hidden global with the same value.
+    fn keep_const(&mut self, name: &Spanned<String>, value: &Spanned<Expr>) {
+        let Some(&t) = self.kept.get(&(name.1.start, name.1.end)) else { return };
+        let mut g = promoted(value.clone(), t);
+        g.kind = GlobalKind::Const;
+        g.name.0 = format!("__c{}_{}", name.1.start, name.1.end);
+        if let Some(v) = &mut g.value {
+            global_names(v, &self.names);
+        }
+        self.names.push((name.0.clone(), g.name.0.clone()));
+        self.promoted.push(g);
     }
 
     fn place(&mut self, p: &mut Place) {
@@ -616,7 +786,27 @@ impl Lower<'_> {
         }
     }
 
+    /// Whether a part of the place `e` is a borrow opened by the checker (`r` in `r.x`).
+    fn opened(&self, e: &Spanned<Expr>) -> bool {
+        match &e.0 {
+            Expr::Field { base, .. } | Expr::Index { base, .. } => self.coerce.contains_key(&(base.1.start, base.1.end)) || self.opened(base),
+            _ => false,
+        }
+    }
+
     fn stmt(&mut self, s: &mut Spanned<Stmt>) {
+        if let Stmt::DerefAssign { target, value } = &s.0 {
+            if self.op(&target.1) == Some(OpUse::Once) {
+                s.0 = assign_once(target, value);
+            }
+        }
+        if let Stmt::Assign { target, value } = &s.0 {
+            let te = target.to_expr();
+            if self.opened(&te) && self.op(&te.1).is_none() {
+                // `r.x = 5;` through a borrow: `(*r).x = 5;`.
+                s.0 = Stmt::DerefAssign { target: te, value: value.clone() };
+            }
+        }
         if let Stmt::Assign { target, value } = &mut s.0 {
             let te = target.to_expr();
             if let Some(op) = self.op(&te.1) {
@@ -643,6 +833,13 @@ impl Lower<'_> {
             let ForeachIter::Range { lo, hi, inclusive } = &*iter else { unreachable!() };
             if self.ops.contains_key(&iter_key(&(lo.1.start..hi.1.end))) {
                 *iter = ForeachIter::Items(range_items(lo, hi, *inclusive));
+            }
+        }
+        if let Stmt::Foreach { iter: ForeachIter::Items(e), .. } = &mut s.0 {
+            // `foreach (x in r)`: the borrow is opened first, the loop is kept under `*r`.
+            if self.coerce.contains_key(&(e.1.start, e.1.end)) {
+                self.expr(e);
+                self.opened_iters.insert((e.1.start, e.1.end));
             }
         }
         if let Stmt::Foreach { var, iter: ForeachIter::Items(e), body, .. } = &s.0 {
@@ -710,6 +907,9 @@ impl Lower<'_> {
     }
 
     fn expr(&mut self, e: &mut Spanned<Expr>) {
+        if self.opened_iters.contains(&(e.1.start, e.1.end)) {
+            return;
+        }
         // Deref coercion: `greet(name)` -> `greet(*name)`, `heal(mut b)` -> `heal(mut *b)`.
         if let Some(&(n, mutable)) = self.coerce.get(&(e.1.start, e.1.end)) {
             let span = e.1.clone();
@@ -736,7 +936,29 @@ impl Lower<'_> {
     }
 
     fn plain_expr(&mut self, e: &mut Spanned<Expr>) {
+        match &e.0 {
+            Expr::MutRef(p) if self.opened(&p.to_expr()) => e.0 = Expr::MutOf(Box::new(p.to_expr())),
+            Expr::IncDec { place, increment, prefix } if self.opened(&place.to_expr()) && self.op(&e.1).is_none() => {
+                e.0 = Expr::DerefIncDec { target: Box::new(place.to_expr()), increment: *increment, prefix: *prefix };
+            }
+            _ => {}
+        }
         match self.op(&e.1) {
+            Some(OpUse::Promote(ty)) => {
+                let mut g = promoted(e.clone(), ty);
+                if let Some(v) = &mut g.value {
+                    global_names(v, &self.names);
+                }
+                e.0 = Expr::Var(g.name.0.clone());
+                self.promoted.push(g);
+                return;
+            }
+            Some(OpUse::AsSlice(mutable)) => {
+                let mut inner = std::mem::replace(e, (Expr::Undefined, 0..0));
+                self.sub(&mut inner);
+                *e = as_slice(inner, mutable);
+                return;
+            }
             Some(OpUse::Get(m)) => {
                 let inner = std::mem::replace(e, (Expr::Undefined, 0..0));
                 let span = inner.1.clone();
@@ -830,7 +1052,6 @@ impl Lower<'_> {
                 self.expr(index);
             }
             Expr::Slice { base, lo, hi, inclusive, .. } if self.op(&e.1) == Some(OpUse::RangeIndex) => {
-                self.expr(base);
                 // `a..$` ends after the last element: `Range { end = len() }`,
                 // without `len() - 1 + 1` (that would fail on an empty value).
                 let to_end = *inclusive && matches!(hi.0, Expr::Dollar);
@@ -841,6 +1062,8 @@ impl Lower<'_> {
                 let inclusive = *inclusive && !to_end;
                 put_len(lo, base);
                 put_len(hi, base);
+                // (after the copies of `base`, so that each is lowered once)
+                self.expr(base);
                 self.expr(lo);
                 self.expr(hi);
                 let lo = std::mem::replace(&mut **lo, (Expr::Undefined, 0..0));

@@ -78,7 +78,7 @@ fn examples_run() {
 fn errors_example_reports_all() {
     let (ok, _, err) = flint("check", &example("errors.fl"));
     assert!(!ok);
-    assert!(err.contains("16 error(s) found"), "{err}");
+    assert!(err.contains("15 error(s) found"), "{err}");
 }
 
 // ----- parameters -------------------------------------------------------------
@@ -524,14 +524,8 @@ void fn main() { show(shout("hi")); println("{0}", shout("hey")); }
 fn old_syntax_is_explained() {
     check_err(
         r#"
-void fn f(&string s) { println("{0}", *s); }
-void fn main() { n := "a"; f(&n); x := @n; }
+void fn main() { n := "a"; x := @n; }
 "#,
-        &[
-            "Flint has no `&` / `&mut` in types",
-            "`*` reads through a pointer, but `s` is `string`",
-            "`&` makes a raw pointer; to lend a value write just its name",
-            "write `own n`",
-        ],
+        &["write `own n`"],
     );
 }

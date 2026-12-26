@@ -47,6 +47,10 @@ pub enum Type {
     /// [`intern_borrow`] (the borrowed type and whether it is lent for changing).
     /// Written and shown as the borrowed type itself.
     Borrow(usize),
+    /// A borrow written in the type, `&i32` / `&mut i32` (Rust's references); the
+    /// number refers to [`intern_ref`]. Its value is read and written with `*r`.
+    /// Only for copy types; in generic code also `&T` for any `T`.
+    Ref(usize),
     /// A type parameter of a generic function, struct or `impl` (`T` in
     /// `T fn max<T>(T a, T b)`); the number refers to [`register_param`].
     Param(usize),
@@ -112,7 +116,7 @@ impl Type {
             Type::Array(_) => "array",
             Type::Slice(_) => "slice",
             Type::Ptr(_) => "pointer",
-            Type::Borrow(_) => "borrow",
+            Type::Borrow(_) | Type::Ref(_) => "borrow",
             Type::Param(_) => "type parameter",
             Type::Unknown => "{unknown}",
         }
@@ -161,6 +165,7 @@ impl Type {
             Type::Slice(_) => false,
             // A kept borrow is copied when it only reads (like Rust's `&T`), not when it may change.
             Type::Borrow(id) => !borrow_info(id).1,
+            Type::Ref(id) => !ref_info(id).1,
             // A type parameter is copied only when it must be `Copy`.
             Type::Param(id) => param_bounds(id).iter().any(|b| b == "std::core::Copy"),
             _ => true,
@@ -237,7 +242,7 @@ impl fmt::Display for Type {
                         _ => break,
                     }
                 }
-                if matches!(t, Type::Ptr(_)) {
+                if matches!(t, Type::Ptr(_) | Type::Ref(_)) {
                     write!(f, "({t}){dims}")
                 } else {
                     write!(f, "{t}{dims}")
@@ -249,6 +254,10 @@ impl fmt::Display for Type {
             Type::Ptr(id) => {
                 let (elem, writable) = ptr_info(*id);
                 write!(f, "*{} {elem}", if writable { "mut" } else { "const" })
+            }
+            Type::Ref(id) => {
+                let (elem, mutable) = ref_info(*id);
+                write!(f, "&{}{elem}", if mutable { "mut " } else { "" })
             }
             Type::Param(id) => f.write_str(&param_name(*id)),
             Type::Borrow(id) => {
@@ -436,6 +445,86 @@ pub fn borrow_info(id: usize) -> (Type, bool) {
     BORROWS.with(|table| table.borrow()[id])
 }
 
+thread_local! {
+    /// The borrowed type of `Type::Ref` and whether the value may be written through it.
+    static REFS: RefCell<Vec<(Type, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The type `&t` / `&mut t`.
+pub fn intern_ref(t: Type, mutable: bool) -> Type {
+    REFS.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(i) = table.iter().position(|e| *e == (t, mutable)) {
+            return Type::Ref(i);
+        }
+        table.push((t, mutable));
+        Type::Ref(table.len() - 1)
+    })
+}
+
+pub fn ref_info(id: usize) -> (Type, bool) {
+    REFS.with(|table| table.borrow()[id])
+}
+
+/// Whether `&t` can be written: `t` is copied, or it is generic and may turn out
+/// to be (`T`, `Option<T>`). Structs and other values that are not copied are
+/// borrowed without a type of their own (`mut x`).
+pub fn may_be_copy(t: Type) -> bool {
+    match t {
+        Type::Unknown | Type::Param(_) => true,
+        t if t.is_copy() => true,
+        Type::Tuple(id) => tuple_elems(id).into_iter().all(may_be_copy),
+        Type::Array(id) => may_be_copy(array_info(id).0),
+        Type::Enum(id) => {
+            let args = enum_instance_of(id).map(|i| i.1).unwrap_or_default();
+            args.iter().any(|a| matches!(a, GArg::Type(x) if holds_param(*x))) && enum_payloads(id).into_iter().all(may_be_copy)
+        }
+        // `&mut &mut i32`
+        Type::Ref(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether two instances of an enum differ only in how the same borrow is
+/// written: `Option<&mut Player>` and the result of a `mut Option<Player> fn`.
+fn same_borrows(a: usize, b: usize) -> bool {
+    let borrow = |t: Type| match t {
+        Type::Borrow(id) => Some(borrow_info(id)),
+        t => t.amp(),
+    };
+    let (Some((ta, x)), Some((tb, y))) = (enum_instance_of(a), enum_instance_of(b)) else { return false };
+    ta == tb
+        && x.len() == y.len()
+        && x.iter().zip(&y).all(|(x, y)| match (x, y) {
+            (GArg::Type(p), GArg::Type(q)) if p != q => match (borrow(*p), borrow(*q)) {
+                (Some((p, wp)), Some((q, wq))) => p == q && (wp || !wq),
+                _ => false,
+            },
+            _ => x == y,
+        })
+}
+
+/// Whether `t` is a tuple or an enum (`Option<&mut T>`) that is not copied only
+/// because of a borrow `&mut T` in it: a function gives such a value itself.
+pub fn lends(t: Type) -> bool {
+    fn parts(t: Type) -> Option<Vec<Type>> {
+        match t {
+            Type::Tuple(id) => Some(tuple_elems(id)),
+            Type::Enum(id) => Some(enum_payloads(id)),
+            Type::Result(id) => Some(vec![result_types(id).0, result_types(id).1]),
+            _ => None,
+        }
+    }
+    !t.is_copy() && parts(t).is_some_and(|p| p.into_iter().all(|x| x.is_copy() || matches!(x, Type::Ref(_)) || lends(x)))
+}
+
+/// Whether a type parameter occurs in `t`.
+fn holds_param(t: Type) -> bool {
+    let (mut types, mut lens) = (Vec::new(), Vec::new());
+    params_in(t, &mut types, &mut lens);
+    !types.is_empty()
+}
+
 /// Element type of a pointer type and whether data may be written through it.
 pub fn ptr_info(id: usize) -> (Type, bool) {
     PTRS.with(|table| table.borrow()[id])
@@ -450,11 +539,26 @@ impl Type {
         }
     }
 
+    /// For a borrow `&T` / `&mut T`: `T` and whether it may be written.
+    pub fn amp(self) -> Option<(Type, bool)> {
+        match self {
+            Type::Ref(id) => Some(ref_info(id)),
+            _ => None,
+        }
+    }
+
     /// Whether two types are the same, except that a writable pointer may be
-    /// used where a read-only one is expected.
+    /// used where a read-only one is expected. A borrow `&mut T` may be used as `&T`,
+    /// and any borrow as a raw pointer to the same type (like in Rust).
     pub fn fits_into(self, expected: Type) -> bool {
         if self == expected {
             return true;
+        }
+        if let Some((a, wa)) = self.amp() {
+            return expected.amp().or(expected.ptr()).is_some_and(|(b, wb)| a == b && (wa || !wb));
+        }
+        if let (Type::Enum(a), Type::Enum(b)) = (self, expected) {
+            return same_borrows(a, b);
         }
         match (self.ptr(), expected.ptr()) {
             (Some((a, wa)), Some((b, wb))) => (a == b || (!wb && a.fits_into(b))) && (wa || !wb),
@@ -469,7 +573,9 @@ impl Type {
             Type::I8 | Type::U8 | Type::Bool => 1,
             Type::I16 | Type::U16 => 2,
             Type::I32 | Type::U32 | Type::F32 | Type::Char => 4,
-            Type::I64 | Type::U64 | Type::F64 | Type::Isize | Type::Usize | Type::Ptr(_) | Type::Borrow(_) => 8,
+            // `&T[]`: the address and the length.
+            Type::Ref(id) if matches!(ref_info(id).0, Type::Slice(_)) => 16,
+            Type::I64 | Type::U64 | Type::F64 | Type::Isize | Type::Usize | Type::Ptr(_) | Type::Borrow(_) | Type::Ref(_) => 8,
             Type::I128 | Type::U128 => 16,
             Type::Array(id) => {
                 let (e, n) = array_info(id);
@@ -528,7 +634,7 @@ pub fn is_union(id: usize) -> bool {
 /// says so itself with `impl NoDrop`; the compiler knows no type by name.
 pub fn union_part(t: Type) -> bool {
     match t {
-        Type::Unknown | Type::Str | Type::Slice(_) | Type::Borrow(_) => true,
+        Type::Unknown | Type::Str | Type::Slice(_) | Type::Borrow(_) | Type::Ref(_) => true,
         _ if t.is_copy() => true,
         Type::Array(id) => union_part(array_info(id).0),
         Type::Tuple(id) => tuple_elems(id).into_iter().all(union_part),
@@ -585,6 +691,7 @@ pub fn size_and_align(t: Type) -> Option<(u64, u64)> {
     let (size, align) = match t {
         Type::Void => (0, 1),
         Type::Str | Type::Slice(_) => (16, 8),
+        Type::Ref(id) if matches!(ref_info(id).0, Type::Slice(_)) => (16, 8),
         Type::Func(_) => (8, 8),
         Type::Writer => (24, 8),
         Type::Array(id) if len_param(array_info(id).1).is_none() => {
@@ -910,7 +1017,7 @@ impl Shape {
                 let (e, n) = array_info(id);
                 Shape::Array(Box::new(Shape::of(e, params)), param(GArg::Len(n)).map_or(Ok(n), Err))
             }
-            Type::Ptr(_) | Type::Func(_) => Shape::Address(t.to_string()),
+            Type::Ptr(_) | Type::Ref(_) | Type::Func(_) => Shape::Address(t.to_string()),
             t => {
                 let name = t.to_string();
                 let args = match t {
@@ -952,6 +1059,10 @@ fn type_parts(a: Type, b: Type) -> Option<(Vec<GArg>, Vec<GArg>)> {
         (Type::Slice(x), Type::Slice(y)) => Some((types(vec![slice_elem(x)]), types(vec![slice_elem(y)]))),
         (Type::Ptr(x), Type::Ptr(y)) => {
             let ((a, w), (b, v)) = (ptr_info(x), ptr_info(y));
+            (w == v).then(|| (types(vec![a]), types(vec![b])))
+        }
+        (Type::Ref(x), Type::Ref(y)) => {
+            let ((a, w), (b, v)) = (ref_info(x), ref_info(y));
             (w == v).then(|| (types(vec![a]), types(vec![b])))
         }
         (Type::Borrow(x), Type::Borrow(y)) => {
@@ -1094,6 +1205,7 @@ pub fn params_in(t: Type, types: &mut Vec<String>, lens: &mut Vec<String>) {
         Type::Tuple(id) => tuple_elems(id).into_iter().map(GArg::Type).collect(),
         Type::Slice(id) => vec![GArg::Type(slice_elem(id))],
         Type::Borrow(id) => vec![GArg::Type(borrow_info(id).0)],
+        Type::Ref(id) => vec![GArg::Type(ref_info(id).0)],
         Type::Array(_) | Type::Struct(_) | Type::Enum(_) => key_and_args(t).map(|k| k.1).unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -1113,6 +1225,7 @@ pub fn mentions_param(t: Type, p: usize) -> bool {
         Type::Array(id) => mentions_param(array_info(id).0, p),
         Type::Tuple(id) => tuple_elems(id).into_iter().any(|e| mentions_param(e, p)),
         Type::Borrow(id) => mentions_param(borrow_info(id).0, p),
+        Type::Ref(id) => mentions_param(ref_info(id).0, p),
         Type::Struct(_) | Type::Enum(_) => key_and_args(t).is_some_and(|(_, args)| args.iter().any(|a| matches!(a, GArg::Type(x) if mentions_param(*x, p)))),
         _ => false,
     }
@@ -1233,6 +1346,8 @@ pub fn printable(t: Type) -> bool {
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Printable"),
         Type::Func(_) | Type::Result(_) | Type::Void | Type::Ptr(_) | Type::Writer => false,
         Type::Borrow(id) => printable(borrow_info(id).0),
+        // `&T` prints the value it borrows (like Rust).
+        Type::Ref(id) => printable(ref_info(id).0),
         _ => true,
     }
 }
@@ -1266,11 +1381,67 @@ pub fn not_cloneable(t: Type) -> Option<Type> {
         Type::Array(id) => not_cloneable(array_info(id).0),
         Type::Result(id) => first(vec![result_types(id).0, result_types(id).1]),
         Type::Borrow(id) => borrow_info(id).1.then_some(t),
+        Type::Ref(id) => ref_info(id).1.then_some(t),
         Type::Slice(_) | Type::Writer => Some(t),
         _ => None,
     };
     CLONING.with(|c| c.borrow_mut().pop());
     r
+}
+
+/// Whether a value of this type (or a part of it) is cleaned up (`Drop`) or can
+/// change behind a read borrow (`InnerMut`); a type parameter may be such a type.
+pub fn needs_own_place(t: Type) -> bool {
+    fn walk(t: Type, seen: &mut Vec<Type>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        seen.push(t);
+        match t {
+            Type::Struct(_) | Type::Enum(_) if has_impl(t, "std::core::Drop") || has_impl(t, "std::core::InnerMut") => true,
+            Type::Param(_) => true,
+            Type::Struct(id) => struct_fields(id).into_iter().any(|f| walk(f, seen)),
+            Type::Enum(id) => enum_payloads(id).into_iter().any(|f| walk(f, seen)),
+            Type::Tuple(id) => tuple_elems(id).into_iter().any(|f| walk(f, seen)),
+            Type::Array(id) => len_param(array_info(id).1).is_some() || walk(array_info(id).0, seen),
+            Type::Result(id) => walk(result_types(id).0, seen) || walk(result_types(id).1, seen),
+            _ => false,
+        }
+    }
+    walk(t, &mut Vec::new())
+}
+
+/// The type as it would be written in a program; `None` for types that a
+/// constant value cannot have or that depend on a type parameter.
+pub fn type_expr(t: Type, span: &crate::ast::Span) -> Option<crate::ast::Spanned<crate::ast::TypeExpr>> {
+    use crate::ast::{Mode, TypeExpr};
+    let mark = Mode::Read;
+    let named = |name: String| TypeExpr::Named { name, mark, legacy: None };
+    let args = |args: Vec<GArg>| -> Option<Vec<crate::ast::Spanned<TypeExpr>>> {
+        args.into_iter().map(|a| match a { GArg::Type(t) => type_expr(t, span), GArg::Len(_) => None }).collect()
+    };
+    let te = match t {
+        Type::Str | Type::Bool | Type::Char | Type::F32 | Type::F64 => named(t.to_string()),
+        t if t.is_int() => named(t.to_string()),
+        Type::Struct(id) => match instance_of(id) {
+            Some((_, a)) => TypeExpr::Generic { name: struct_name(id).split('<').next()?.to_string(), args: args(a)?, mark },
+            None => named(struct_name(id)),
+        },
+        Type::Enum(id) => match enum_instance_of(id) {
+            Some((_, a)) => TypeExpr::Generic { name: enum_name(id).split('<').next()?.to_string(), args: args(a)?, mark },
+            None => named(enum_name(id)),
+        },
+        Type::Tuple(id) => TypeExpr::Tuple { elems: tuple_elems(id).into_iter().map(|e| type_expr(e, span)).collect::<Option<_>>()?, mark },
+        Type::Array(id) => {
+            let (e, n) = array_info(id);
+            if len_param(n).is_some() {
+                return None;
+            }
+            TypeExpr::Array { elem: Box::new(type_expr(e, span)?), len: Some((n.to_string(), span.clone())), mark }
+        }
+        _ => return None,
+    };
+    Some((te, span.clone()))
 }
 
 /// Whether `==` / `!=` work on this type (arrays element by element; not slices).
@@ -1283,7 +1454,7 @@ pub fn equatable(t: Type) -> bool {
         Type::Tuple(id) => tuple_elems(id).into_iter().all(equatable),
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Equatable"),
         Type::Borrow(id) => equatable(borrow_info(id).0),
-        Type::Func(_) | Type::Result(_) | Type::Void | Type::Writer => false,
+        Type::Func(_) | Type::Result(_) | Type::Void | Type::Writer | Type::Ref(_) => false,
         _ => true,
     }
 }

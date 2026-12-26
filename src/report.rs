@@ -15,15 +15,16 @@ fn tidy(text: &str) -> String {
 }
 
 pub fn report(file: &str, src: &str, d: &Diag, kind: &str) {
+    let color = if kind == "Warning" { Color::Yellow } else { Color::Red };
     let d = &tidy_diag(d);
     let label_text = d.label.clone().unwrap_or_else(|| d.msg.clone());
-    let mut builder = Report::build(ReportKind::Custom(kind, Color::Red), file, d.span.start)
+    let mut builder = Report::build(ReportKind::Custom(kind, color), file, d.span.start)
         .with_config(Config::default().with_index_type(IndexType::Byte))
         .with_message(&d.msg)
         .with_label(
             Label::new((file, d.span.clone()))
                 .with_message(label_text)
-                .with_color(Color::Red),
+                .with_color(color),
         );
     for (span, text) in &d.notes {
         builder = builder.with_label(
@@ -91,7 +92,7 @@ pub fn json_range(src: &str, span: &std::ops::Range<usize>) -> String {
 
 /// Diagnostics as a JSON array (used by `flint check --json` and editors).
 /// Lines and columns start at 0.
-pub fn to_json(src: &str, diags: &[Diag]) -> String {
+pub fn to_json(src: &str, diags: &[Diag], severity: &str) -> String {
     let items: Vec<String> = diags
         .iter()
         .map(|d| {
@@ -108,7 +109,7 @@ pub fn to_json(src: &str, diags: &[Diag]) -> String {
                 })
                 .collect();
             format!(
-                "{{\"severity\":\"error\",\"message\":{},\"label\":{},\"help\":{},\"range\":{},\"notes\":[{}]}}",
+                "{{\"severity\":\"{severity}\",\"message\":{},\"label\":{},\"help\":{},\"range\":{},\"notes\":[{}]}}",
                 json_str(&d.msg),
                 d.label.as_deref().map_or("null".to_string(), json_str),
                 d.help.as_deref().map_or("null".to_string(), json_str),

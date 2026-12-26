@@ -123,6 +123,7 @@ pub(super) fn has_param(t: Type) -> bool {
         Type::Tuple(id) => tuple_elems(id).into_iter().any(has_param),
         Type::Struct(_) | Type::Enum(_) => Checker::type_args_of(t).into_iter().any(has_param),
         Type::Borrow(id) => has_param(crate::types::borrow_info(id).0),
+        Type::Ref(id) => has_param(crate::types::ref_info(id).0),
         _ => false,
     }
 }
@@ -598,7 +599,7 @@ impl Checker {
         };
         let env = Self::env_of(&g.params.clone(), &args);
         let fields = self.structs[&template].fields.clone();
-        let fields: Vec<(String, Ty)> = fields.into_iter().map(|(n, t)| (n, self.subst_ty(t, &env))).collect();
+        let fields: Vec<(String, Ty)> = fields.into_iter().map(|(n, t)| (n, Ty { base: self.subst_type(t.base, &env), ..t })).collect();
         crate::types::set_struct_fields(id, fields.iter().map(|f| f.1.base).collect());
         self.structs.get_mut(&id).unwrap().fields = fields;
     }
@@ -711,6 +712,11 @@ impl Checker {
                 let e = self.subst_type(e, env);
                 crate::types::intern_borrow(e, m)
             }
+            Type::Ref(id) => {
+                let (e, m) = crate::types::ref_info(id);
+                let e = self.subst_type(e, env);
+                crate::types::intern_ref(e, m)
+            }
             Type::Func(id) => {
                 let (params, ret) = fn_sig(id);
                 let params = params.into_iter().map(|p| self.subst_ty(p, env)).collect();
@@ -784,8 +790,22 @@ impl Checker {
                     self.unify(crate::types::slice_elem(a), e, env, vars);
                 }
             }
+            // `f(r)` with a borrow `r` of an array, where `T[]` is read.
+            (Type::Slice(_), Type::Ref(b)) => self.unify(pat, crate::types::ref_info(b).0, env, vars),
             (Type::Ptr(a), Type::Ptr(b)) => {
                 self.unify(crate::types::ptr_info(a).0, crate::types::ptr_info(b).0, env, vars);
+            }
+            (Type::Ref(a), _) => {
+                // A pointer, or a value that is lent without a type (`f(mut player)`).
+                let e = match act {
+                    Type::Ref(b) => crate::types::ref_info(b).0,
+                    Type::Borrow(b) => crate::types::borrow_info(b).0,
+                    other => other,
+                };
+                self.unify(crate::types::ref_info(a).0, e, env, vars);
+            }
+            (Type::Ptr(a), Type::Ref(b)) => {
+                self.unify(crate::types::ptr_info(a).0, crate::types::ref_info(b).0, env, vars);
             }
             (Type::Borrow(a), Type::Borrow(b)) => {
                 self.unify(crate::types::borrow_info(a).0, crate::types::borrow_info(b).0, env, vars);
@@ -823,7 +843,7 @@ impl Checker {
                 if implements(t, &b) {
                     // `where T : Convert<f64>`: the impl must be for the same arguments.
                     if let Some(want) = self.bound_args.get(&(*p, b.clone())).cloned() {
-                        let want: Vec<Type> = want.iter().map(|w| self.subst_ty(Ty::value(*w), env).base).collect();
+                        let want: Vec<Type> = want.iter().map(|w| self.subst_type(*w, env)).collect();
                         let have = self.trait_args_of(t, &b);
                         let fits = |h: &Vec<Type>| *h == want || h.iter().chain(&want).any(|x| *x == Type::Unknown);
                         if !have.is_empty() && !have.iter().any(fits) {
@@ -856,6 +876,14 @@ impl Checker {
                         "Neg" => "only signed integers and floats have `-x`".to_string(),
                         _ => format!("`{t}` does not have the trait `{b}`; only structs and enums can get traits with `impl {b} for ...`"),
                     },
+                    _ if b == "std::core::Printable" && t.amp().is_some() => {
+                        let (v, _) = t.amp().unwrap_or((t, false));
+                        match v {
+                            Type::Struct(_) | Type::Enum(_) => format!("a borrow prints the value behind it: add `{} {{ ... }}`{}", self.impl_header_example_t(v, &b), self.trait_methods_hint(&b)),
+                            _ => format!("a borrow prints the value behind it, and `{v}` cannot be printed"),
+                        }
+                    }
+                    _ if t.amp().is_some() => format!("`{t}` is a borrow; use the value behind it, with `*` (`*x`)"),
                     _ => format!("`{t}` does not have the trait `{b}`; only structs and enums can get traits with `impl {b} for ...`"),
                 };
                 self.err(span, format!("`{t}` does not have the trait `{b}`, which `{pname}` of {owner} needs"))
@@ -964,7 +992,7 @@ impl Checker {
                         }
                         if matches!(t.base, Type::Slice(_)) {
                             self.err(&a.1, format!("a slice `{}` cannot be a type argument", t.base))
-                                .help("use an array with a length");
+                                .help(format!("write the borrow with `&`: `&{}`, or use an array with a length", t.base));
                             ok = false;
                         }
                         out.push(GArg::Type(t.base));
@@ -1797,6 +1825,9 @@ impl Checker {
         let owner = format!("the `impl` of method `{}`", name.0);
         self.check_bounds(&info.params, &env, span, &owner);
         let ret = self.subst_ty(sig.ret, &env);
+        if matches!(sig.ret.base, Type::Ref(_)) && ret.is_ref() {
+            self.ref_rets.insert((span.start, span.end));
+        }
         if sig.ret.is_ref() && !ret.is_ref() {
             self.value_results.insert((span.start, span.end));
         }
@@ -2013,6 +2044,9 @@ impl Checker {
                 }
             }
             let ret = self.subst_ty(sig.ret, &env);
+            if matches!(sig.ret.base, Type::Ref(_)) && ret.is_ref() {
+                self.ref_rets.insert((span.start, span.end));
+            }
             if sig.ret.is_ref() && !ret.is_ref() {
                 self.value_results.insert((span.start, span.end));
             }
@@ -2124,7 +2158,7 @@ impl Checker {
         for (p, a) in ps.iter().zip(targs) {
             env.types.insert(*p, a);
         }
-        Some(self.subst_ty(Ty::value(at), &env).base)
+        Some(self.subst_type(at, &env))
     }
 
     /// The type arguments of the generic trait `tr` in every impl a type has
@@ -2142,7 +2176,7 @@ impl Checker {
                 if let Some(p) = ps.first() {
                     env.types.insert(*p, t);
                 }
-                out.push(args.iter().map(|a| self.subst_ty(Ty::value(*a), &env).base).collect());
+                out.push(args.iter().map(|a| self.subst_type(*a, &env)).collect());
             }
         }
         for (key, gargs) in crate::types::keys_and_args(t) {
@@ -2159,7 +2193,7 @@ impl Checker {
                 for (p, a) in ps.iter().zip(&targs) {
                     env.types.insert(*p, *a);
                 }
-                out.push(args.iter().map(|a| self.subst_ty(Ty::value(*a), &env).base).collect());
+                out.push(args.iter().map(|a| self.subst_type(*a, &env)).collect());
             }
         }
         out
@@ -2516,6 +2550,9 @@ impl Checker {
         };
         let params: Vec<Ty> = g.sig.iter().map(|p| self.subst_ty(*p, &env)).collect();
         let ret = self.subst_ty(g.ret, &env);
+        if matches!(g.ret.base, Type::Ref(_)) && ret.is_ref() {
+            self.ref_rets.insert((span.start, span.end));
+        }
         if g.ret.is_ref() && !ret.is_ref() {
             self.value_results.insert((span.start, span.end));
         }
@@ -2740,7 +2777,7 @@ impl Checker {
             if matches!(ty, Type::Unknown | Type::Param(_)) {
                 continue;
             }
-            let want: Vec<Type> = targs.iter().map(|a| self.subst_ty(Ty::value(*a), &all).base).collect();
+            let want: Vec<Type> = targs.iter().map(|a| self.subst_type(*a, &all)).collect();
             let shown = |v: &[Type]| if v.is_empty() { String::new() } else { format!("<{}>", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")) };
             let fits = implements(ty, &tr) && (want.is_empty() || {
                 let have = self.trait_args_of(ty, &tr);
@@ -2798,7 +2835,9 @@ impl Checker {
                         if self.needs_context(&a.0) {
                             continue;
                         }
+                        self.want_ptr = p.base.ptr().is_some() && matches!(a.0, Expr::AddrOf { .. });
                         let t = self.peek_type(&strip_marker(a));
+                        self.want_ptr = false;
                         if !t.is_unknown() {
                             self.unify(p.base, t.base, &mut env, &vars);
                         }
@@ -2957,7 +2996,9 @@ impl Checker {
                 if self.needs_context(&value.0) {
                     continue;
                 }
+                self.want_ptr = ft.base.ptr().is_some() && matches!(value.0, Expr::AddrOf { .. });
                 let t = self.peek_type_in(&strip_marker(value), Ctx::Read);
+                self.want_ptr = false;
                 // A field that keeps a borrow (`'a mut T item;`): `T` is the borrowed type.
                 let fb = match ft.base {
                     Type::Borrow(b) => crate::types::borrow_info(b).0,
@@ -3105,8 +3146,8 @@ impl Checker {
         for v in variants {
             let kind = match v.kind {
                 VKind::Unit => VKind::Unit,
-                VKind::Tuple(ts) => VKind::Tuple(ts.into_iter().map(|t| self.subst_ty(t, &env)).collect()),
-                VKind::Named(fs) => VKind::Named(fs.into_iter().map(|(n, t)| (n, self.subst_ty(t, &env))).collect()),
+                VKind::Tuple(ts) => VKind::Tuple(ts.into_iter().map(|t| Ty { base: self.subst_type(t.base, &env), ..t }).collect()),
+                VKind::Named(fs) => VKind::Named(fs.into_iter().map(|(n, t)| (n, Ty { base: self.subst_type(t.base, &env), ..t })).collect()),
             };
             match &kind {
                 VKind::Unit => {}

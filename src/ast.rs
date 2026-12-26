@@ -326,7 +326,7 @@ pub enum TypeExpr {
     Named {
         name: String,
         mark: Mode,
-        /// Written with an old syntax (`&T`, `ref T`); reported by the checker.
+        /// Written with an old syntax (`ref T`); reported by the checker.
         legacy: Option<OldType>,
     },
     /// `(i32, string)`; `mark` as for `Named` (on return types only).
@@ -353,9 +353,11 @@ pub enum TypeExpr {
     /// the pointer itself may change is said by the variable (`mut *mut i32 p`).
     /// `mark` is an `own` / `mut` written before the whole type (always an
     /// error on pointers). `old` (outermost level only): written in an old way.
+    /// With `amp` a borrow written in the type: `&i32`, `&mut i32` (like Rust).
     Ptr {
         elem: Box<Spanned<TypeExpr>>,
         writable: bool,
+        amp: bool,
         mark: Mode,
         old: Option<OldPtr>,
     },
@@ -400,8 +402,6 @@ pub enum OldPtrForm {
 /// Old ways to write a borrowed type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OldType {
-    /// `&T` / `&mut T`
-    Amp,
     /// `ref T` / `ref mut T`
     Ref,
 }
@@ -461,6 +461,9 @@ impl std::fmt::Display for TypeExpr {
                 } else {
                     write!(f, "{}{t}{dims}", mark_prefix(first_mark.unwrap_or(Mode::Read)))
                 }
+            }
+            TypeExpr::Ptr { elem, writable, mark, amp: true, .. } => {
+                write!(f, "{}&{}{}", mark_prefix(*mark), if *writable { "mut " } else { "" }, elem.0)
             }
             TypeExpr::Ptr { elem, writable, mark, .. } => {
                 write!(f, "{}*{} {}", mark_prefix(*mark), if *writable { "mut" } else { "const" }, elem.0)
@@ -1022,6 +1025,7 @@ pub fn type_expr_text(t: &TypeExpr) -> String {
         TypeExpr::Tuple { elems, .. } => format!("({})", elems.iter().map(|e| type_expr_text(&e.0)).collect::<Vec<_>>().join(", ")),
         TypeExpr::Generic { name, args, .. } => format!("{name}<{}>", args.iter().map(|e| type_expr_text(&e.0)).collect::<Vec<_>>().join(", ")),
         TypeExpr::Array { elem, len, .. } => format!("{}[{}]", type_expr_text(&elem.0), len.as_ref().map(|l| l.0.as_str()).unwrap_or("")),
+        TypeExpr::Ptr { elem, writable, amp: true, .. } => format!("&{}{}", if *writable { "mut " } else { "" }, type_expr_text(&elem.0)),
         TypeExpr::Ptr { elem, writable, .. } => format!("* {} {}", if *writable { "mut" } else { "const" }, type_expr_text(&elem.0)),
         TypeExpr::Func { ret, params, c_abi } => format!(
             "{}{} fn({})",

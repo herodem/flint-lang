@@ -305,7 +305,7 @@ fn main() -> ExitCode {
 
     let report_all = |diags: &[error::Diag]| {
         if json {
-            println!("{}", json_for(&project, focus, diags));
+            println!("{}", json_for(&project, focus, diags, "error"));
             return;
         }
         for d in diags {
@@ -329,11 +329,14 @@ fn main() -> ExitCode {
         }
     };
 
+    if !run && json {
+        println!("{}", json_for(&project, focus, &info.warnings, "warning"));
+        return ExitCode::SUCCESS;
+    }
+    for w in &info.warnings {
+        report_one(&project, w, "Warning");
+    }
     if !run {
-        if json {
-            println!("[]");
-            return ExitCode::SUCCESS;
-        }
         println!("OK: no errors found in `{shown}`");
         return ExitCode::SUCCESS;
     }
@@ -537,7 +540,7 @@ fn report_one(project: &modules::Project, d: &error::Diag, kind: &str) {
 
 /// The errors of file `focus` as JSON (for editors). An error in a file that
 /// `focus` uses is shown at the `use` that leads to it.
-fn json_for(project: &modules::Project, focus: usize, diags: &[error::Diag]) -> String {
+fn json_for(project: &modules::Project, focus: usize, diags: &[error::Diag], severity: &str) -> String {
     let reach = project.reachable(focus);
     let f = &project.files[focus];
     let mut out = Vec::new();
@@ -560,7 +563,7 @@ fn json_for(project: &modules::Project, focus: usize, diags: &[error::Diag]) -> 
             out.push(local(project, focus, &e));
         }
     }
-    report::to_json(&f.src, &out)
+    report::to_json(&f.src, &out, severity)
 }
 
 /// `C:\a\target\release\..\..\std\heap.fl` → `C:\a\std\heap.fl` (without

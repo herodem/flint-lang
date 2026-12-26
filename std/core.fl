@@ -740,22 +740,22 @@ impl<T> T[] {
     }
 
     /// The first element lent for changing, or `None` when the slice is empty.
-    pub mut Option<T> fn firstMut(mut this) {
+    pub Option<&mut T> fn firstMut(mut this) {
         if (this.len == 0) { return None; }
-        return Some(mut this[0]);
+        return Some(&mut this[0]);
     }
 
     /// The last element lent for changing, or `None` when the slice is empty.
-    pub mut Option<T> fn lastMut(mut this) {
+    pub Option<&mut T> fn lastMut(mut this) {
         if (this.len == 0) { return None; }
-        return Some(mut this[$]);
+        return Some(&mut this[$]);
     }
 
     /// Swaps two elements. An index outside the slice stops the program.
     pub void fn swap(mut this, usize a, usize b) {
         unsafe {
-            pa := &mut this[a];
-            pb := &mut this[b];
+            pa := &raw mut this[a];
+            pb := &raw mut this[b];
             tmp := own ptr::read(pa);
             ptr::write(pa, own ptr::read(pb));
             ptr::write(pb, own tmp);
@@ -791,7 +791,7 @@ pub trait SliceGet<R> {
     type Output;
     Option<Output> fn get(this, R index);
     /// The same lent for changing.
-    mut Option<Output> fn getMut(mut this, R index);
+    Option<&mut Output> fn getMut(mut this, R index);
 }
 
 impl<T> SliceGet<usize> for T[] {
@@ -800,9 +800,9 @@ impl<T> SliceGet<usize> for T[] {
         if (index >= this.len) { return None; }
         return Some(this[index]);
     }
-    mut Option<T> fn getMut(mut this, usize index) {
+    Option<&mut T> fn getMut(mut this, usize index) {
         if (index >= this.len) { return None; }
-        return Some(mut this[index]);
+        return Some(&mut this[index]);
     }
 }
 
@@ -812,9 +812,9 @@ impl<T> SliceGet<Range<usize>> for T[] {
         if (r.start > r.end || r.end > this.len) { return None; }
         return Some(this[r.start..<r.end]);
     }
-    mut Option<T[]> fn getMut(mut this, Range<usize> r) {
+    Option<&mut T[]> fn getMut(mut this, Range<usize> r) {
         if (r.start > r.end || r.end > this.len) { return None; }
-        return Some(mut this[r.start..<r.end]);
+        return Some(&mut this[r.start..<r.end]);
     }
 }
 
@@ -824,9 +824,9 @@ impl<T> SliceGet<RangeInclusive<usize>> for T[] {
         if (r.end >= this.len || r.start > r.end + 1) { return None; }
         return Some(this[r.start..<r.end + 1]);
     }
-    mut Option<T[]> fn getMut(mut this, RangeInclusive<usize> r) {
+    Option<&mut T[]> fn getMut(mut this, RangeInclusive<usize> r) {
         if (r.end >= this.len || r.start > r.end + 1) { return None; }
-        return Some(mut this[r.start..<r.end + 1]);
+        return Some(&mut this[r.start..<r.end + 1]);
     }
 }
 
@@ -836,9 +836,9 @@ impl<T> SliceGet<RangeFrom<usize>> for T[] {
         if (r.start > this.len) { return None; }
         return Some(this[r.start..<this.len]);
     }
-    mut Option<T[]> fn getMut(mut this, RangeFrom<usize> r) {
+    Option<&mut T[]> fn getMut(mut this, RangeFrom<usize> r) {
         if (r.start > this.len) { return None; }
-        return Some(mut this[r.start..<this.len]);
+        return Some(&mut this[r.start..<this.len]);
     }
 }
 
@@ -848,9 +848,9 @@ impl<T> SliceGet<RangeTo<usize>> for T[] {
         if (r.end > this.len) { return None; }
         return Some(this[0..<r.end]);
     }
-    mut Option<T[]> fn getMut(mut this, RangeTo<usize> r) {
+    Option<&mut T[]> fn getMut(mut this, RangeTo<usize> r) {
         if (r.end > this.len) { return None; }
-        return Some(mut this[0..<r.end]);
+        return Some(&mut this[0..<r.end]);
     }
 }
 
@@ -860,9 +860,9 @@ impl<T> SliceGet<RangeToInclusive<usize>> for T[] {
         if (r.end >= this.len) { return None; }
         return Some(this[0..<r.end + 1]);
     }
-    mut Option<T[]> fn getMut(mut this, RangeToInclusive<usize> r) {
+    Option<&mut T[]> fn getMut(mut this, RangeToInclusive<usize> r) {
         if (r.end >= this.len) { return None; }
-        return Some(mut this[0..<r.end + 1]);
+        return Some(&mut this[0..<r.end + 1]);
     }
 }
 
@@ -871,8 +871,8 @@ impl<T> SliceGet<RangeFull> for T[] {
     Option<T[]> fn get(this, RangeFull r) {
         return Some(this[0..$]);
     }
-    mut Option<T[]> fn getMut(mut this, RangeFull r) {
-        return Some(mut this[0..$]);
+    Option<&mut T[]> fn getMut(mut this, RangeFull r) {
+        return Some(&mut this[0..$]);
     }
 }
 

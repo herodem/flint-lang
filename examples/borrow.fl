@@ -83,6 +83,17 @@ void fn main() {
     n := counter;            // a copy
     println("{0}", n);
 
+    // To keep a borrow of one, write it with `&`; the value behind it is `*r`.
+    mut points := 10;
+    r := &mut points;        // the type is `&mut i32`
+    *r += 5;
+    println("{0}", points);           // 15
+
+    // The same form works for structs; fields need no `*`.
+    who2 := &mut jan;        // the type is `&mut Person`
+    who2.age += 1;
+    println("{0}", jan.age);          // 32
+
     keep := own name.copy(); // an independent copy
     consume(own name);       // name is given away here
     println("{0}", keep);

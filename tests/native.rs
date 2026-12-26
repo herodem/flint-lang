@@ -725,7 +725,7 @@ fn variadic_c_functions_and_null_pointers() {
             *mut u8 q = ptr::nullMut();\n\
             println(\"{0}\", q.isNull());\n\
             mut i32 x = 1;\n\
-            println(\"{0}\", (&x).isNull() || !ptr::null<i32>().isNull());\n\
+            println(\"{0}\", (&raw const x).isNull() || !ptr::null<i32>().isNull());\n\
             unsafe {\n\
                 printf(f.cText(), small, (u8)200, h, w.cText(), big);\n\
                 fflush(ptr::nullMut());\n\
@@ -1135,7 +1135,7 @@ fn volatile_access() {
         let ll = std::fs::read_to_string(dir.join("build").join("main.ll")).unwrap();
         assert!(ll.contains("store volatile i32") && ll.contains("load volatile i32"), "{ll}");
     }
-    let dir = project(&[("main.fl", "struct S { i32 x; }\nvoid fn main() {\n u32 r = 1;\n *const u32 q = &r;\n q.writeVolatile(2);\n S s = own S { x = 1 };\n unsafe { (&s).readVolatile(); }\n}\n")]);
+    let dir = project(&[("main.fl", "struct S { i32 x; }\nvoid fn main() {\n u32 r = 1;\n *const u32 q = &r;\n q.writeVolatile(2);\n S s = own S { x = 1 };\n unsafe { (&raw const s).readVolatile(); }\n}\n")]);
     let (code, _, err) = flint_run(&dir, &["--interp"]);
     assert_eq!(code, 1);
     assert!(err.contains("only allowed inside `unsafe"), "{err}");
