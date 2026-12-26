@@ -72,6 +72,9 @@ pub fn record_type(at: &Span, ty: String) {
 
 /// `Pair<i32>` → `Pair`.
 fn base(name: &str) -> &str {
+    if name.starts_with('(') {
+        return name;
+    }
     name.split('<').next().unwrap_or(name).trim()
 }
 
@@ -298,8 +301,13 @@ impl Walker<'_> {
                 let d = self.idx.items.get(&t.0).cloned();
                 self.link(&t.1, d);
             }
-            let d = self.type_name(&imp.target.0);
-            self.link(&imp.target.1, d);
+            match &imp.target_tuple {
+                Some(t) => self.ty(t),
+                None => {
+                    let d = self.type_name(&imp.target.0);
+                    self.link(&imp.target.1, d);
+                }
+            }
             imp.target_args.iter().for_each(|a| self.ty(a));
             for m in &imp.methods {
                 // A method of `impl Trait for Type` leads to the trait's method too

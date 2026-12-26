@@ -1,0 +1,63 @@
+// TCP and UDP with std::net (like Rust's std::net): a server in its own
+// thread and a client that talks to it, both on this computer.
+// Run: flint run examples/sockets.fl   (threads need a native program)
+
+use std::io::{Error, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
+
+static OnceLock<TcpListener> SERVER = own OnceLock::new();
+
+// Port 0: the system chooses a free one.
+own TcpListener fn listen() { return TcpListener::bind("127.0.0.1:0").unwrap(); }
+
+// Answers two clients, one after the other.
+void fn serve() {
+    mut i32 served = 0;
+    foreach (item in SERVER.get().incoming()) {
+        mut client := own item.unwrap();
+        mut text := own String::new();
+        client.readToString(mut text).unwrap();
+        client.writeAll(string::format("you said: {0}", text).bytes()).unwrap();
+        served += 1;
+        if (served == 2) { break; }
+    }
+}
+
+own Result<void, Error> fn ask(string what) {
+    mut s := try TcpStream::connect(try SERVER.get().localAddr());
+    try s.setReadTimeout(Some(Duration::fromSecs(5)));
+    try s.writeAll(what.bytes());
+    try s.shutdown(Shutdown::Write);       // the server reads up to here
+    mut answer := own String::new();
+    try s.readToString(mut answer);
+    println("{0}", answer);
+    return Ok();
+}
+
+own Result<void, Error> fn packets() {
+    a := try UdpSocket::bind("127.0.0.1:0");
+    b := try UdpSocket::bind("127.0.0.1:0");
+    try a.sendTo("ping".bytes(), try b.localAddr());
+    mut u8[64] buf = [0; 64];
+    n, from := try b.recvFrom(mut buf);
+    println("{0} bytes, from the first socket: {1}", n, from == try a.localAddr());
+    return Ok();
+}
+
+void fn main() {
+    println("listens at this computer: {0}", SERVER.getOrInit(listen).localAddr().unwrap().ip());
+    t := own thread::spawn(serve);
+    ask("hello").unwrap();
+    ask("ahoj").unwrap();
+    t.join();
+    packets().unwrap();
+
+    // Errors are io::Error with a kind.
+    match (TcpStream::connect("127.0.0.1:1")) {
+        Ok(_) => { println("somebody listens at port 1"); }
+        Err(e) => { println("{0} ({1})", e, e.kind()); }
+    }
+}

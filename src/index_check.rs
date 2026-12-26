@@ -9,8 +9,11 @@ use super::*;
 impl Checker {
     /// The indexers (`index[K]` methods) of a type.
     pub(super) fn indexers_of(&self, t: Type) -> Vec<String> {
-        let Some(key) = type_key(t) else { return Vec::new() };
-        let mut v: Vec<String> = self.methods.keys().filter(|(k, n)| *k == key && n.starts_with("index[")).map(|(_, n)| n.clone()).collect();
+        let keys: Vec<usize> = match t {
+            Type::Tuple(_) => crate::types::keys_and_args(t).into_iter().map(|k| k.0).collect(),
+            _ => type_key(t).into_iter().collect(),
+        };
+        let mut v: Vec<String> = self.methods.keys().filter(|(k, n)| keys.contains(k) && n.starts_with("index[")).map(|(_, n)| n.clone()).collect();
         v.sort();
         v
     }
@@ -176,8 +179,8 @@ impl Checker {
         if imp.trait_args.len() > 1 {
             self.err(&imp.trait_args[1].1, format!("`{tr}` takes one type: the type of the key"));
         }
-        if !matches!(info.self_ty, Type::Struct(_) | Type::Enum(_)) && !crate::types::IMPL_BUILTINS.contains(&info.self_ty) {
-            self.err(trspan, format!("only a struct, an enum or a built-in type can have `{tr}`"));
+        if !matches!(info.self_ty, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) && !crate::types::IMPL_BUILTINS.contains(&info.self_ty) {
+            self.err(trspan, format!("only a struct, an enum, a tuple or a built-in type can have `{tr}`"));
             return;
         }
         let base = if tr == "std::core::Index" { "index" } else { "indexMut" };

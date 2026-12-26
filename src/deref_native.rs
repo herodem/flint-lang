@@ -45,17 +45,14 @@ impl Gen<'_> {
     pub(super) fn view_elem_ty(&self, t: &Ty) -> Option<Ty> {
         match t {
             Ty::Array(el, _) | Ty::Slice(el) => Some((**el).clone()),
-            Ty::Struct(_) => match self.ctx.heap_kind(t) {
-                Some((H_LIST, el)) => el,
-                _ => self.view_elem_ty(&self.deref_ty(t)?),
-            },
+            Ty::Struct(_) => self.view_elem_ty(&self.deref_ty(t)?),
             _ => None,
         }
     }
 
     /// Whether `t` is used like an array through `Deref` (not `Sliceable`).
     pub(super) fn derefs_to_view(&self, t: &Ty) -> bool {
-        matches!(t, Ty::Struct(_)) && !matches!(self.ctx.heap_kind(t), Some((H_LIST | H_STRING, _))) && self.method_target(t, "slice").is_none() && self.deref_ty(t).is_some()
+        matches!(t, Ty::Struct(_)) && self.method_target(t, "slice").is_none() && self.deref_ty(t).is_some()
     }
 
     /// One `deref` (`m`: `derefMut`) of the value at `addr`: the address of the value inside.
@@ -67,18 +64,12 @@ impl Gen<'_> {
             self.emit(&format!("store ptr {addr}, ptr {a}"));
             return Ok((a, st));
         }
-        if let Some((H_BOX, Some(el))) = self.ctx.heap_kind(&t) {
-            // A `Box` holds a pointer to its value.
-            let b = self.tmp();
-            self.emit(&format!("{b} = load ptr, ptr {addr}"));
-            return Ok((b, el));
-        }
         let m = m && self.method_target(&t, "derefMut").is_some();
         let name = if m { "derefMut" } else { "deref" };
         let Some((k, env)) = self.method_target(&t, name) else { return self.fail(key, "this dereference") };
         let Some((fname, sig)) = self.resolve(&k, env) else { return self.fail(key, "this dereference") };
         self.want_addr = true;
-        let r = self.emit_call(&fname, &sig, vec![format!("ptr {addr}")]);
+        let r = self.emit_call(&fname, &sig, vec![format!("ptr {addr}")], key);
         self.want_addr = false;
         let (v, vt) = r?;
         let addr = if vt.is_mem() || sig.how == Ret::Borrow {

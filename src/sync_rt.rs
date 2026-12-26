@@ -8,6 +8,32 @@ impl Interpreter<'_> {
     pub(super) fn ptr_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
         let mut args = args.into_iter();
         let p = deref(args.next().expect("checker guarantees the pointer"));
+        if name == "copy" {
+            let to = deref(args.next().expect("checker guarantees the pointer"));
+            let count = heap::int(deref(args.next().expect("checker guarantees the count")));
+            let (Value::Ptr(from), Value::Ptr(to)) = (p, to) else { unreachable!("checker guarantees pointers") };
+            // First all of them are read: the places may overlap.
+            let mut values = Vec::new();
+            for i in 0..count {
+                let (s, path) = self.ptr_target(self.ptr_move(from.clone(), i, span)?, span)?;
+                values.push(at(&s.borrow(), &path).clone());
+            }
+            for (i, v) in values.into_iter().enumerate() {
+                let (s, path) = self.ptr_target(self.ptr_move(to.clone(), i as i128, span)?, span)?;
+                *at_mut(&mut s.borrow_mut(), &path) = v;
+            }
+            return Ok(Value::Void);
+        }
+        if name == "dropInPlace" {
+            let count = heap::int(args.next().expect("checker guarantees the count"));
+            let Value::Ptr(p) = p else { unreachable!("checker guarantees a pointer") };
+            for i in 0..count {
+                let (s, path) = self.ptr_target(self.ptr_move(p.clone(), i, span)?, span)?;
+                let v = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), Value::Void);
+                self.drop_value(v, span)?;
+            }
+            return Ok(Value::Void);
+        }
         let (s, path) = self.ptr_target(p, span)?;
         if name == "read" {
             return Ok(deref(at(&s.borrow(), &path).clone()));

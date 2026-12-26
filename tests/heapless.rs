@@ -1,6 +1,6 @@
 //! Tests of the types without the heap (`std::heapless`: `List<T, N>`,
 //! `Set<E>`) and of the language features they use: `Sliceable`, `Iterable`,
-//! `Enum`, `[undefined; N]`, `panic`, `unwrap` / `expect`, `Ok()`.
+//! `Enum`, `panic`, `unwrap` / `expect`, `Ok()`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -309,32 +309,6 @@ void fn main() {
     assert!(err.contains("`slice` must return a read-only slice"), "{err}");
     let err = run_err("struct S { i32 x; }\nvoid fn main() { s := own S { x = 1 }; foreach (v in s) { } }\n");
     assert!(err.contains("`Sliceable` (its elements are a slice)"), "{err}");
-}
-
-#[test]
-fn undefined_and_taking_elements_out() {
-    let out = run_ok(r#"
-struct N { string t; }
-struct Bag { N[2] items; i32 count; }
-void fn main() {
-    mut b := own Bag { items = [N { t = "" }, N { t = "" }], count = 0 };
-    unsafe {
-        b.items = own [undefined; 2];
-    }
-    b.items[0] = own N { t = "x" };
-    unsafe {
-        s := own b.items[0];
-        println("{0}", s.t);
-    }
-}
-"#);
-    assert_eq!(out, "x\n");
-    let err = run_err("void fn main() { i32[3] a = [undefined; 3]; }\n");
-    assert!(err.contains("`undefined` can only be used inside `unsafe { }`"), "{err}");
-    let err = run_err("void fn main() { mut i32[2] a = [1, 2]; unsafe { a = [undefined; 2]; } println(\"{0}\", a[0]); }\n");
-    assert!(err.contains("this element has no value yet"), "{err}");
-    let err = run_err("void fn main() { x := undefined; }\n");
-    assert!(err.contains("`undefined` can only be the value in `[undefined; count]`"), "{err}");
 }
 
 #[test]

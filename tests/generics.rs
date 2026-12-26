@@ -241,7 +241,7 @@ void fn main() { }
 fn generic_struct_and_methods() {
     let out = run_ok(r#"
 struct Pair<A, B> { A first; B second; }
-impl<A, B> Pair<A, B> {
+impl<A, B> Pair<A, B> where A : Clone where B : Clone {
     A fn getFirst(this) { return this.first; }
     void fn setSecond(mut this, own B v) { this.second = own v; }
     own Pair<B, A> fn swap(this) { return Pair<B, A> { first = own this.second.copy(), second = own this.first.copy() }; }
@@ -352,10 +352,6 @@ void fn main() {
 
 #[test]
 fn number_parameter_errors() {
-    check_err(
-        "struct L<T, i32 N> { T x; }\nvoid fn main() { }",
-        &["`N` must be the length of a field"],
-    );
     check_err(
         "i32 fn f<i32 N>() { g := i32 fn(i32 a) => a + N; return 0; }\nvoid fn main() { }",
         &["a lambda cannot use the number parameter `N`"],
@@ -485,4 +481,65 @@ fn generics_example_runs() {
     let out = run_ok(&src);
     assert!(out.starts_with("7\npear\n1.5\n(5, 0)\nfalse\ntrue\n"), "{out}");
     assert!(out.contains("top 20, capacity 4"), "{out}");
+}
+
+/// The type parameters of std have nothing in common with the items of the
+/// program that happen to have the same name.
+#[test]
+fn program_items_named_like_type_parameters() {
+    let body = r#"use std::heap::{Box, List, HashMap, HashSet};
+use std::mem;
+use std::hash::{Hash, Hasher};
+@DECL@
+struct Pt { i32 x; }
+impl Printable for Pt { void fn write(this, mut Writer out) { out.format("P{0}", this.x); } }
+impl Hash for Pt { void fn hash<HH>(this, mut HH state) where HH : Hasher { this.x.hash(mut state); } }
+impl Equatable for Pt { bool fn equals(this, Pt other) { return this.x == other.x; } }
+void fn main() {
+    mut l := own List<i32>::new();
+    l.push(3); l.push(1);
+    mut m := own HashMap<Pt, List<i32>>::new();
+    m.entry(own Pt { x = 1 }).orInsert(own List<i32>::new()).push(5);
+    m.insert(own Pt { x = 2 }, own l.copy());
+    b := own Box::new(own Pt { x = 9 });
+    mut a := 1; mut c := 2;
+    mem::swap(mut a, mut c);
+    Option<i32> o = Some(4);
+    mut s := own HashSet<i32>::new();
+    s.insert(4);
+    println("{0} {1} {2} {3} {4} {5} {6}", l, m.len(), b, a, o.or(1), l.contains(3), s.len());
+    foreach (kv in m) { }
+    @USE@
+}
+"#;
+    for (decl, usage) in [
+        ("struct T { i32 x; }", "q := own T { x = 8 }; println(\"{0}\", q.x);"),
+        ("enum Q { A, B }", "q := Q::A; println(\"8\");"),
+        ("const i32 N = 8;", "println(\"{0}\", N);"),
+        ("i32 fn K() { return 8; }", "println(\"{0}\", K());"),
+    ] {
+        let out = run_ok(&body.replace("@DECL@", decl).replace("@USE@", usage));
+        assert!(out.ends_with("8\n"), "{decl}: {out}");
+    }
+    // A function or a global is no type: a type parameter of the program may have its name.
+    let out = run_ok(
+        r#"use std::heap::List;
+use std::hash::{Hash, Hasher};
+const i32 T = 8;
+i32 fn H() { return 1; }
+struct Two<T> { T a; T b; }
+impl<T> Two<T> where T : Clone { own T fn first(this) { return this.a.copy(); } }
+own T fn mk<T>() where T : Default { return T::default(); }
+struct Pt { i32 x; }
+impl Hash for Pt { void fn hash<H>(this, mut H state) where H : Hasher { this.x.hash(mut state); } }
+own List<T> fn one<T>(own T v) { mut l := own List<T>::new(); l.push(own v); return l; }
+void fn main() {
+    i32 z = mk();
+    p := own Two { a = 1, b = 2 };
+    println("{0} {1} {2} {3}", z, p.first(), one(5), H());
+    println("{0}", T);
+}
+"#,
+    );
+    assert_eq!(out, "0 1 [5] 1\n8\n");
 }

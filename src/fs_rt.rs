@@ -22,7 +22,7 @@ fn new_handle() -> i64 {
 }
 
 /// The system's error code of an error (`EINVAL` when there is none).
-fn code(e: &std::io::Error) -> i64 {
+pub(super) fn code(e: &std::io::Error) -> i64 {
     e.raw_os_error().map(|c| c as i64).unwrap_or(if cfg!(windows) { 87 } else { 22 })
 }
 
@@ -35,7 +35,7 @@ fn target(p: &Value) -> Option<(Slot, Vec<usize>, usize)> {
 }
 
 /// `n` bytes from where `p` points.
-fn read_bytes(p: &Value, n: usize) -> Option<Vec<u8>> {
+pub(super) fn read_bytes(p: &Value, n: usize) -> Option<Vec<u8>> {
     if n == 0 {
         return Some(Vec::new());
     }
@@ -50,7 +50,7 @@ fn read_bytes(p: &Value, n: usize) -> Option<Vec<u8>> {
 }
 
 /// Puts numbers of type `t` where `p` points (bytes, or `i64` results).
-fn write_values(p: &Value, vals: &[i128], t: Type) -> bool {
+pub(super) fn write_values(p: &Value, vals: &[i128], t: Type) -> bool {
     if vals.is_empty() {
         return true;
     }
@@ -86,7 +86,7 @@ fn path_arg(args: &[Value], i: usize) -> Option<std::path::PathBuf> {
     String::from_utf8(b).ok().map(std::path::PathBuf::from)
 }
 
-fn num(v: &Value) -> i128 {
+pub(super) fn num(v: &Value) -> i128 {
     match deref(v.clone()) {
         Value::Int(v, _) => v,
         Value::UInt(v, _) => v as i128,
@@ -95,7 +95,7 @@ fn num(v: &Value) -> i128 {
     }
 }
 
-fn int(v: i64, t: Type) -> Value {
+pub(super) fn int(v: i64, t: Type) -> Value {
     Value::Int(v as i128, t)
 }
 
@@ -139,6 +139,18 @@ fn kind_index(k: std::io::ErrorKind) -> i32 {
         K::InvalidInput | K::InvalidFilename => 8,
         K::Interrupted => 12,
         K::Unsupported => 13,
+        K::ConnectionRefused => 15,
+        K::ConnectionReset => 16,
+        K::HostUnreachable => 17,
+        K::NetworkUnreachable => 18,
+        K::ConnectionAborted => 19,
+        K::NotConnected => 20,
+        K::AddrInUse => 21,
+        K::AddrNotAvailable => 22,
+        K::NetworkDown => 23,
+        K::BrokenPipe => 24,
+        K::WouldBlock => 25,
+        K::TimedOut => 26,
         _ => 14,
     }
 }
@@ -329,7 +341,7 @@ impl Interpreter<'_> {
                 write_values(&args[1], &vals, Type::U8);
                 int(b.len() as i64, Type::I64)
             }
-            _ => return None,
+            _ => return net_rt::net_fn(name, args),
         })
     }
 }

@@ -7,9 +7,9 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 use crate::ast::*;
-use crate::checker::{ConstArg, ConstCall, EnumRt, Info};
+use crate::checker::{ConstArg, EmptyShape, ConstCall, EnumRt, Info};
 use crate::error::Diag;
-use crate::types::{parse_float_literal, parse_int_literal, Type};
+use crate::types::{parse_float_literal, parse_int_literal, Shape, Type};
 
 const MAX_CALL_DEPTH: usize = 10_000;
 
@@ -19,6 +19,8 @@ mod heap;
 mod rt;
 #[path = "fs_rt.rs"]
 mod fs_rt;
+#[path = "net_rt.rs"]
+mod net_rt;
 #[path = "sync_rt.rs"]
 mod sync_rt;
 #[path = "deref_rt.rs"]
@@ -131,6 +133,21 @@ fn follow(slot: Slot) -> (Slot, Vec<usize>) {
     target.unwrap_or((slot, Vec::new()))
 }
 
+/// Whether a value is empty or has an empty part.
+fn has_empty(v: &Value) -> bool {
+    match v {
+        Value::Void => true,
+        Value::Struct(_, items) | Value::Tuple(items) | Value::Array(items) => items.iter().any(has_empty),
+        _ => false,
+    }
+}
+
+fn no_value(span: &Span) -> Diag {
+    let mut d = runtime_error(span, "this place has no value yet");
+    d.label("nothing was written here, the value was taken out, or another field of the union was written last");
+    d
+}
+
 fn at_mut<'v>(v: &'v mut Value, path: &[usize]) -> &'v mut Value {
     path.iter().fold(v, |v, &i| match v {
         Value::Struct(_, fields) | Value::Tuple(fields) | Value::Array(fields) | Value::Enum(_, _, fields) => &mut fields[i],
@@ -238,8 +255,11 @@ struct Interpreter<'a> {
     temps: Vec<Slot>,
     /// Structs with `impl Drop` (their `drop` runs when the owner ends).
     drop_types: HashSet<String>,
+    /// Structs with `impl NoDrop` and unions: their fields are never cleaned up.
+    no_drop: HashSet<String>,
+    /// Types with `impl Clone`: `x.copy()` calls it.
+    clone_types: HashSet<String>,
     /// `extern` methods (built into the interpreter), by the address of their declaration.
-    natives: HashMap<*const Func, String>,
     /// Methods that take `own this`.
     own_receivers: HashSet<*const Func>,
     depth: usize,
@@ -251,6 +271,9 @@ struct Interpreter<'a> {
     globals: HashMap<String, Slot>,
     /// Values of the constant parameters (`N`) of each running generic function, innermost last.
     genv: Vec<HashMap<String, i128>>,
+    /// Names of types that are not in `Info::rt_enums` (seen only in values); their
+    /// numbers go on after those.
+    more_types: RefCell<Vec<String>>,
     /// For every running call: the name of its pack parameter (`args` of `Args... args`).
     packs: Vec<Option<String>>,
     /// And the name of its pack of types (`Args`).
@@ -288,19 +311,23 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         .map(|f| (f.name.0.clone(), f))
         .collect();
     let mut receivers = HashMap::new();
-    let mut natives = HashMap::new();
     let mut drop_types = HashSet::new();
+    let mut no_drop: HashSet<String> = program.structs.iter().filter(|s| s.union).map(|s| s.name.0.clone()).collect();
+    let mut clone_types = HashSet::new();
     let mut own_receivers = HashSet::new();
     for imp in &program.impls {
+        if imp.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::NoDrop") {
+            no_drop.insert(imp.target.0.clone());
+        }
         if imp.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::Drop") {
             drop_types.insert(imp.target.0.clone());
+        }
+        if imp.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::Clone") {
+            clone_types.insert(imp.target.0.clone());
         }
         for m in &imp.methods {
             if matches!(m.receiver, Some((Mode::Own, _))) {
                 own_receivers.insert(&m.func as *const Func);
-            }
-            if m.is_extern {
-                natives.insert(&m.func as *const Func, format!("{}::{}", imp.target.0, m.func.name.0));
             }
             funcs.insert(format!("{}::{}", imp.target.0, m.func.name.0), &m.func);
             let by_ref = matches!(&m.receiver, Some((Mode::Read | Mode::Mut, _)));
@@ -319,7 +346,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
     for (method, default) in &info.default_methods {
         if let Some(&f) = funcs.get(default.as_str()) {
             funcs.insert(method.clone(), f);
-            let (ty, name) = method.rsplit_once("::").expect("`Type::method`");
+            let (ty, name) = crate::ast::split_method(method).expect("`Type::method`");
             receivers.insert((ty.to_string(), name.to_string()), trait_receivers[default]);
         }
     }
@@ -350,13 +377,15 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         heap: heap::Heap::new(options),
         temps: Vec::new(),
         drop_types,
-        natives,
+        no_drop,
+        clone_types,
         own_receivers,
         depth: 0,
         propagating: None,
         dollars: Vec::new(),
         globals: HashMap::new(),
         genv: vec![HashMap::new()],
+        more_types: RefCell::new(Vec::new()),
         packs: vec![None],
         pack_type: vec![None],
         next_env: None,
@@ -920,6 +949,9 @@ impl<'a> Interpreter<'a> {
         let mut env = self.next_env.take().unwrap_or_default();
         if let Some(list) = self.info.generic_args.get(&(call_span.start, call_span.end)) {
             for (n, a) in list {
+                if !self.knows_arg(a) {
+                    continue;
+                }
                 let v = self.const_value(a);
                 env.entry(n.clone()).or_insert(v);
             }
@@ -934,15 +966,12 @@ impl<'a> Interpreter<'a> {
             args.push(Value::Tuple(rest));
         }
         // A `String` lent to a `string` parameter is read as its text.
-        let args: Vec<Value> = f
-            .params
-            .iter()
-            .zip(args)
-            .map(|(p, v)| {
-                let is_str = matches!(&p.ty.0, TypeExpr::Named { name, .. } if name == "string");
-                if is_str { self.as_text(v) } else { v }
-            })
-            .collect();
+        let mut texts = Vec::with_capacity(args.len());
+        for (p, v) in f.params.iter().zip(args) {
+            let is_str = matches!(&p.ty.0, TypeExpr::Named { name, .. } if name == "string");
+            texts.push(if is_str { self.as_text(v)? } else { v });
+        }
+        let args = texts;
         // A parameter that only borrows never cleans up its value: the caller
         // owns it (a temporary value is lent by the call site, see `lend_temp`).
         let args: Vec<Value> = f
@@ -978,7 +1007,9 @@ impl<'a> Interpreter<'a> {
             ));
         }
         if f.intrinsic {
-            self.genv.pop();
+            let env = self.genv.pop();
+            // The bytes of one `T` (`alloc<T>`), when they are counted.
+            let elem = env.and_then(|e| self.info.rt_sizes.get(self.info.rt_enums.get(*e.get("T")? as usize)?).copied());
             self.depth -= 1;
             let name = f.name.0.rsplit("::").next().unwrap_or(&f.name.0);
             if name.starts_with("text") {
@@ -991,16 +1022,13 @@ impl<'a> Interpreter<'a> {
             if f.name.0.starts_with("std::fmt::") || f.name.0.starts_with("std::console::") {
                 return self.fmt_intrinsic(name, args, call_span);
             }
-            if name == "read" || name == "write" {
+            if f.name.0.starts_with("std::alloc::") {
+                return self.alloc_intrinsic(name, args, elem, call_span);
+            }
+            if f.name.0.starts_with("std::ptr::") {
                 return self.ptr_intrinsic(name, args, call_span);
             }
             return self.atomic_intrinsic(name, args, call_span);
-        }
-        if let Some(name) = self.natives.get(&(f as *const Func)).cloned() {
-            let r = self.native(&name, this, args, call_span);
-            self.genv.pop();
-            self.depth -= 1;
-            return r;
         }
         let saved = std::mem::take(&mut self.scopes);
         self.packs.push(pack);
@@ -1021,6 +1049,15 @@ impl<'a> Interpreter<'a> {
             if let Err(e) = self.drop_scope(frame) {
                 result = Err(e);
                 self.propagating = None;
+            }
+        }
+
+        // `#[trackCaller]`: an error in this function itself (not in the ones it
+        // calls) is reported where it was called.
+        if let (true, Err(d)) = (f.track_caller, &mut result) {
+            let own = f.body.first().map_or(0, |s| s.1.start)..f.body.last().map_or(0, |s| s.1.end);
+            if own.contains(&d.span.start) {
+                d.span = call_span.clone();
             }
         }
 
@@ -1048,6 +1085,22 @@ impl<'a> Interpreter<'a> {
         match a {
             ConstArg::Value(v) => *v,
             ConstArg::Param(p) => self.genv.last().and_then(|e| e.get(p)).copied().unwrap_or(0),
+            ConstArg::Type(name, types, lens) => {
+                let env = self.genv.last();
+                let get = |n: &String| env.and_then(|e| e.get(n)).copied().unwrap_or(0);
+                let values: Vec<(&String, String)> = types.iter().map(|n| (n, self.rt_name(get(n)))).chain(lens.iter().map(|n| (n, get(n).to_string()))).collect();
+                self.rt_number(&replace_words(name, |w| values.iter().find(|(n, _)| *n == w).map(|v| v.1.as_str())))
+            }
+        }
+    }
+
+    /// Whether the current function knows the parameters an argument is made of.
+    fn knows_arg(&self, a: &ConstArg) -> bool {
+        let has = |p: &String| self.genv.last().is_some_and(|e| e.contains_key(p));
+        match a {
+            ConstArg::Value(_) => true,
+            ConstArg::Param(p) => has(p),
+            ConstArg::Type(_, types, lens) => types.iter().chain(lens).all(has),
         }
     }
 
@@ -1056,7 +1109,7 @@ impl<'a> Interpreter<'a> {
         let (method, src, is_param) = self.info.enum_statics[&(span.start, span.end)].clone();
         let name = if is_param {
             let id = self.genv.last().and_then(|e| e.get(&src)).copied().unwrap_or(0);
-            self.info.rt_enums[id as usize].clone()
+            self.rt_name(id)
         } else {
             src
         };
@@ -1364,6 +1417,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     // A field, an element, or the caller's variable behind a `mut` parameter.
                     let (s, path) = self.place_ref(target)?;
+                    self.union_written(&s, &path);
                     let old = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), v);
                     old
                 };
@@ -1481,9 +1535,9 @@ impl<'a> Interpreter<'a> {
             }
             Ptr::Var { slot, path, index, off, name, view } => {
                 if let Some((real, shown)) = view {
-                    let mut d = runtime_error(span, format!("the pointer to `{name}` was cast to point to `{shown}`, but `{name}` holds `{real}`"));
+                    let mut d = runtime_error(span, format!("the pointer to `{name}` was cast to point to `{}`, but `{name}` holds `{}`", self.type_name(shown), self.type_name(real)));
                     d.label("the interpreter has no real memory");
-                    d.help(format!("reading a value as another type works only in a compiled program (`flint build`); in the interpreter cast the pointer back to point to `{real}` first"));
+                    d.help(format!("reading a value as another type works only in a compiled program (`flint build`); in the interpreter cast the pointer back to point to `{}` first", self.type_name(real)));
                     return Err(d);
                 }
                 let Some(s) = slot.upgrade() else {
@@ -1542,11 +1596,49 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// `p[a..<b]`: the elements behind a raw pointer as a slice.
+    fn ptr_slice(&mut self, base: &Spanned<Expr>, lo: &Spanned<Expr>, hi: &Spanned<Expr>, inclusive: bool, span: &Span) -> RResult<Value> {
+        let p = deref(self.eval(base)?);
+        let (l, h) = (index_value(deref(self.eval(lo)?)), index_value(deref(self.eval(hi)?)));
+        let end = if inclusive { h + 1 } else { h };
+        if l > end {
+            let op = if inclusive { ".." } else { "..<" };
+            let mut d = runtime_error(span, format!("slice {l}{op}{h} starts after its end"));
+            d.label("the start must not be greater than the end");
+            return Err(d);
+        }
+        if l == end {
+            // No elements: nothing is read, whatever the pointer holds.
+            return Ok(Value::Slice(slot(Value::Array(Vec::new())), Vec::new(), 0, 0));
+        }
+        let Value::Ptr(p) = p else { unreachable!("checker guarantees a pointer") };
+        // The first and the last element must be there.
+        let (s, mut path) = self.ptr_target(self.ptr_move(p.clone(), l, span)?, span)?;
+        self.ptr_target(self.ptr_move(p.clone(), end - 1, span)?, span)?;
+        match p {
+            Ptr::Var { index: Some(_), .. } => {
+                let start = path.pop().expect("the index of the element");
+                Ok(Value::Slice(s, path, start, (end - l) as usize))
+            }
+            _ => {
+                let mut d = runtime_error(span, "the interpreter can make a slice only from a pointer to an element of an array");
+                d.label("this points to a single value");
+                d.help("this works in a compiled program (`flint run` without `--interp`, or `flint build`)");
+                Err(d)
+            }
+        }
+    }
+
+    /// The name of a type of a pointer cast.
+    fn type_name(&self, t: Type) -> String {
+        self.info.type_names.get(&t).cloned().unwrap_or_default()
+    }
+
     /// `p + n` / `p - n` (n elements further / back).
-    fn ptr_move(p: Ptr, n: i128, span: &Span) -> RResult<Value> {
+    fn ptr_move(&self, p: Ptr, n: i128, span: &Span) -> RResult<Value> {
         Ok(Value::Ptr(match p {
             Ptr::Var { view: Some((real, shown)), name, .. } => {
-                let mut d = runtime_error(span, format!("the pointer to `{name}` was cast to point to `{shown}`, but `{name}` holds `{real}`"));
+                let mut d = runtime_error(span, format!("the pointer to `{name}` was cast to point to `{}`, but `{name}` holds `{}`", self.type_name(shown), self.type_name(real)));
                 d.label("the interpreter cannot move it by elements of another type");
                 d.help("this works only in a compiled program (`flint build`)");
                 return Err(d);
@@ -1620,15 +1712,105 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Follows a `.field` step from a location.
-    fn step(&self, (s, mut path): (Slot, Vec<usize>), field: &str) -> (Slot, Vec<usize>) {
-        let index = self.field_index(at(&s.borrow(), &path), field);
+    fn step(&self, (s, mut path): (Slot, Vec<usize>), field: &Spanned<String>) -> RResult<(Slot, Vec<usize>)> {
+        if matches!(at(&s.borrow(), &path), Value::Void) {
+            return Err(no_value(&field.1));
+        }
+        let index = self.field_index(at(&s.borrow(), &path), &field.0);
+        self.union_place(at_mut(&mut s.borrow_mut(), &path), index);
         path.push(index);
         // A field that keeps a borrow (`'a mut Player p;`): the borrowed data.
         let kept = match at(&s.borrow(), &path) {
             Value::Ref(s2, p2) => Some((s2.clone(), p2.clone())),
             _ => None,
         };
-        kept.unwrap_or((s, path))
+        Ok(kept.unwrap_or((s, path)))
+    }
+
+    /// An empty value of this shape.
+    fn empty(&self, shape: &EmptyShape) -> Value {
+        match shape {
+            EmptyShape::Empty => Value::Void,
+            EmptyShape::Struct(name, fields, kept) => {
+                let mut values: Vec<Value> = fields.iter().map(|f| self.empty(f)).collect();
+                values.extend(kept.iter().map(|a| Value::Int(self.const_value(a), Type::I32)));
+                Value::Struct(Rc::from(name.as_str()), values)
+            }
+            EmptyShape::Tuple(items) => Value::Tuple(items.iter().map(|i| self.empty(i)).collect()),
+            EmptyShape::Array(n, elem) if self.knows_arg(n) => Value::Array(vec![self.empty(elem); self.const_value(n) as usize]),
+            EmptyShape::Array(..) => Value::Void,
+        }
+    }
+
+    /// The number in another field of the union, read as field `index`, when both
+    /// are numbers of the same size; also where it was.
+    fn union_bits(&self, name: &str, fields: &[Value], index: usize, span: &Span) -> Option<(usize, RResult<Value>)> {
+        let types = self.info.unions.get(name)?;
+        let shown = types[index].1?;
+        let from = (0..types.len()).find(|&j| j != index && !matches!(fields[j], Value::Void))?;
+        let real = types[from].1.filter(|r| r.byte_size() == shown.byte_size())?;
+        Some((from, reinterpret(&fields[from], real, shown, span)))
+    }
+
+    /// The place of field `index` of a union is used: what the union holds is
+    /// from now on kept in that field.
+    fn union_place(&self, v: &mut Value, index: usize) {
+        let Value::Struct(name, fields) = v else { return };
+        let Some(types) = self.info.unions.get(&**name) else { return };
+        if !matches!(fields[index], Value::Void) {
+            return;
+        }
+        if let Some((from, Ok(v))) = self.union_bits(name, fields, index, &(0..0)) {
+            fields[from] = Value::Void;
+            fields[index] = v;
+        } else {
+            fields[index] = self.empty(&types[index].0);
+        }
+    }
+
+    /// Something is written at `path`: the other fields of every union on the way
+    /// no longer hold a value.
+    fn union_written(&self, s: &Slot, path: &[usize]) {
+        if self.info.unions.is_empty() {
+            return;
+        }
+        let mut data = s.borrow_mut();
+        let mut v = &mut *data;
+        for &i in path {
+            if let Value::Struct(name, fields) = &mut *v {
+                if let Some(types) = self.info.unions.get(&**name) {
+                    for (j, f) in fields.iter_mut().enumerate().take(types.len()) {
+                        if j != i {
+                            *f = Value::Void;
+                        }
+                    }
+                }
+            }
+            v = at_mut(v, &[i]);
+        }
+    }
+
+    /// Whether `path` goes through a union.
+    fn in_union(&self, s: &Slot, path: &[usize]) -> bool {
+        let data = s.borrow();
+        !self.info.unions.is_empty() && (0..path.len()).any(|n| matches!(at(&data, &path[..n]), Value::Struct(name, _) if self.info.unions.contains_key(&**name)))
+    }
+
+    /// Reads field `index` of a union.
+    fn union_read(&self, name: &str, fields: &[Value], index: usize, span: &Span) -> RResult<Value> {
+        if !has_empty(&fields[index]) {
+            return Ok(fields[index].clone());
+        }
+        if let Some((_, v)) = self.union_bits(name, fields, index, span) {
+            return v;
+        }
+        if (0..self.info.unions[name].len()).any(|j| j != index && !has_empty(&fields[j]) && !matches!(&fields[j], Value::Struct(_, f) if f.is_empty())) {
+            let mut d = runtime_error(span, "another field of this union was written last");
+            d.label("the interpreter has no real memory, so it cannot read these bytes as another type");
+            d.help("this works only in a compiled program (`flint build`); in the interpreter only numbers of the same size can be read as each other");
+            return Err(d);
+        }
+        Err(no_value(span))
     }
 
     /// Location of a place (`x`, `p.x`, `a[i]`); through a borrow it is the borrowed data.
@@ -1785,14 +1967,20 @@ impl<'a> Interpreter<'a> {
         }
         let key = self.eval(index)?;
         let key = if is_fresh(&index.0) { self.lend_temp(key) } else { key };
+        let mut tuple_env = None;
         let name: Rc<str> = match deref(this.clone()) {
             Value::Struct(name, _) => name,
             Value::Enum(e, ..) => Rc::from(e.name.as_str()),
-            v => builtin_name(&v).expect("checker guarantees a struct, an enum or a built-in type"),
+            v @ Value::Tuple(_) => {
+                let (owner, env) = self.tuple_impl(&v, &(method.clone(), index.1.clone()))?.expect("checker guarantees the impl");
+                tuple_env = Some(env);
+                owner
+            }
+            v => builtin_name(&v).expect("checker guarantees a struct, an enum, a tuple or a built-in type"),
         };
         let k = format!("{name}::{method}");
         let f = *self.funcs.get(k.as_str()).expect("checker guarantees the indexer");
-        self.next_env = self.env_of_this(&k, &this);
+        self.next_env = tuple_env.or_else(|| self.env_of_this(&k, &this));
         Ok(match self.call_func(f, Some(this), vec![key], &index.1)? {
             Value::Ref(s, path) => (s, path),
             v => (slot(v), Vec::new()),
@@ -1800,7 +1988,142 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The type name of a built-in value whose `impl` has `method` (`impl Twice for i32`).
-    fn impl_of_builtin(&self, v: &Value, method: &Spanned<String>) -> Option<Rc<str>> {
+    fn impl_of_builtin(&self, v: &Value, method: &Spanned<String>) -> RResult<Option<Rc<str>>> {
+        if let Value::Tuple(_) = v {
+            if let Some((owner, _)) = self.tuple_impl(v, method)? {
+                return Ok(Some(owner));
+            }
+        }
+        Ok(self.impl_of_builtin_type(v, method))
+    }
+
+    /// The name of a type by its number at run time.
+    fn rt_name(&self, id: i128) -> String {
+        let known = &self.info.rt_enums;
+        match known.get(id as usize) {
+            Some(n) => n.clone(),
+            None => self.more_types.borrow().get((id as usize).wrapping_sub(known.len())).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// The number of a type at run time by its name.
+    fn rt_number(&self, name: &str) -> i128 {
+        if let Some(i) = self.info.rt_enums.iter().position(|n| n == name) {
+            return i as i128;
+        }
+        let mut more = self.more_types.borrow_mut();
+        let i = more.iter().position(|n| n == name).unwrap_or_else(|| {
+            more.push(name.to_string());
+            more.len() - 1
+        });
+        (self.info.rt_enums.len() + i) as i128
+    }
+
+    /// The tuple type whose impl has `method` for the tuple `v` (`(A, u16)`), and the
+    /// values of its parameters. The checker says it for a known type; in generic code
+    /// the type of `T` does, or else the values in the tuple.
+    fn tuple_impl(&self, v: &Value, method: &Spanned<String>) -> RResult<Option<(Rc<str>, HashMap<String, i128>)>> {
+        let key = (method.1.start, method.1.end);
+        let has = |o: &str| {
+            let k = format!("{o}::{}", method.0);
+            self.funcs.contains_key(k.as_str()) || self.funcs.keys().any(|f| f.strip_prefix(k.as_str()).is_some_and(|r| r.starts_with('[')))
+        };
+        if let Some(t) = self.info.recv_params.get(&key).and_then(|p| self.genv.last()?.get(p)) {
+            if let Some((owner, mut env)) = self.tuple_impl_of(&self.rt_name(*t), has) {
+                env.insert("Self".to_string(), *t);
+                return Ok(Some((owner, env)));
+            }
+        }
+        let known = self.info.slice_methods.get(&key);
+        let mut found = Vec::new();
+        for (owner, shape) in &self.info.tuple_owners {
+            if known.is_some_and(|k| k != owner) || !has(owner) || found.iter().any(|(o, _): &(Rc<str>, _)| **o == **owner) {
+                continue;
+            }
+            let mut env = HashMap::new();
+            if self.value_fits(v, shape, &mut env) {
+                found.push((Rc::from(owner.as_str()), env));
+            }
+        }
+        if found.len() > 1 {
+            let list: Vec<String> = found.iter().map(|(o, _)| format!("`{o}`")).collect();
+            return Err(runtime_error(&method.1, format!("the interpreter cannot tell which impl has `{}` for this tuple: {}; the native compiler can (`flint run`)", method.0, list.join(" or "))));
+        }
+        Ok(found.pop())
+    }
+
+    /// The impl that fits the tuple type with this name, among those for which `has` holds,
+    /// and the values of its parameters.
+    fn tuple_impl_of(&self, name: &str, has: impl Fn(&str) -> bool) -> Option<(Rc<str>, HashMap<String, i128>)> {
+        self.info.tuple_owners.iter().filter(|(o, _)| has(o)).find_map(|(owner, shape)| {
+            let mut env = HashMap::new();
+            self.name_fits(name, shape, &mut env).then(|| (Rc::from(owner.as_str()), env))
+        })
+    }
+
+    /// Whether the type with this name is of the type of an impl; the values of its
+    /// parameters go to `env`.
+    fn name_fits(&self, name: &str, shape: &Shape, env: &mut HashMap<String, i128>) -> bool {
+        let name = name.trim();
+        let number = |text: &str, n: &Result<usize, String>, env: &mut HashMap<String, i128>| match (text.parse::<i128>(), n) {
+            (Ok(v), Ok(n)) => v == *n as i128,
+            (Ok(v), Err(p)) => *env.entry(p.clone()).or_insert(v) == v,
+            _ => false,
+        };
+        let all = |names: Vec<String>, shapes: &[Shape], env: &mut HashMap<String, i128>| names.len() == shapes.len() && names.iter().zip(shapes).all(|(n, s)| self.name_fits(n, s, env));
+        match shape {
+            Shape::Param(p) => {
+                let id = self.rt_number(name);
+                *env.entry(p.clone()).or_insert(id) == id
+            }
+            Shape::Tuple(shapes) => name.strip_prefix('(').and_then(|n| n.strip_suffix(')')).is_some_and(|n| all(split_top(n), shapes, env)),
+            Shape::Array(elem, len) => {
+                name.strip_suffix(']').and_then(|n| n.rsplit_once('[')).is_some_and(|(e, n)| number(n, len, env) && self.name_fits(e, elem, env))
+            }
+            Shape::Named(n, args) if args.is_empty() => name == n,
+            Shape::Named(n, args) => name.strip_prefix(n.as_str()).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).is_some_and(|r| all(split_top(r), args, env)),
+            Shape::Len(n) => number(name, n, env),
+            Shape::Address(n) => name == n,
+        }
+    }
+
+    /// Whether a value can be of the type of an impl; the values of its parameters
+    /// go to `env`. A value knows the name of its struct, not its type arguments.
+    fn value_fits(&self, v: &Value, shape: &Shape, env: &mut HashMap<String, i128>) -> bool {
+        let v = deref(v.clone());
+        match (shape, &v) {
+            (Shape::Param(n), v) => {
+                let Some(name) = self.value_type(v) else { return true };
+                let id = self.rt_number(&name);
+                *env.entry(n.clone()).or_insert(id) == id
+            }
+            (Shape::Tuple(shapes), Value::Tuple(items)) => shapes.len() == items.len() && items.iter().zip(shapes).all(|(v, s)| self.value_fits(v, s, env)),
+            (Shape::Array(elem, len), Value::Array(items)) => {
+                let n = items.len();
+                let len_ok = match len {
+                    Ok(len) => *len == n,
+                    Err(name) => *env.entry(name.clone()).or_insert(n as i128) == n as i128,
+                };
+                len_ok && items.first().is_none_or(|i| self.value_fits(i, elem, env))
+            }
+            (Shape::Address(_), Value::Ptr(_) | Value::Func(_)) => true,
+            (Shape::Named(n, _), v) => self.value_type(v).is_some_and(|t| t == *n),
+            _ => false,
+        }
+    }
+
+    /// The name of the type of a value, as far as the value knows it.
+    fn value_type(&self, v: &Value) -> Option<String> {
+        Some(match v {
+            Value::Struct(n, _) => n.to_string(),
+            Value::Enum(e, ..) => e.name.clone(),
+            Value::Tuple(items) => format!("({})", items.iter().map(|i| self.value_type(&deref(i.clone()))).collect::<Option<Vec<_>>>()?.join(", ")),
+            Value::Array(items) => format!("{}[{}]", self.value_type(&deref(items.first()?.clone()))?, items.len()),
+            v => return builtin_name(v).map(|n| n.to_string()),
+        })
+    }
+
+    fn impl_of_builtin_type(&self, v: &Value, method: &Spanned<String>) -> Option<Rc<str>> {
         let has = |n: &str| {
             let k = format!("{n}::{}", method.0);
             // A method of a generic trait is named with its arguments (`asRef[u8[]]`).
@@ -1957,17 +2280,13 @@ impl<'a> Interpreter<'a> {
             Expr::Var(name) => {
                 Ok(self.lookup(name))
             }
-            // `own a[i]` (in `unsafe`) takes the element out and leaves it `undefined`.
-            Expr::Own(inner) if matches!(inner.0, Expr::Index { .. }) => {
-                let v = self.eval(inner)?;
-                let (s, path) = self.expr_ref(inner)?;
-                *at_mut(&mut s.borrow_mut(), &path) = Value::Void;
-                Ok(v)
-            }
             // `own p.name` and `return p.name` take the field out; `p` no longer cleans it up.
             Expr::Field { .. } if self.info.moves.contains(&(span.start, span.end)) => {
                 let (s, path) = self.expr_ref(e)?;
                 let v = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), Value::Void);
+                if self.in_union(&s, &path) && has_empty(&v) {
+                    return Err(no_value(span));
+                }
                 Ok(deref(v))
             }
             // A move of a variable empties it (see `Expr::Var` above).
@@ -1979,6 +2298,7 @@ impl<'a> Interpreter<'a> {
             Expr::Own(inner) | Expr::MutOf(inner) => self.eval(inner),
             Expr::MutRef(place) => {
                 let (s, path) = self.place_ref(place)?;
+                self.union_written(&s, &path);
                 Ok(Value::Ref(s, path))
             }
             Expr::Array(items) => {
@@ -2014,7 +2334,7 @@ impl<'a> Interpreter<'a> {
                 let (s, path) = self.elem_loc(w, index)?;
                 let v = at(&s.borrow(), &path).clone();
                 if matches!(v, Value::Void) {
-                    return Err(runtime_error(span, "this element has no value yet (it is `undefined`)"));
+                    return Err(no_value(span));
                 }
                 Ok(v)
             }
@@ -2025,6 +2345,9 @@ impl<'a> Interpreter<'a> {
                 inclusive,
                 ..
             } => {
+                if self.info.ptr_slices.contains(&(base.1.start, base.1.end)) {
+                    return self.ptr_slice(base, lo, hi, *inclusive, span);
+                }
                 let (s, path, start, len) = self.view(base)?;
                 self.dollars.push(len as i128 - 1);
                 // `a..$` ends after the last element (also when there is none).
@@ -2046,8 +2369,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Value::Slice(s, path, start + l as usize, (end - l) as usize))
             }
-            // An element without a value yet (`[undefined; N]`); the checker
-            // allows it only in `unsafe`, reading it is a run-time error.
+            // The register of `out(reg) x` of `asm`.
             Expr::Undefined => Ok(Value::Void),
             Expr::Dollar => {
                 let last = *self.dollars.last().expect("checker allows `$` only inside `[ ]`");
@@ -2128,7 +2450,7 @@ impl<'a> Interpreter<'a> {
                 let (a, b) = (deref(a), deref(b));
                 // Text: `+` makes a new `String`, `==` compares the text.
                 if matches!(op, BinOp::Add | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) && (self.is_text_value(&a) || self.is_text_value(&b) || (*op == BinOp::Add && matches!(a, Value::Str(_)))) {
-                    let (x, y) = (deref(self.as_text(a)), deref(self.as_text(b)));
+                    let (x, y) = (deref(self.as_text(a)?), deref(self.as_text(b)?));
                     if let (Value::Str(x), Value::Str(y)) = (&x, &y) {
                         return match op {
                             BinOp::Add => self.new_string(format!("{x}{y}"), span),
@@ -2149,6 +2471,11 @@ impl<'a> Interpreter<'a> {
                         let c = self.call_trait_method(a, "compare", vec![b], span)?;
                         let Value::Int(c, _) = c else { unreachable!("compare returns i32") };
                         Ok(Value::Bool(compare(*op, c.cmp(&0))))
+                    }
+                    BinOp::Add | BinOp::Sub if matches!((&a, &b), (Value::Ptr(_), Value::Int(..) | Value::UInt(..))) => {
+                        let Value::Ptr(p) = a else { unreachable!() };
+                        let n = index_value(b);
+                        self.ptr_move(p, if *op == BinOp::Sub { -n } else { n }, span)
                     }
                     _ => binop(a, *op, b, span),
                 }
@@ -2231,7 +2558,8 @@ impl<'a> Interpreter<'a> {
                 let order = &self.struct_fields[name.0.as_str()];
                 let mut ordered: Vec<Value> = order
                     .iter()
-                    .map(|f| values.remove(f).expect("checker guarantees all fields"))
+                    // (a union sets one field: the others are empty)
+                    .map(|f| values.remove(f).unwrap_or(Value::Void))
                     .collect();
                 // The types of `Enum` parameters are kept after the fields.
                 if let Some(targs) = self.info.struct_targs.get(&(span.start, span.end)) {
@@ -2266,6 +2594,9 @@ impl<'a> Interpreter<'a> {
             }
             Expr::Field { .. } if self.is_borrow_site(span) => {
                 let (s, path) = self.expr_ref(e)?;
+                if self.in_union(&s, &path) && has_empty(at(&s.borrow(), &path)) {
+                    return Err(no_value(span));
+                }
                 Ok(Value::Ref(s, path))
             }
             Expr::Field { base, field } => {
@@ -2282,8 +2613,12 @@ impl<'a> Interpreter<'a> {
                     self.open_derefs(&field.1, v)?
                 };
                 let v = deref(v);
+                if matches!(v, Value::Void) {
+                    return Err(no_value(span));
+                }
                 let index = self.field_index(&v, &field.0);
                 match v {
+                    Value::Struct(name, fields) if self.info.unions.contains_key(&*name) => self.union_read(&name, &fields, index, span),
                     Value::Struct(_, mut fields) | Value::Tuple(mut fields) => Ok(fields.swap_remove(index)),
                     _ => unreachable!("checker guarantees a struct"),
                 }
@@ -2311,7 +2646,7 @@ impl<'a> Interpreter<'a> {
                         let r = if *increment { v.checked_add(1) } else { v.checked_sub(1) };
                         unsigned(r, *t, span)?
                     }
-                    Value::Ptr(p) => Self::ptr_move(p.clone(), if *increment { 1 } else { -1 }, span)?,
+                    Value::Ptr(p) => self.ptr_move(p.clone(), if *increment { 1 } else { -1 }, span)?,
                     _ => unreachable!("checker guarantees an integer"),
                 };
                 *at_mut(&mut s.borrow_mut(), &path) = new.clone();
@@ -2365,9 +2700,12 @@ impl<'a> Interpreter<'a> {
                 let v = at(&s.borrow(), &path).clone();
                 Ok(v)
             }
-            Expr::AddrOf { inner, .. } => {
+            Expr::AddrOf { mutable, inner, .. } => {
                 if is_deref_place(&inner.0) {
                     let loc = self.expr_ref(inner)?;
+                    if *mutable {
+                        self.union_written(&loc.0, &loc.1);
+                    }
                     let name = deref_root(&inner.0)
                         .and_then(|p| expr_text(&p.0))
                         .map(|n| format!("*{n}"))
@@ -2376,6 +2714,9 @@ impl<'a> Interpreter<'a> {
                 }
                 let place = expr_to_place(inner).expect("checker guarantees a place");
                 let loc = self.place_ref(&place)?;
+                if *mutable {
+                    self.union_written(&loc.0, &loc.1);
+                }
                 Ok(self.ptr_to(loc, place.root.0.as_str().into()))
             }
             Expr::PtrCast { inner, .. } => {
@@ -2385,6 +2726,19 @@ impl<'a> Interpreter<'a> {
                     Value::UInt(u, _) => u & u64::MAX as u128,
                     // `(*const u8)p` – another pointer type.
                     Value::Ptr(Ptr::Addr(a, _)) => a,
+                    // `(*mut T)p` with `p` a pointer to an array: to its first element.
+                    Value::Ptr(Ptr::Var { slot, mut path, index, off: 0, name, view: None }) if self.info.ptr_elems.contains_key(&(span.start, span.end)) => {
+                        path.extend(index.map(|i| i as usize));
+                        if let Some(s) = slot.upgrade() {
+                            let n = self.const_value(&self.info.ptr_elems[&(span.start, span.end)]);
+                            let mut data = s.borrow_mut();
+                            let v = at_mut(&mut data, &path);
+                            if matches!(v, Value::Void) {
+                                *v = Value::Array(vec![Value::Void; n as usize]);
+                            }
+                        }
+                        return Ok(Value::Ptr(Ptr::Var { slot, path, index: Some(0), off: 0, name, view: None }));
+                    }
                     Value::Ptr(Ptr::Var { slot, path, index, off, name, view }) => {
                         let view = match (self.info.ptr_retypes.get(&(span.start, span.end)), view) {
                             (None, v) => v,
@@ -2433,7 +2787,7 @@ impl<'a> Interpreter<'a> {
                     }
                     if name == "panic" && self.find_slot(name).is_none() {
                         let v = self.eval(&args[0])?;
-                        let Value::Str(msg) = deref(self.as_text(v)) else { unreachable!("checker guarantees a string") };
+                        let Value::Str(msg) = deref(self.as_text(v)?) else { unreachable!("checker guarantees a string") };
                         let mut d = runtime_error(span, format!("panic: {msg}"));
                         d.label("the program stopped here");
                         return Err(d);
@@ -2446,8 +2800,23 @@ impl<'a> Interpreter<'a> {
                         return Ok(Value::Result(name == "Ok", Box::new(v)));
                     }
                 }
+                let direct = match &callee.0 {
+                    Expr::Var(name) => self.find_slot(name).is_none(),
+                    Expr::Path { .. } | Expr::GenericFn { .. } => true,
+                    _ => false,
+                };
                 let target = self.eval(callee)?;
-                let v = self.call_value(target, None, args, span)?;
+                let named = match &target {
+                    Value::Func(FnRef::Named(n)) if !direct => self.funcs.get(n.as_str()).copied().filter(|f| f.track_caller),
+                    _ => None,
+                };
+                let v = self.call_value(target, None, args, span).map_err(|mut d| {
+                    // A `#[trackCaller]` function called as a value reports itself (as in Rust).
+                    if let Some(f) = named.filter(|_| d.span == *span) {
+                        d.span = f.name.1.clone();
+                    }
+                    d
+                })?;
                 Ok(if self.info.value_results.contains(&(span.start, span.end)) { deref(v) } else { v })
             }
         }
@@ -2543,8 +2912,20 @@ impl<'a> Interpreter<'a> {
         }
         if let Some(param) = self.info.trait_statics.get(&(span.start, span.end)).cloned() {
             // `T::make()`: the function of the type `T` is here.
-            let id = self.genv.last().and_then(|e| e.get(&param)).copied().unwrap_or(0);
-            let tname = self.info.rt_enums[id as usize].clone();
+            let Some(id) = self.genv.last().and_then(|e| e.get(&param)).copied() else {
+                return Err(runtime_error(span, format!("the interpreter does not know the type `{param}` here; the native compiler does (`flint run`)")));
+            };
+            let tname = self.rt_name(id);
+            // `(i32, f64)::make()`: the function of the impl that fits this tuple.
+            if tname.starts_with('(') {
+                let Some((owner, env)) = self.tuple_impl_of(&tname, |o| self.funcs.contains_key(format!("{o}::{}", method.0).as_str())) else {
+                    return Err(runtime_error(span, format!("the interpreter does not know the type `{param}` = `{tname}` here; the native compiler does (`flint run`)")));
+                };
+                let f = self.funcs[format!("{owner}::{}", method.0).as_str()];
+                let values = self.eval_args(f, args)?;
+                self.next_env = Some(env);
+                return self.call_func(f, None, values, span);
+            }
             // `T[N]::default()` with `T = u8[3]`: the function of `impl<T, usize N> ... for T[N]`.
             if let Some((elem, len)) = tname.strip_suffix(']').and_then(|t| t.rsplit_once('[')) {
                 let found = self.funcs.keys().find_map(|k| {
@@ -2570,7 +2951,7 @@ impl<'a> Interpreter<'a> {
                 for (p, a) in params.iter().zip(split_top(inner)) {
                     let v = match a.parse::<i128>() {
                         Ok(n) => n,
-                        Err(_) => self.info.rt_enums.iter().position(|x| *x == a).unwrap_or(0) as i128,
+                        Err(_) => self.rt_number(a.trim()),
                     };
                     env.insert(p.clone(), v);
                 }
@@ -2612,7 +2993,7 @@ impl<'a> Interpreter<'a> {
                         Value::Struct(n, _) => n.clone(),
                         Value::Enum(e, ..) => Rc::<str>::from(e.name.as_str()),
                         // `name.trim()` on a `String`: a trait method of `string`.
-                        v => self.impl_of_builtin(v, method).or_else(|| builtin_name(v)).expect("checker guarantees a struct"),
+                        v => self.impl_of_builtin(v, method)?.or_else(|| builtin_name(v)).expect("checker guarantees a struct"),
                     };
                     (name, Some((s, path)), None)
                 }
@@ -2621,7 +3002,7 @@ impl<'a> Interpreter<'a> {
                     let name = match &v {
                         Value::Struct(n, _) => n.clone(),
                         Value::Enum(e, ..) => Rc::<str>::from(e.name.as_str()),
-                        v => self.impl_of_builtin(v, method).or_else(|| builtin_name(v)).expect("checker guarantees a struct"),
+                        v => self.impl_of_builtin(v, method)?.or_else(|| builtin_name(v)).expect("checker guarantees a struct"),
                     };
                     (name, None, Some(v))
                 }
@@ -2642,27 +3023,29 @@ impl<'a> Interpreter<'a> {
             let (s, path) = self.expr_ref(recv)?;
             let found = match at(&s.borrow(), &path) {
                 Value::Struct(n, _) => Ok(n.clone()),
-                v @ Value::Enum(e, ..) if self.own_method(v, &method.0) => Ok(Rc::<str>::from(e.name.as_str())),
+                v @ Value::Enum(e, ..) if self.own_method(v, &method.0) || self.blanket_has(&method.0) => Ok(Rc::<str>::from(e.name.as_str())),
                 other => Err(deref(other.clone())),
             };
             match found {
                 Ok(name) => (name, Some((s, path)), None),
                 // `x.twice()` with `impl Twice for i32`.
-                Err(v) if self.impl_of_builtin(&v, method).is_some() => (self.impl_of_builtin(&v, method).unwrap(), Some((s, path)), None),
-                // A method of a blanket impl (`impl<T> Borrow<T> for T`) on a built-in type.
-                Err(v) if self.blanket_has(&method.0) && builtin_name(&v).is_some() => (builtin_name(&v).unwrap(), Some((s, path)), None),
-                // A built-in type in generic code (`a.compare(b)` with `T` = `i32`).
-                Err(v) => return self.builtin_trait_call(v, method, args, span),
+                Err(v) => match self.impl_of_builtin(&v, method)? {
+                    Some(name) => (name, Some((s, path)), None),
+                    // A method of a blanket impl (`impl<T> Borrow<T> for T`) on a built-in type.
+                    None if self.blanket_has(&method.0) && self.value_type(&v).is_some() => (Rc::from(self.value_type(&v).unwrap()), Some((s, path)), None),
+                    // A built-in type in generic code (`a.compare(b)` with `T` = `i32`).
+                    None => return self.builtin_trait_call(v, method, args, span),
+                },
             }
         } else {
             let raw = self.eval(recv)?;
             let v = deref(raw.clone());
             let name = match &v {
                 Value::Struct(n, _) => n.clone(),
-                Value::Enum(e, ..) if self.own_method(&v, &method.0) => Rc::<str>::from(e.name.as_str()),
-                _ => match self.impl_of_builtin(&v, method) {
+                Value::Enum(e, ..) if self.own_method(&v, &method.0) || self.blanket_has(&method.0) => Rc::<str>::from(e.name.as_str()),
+                _ => match self.impl_of_builtin(&v, method)? {
                     Some(n) => n,
-                    None if self.blanket_has(&method.0) && builtin_name(&v).is_some() => builtin_name(&v).unwrap(),
+                    None if self.blanket_has(&method.0) && self.value_type(&v).is_some() => Rc::from(self.value_type(&v).unwrap()),
                     None => return self.builtin_trait_call(v, method, args, span),
                 },
             };
@@ -2730,8 +3113,19 @@ impl<'a> Interpreter<'a> {
             (false, None, Some(v)) => v,
             _ => unreachable!("checker guarantees a valid receiver"),
         };
+        let tuple = match deref(this.clone()) {
+            v @ Value::Tuple(_) => self.tuple_impl(&v, method)?,
+            _ => None,
+        };
         let values = self.eval_args(f, args)?;
         if let Some(env) = self.env_of_this(&key, &this) {
+            self.next_env.get_or_insert_with(HashMap::new).extend(env);
+        }
+        if let Some((_, env)) = tuple {
+            // The parameters of `impl<A, B> ... for (A, B)`, where the call does not know them.
+            let known = self.info.generic_args.get(&(span.start, span.end)).cloned().unwrap_or_default();
+            let has = |c: &Self, n: &str| known.iter().any(|(k, a)| k == n && c.knows_arg(a));
+            let env: Vec<_> = env.into_iter().filter(|(n, _)| !has(self, n)).collect();
             self.next_env.get_or_insert_with(HashMap::new).extend(env);
         }
         self.call_func(f, Some(this), values, span)
@@ -2801,8 +3195,8 @@ impl<'a> Interpreter<'a> {
             let mut hint = hint.clone();
             if let Some(env) = self.genv.last() {
                 for (n, id) in env {
-                    if let Some(t) = self.info.rt_enums.get(*id as usize) {
-                        hint = replace_word(&hint, n, t);
+                    if *id >= 0 && (*id as usize) < self.info.rt_enums.len() + self.more_types.borrow().len() {
+                        hint = replace_word(&hint, n, &self.rt_name(*id));
                     }
                 }
             }
@@ -2858,7 +3252,7 @@ impl<'a> Interpreter<'a> {
     fn show(&mut self, v: Value, span: &Span) -> RResult<Value> {
         Ok(match v {
             Value::Ref(..) => return self.show(deref(v), span),
-            Value::Struct(..) if self.is_text_value(&v) => self.as_text(v),
+            Value::Struct(..) if self.is_text_value(&v) => self.as_text(v)?,
             Value::Struct(..) => self.write_text(v, span)?,
             Value::Tuple(items) if items.iter().any(has_struct) => {
                 let mut out = Vec::new();
@@ -3029,7 +3423,7 @@ impl<'a> Interpreter<'a> {
                     _ => unreachable!(),
                 };
                 let msg = match args.first() {
-                    Some(a) => match deref(self.eval(a).map(|v| self.as_text(v))?) {
+                    Some(a) => match deref(self.eval(a).and_then(|v| self.as_text(v))?) {
                         Value::Str(m) => format!("panic: {m} ({problem})"),
                         _ => unreachable!("checker guarantees a string"),
                     },
@@ -3238,11 +3632,6 @@ fn binop(a: Value, op: BinOp, b: Value, span: &Span) -> RResult<Value> {
             Add => Ok(Value::Str(x + &y)),
             _ => Ok(Value::Bool(compare(op, x.cmp(&y)))),
         },
-        (Value::Ptr(p), Value::Int(n, _)) => Interpreter::ptr_move(p, if op == Sub { -n } else { n }, span),
-        (Value::Ptr(p), Value::UInt(n, _)) => {
-            let n = n.min(i128::MAX as u128) as i128;
-            Interpreter::ptr_move(p, if op == Sub { -n } else { n }, span)
-        }
         (a @ Value::Tuple(_), b @ Value::Tuple(_))
         | (a @ Value::Array(_), b @ Value::Array(_))
         | (a @ Value::Enum(..), b @ Value::Enum(..))
@@ -3337,10 +3726,15 @@ fn follow_ref(s: Slot, path: Vec<usize>) -> (Slot, Vec<usize>) {
 /// The name of the type of a built-in value, as an `impl ... for` names it.
 /// `text` with the name `from` replaced by `to` where it stands as a whole word.
 fn replace_word(text: &str, from: &str, to: &str) -> String {
+    replace_words(text, |w| (w == from).then_some(to))
+}
+
+/// `text` with the whole words for which `new` gives a text replaced by it.
+fn replace_words<'t>(text: &str, new: impl Fn(&str) -> Option<&'t str>) -> String {
     let mut out = String::new();
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
-        out.push_str(if word == from { to } else { word.as_str() });
+        out.push_str(new(word).unwrap_or(word));
         word.clear();
     };
     for c in text.chars() {
@@ -3439,7 +3833,7 @@ impl Interpreter<'_> {
 
     fn text_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
         if name == "textBytes" {
-            let v = deref(self.as_text(args.into_iter().next().expect("checker guarantees the text")));
+            let v = deref(self.as_text(args.into_iter().next().expect("checker guarantees the text"))?);
             let Value::Str(text) = v else { unreachable!("checker guarantees a string") };
             let items: Vec<Value> = text.bytes().map(|b| Value::UInt(b as u128, Type::U8)).collect();
             let n = items.len();
@@ -3455,7 +3849,11 @@ impl Interpreter<'_> {
             let bytes: Vec<u8> = items.into_iter().map(|b| index_value(deref(b)) as u8).collect();
             return Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()));
         }
-        let mut args = args.into_iter().map(|v| deref(self.as_text(v)));
+        let mut texts = Vec::new();
+        for v in args {
+            texts.push(deref(self.as_text(v)?));
+        }
+        let mut args = texts.into_iter();
         let Some(Value::Str(text)) = args.next() else { unreachable!("checker guarantees a string") };
         let len = text.len() as i128;
         let mut num = || index_value(args.next().expect("checker guarantees the arguments"));
@@ -3536,8 +3934,8 @@ fn split_top(text: &str) -> Vec<String> {
     let mut cur = String::new();
     for c in text.chars() {
         match c {
-            '<' | '[' => depth += 1,
-            '>' | ']' => depth -= 1,
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth -= 1,
             ',' if depth == 0 => {
                 out.push(std::mem::take(&mut cur));
                 continue;

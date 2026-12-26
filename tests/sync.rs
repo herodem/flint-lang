@@ -635,7 +635,7 @@ void fn main() {
 "#);
     assert_eq!(out, "2\n5\n7\ntrue\n9\n");
     let err = check_err("void fn main() { mut x := 1; atomicAdd(&mut x, 1, Ordering::SeqCst); }");
-    assert!(err.contains("`atomicAdd` works on memory through a pointer, so it can be called only inside `unsafe { }`"), "{err}");
+    assert!(err.contains("is an `unsafe fn`, so it can be called only inside `unsafe { }`"), "{err}");
     let err = check_err("extern i32 fn magic<T>(T x);\nvoid fn main() { }");
     assert!(err.contains("only in the standard library"), "{err}");
 }

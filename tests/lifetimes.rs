@@ -409,3 +409,238 @@ fn lifetime_mistakes() {
     let out = run_ok("void fn main() { mut 'a string s = \"x\"; c := 'a'; println(\"{0}\", s); println(\"{0}\", c); }");
     assert_eq!(out, "x\na\n");
 }
+
+/// Whatever way borrowed text gets into a value, the value remembers what it
+/// borrows: every function here changes `s` while something still shows its text.
+#[test]
+fn stored_values_remember_what_they_borrow() {
+    let src = r#"
+use std::heap::{Box, List, HashMap};
+use std::mem;
+struct Tok { string t; }
+struct Two { Tok a; i32 n; }
+impl Tok { own Tok fn same(own this) { return this; } }
+own Tok fn mk(string s) { return Tok { t = s }; }
+void fn t0() {
+    mut s := own String::from("abc"); x := own Tok { t = s };
+    s.append("!");
+    println("{0}", x.t);
+}
+void fn t1() {
+    mut s := own String::from("abc"); mut v := own List<Tok>::new(); v.push(own Tok { t = s });
+    s.append("!");
+    println("{0}", v[0].t);
+}
+void fn t2() {
+    mut s := own String::from("abc"); x := own Two { a = Tok { t = s }, n = 1 };
+    s.append("!");
+    println("{0}", x.a.t);
+}
+void fn t3() {
+    mut s := own String::from("abc"); x := own Box::new(own Tok { t = s });
+    s.append("!");
+    println("{0}", x.t);
+}
+void fn t4() {
+    mut s := own String::from("abc"); mut v := own List<Option<string>>::new(); v.push(Some(s));
+    s.append("!");
+    println("{0}", v.len());
+}
+void fn t5() {
+    mut s := own String::from("abc"); mut v := own List<List<Tok>>::new(); v.push(own List<Tok>::new()); v[0].push(own Tok { t = s });
+    s.append("!");
+    println("{0}", v[0][0].t);
+}
+void fn t6() {
+    mut s := own String::from("abc"); mut v := own HashMap<i32, Tok>::new(); v.insert(1, own Tok { t = s });
+    s.append("!");
+    println("{0}", v.len());
+}
+void fn t7() {
+    mut s := own String::from("abc"); mut v := own HashMap<i32, List<string>>::new(); v.entry(1).orInsert(own List<string>::new()).push(s);
+    s.append("!");
+    println("{0}", v.len());
+}
+void fn t8() {
+    mut s := own String::from("abc"); mut v := own List<List<string>>::new(); v.push(own List<string>::new()); v.getMut(0).unwrap().push(s);
+    s.append("!");
+    println("{0}", v[0][0]);
+}
+void fn t9() {
+    mut s := own String::from("abc"); mut v := own Box::new(own List<string>::new()); (*v).push(s);
+    s.append("!");
+    println("{0}", v[0]);
+}
+void fn t10() {
+    mut s := own String::from("abc"); mut v := own Box::new(own Tok { t = "a" }); *v = Tok { t = s };
+    s.append("!");
+    println("{0}", v.t);
+}
+void fn t11() {
+    mut s := own String::from("abc"); mut v := own List<Tok>::new(); v.push(own Tok { t = "a" }); v[0] = own Tok { t = s };
+    s.append("!");
+    println("{0}", v[0].t);
+}
+void fn t12() {
+    mut s := own String::from("abc"); mut v := own [Tok { t = "a" }, Tok { t = s }];
+    s.append("!");
+    println("{0}", v[1].t);
+}
+void fn t13() {
+    mut s := own String::from("abc"); mut v := own List<string>::new(); mut w := own List<string>::new(); w.push(s); mem::swap(mut v, mut w);
+    s.append("!");
+    println("{0}", v[0]);
+}
+void fn t14() {
+    mut s := own String::from("abc"); mut v := own Tok { t = "a" }; old := own mem::replace(mut v, own Tok { t = s });
+    s.append("!");
+    println("{0}", v.t);
+}
+void fn t15() {
+    mut s := own String::from("abc"); x := own Tok { t = s }; y := own x.same();
+    s.append("!");
+    println("{0}", y.t);
+}
+void fn t16() {
+    mut s := own String::from("abc"); y := own mk(s).same();
+    s.append("!");
+    println("{0}", y.t);
+}
+void fn t17() {
+    mut s := own String::from("abc"); y := own (Tok { t = s }).same();
+    s.append("!");
+    println("{0}", y.t);
+}
+void fn t18() {
+    mut s := own String::from("abc"); b := own Box::new(own Tok { t = s }); y := own b.take();
+    s.append("!");
+    println("{0}", y.t);
+}
+void fn t19() {
+    mut s := own String::from("abc"); mut l := own List<Tok>::new(); l.push(own Tok { t = s }); mut k := own List<string>::new(); foreach (w in l) { k.push(w.t); }
+    s.append("!");
+    println("{0}", k[0]);
+}
+void fn t20() {
+    mut s := own String::from("abc"); mut l := own List<Tok>::new(); l.push(own Tok { t = s }); mut k := own List<Tok>::new(); foreach (w in l) { k.push(own w.copy()); }
+    s.append("!");
+    println("{0}", k[0].t);
+}
+void fn main() { }
+"#;
+    let (ok, _, err) = flint("check", src);
+    assert!(!ok);
+    assert_eq!(err.matches("Error:").count(), 21, "{err}");
+    assert_eq!(err.matches("cannot lend `s` for changing because it is borrowed").count(), 21, "{err}");
+    // A struct in a struct that keeps a borrow of a struct.
+    check_err(
+        "struct Pl { i32 x; }\nstruct Ho { 'a Pl p; }\nstruct Du { Ho h; i32 n; }\nvoid fn main() { mut s := own Pl { x = 1 }; v := own Du { h = Ho { p = s }, n = 2 }; s.x = 23; println(\"{0}\", v.h.p.x); }",
+        &["cannot change `s` because it is borrowed"],
+    );
+    check_err(
+        "struct Tok { string t; }\nown Tok fn f() { s := own String::from(\"abc\"); return Tok { t = s }; }\nvoid fn main() { }",
+        &["cannot return a borrow of the local variable `s`"],
+    );
+}
+
+/// The borrow ends with the last use, and text of the caller can be stored and returned.
+#[test]
+fn stored_borrows_end_with_the_last_use() {
+    let out = run_both(
+        r#"
+use std::heap::List;
+struct Tok { string t; }
+own List<Tok> fn words(string text) {
+    mut out := own List<Tok>::new();
+    mut rest := text;
+    while (true) {
+        match (rest.find(" ")) {
+            Some(i) => { out.push(own Tok { t = rest[0..<i] }); rest = rest[i + 1..$]; }
+            None => { out.push(own Tok { t = rest }); return out; }
+        }
+    }
+    return out;
+}
+void fn main() {
+    mut s := own String::from("a bc d");
+    ws := own words(s);
+    foreach (w in ws) { println("{0}", w.t); }
+    mut v := own List<Tok>::new();
+    v.push(own Tok { t = s });
+    println("{0}", v[0].t);
+    s.append("!");
+    println("{0}", s);
+}
+"#,
+    );
+    assert_eq!(out, "a\nbc\nd\na bc d\na bc d!\n");
+}
+
+/// `t.trim()` on a `String` is a method of the `string` it lends: the result borrows `t`.
+#[test]
+fn text_from_a_method_reached_through_deref_borrows_the_owner() {
+    let src = r#"
+use std::heap::List;
+struct Tok { string t; }
+void fn t0() {
+    mut t := own String::from(" abc "); s := t.trim();
+    t.append("!");
+    println("{0}", s);
+}
+void fn t1() {
+    mut t := own String::from(" abc "); string s = t.trim();
+    t.append("!");
+    println("{0}", s);
+}
+void fn t2() {
+    mut t := own String::from(" abc "); s := t.get(0..2).unwrap();
+    t.append("!");
+    println("{0}", s);
+}
+void fn t3() {
+    mut t := own String::from(" abc "); s := t.bytes();
+    t.append("!");
+    println("{0}", s.len);
+}
+void fn t4() {
+    mut t := own String::from(" abc "); s, r := t.splitAt(2);
+    t.append("!");
+    println("{0}", r);
+}
+void fn t5() {
+    mut t := own String::from(" abc "); s := t.trim().trimEnd();
+    t.append("!");
+    println("{0}", s);
+}
+void fn t6() {
+    mut t := own String::from(" abc "); mut v := own List<Tok>::new(); v.push(own Tok { t = t.trim() });
+    t.append("!");
+    println("{0}", v.len());
+}
+void fn t7() {
+    mut t := own String::from(" abc "); s := t.trim().bytes()[0..<2];
+    t.append("!");
+    println("{0}", s.len);
+}
+void fn main() { }
+"#;
+    let (ok, _, err) = flint("check", src);
+    assert!(!ok);
+    assert_eq!(err.matches("Error:").count(), 8, "{err}");
+    assert_eq!(err.matches("cannot lend `t` for changing because it is borrowed").count(), 8, "{err}");
+    check_err("string fn f() { t := own String::from(\"a\"); return t.trim(); }\nvoid fn main() { }", &["cannot return text borrowed from the local variable `t`"]);
+    check_err("void fn main() { s := (own String::from(\"a\")).trim(); println(\"{0}\", s); }", &["a borrow of it is kept"]);
+    let out = run_both(
+        r#"
+void fn main() {
+    mut t := own String::from(" 12 ");
+    n := i32::parse(t.trim()).or(0);
+    c := own String::from(t.trim());
+    t.append("!");
+    t = own String::from(t.trim());
+    println("{0} {1} {2}", n, c, t);
+}
+"#,
+    );
+    assert_eq!(out, "12 12 12 !\n");
+}

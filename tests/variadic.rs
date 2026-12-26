@@ -340,3 +340,22 @@ void fn main() {
 "#);
     assert_eq!(out, "show a\ndrop a\nb\ndrop b\n");
 }
+
+/// `try` of a struct or an `Option` as a value of `...`.
+#[test]
+fn try_as_an_argument() {
+    let out = run_ok(
+        r#"
+copy struct D { i32 x; }
+impl Printable for D { void fn write(this, mut Writer out) { out.format("D{0}", this.x); } }
+Result<D, string> fn one() { return Ok(D { x = 1 }); }
+Result<Option<D>, string> fn maybe() { return Ok(Some(D { x = 2 })); }
+Result<void, string> fn all() {
+    println("{0} {1}", try one(), try maybe());
+    return Ok();
+}
+void fn main() { all().unwrap(); }
+"#,
+    );
+    assert_eq!(out, "D1 Some(D2)\n");
+}

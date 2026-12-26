@@ -341,7 +341,7 @@ fn list_errors() {
     assert!(err.contains("index 2 is out of bounds"), "{err}");
     let err = run_err("use std::heap::List;\nvoid fn main() { mut l := own List<i32>::new(); l.remove(0); }\n");
     assert!(err.contains("List::remove: index 0 is out of bounds (length 0)"), "{err}");
-    let err = run_err("use std::heap::List;\nvoid fn main() { l := own List<i32>::new(); println(\"{0}\", l.block); }\n");
+    let err = run_err("use std::heap::List;\nvoid fn main() { l := own List<i32>::new(); println(\"{0}\", l.count); }\n");
     assert!(err.contains("private"), "{err}");
 }
 
@@ -465,7 +465,7 @@ fn old_module_names_and_extern() {
     let err = run_err("use std::collections::List;\nvoid fn main() { }\n");
     assert!(err.contains("`std::collections` was split into `std::heapless` and `std::heap`"), "{err}");
     let err = run_err("struct A { i32 x; }\nimpl A { extern i32 fn f(this); }\nvoid fn main() { }\n");
-    assert!(err.contains("`extern` methods are only for the standard library for now"), "{err}");
+    assert!(err.contains("a method cannot be `extern`"), "{err}");
     let err = run_err("struct A { i32 x; }\nimpl A { i32 fn f(this); }\nvoid fn main() { }\n");
     assert!(err.contains("method `f` needs a body"), "{err}");
 }

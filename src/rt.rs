@@ -45,7 +45,7 @@ impl Interpreter<'_> {
                 Value::Void
             }
             "flint_term_write" => {
-                if let Value::Str(s) = deref(self.as_text(args[0].clone())) {
+                if let Value::Str(s) = deref(args[0].clone()) {
                     let _ = out.write_all(s.as_bytes());
                 }
                 Value::Void

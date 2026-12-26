@@ -235,6 +235,7 @@ fn main() -> ExitCode {
         }
     }
     modules::NO_HEAP.store(no_heap, std::sync::atomic::Ordering::Relaxed);
+    modules::HEAP_SIZES.store(heap.stats || heap.limit.is_some(), std::sync::atomic::Ordering::Relaxed);
 
     let from_stdin = file.as_os_str() == "-";
     let read = if from_stdin {

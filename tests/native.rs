@@ -77,15 +77,15 @@ fn modules_and_incremental_rebuild() {
     ]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.hash, std.sync;"), "{out}");
+    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync;"), "{out}");
     assert_eq!(run(&dir).1, "main\nhello\n");
 
     // Nothing changed: nothing is compiled again.
-    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.hash, std.sync"));
+    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync"));
 
     // Only the body of `greet` changed: only `greet` is compiled again.
     std::fs::write(dir.join("greet.fl"), "pub void fn hello() { println(\"hi\"); }\n").unwrap();
-    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.hash, std.sync"));
+    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync"));
     assert_eq!(run(&dir).1, "main\nhi\n");
 
     // The interface of `greet` changed: `main`, which uses it, is compiled too.
@@ -403,6 +403,35 @@ fn release_build_works() {
     assert_eq!(run_native(&dir), (0, "285\n".to_string()));
 }
 
+/// In `--release` the small functions of other modules are given to the code that calls them:
+/// private items, `static` and `#[trackCaller]` still work, and an edit of the module is seen.
+#[test]
+fn release_inlines_small_functions_of_other_modules() {
+    if !have_clang() {
+        return;
+    }
+    let lib = "static mut i32 hits = 0;\n\
+        const i32 BASE = 40;\n\
+        i32 fn hidden(i32 x) { return x + BASE; }\n\
+        pub i32 fn small(i32 x) { unsafe { hits += 1; } return hidden(x); }\n\
+        pub i32 fn count() { unsafe { return hits; } }\n\
+        #[trackCaller]\n\
+        pub void fn need(bool b) { if (!b) { panic(\"need\"); } }\n";
+    let main = "use lib;\n\
+        void fn main() {\n\
+            println(\"{0} {1} {2}\", lib::small(2), lib::small(3), lib::count());\n\
+            lib::need(lib::count() == 0);\n\
+        }\n";
+    let dir = project(&[("main.fl", main), ("lib.fl", lib)]);
+    let (_, out, err) = flint_run(&dir, &["--release"]);
+    assert_eq!(out, "42 43 2\n");
+    assert!(err.contains("panic: need (at ") && err.contains("main.fl:4:"), "{err}");
+    let ir = std::fs::read_to_string(dir.join("build").join("release").join("main.ll")).unwrap();
+    assert!(ir.contains("define available_externally "), "{ir}");
+    std::fs::write(dir.join("lib.fl"), lib.replace("BASE = 40", "BASE = 50")).unwrap();
+    assert_eq!(flint_run(&dir, &["--release"]).1, "52 53 2\n");
+}
+
 fn flint_run(dir: &Path, extra: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("run").args(extra).arg(dir.join("main.fl")).output().unwrap();
     (
@@ -583,12 +612,102 @@ fn c_headers_are_imported() {
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("check").arg(dir.join("main.fl")).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("`shapes_unit` of the C header was not imported"), "{err}");
-    assert!(err.contains("struct by value"), "{err}");
+    assert!(err.contains("struct or a union by value"), "{err}");
     // A header that does not exist.
     let dir = project(&[("main.fl", "use c \"nothere.h\";\nvoid fn main() { }\n")]);
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("check").arg(dir.join("main.fl")).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("clang could not read the header"), "{err}");
+}
+
+/// Unions of a header: also inside structs (`Event_data`) and without a name (`anon1`).
+#[test]
+fn unions_of_c_headers() {
+    if !have_clang() {
+        return;
+    }
+    let header = r#"
+typedef union { int i; float f; unsigned char bytes[4]; } Number;
+struct Point { int x; int y; };
+typedef struct Event {
+  int kind;
+  union { struct Point pos; int key; double wheel; struct { short a, b; } pair; } data;
+  union { int raw; float real; };
+  struct Named { int q; } named;
+  union { int m; } many[3];
+} Event;
+typedef union Any { Event e; struct Point *p; Number n; } Any;
+union Fwd;
+union BF { int a:3; int b; };
+void ev_fill(Event *e, Number *n);
+Number ev_byval(void);
+int fwd(union Fwd *f);
+int ev_size(void);
+int any_size(void);
+"#;
+    let code = r#"
+#include "ev.h"
+void ev_fill(Event *e, Number *n) { e->kind = 7; e->data.pos.x = 3; e->data.pos.y = 4; e->real = 1.5f; e->named.q = 9; e->many[2].m = 8; n->f = 1.0f;
+ }
+int ev_size(void) { return sizeof(Event); }
+int any_size(void) { return sizeof(Any); }
+Number ev_byval(void){Number n; n.i=1; return n;}
+int fwd(union Fwd *f) { return f == 0; }
+"#;
+    let main = r#"
+use c "ev.h";
+use std::ptr;
+use std::mem::MaybeUninit;
+void fn main() {
+    mut slot := own MaybeUninit<ev::Event>::uninit();
+    mut n := own ev::Number { i = 0 };
+    unsafe {
+        ev::ev_fill(slot.mutPtr(), &mut n);
+        e := slot.assumeInitRef();
+        println("{0} {1} {2} {3} {4} {5}", e.kind, e.data.pos.x, e.data.pos.y, e.anon1.real, e.named.q, e.many[2].m);
+        println("{0} {1} {2}", n.i, n.f, n.bytes[3]);
+        println("{0} {1} {2}", e.data.key, e.data.pair.a, e.data.pair.b);
+        println("{0}", ev::fwd(ptr::nullMut()));
+    }
+    d := own ev::Event_data { key = 5 };
+    unsafe { println("{0}", d.key); }
+    unsafe { p := slot.mutPtr(); println("{0}", (usize)(p + 1) - (usize)p == (usize)ev::ev_size()); mut a := own ev::Any { p = ptr::nullMut() }; q := &raw mut a; println("{0}", (usize)(q + 1) - (usize)q == (usize)ev::any_size()); }
+}
+"#;
+    let dir = project(&[("main.fl", main), ("ev.h", header), ("ev.c", code)]);
+    let lib = dir.join("ev.c").to_string_lossy().to_string();
+    let (code, out, err) = flint_run(&dir, &["--link", &lib]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "7 3 4 1.5 9 8\n1065353216 1 63\n3 3 0\n1\n5\ntrue\ntrue\n");
+    let text = std::fs::read_to_string(dir.join("build").join("c").join("ev.fl")).unwrap();
+    assert!(text.contains("pub extern \"C\" union Event_data {"), "{text}");
+    assert!(text.contains("pub extern \"C\" struct BF { } // fields not usable"), "{text}");
+    assert!(text.contains("skipped: ev_byval: it takes or returns a struct or a union by value"), "{text}");
+}
+
+/// The size of a union is known on every target: a pointer has 4 bytes on a 32-bit one.
+#[test]
+fn unions_on_a_32_bit_target() {
+    let riscv = Command::new("clang").args(["--print-targets"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("riscv32")).unwrap_or(false);
+    if !riscv {
+        return;
+    }
+    let dir = project(&[(
+        "main.fl",
+        "#![noStd]\n#![noMain]\nunion U { *mut i32 p; i32 n; }\nunion W { u8[5] b; u16 c; }\nstruct A { U u; W w; u64 d; }\n\
+         static mut A G = A { u = U { n = 1 }, w = W { c = 2 }, d = 3 };\n#[panicHandler] void fn onPanic(PanicInfo info) { while (true) { } }\n\
+         #[unsafe(export)] pub extern \"C\" void fn start() { unsafe { g := &raw mut G; (*g).u.n = 5; } }\n",
+    )]);
+    // (linking needs a linker script, which this project does not have)
+    let _ = Command::new(env!("CARGO_BIN_EXE_flint")).args(["build", "main.fl", "--target", "riscv32-unknown-none-elf"]).current_dir(&dir).output().unwrap();
+    fn find(dir: &Path) -> Option<String> {
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+            let p = e.path();
+            if p.is_dir() { find(&p) } else { std::fs::read_to_string(&p).ok().filter(|t| p.extension().is_some_and(|x| x == "ll") && t.contains("@\"fl.G\" =") && !t.contains("@\"fl.G\" = external")) }
+        })
+    }
+    let ll = find(&dir.join("build")).expect("the module was compiled");
+    assert!(ll.contains("@\"fl.G\" = global { { [0 x ptr], [0 x i32], i32, [0 x i8] }, { [0 x [5 x i8]], [0 x i16], i16, [4 x i8] }, i64 }"), "{ll}");
 }
 
 /// `...` in C functions (`printf`), `ptr::null()` / `ptr::nullMut()` and `p.isNull()`.

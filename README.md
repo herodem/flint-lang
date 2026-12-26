@@ -59,7 +59,7 @@ What you can find in the language:
   a new value of a move type also shows that it gets an owner (`p := own Player { ... }`)
 - structs, enums with data, tuples, `match`, `Option` / `Result` with `try`
 - generics and traits (operator traits, `Deref`, indexers `impl Index<K>`), modules with `use` / `pub`
-- a standard library (`std::heap`, `std::sync` with `Atomic`, `Mutex`, `OnceLock`, threads, `std::math`, …)
+- a standard library (`std::heap`, `std::sync` with `Atomic`, `Mutex`, `OnceLock`, threads, files, TCP/UDP sockets, `std::math`, …)
 - raw pointers and `unsafe`, calling C (`extern "C"`, `use c "file.h"`), inline `asm`
 - `#![noStd]` programs for bare-metal targets
 

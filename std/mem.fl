@@ -10,6 +10,117 @@ use std::ptr;
 pub void fn drop<T>(own T value) {
 }
 
+/// Gives the value up without ending it (Rust's `mem::forget`): its `Drop` does
+/// not run and its memory is not freed. For a value whose content was already
+/// taken over by somebody else (`ptr::read`).
+pub void fn forget<T>(own T value) {
+    kept := own ManuallyDrop<T> { value = own value };
+}
+
+/// A value that is not cleaned up by itself (Rust's `ManuallyDrop`): its `Drop`
+/// does not run when the `ManuallyDrop` ends. The value inside is used directly
+/// (`m.name`, `m.push(1)`, `*m`). A field of a `union` that owns something is
+/// wrapped in it.
+///
+///     mut m := own ManuallyDrop::new(own String::from("Jan"));
+///     m.append("a");
+///     s := own ManuallyDrop::intoInner(own m);     // `s` is cleaned up again
+pub struct ManuallyDrop<T> {
+    T value;
+}
+
+impl<T> NoDrop for ManuallyDrop<T> { }
+
+impl<T> ManuallyDrop<T> {
+    pub const own ManuallyDrop<T> fn new(own T value) {
+        return ManuallyDrop<T> { value = own value };
+    }
+
+    /// Takes the value out; from then on it is cleaned up as usual.
+    pub const own T fn intoInner(own ManuallyDrop<T> slot) {
+        return slot.value;
+    }
+
+    /// Cleans the value up now (Rust's `ManuallyDrop::drop`). Only inside
+    /// `unsafe`: the value must not be used or cleaned up again afterwards.
+    pub unsafe void fn dropInner(mut ManuallyDrop<T> slot) {
+        unsafe { ptr::dropInPlace(&raw mut slot.value, 1); }
+    }
+}
+
+impl<T> Deref for ManuallyDrop<T> {
+    type Target = T;
+    T fn deref(this) { return this.value; }
+}
+
+impl<T> DerefMut for ManuallyDrop<T> {
+    mut T fn derefMut(mut this) { return this.value; }
+}
+
+// The field of `MaybeUninit` that says nothing: it takes no room.
+copy struct NoValue { }
+
+/// Room for a value that may or may not be there (Rust's `MaybeUninit`). It
+/// never cleans the value up; whoever has it must know whether there is one.
+///
+///     mut slot := own MaybeUninit<String>::uninit();     // empty
+///     slot.write(own String::from("Jan"));
+///     unsafe { s := own slot.assumeInit(); }             // you vouch for the value
+///
+/// `MaybeUninit<T[N]>` is room for `N` values: `(*mut T)slot.mutPtr()` points to the first.
+pub union MaybeUninit<T> {
+    NoValue none;
+    ManuallyDrop<T> value;
+}
+
+impl<T> MaybeUninit<T> {
+    /// Room without a value.
+    pub const own MaybeUninit<T> fn uninit() {
+        return MaybeUninit<T> { none = NoValue { } };
+    }
+
+    /// Room with this value.
+    pub const own MaybeUninit<T> fn new(own T value) {
+        return MaybeUninit<T> { value = ManuallyDrop<T> { value = own value } };
+    }
+
+    /// Puts a value there. A value that was there is not cleaned up.
+    pub void fn write(mut this, own T value) {
+        this.value = own ManuallyDrop<T> { value = own value };
+    }
+
+    /// The address of the room, to read from. Only a value that is there may be read.
+    pub *const T fn ptr(this) {
+        return &raw const this.value.value;
+    }
+
+    /// The address of the room, to write to (`ptr::write`).
+    pub *mut T fn mutPtr(mut this) {
+        return &raw mut this.value.value;
+    }
+
+    /// Takes the value out. Only inside `unsafe`: the value must be there.
+    pub unsafe own T fn assumeInit(own this) {
+        unsafe { return this.value.value; }
+    }
+
+    /// Lends the value. Only inside `unsafe`: the value must be there.
+    pub unsafe T fn assumeInitRef(this) {
+        unsafe { return this.value.value; }
+    }
+
+    /// Lends the value for changing. Only inside `unsafe`: the value must be there.
+    pub unsafe mut T fn assumeInitMut(mut this) {
+        unsafe { return this.value.value; }
+    }
+
+    /// Cleans the value up where it lies. Only inside `unsafe`: the value must be
+    /// there and must not be used again.
+    pub unsafe void fn assumeInitDrop(mut this) {
+        unsafe { ptr::dropInPlace(this.mutPtr(), 1); }
+    }
+}
+
 /// Exchanges the values of two places: `mem::swap(mut a, mut b);`
 pub void fn swap<T>(mut T a, mut T b) {
     unsafe {

@@ -33,12 +33,22 @@ impl Checker {
     }
 
     /// Whether `.name` is a field (or tuple element) of the type itself, without dereference.
-    pub(super) fn direct_member(&self, t: Type, name: &str) -> bool {
+    pub(super) fn direct_member(&self, t: Type, name: &Spanned<String>) -> bool {
         match t {
-            Type::Struct(sid) => self.field_ty(sid, name).is_some(),
+            Type::Struct(sid) => self.field_ty(sid, &name.0).is_some(),
             Type::Tuple(_) => self.member_of(t, name).is_some(),
             _ => false,
         }
+    }
+
+    /// `direct_member` that the code at `name` may use (not a private field of another module).
+    pub(super) fn usable_member(&self, t: Type, name: &Spanned<String>) -> bool {
+        self.direct_member(t, name) && !matches!(t, Type::Struct(sid) if self.hidden_field(sid, name))
+    }
+
+    /// Whether `t.name(...)` calls a function kept in a field of `t` itself.
+    pub(super) fn function_field(&self, t: Type, name: &Spanned<String>) -> bool {
+        self.usable_member(t, name) && matches!(t, Type::Struct(sid) if self.field_ty(sid, &name.0).is_some_and(|f| matches!(f.base, Type::Func(_))))
     }
 
     /// Opens `t` with `deref()` until `found` says yes; records the calls for
@@ -129,7 +139,7 @@ impl Checker {
     /// A method that only the value inside a wrapper has (`b.heal(5)` on a
     /// `Box<Player>`): the type that has it, with the `deref` calls recorded.
     pub(super) fn deref_for_method(&mut self, t: Type, method: &Spanned<String>) -> Option<Type> {
-        let has = |c: &Self, t: Type| c.method_at(t, &method.0).is_some() || c.own_variant(t, &method.0).is_some();
+        let has = |c: &Self, t: Type| (c.method_at(t, &method.0).is_some() || c.own_variant(t, &method.0).is_some()) && !c.hidden_method(t, method);
         let mut cur = t;
         let mut inner = None;
         for _ in 0..MAX_DEREFS {
@@ -183,6 +193,23 @@ impl Checker {
                     }
                 }
             }
+        }
+    }
+
+    /// Records the `deref` calls on the way to the place a method is called on
+    /// (`b.pos.move()` on a `Box<Player>`: `pos` is a field of the value inside).
+    pub(super) fn record_field_derefs(&mut self, e: &Expr, write: bool) {
+        match e {
+            Expr::Index { base, .. } => self.record_field_derefs(&base.0, write),
+            Expr::Field { base, field } => {
+                self.record_field_derefs(&base.0, write);
+                if let Some(p) = self.expr_place(&base.0) {
+                    let old = std::mem::replace(&mut self.deref_write, write);
+                    self.member_or_err(Ty::value(p.ty.base), field);
+                    self.deref_write = old;
+                }
+            }
+            _ => {}
         }
     }
 

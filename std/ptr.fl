@@ -20,9 +20,22 @@ pub const *mut T fn nullMut<T>() {
 /// place still holds the same value, so exactly one of the two may be used
 /// or cleaned up afterwards (write another value there with `ptr::write`, or
 /// forget the copy). Only inside `unsafe`; `p` must point to a live value.
-pub extern own T fn read<T>(*const T p);
+pub unsafe extern own T fn read<T>(*const T p);
 
 /// Puts `value` at `p` without cleaning up what was there (Rust's
 /// `ptr::write`): the old value is not dropped, so read it out first or the
 /// place must be empty. Only inside `unsafe`.
-pub extern void fn write<T>(*mut T p, own T value);
+pub unsafe extern void fn write<T>(*mut T p, own T value);
+
+/// Copies `count` values from `from` to `to`, bit by bit (Rust's `ptr::copy`):
+/// nothing is cleaned up and the places may overlap (moving the values of an
+/// array by one). As with `read`, only one of the two copies may be used or
+/// cleaned up afterwards. Only inside `unsafe`; both places must have room
+/// for `count` values.
+pub unsafe extern void fn copy<T>(*const T from, *mut T to, usize count);
+
+/// Cleans up `count` values where they lie (Rust's `ptr::drop_in_place` of a
+/// slice): their `Drop` runs, but the places are not given back. The values must
+/// not be used or cleaned up again afterwards. It does nothing for types that
+/// need no cleaning up. Only inside `unsafe`; the places must hold values.
+pub unsafe extern void fn dropInPlace<T>(*mut T p, usize count);

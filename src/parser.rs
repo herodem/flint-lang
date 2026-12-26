@@ -628,6 +628,8 @@ where
         .map_with_span(|((ret, params), body), span| {
             Expr::Lambda(Box::new(Func {
                 is_const: false,
+                is_unsafe: false,
+                track_caller: false,
                 c_abi: false,
                 intrinsic: false,
             variadic: false,
@@ -1869,6 +1871,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
     // `ret fn name<T>(params) where T : Trait { body }`
     let func = const_kw()
         .or_not()
+        .then(just(Token::Unsafe).or_not())
         .then(type_expr())
         .then_ignore(just(Token::Fn))
         // a function may be called `copy` (`fs::copy`), though `copy` is a keyword
@@ -1877,8 +1880,10 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(params())
         .then(where_clauses())
         .then(block.clone().labelled("function body"))
-        .map(|((((((c, ret), name), generics), params), wheres), body)| Func {
+        .map(|(((((((c, u), ret), name), generics), params), wheres), body)| Func {
             is_const: c.is_some(),
+            is_unsafe: u.is_some(),
+            track_caller: false,
             c_abi: false,
             intrinsic: false,
             variadic: false,
@@ -1910,8 +1915,11 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         })
         .labelled("parameters");
     // `extern "C" ret fn name(params) { body }` – a Flint function C can call.
-    let c_func = extern_c()
-        .ignore_then(type_expr())
+    let c_func = just(Token::Unsafe)
+        .map_with_span(|_, span: Span| span)
+        .or_not()
+        .then_ignore(extern_c())
+        .then(type_expr())
         .then_ignore(just(Token::Fn))
         .then(ident())
         .then(c_params)
@@ -1921,14 +1929,19 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 .or(block.clone().labelled("function body").map(Some))
                 .labelled("`;` (a C function) or a body `{ ... }` (a Flint function C can call)"),
         )
-        .validate(|(((ret, name), (params, variadic)), body), span, emit| {
+        .validate(|((((u, ret), name), (params, variadic)), body), span, emit| {
             if variadic && body.is_some() {
                 emit(Simple::custom(span, "a Flint function cannot take `...`; only C functions declared without a body can"));
             }
-            (((ret, name), (params, variadic)), body)
+            if let (Some(u), None) = (&u, &body) {
+                emit(Simple::custom(u.clone(), "`unsafe` is not needed: a C function without a body is always called inside `unsafe`"));
+            }
+            ((((u, ret), name), (params, variadic)), body)
         })
-        .map(|(((ret, name), (params, variadic)), body)| Func {
+        .map(|((((u, ret), name), (params, variadic)), body)| Func {
             is_const: false,
+            is_unsafe: u.is_some(),
+            track_caller: false,
             c_abi: body.is_none(),
             intrinsic: false,
             variadic: variadic && body.is_none(),
@@ -1949,16 +1962,19 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
     // `const extern usize fn textLen(string text);` can also run when compiling.
     let intrinsic = const_kw()
         .or_not()
+        .then(just(Token::Unsafe).or_not())
         .then_ignore(just(Token::Extern))
         .then(type_expr())
         .then_ignore(just(Token::Fn))
-        .then(ident())
+        .then(ident().or(just(Token::Copy).map_with_span(|_, span| ("copy".to_string(), span))))
         .then(generic_params().or_not())
         .then(params())
         .then(where_clauses())
         .then_ignore(just(Token::Semi).labelled("`;` (an `extern` function has no body)"))
-        .map(|(((((c, ret), name), generics), params), wheres)| Func {
+        .map(|((((((c, u), ret), name), generics), params), wheres)| Func {
             is_const: c.is_some(),
+            is_unsafe: u.is_some(),
+            track_caller: false,
             c_abi: false,
             intrinsic: true,
             variadic: false,
@@ -1984,7 +2000,11 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
     let struct_decl = extern_c()
         .or_not()
         .then(just(Token::Copy).or_not())
-        .then_ignore(just(Token::Struct))
+        .then(choice((
+            just(Token::Struct).to(false),
+            // `union` is a keyword only here, so `Set::union` stays a name (like Rust).
+            filter(|t: &Token| matches!(t, Token::Ident(n) if n == "union")).to(true),
+        )))
         .then(ident())
         .then(generic_params().or_not())
         .then(where_clauses())
@@ -1993,11 +2013,13 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 .repeated()
                 .delimited_by(just(Token::LBrace), just(Token::RBrace)),
         )
-        .map(|(((((c, copy), name), generics), wheres), fields)| StructDecl {
+        .map(|((((((c, copy), union), name), generics), wheres), fields)| StructDecl {
             name,
+            union,
             copy: copy.is_some(),
             c_layout: c.is_some(),
             packed: false,
+            align: None,
             generics: generics.unwrap_or_default(),
             wheres,
             fields,
@@ -2049,6 +2071,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             copy,
             repr,
             variants,
+            align: None,
             default,
         });
 
@@ -2065,24 +2088,45 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .labelled("parameters");
     let method_head = type_expr()
         .then_ignore(just(Token::Fn))
-        .then(ident())
+        .then(ident().or(just(Token::Copy).map_with_span(|_, span| ("copy".to_string(), span))))
         .then(generic_params().or_not())
         .then(method_params)
         .then(where_clauses());
-    let method = just(Token::Pub)
-        .map_with_span(|_, span: Span| span)
-        .or_not()
+    // `#[trackCaller]`, `#[unsafe(export)]`, `#[unsafe(section(".iram1"))]`,
+    // `#[align(16)]` before an item (or a method).
+    let attr_body = ident().then(
+        select! { Token::Str(s) => AttrValue::Text(s), Token::Int(n) => AttrValue::Number(n) }
+            .delimited_by(just(Token::LParen), just(Token::RParen))
+            .or_not(),
+    );
+    let attr = just(Token::Hash)
+        .ignore_then(
+            just(Token::Unsafe)
+                .ignore_then(attr_body.clone().delimited_by(just(Token::LParen), just(Token::RParen)))
+                .map(|a| (true, a))
+                .or(attr_body.map(|a| (false, a)))
+                .delimited_by(just(Token::LBracket), just(Token::RBracket)),
+        )
+        .map_with_span(|(is_unsafe, (name, value)), span: Span| Attr { is_unsafe, name, value, span })
+        .labelled("attribute `#[...]`");
+    let method = attr
+        .clone()
+        .repeated()
+        .then(just(Token::Pub).map_with_span(|_, span: Span| span).or_not())
         .then(const_kw().or_not())
+        .then(just(Token::Unsafe).or_not())
         .then(just(Token::Extern).or_not())
         .then(method_head.clone())
         .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
-        .map(|((((pub_span, c), ext), ((((ret, name), generics), (receiver, params)), wheres)), body)| Method {
+        .map(|((((((attrs, pub_span), c), u), ext), ((((ret, name), generics), (receiver, params)), wheres)), body)| (attrs, Method {
             receiver,
             has_body: body.is_some(),
             is_extern: ext.is_some(),
             pub_span,
             func: Func {
                 is_const: c.is_some(),
+                is_unsafe: u.is_some(),
+                track_caller: false,
                 c_abi: false,
                 intrinsic: false,
             variadic: false,
@@ -2097,10 +2141,16 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 wheres,
                 body: body.unwrap_or_default(),
             },
+        }))
+        .validate(|(attrs, mut m), _span, emit| {
+            method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
+            m
         });
     // `impl Name`, `impl<T> Pair<T>`, `impl Trait for Name`, `impl<T> Trait for Pair<T>`
     // `impl AsBytes for u8[]`: a slice is named `u8[]`.
     // `impl<T, usize N> AsRef<T[]> for T[N]`: every array, named `T[N]`.
+    // `impl MyTrait for (string, u16)`: a tuple type, named by its text.
+    let tuple_target = just(Token::LParen).rewind().ignore_then(type_expr()).map_with_span(|t, span| ((type_expr_text(&t.0), span), Some(t)));
     let impl_target = ident()
         .then(
             just(Token::LBracket)
@@ -2114,6 +2164,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             Some((Some((len, _)), s)) => (format!("{name}[{len}]"), span.start..s.end),
             None => (name, span),
         })
+        .map(|t| (t, None))
+        .or(tuple_target)
         .then(type_args().or_not());
     let impl_block = just(Token::Impl)
         .ignore_then(generic_params().or_not())
@@ -2137,7 +2189,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 .repeated()
                 .delimited_by(just(Token::LBrace), just(Token::RBrace)),
         )
-        .map(|(((generics, (trait_name, (target, args))), wheres), items)| {
+        .map(|(((generics, (trait_name, ((target, target_tuple), args))), wheres), items)| {
             let mut methods = Vec::new();
             let mut assoc = Vec::new();
             for it in items {
@@ -2165,6 +2217,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             trait_name,
             trait_args,
             target,
+            target_tuple,
             target_args: args.unwrap_or_default(),
             wheres,
             methods,
@@ -2173,16 +2226,22 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
 
     // `trait Name { ret fn name(this, Self other); ... }`
     // A method with a body is the default for types whose `impl` leaves it out.
-    let trait_method = method_head
+    let trait_method = attr
+        .clone()
+        .repeated()
+        .then(just(Token::Unsafe).or_not())
+        .then(method_head)
         .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
-        .map(|(((((ret, name), generics), (receiver, params)), wheres), body)| {
-            Method {
+        .map(|(((attrs, u), ((((ret, name), generics), (receiver, params)), wheres)), body)| {
+            (attrs, Method {
                 receiver,
                 has_body: body.is_some(),
                 is_extern: false,
                 pub_span: None,
                 func: Func {
                     is_const: false,
+                    is_unsafe: u.is_some(),
+                    track_caller: false,
                     c_abi: false,
                     intrinsic: false,
             variadic: false,
@@ -2197,7 +2256,11 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                     wheres,
                     body: body.unwrap_or_default(),
                 },
-            }
+            })
+        })
+        .validate(|(attrs, mut m), _span, emit| {
+            method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
+            m
         });
     let trait_decl = just(Token::Trait)
         .ignore_then(ident())
@@ -2342,22 +2405,6 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             section: None,
         });
 
-    // `#[unsafe(export)]`, `#[unsafe(section(".iram1"))]` before an item.
-    let attr_body = ident().then(
-        select! { Token::Str(s) => s }
-            .delimited_by(just(Token::LParen), just(Token::RParen))
-            .or_not(),
-    );
-    let attr = just(Token::Hash)
-        .ignore_then(
-            just(Token::Unsafe)
-                .ignore_then(attr_body.clone().delimited_by(just(Token::LParen), just(Token::RParen)))
-                .map(|a| (true, a))
-                .or(attr_body.map(|a| (false, a)))
-                .delimited_by(just(Token::LBracket), just(Token::RBracket)),
-        )
-        .map_with_span(|(is_unsafe, (name, value)), span: Span| Attr { is_unsafe, name, value, span })
-        .labelled("attribute `#[unsafe(...)]`");
     let pub_kw = just(Token::Pub).map_with_span(|_, span: Span| span).or_not();
     attr.repeated()
         .then(pub_kw)
@@ -2443,7 +2490,7 @@ pub struct ExtraNames {
 #[allow(dead_code)]
 pub fn parse(tokens: Vec<(Token, Span)>, src_len: usize) -> Result<Program, Vec<Diag>> {
     parse_module(tokens, src_len, &ExtraNames::default()).map(|mut p| {
-        p.enums.insert(0, option_decl());
+        p.enums.insert(0, option_decl("T"));
         p
     })
 }
@@ -2466,6 +2513,7 @@ pub fn parse_module(tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) 
         .windows(3)
         .filter_map(|w| match (&w[0].0, &w[1].0, &w[2].0) {
             (Token::Fn | Token::Struct | Token::Enum, Token::Ident(name), Token::Lt) => Some(name.clone()),
+            (Token::Ident(u), Token::Ident(name), Token::Lt) if u == "union" => Some(name.clone()),
             _ => None,
         })
         .chain(std::iter::once("Option".to_string()))
@@ -2476,6 +2524,7 @@ pub fn parse_module(tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) 
         .windows(2)
         .filter_map(|w| match (&w[0].0, &w[1].0) {
             (Token::Struct, Token::Ident(name)) => Some(name.clone()),
+            (Token::Ident(u), Token::Ident(name)) if u == "union" => Some(name.clone()),
             _ => None,
         })
         .chain(extra.structs.iter().cloned())
@@ -2488,18 +2537,19 @@ pub fn parse_module(tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) 
 
 /// The built-in `enum Option<T> { Some(T), None }`. Its spans are empty, so it
 /// is never confused with code in the file.
-pub fn option_decl() -> EnumDecl {
+pub fn option_decl(param: &str) -> EnumDecl {
     let at = |n: &str| (n.to_string(), 0..0);
     EnumDecl {
         name: at("Option"),
-        generics: vec![GenericParam { name: at("T"), const_ty: None, pack: false }],
+        generics: vec![GenericParam { name: at(param), const_ty: None, pack: false }],
         wheres: Vec::new(),
         copy: None,
         repr: None,
+        align: None,
         variants: vec![
             VariantDecl {
                 name: at("Some"),
-                data: VariantData::Tuple(vec![(TypeExpr::Named { name: "T".to_string(), mark: Mode::Read, legacy: None }, 0..0)]),
+                data: VariantData::Tuple(vec![(TypeExpr::Named { name: param.to_string(), mark: Mode::Read, legacy: None }, 0..0)]),
                 value: None,
             },
             VariantDecl { name: at("None"), data: VariantData::None, value: None },
@@ -2547,8 +2597,43 @@ fn to_diag(e: PErr) -> Diag {
 struct Attr {
     is_unsafe: bool,
     name: Spanned<String>,
-    value: Option<String>,
+    value: Option<AttrValue>,
     span: Span,
+}
+
+/// The value in the parentheses of an attribute.
+#[derive(Clone)]
+enum AttrValue {
+    Text(String),
+    Number(String),
+}
+
+/// The attributes before a method: only `#[trackCaller]`.
+fn method_attrs(attrs: Vec<Attr>, f: &mut Func, emit: &mut dyn FnMut(Span, String)) {
+    for a in attrs {
+        if a.name.0 == "trackCaller" {
+            track_caller(&a, f, emit);
+        } else {
+            emit(a.name.1.clone(), format!("`{}` cannot be written before a method; only `#[trackCaller]` can", a.name.0));
+        }
+    }
+}
+
+fn track_caller(a: &Attr, f: &mut Func, emit: &mut dyn FnMut(Span, String)) {
+    if a.is_unsafe {
+        emit(a.span.clone(), "`trackCaller` is not unsafe: write `#[trackCaller]`".to_string());
+    }
+    if a.value.is_some() {
+        emit(a.span.clone(), "`trackCaller` takes no value: `#[trackCaller]`".to_string());
+    }
+    if f.track_caller {
+        emit(a.span.clone(), "`trackCaller` is written twice".to_string());
+    }
+    if f.c_abi || f.c_export {
+        emit(a.span.clone(), "`#[trackCaller]` cannot be used on an `extern \"C\"` function: C does not say where it calls from".to_string());
+    } else {
+        f.track_caller = true;
+    }
 }
 
 /// Puts the attributes on the function or static they stand before, and reports
@@ -2557,11 +2642,43 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
     let mut seen: Vec<String> = Vec::new();
     for a in attrs {
         let name = a.name.0.as_str();
-        if !matches!(name, "export" | "section" | "panicHandler" | "packed") {
-            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]` and `#[packed]`"));
+        if !matches!(name, "export" | "section" | "panicHandler" | "packed" | "align" | "trackCaller") {
+            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]`, `#[trackCaller]`, `#[packed]` and `#[align(16)]`"));
             continue;
         }
-        let written = if name == "section" { format!("section(\"{}\")", a.value.clone().unwrap_or_else(|| ".name".into())) } else { name.to_string() };
+        if name == "trackCaller" {
+            match &mut item {
+                Item::Func(f) => track_caller(&a, f, emit),
+                _ => emit(a.span.clone(), "`#[trackCaller]` is written before a function or a method: `#[trackCaller] pub i32 fn first(i32[] a) { ... }`".to_string()),
+            }
+            continue;
+        }
+        if name == "align" {
+            if a.is_unsafe {
+                emit(a.span.clone(), "`align` is not unsafe: write `#[align(16)]`".to_string());
+            }
+            let n = match &a.value {
+                Some(AttrValue::Number(n)) => crate::types::parse_int_literal(n),
+                _ => None,
+            };
+            // The same limit as Rust: 2^29.
+            let Some(n) = n.filter(|n| n.is_power_of_two() && *n <= 1 << 29) else {
+                emit(a.span.clone(), "write the alignment in bytes, a power of two up to 2^29: `#[align(16)]`".to_string());
+                continue;
+            };
+            match &mut item {
+                Item::Struct(StructDecl { align: Some(_), .. }) | Item::Enum(EnumDecl { align: Some(_), .. }) => emit(a.span.clone(), "`align` is written twice".to_string()),
+                Item::Struct(StructDecl { align, .. }) | Item::Enum(EnumDecl { align, .. }) => *align = Some((n as u64, a.span.clone())),
+                _ => emit(a.span.clone(), "`#[align(...)]` is written before a struct or an enum: `#[align(16)] struct Block { u8[16] bytes; }`".to_string()),
+            }
+            continue;
+        }
+        let text = match &a.value {
+            Some(AttrValue::Text(s)) => Some(s.clone()),
+            Some(AttrValue::Number(n)) => Some(n.clone()),
+            None => None,
+        };
+        let written = if name == "section" { format!("section(\"{}\")", text.clone().unwrap_or_else(|| ".name".into())) } else { name.to_string() };
         if name == "packed" {
             if a.is_unsafe {
                 emit(a.span.clone(), "`packed` is not unsafe: write `#[packed]`".to_string());
@@ -2597,12 +2714,12 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
             continue;
         }
         seen.push(name.to_string());
-        match (name, &a.value) {
+        match (name, &text) {
             ("export", Some(_)) => {
                 emit(a.span.clone(), "`export` takes no value: `#[unsafe(export)]` (C sees the plain name)".to_string());
                 continue;
             }
-            ("section", None) => {
+            ("section", _) if !matches!(a.value, Some(AttrValue::Text(_))) => {
                 emit(a.span.clone(), "write the section name: `#[unsafe(section(\".iram1\"))]`".to_string());
                 continue;
             }
@@ -2633,7 +2750,7 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
                 if name == "export" {
                     f.export = true;
                 } else {
-                    f.section = a.value.clone();
+                    f.section = text.clone();
                 }
             }
             Item::Global(g) if g.kind == GlobalKind::Const => {
@@ -2643,7 +2760,7 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
                 if name == "export" {
                     g.export = true;
                 } else {
-                    g.section = a.value.clone();
+                    g.section = text.clone();
                 }
             }
             _ => emit(a.span.clone(), format!("`{name}` can be written only before a function or a `static`")),

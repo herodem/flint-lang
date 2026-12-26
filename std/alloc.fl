@@ -1,0 +1,25 @@
+#![noStd]
+// Memory of the heap by hand (like Rust's `std::alloc`): what `Box`, `List`
+// and your own collections are built on. Not available with `--no-heap`.
+//
+// The size and the alignment of a place come from the type `T`
+// (`#[align(64)]` on a struct is respected).
+
+/// Room for `count` values of type `T` (Rust's `alloc`). The places hold no
+/// values yet: put them there with `ptr::write`. Gives a null pointer when the
+/// heap is full (`p.isNull()`). The memory stays until it is given back with
+/// `dealloc` or `realloc`. Only inside `unsafe`.
+pub unsafe extern *mut T fn alloc<T>(usize count);
+
+/// Changes the room at `p` from `oldCount` to `newCount` values (Rust's
+/// `realloc`). The values that fit are moved to the new place and `p` must not
+/// be used any more. Gives a null pointer when the heap is full; then `p` and
+/// its values stay as they were. Only inside `unsafe`; `p` must come from
+/// `alloc` or `realloc` of the same type with `oldCount` places.
+pub unsafe extern *mut T fn realloc<T>(*mut T p, usize oldCount, usize newCount);
+
+/// Gives the memory at `p` back (Rust's `dealloc`). The values in it are not
+/// cleaned up: read out or drop them first. Only inside `unsafe`; `p` must come
+/// from `alloc` or `realloc` of the same type with `count` places and must not
+/// be used afterwards.
+pub unsafe extern void fn dealloc<T>(*mut T p, usize count);

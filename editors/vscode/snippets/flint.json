@@ -27,6 +27,16 @@
     ],
     "description": "Function"
   },
+  "union": {
+    "prefix": "union",
+    "body": [
+      "union ${1:Name} {",
+      "\t${2:i32} ${3:a};",
+      "\t${4:f32} ${5:b};",
+      "}"
+    ],
+    "description": "Union: the fields share one place"
+  },
   "struct": {
     "prefix": "struct",
     "body": [

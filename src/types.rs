@@ -510,12 +510,120 @@ pub fn is_packed(id: usize) -> bool {
     PACKED.with(|t| t.borrow().contains(&id))
 }
 
+thread_local! {
+    /// The structs declared with `union` (also instances of generic ones).
+    static UNIONS: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
+}
+
+pub fn set_union(id: usize) {
+    UNIONS.with(|t| t.borrow_mut().insert(id));
+}
+
+pub fn is_union(id: usize) -> bool {
+    UNIONS.with(|t| t.borrow().contains(&id))
+}
+
+/// Whether a value of type `t` certainly needs no cleaning up, so it may be a
+/// field of a union (Rust: `Copy`, references and `ManuallyDrop`). Here a type
+/// says so itself with `impl NoDrop`; the compiler knows no type by name.
+pub fn union_part(t: Type) -> bool {
+    match t {
+        Type::Unknown | Type::Str | Type::Slice(_) | Type::Borrow(_) => true,
+        _ if t.is_copy() => true,
+        Type::Array(id) => union_part(array_info(id).0),
+        Type::Tuple(id) => tuple_elems(id).into_iter().all(union_part),
+        _ => implements(t, "std::core::NoDrop"),
+    }
+}
+
+thread_local! {
+    /// `#[align(N)]` of structs (also instances of generic ones) and enums.
+    static ALIGN: RefCell<std::collections::HashMap<Type, u64>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Sets `#[align(n)]` of a `Type::Struct` or `Type::Enum`.
+pub fn set_align(t: Type, n: u64) {
+    ALIGN.with(|m| m.borrow_mut().insert(t, n));
+}
+
+pub fn align_attr(t: Type) -> Option<u64> {
+    ALIGN.with(|m| m.borrow().get(&t).copied())
+}
+
+/// The type with `#[align(N)]` that `t` is or stores (also in a part of a part).
+pub fn aligned_part(t: Type) -> Option<Type> {
+    if align_attr(t).is_some() {
+        return Some(t);
+    }
+    match t {
+        Type::Array(id) => aligned_part(array_info(id).0),
+        Type::Tuple(id) => tuple_elems(id).into_iter().find_map(aligned_part),
+        Type::Struct(id) => struct_fields(id).into_iter().find_map(aligned_part),
+        Type::Enum(id) => enum_payloads(id).into_iter().find_map(aligned_part),
+        Type::Result(id) => {
+            let (a, b) = result_types(id);
+            aligned_part(a).or_else(|| aligned_part(b))
+        }
+        _ => None,
+    }
+}
+
+/// Size and alignment of a value in a compiled 64-bit program; `None` for a type
+/// parameter. (Only for `--heap-limit` and the statistics of the interpreter.)
+pub fn size_and_align(t: Type) -> Option<(u64, u64)> {
+    // One part after the other, as compiled code stores them.
+    let row = |parts: &mut dyn Iterator<Item = Type>, tag: u64, packed: bool| {
+        let (mut size, mut align) = (tag, tag.max(1));
+        for p in parts {
+            let (s, a) = size_and_align(p)?;
+            let a = if packed { 1 } else { a };
+            size = size.next_multiple_of(a) + s;
+            align = align.max(a);
+        }
+        Some((size, align))
+    };
+    let (size, align) = match t {
+        Type::Void => (0, 1),
+        Type::Str | Type::Slice(_) => (16, 8),
+        Type::Func(_) => (8, 8),
+        Type::Writer => (24, 8),
+        Type::Array(id) if len_param(array_info(id).1).is_none() => {
+            let (e, n) = array_info(id);
+            let (s, a) = size_and_align(e)?;
+            (s * n as u64, a)
+        }
+        Type::Tuple(id) => row(&mut tuple_elems(id).into_iter(), 0, false)?,
+        Type::Struct(id) if is_union(id) => {
+            let (mut size, mut align) = (0, 1);
+            for f in struct_fields(id) {
+                let (s, a) = size_and_align(f)?;
+                size = size.max(s);
+                align = align.max(if is_packed(id) { 1 } else { a });
+            }
+            (size, align)
+        }
+        Type::Struct(id) => row(&mut struct_fields(id).into_iter(), 0, is_packed(id))?,
+        Type::Enum(id) => row(&mut enum_payloads(id).into_iter(), 4, false)?,
+        Type::Result(id) => {
+            let (a, b) = result_types(id);
+            row(&mut [a, b].into_iter(), 1, false)?
+        }
+        _ => {
+            let n = t.byte_size()?;
+            (n, n.max(1))
+        }
+    };
+    let align = align.max(align_attr(t).unwrap_or(1));
+    Some((size.next_multiple_of(align), align))
+}
+
 /// Whether a value of type `t` needs an address divisible by more than 1, so
 /// inside a packed struct it may lie at a wrong one. A type parameter may be
 /// any type, so it does.
 pub fn needs_alignment(t: Type) -> bool {
     match t {
         Type::I8 | Type::U8 | Type::Bool | Type::Void | Type::Unknown => false,
+        _ if align_attr(t).is_some_and(|n| n > 1) => true,
         Type::Array(id) => needs_alignment(array_info(id).0),
         Type::Struct(id) => !is_packed(id) && struct_fields(id).into_iter().any(needs_alignment),
         _ => true,
@@ -707,6 +815,210 @@ pub const BLANKET_KEY: usize = 1 << 52;
 /// (`impl MyTrait for u8[]` has the key of that one slice type, `SLICE_KEY + id`.)
 pub const SLICES_KEY: usize = 1 << 53;
 
+/// Keys of tuple types written in impls (`(string, u16)`, `(A, B)`), by their number
+/// in `TUPLE_TARGETS`.
+pub const TUPLE_KEY: usize = 1 << 54;
+
+thread_local! {
+    /// The tuple types of impls, each with its parameters (`(A, u16)` with `A`).
+    /// Types that differ only in the names of the parameters share one entry.
+    static TUPLE_TARGETS: RefCell<Vec<(Type, Vec<GArg>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The key of the tuple type of an impl, and the impl's parameters in the
+/// order in which `keys_and_args` gives their values.
+pub fn tuple_target(t: Type, params: &[GArg]) -> (usize, Vec<GArg>) {
+    let entries = TUPLE_TARGETS.with(|x| x.borrow().clone());
+    for (i, (pat, ps)) in entries.iter().enumerate() {
+        // The same type up to names: each one is a case of the other.
+        if let (Some(args), Some(_)) = (match_type(*pat, t, ps), match_type(t, *pat, params)) {
+            return (TUPLE_KEY + i, args);
+        }
+    }
+    TUPLE_TARGETS.with(|x| {
+        let mut x = x.borrow_mut();
+        x.push((t, params.to_vec()));
+        (TUPLE_KEY + x.len() - 1, params.to_vec())
+    })
+}
+
+/// The values of `params` for which the type `pat` is exactly `t`
+/// (`(A, u16)` is `(string, u16)` with `A` = `string`), if there are any.
+pub fn match_type(pat: Type, t: Type, params: &[GArg]) -> Option<Vec<GArg>> {
+    let mut found = vec![None; params.len()];
+    if !match_into(pat, t, params, &mut found) {
+        return None;
+    }
+    found.into_iter().collect()
+}
+
+fn match_into(pat: Type, t: Type, params: &[GArg], found: &mut Vec<Option<GArg>>) -> bool {
+    let bind = |p: GArg, v: GArg, found: &mut Vec<Option<GArg>>| {
+        params.iter().position(|x| *x == p).map(|i| match found[i] {
+            Some(old) => old == v,
+            None => {
+                found[i] = Some(v);
+                true
+            }
+        })
+    };
+    if let Some(ok) = bind(GArg::Type(pat), GArg::Type(t), found) {
+        return ok;
+    }
+    let len = |a: usize, b: usize, found: &mut Vec<Option<GArg>>| bind(GArg::Len(a), GArg::Len(b), found).unwrap_or(a == b);
+    let args = |a: Vec<GArg>, b: Vec<GArg>, found: &mut Vec<Option<GArg>>| {
+        a.len() == b.len()
+            && a.into_iter().zip(b).all(|(x, y)| match (x, y) {
+                (GArg::Type(x), GArg::Type(y)) => match_into(x, y, params, found),
+                (GArg::Len(x), GArg::Len(y)) => len(x, y, found),
+                _ => false,
+            })
+    };
+    match type_parts(pat, t) {
+        Some((a, b)) => args(a, b, found),
+        None => pat == t,
+    }
+}
+
+/// The tuple type of an impl as the interpreter compares it with the name of a type
+/// (`(std::heap::List<i32>, u8)`) or, when that is not known, with a value.
+#[derive(Clone, Debug)]
+pub enum Shape {
+    /// A parameter of the impl.
+    Param(String),
+    Tuple(Vec<Shape>),
+    /// Elements, and the length or the name of its parameter.
+    Array(Box<Shape>, Result<usize, String>),
+    /// A type by its name (`std::heap::List`) and its arguments.
+    Named(String, Vec<Shape>),
+    /// A number among the arguments, or the name of its parameter.
+    Len(Result<usize, String>),
+    /// An address or a function, by its whole name.
+    Address(String),
+}
+
+impl Shape {
+    /// `params`: the names of the impl's parameters.
+    pub fn of(t: Type, params: &[(String, GArg)]) -> Shape {
+        let param = |a: GArg| params.iter().find(|p| p.1 == a).map(|p| p.0.clone());
+        if let Some(n) = param(GArg::Type(t)) {
+            return Shape::Param(n);
+        }
+        match t {
+            Type::Tuple(id) => Shape::Tuple(tuple_elems(id).into_iter().map(|e| Shape::of(e, params)).collect()),
+            Type::Array(id) => {
+                let (e, n) = array_info(id);
+                Shape::Array(Box::new(Shape::of(e, params)), param(GArg::Len(n)).map_or(Ok(n), Err))
+            }
+            Type::Ptr(_) | Type::Func(_) => Shape::Address(t.to_string()),
+            t => {
+                let name = t.to_string();
+                let args = match t {
+                    Type::Struct(_) | Type::Enum(_) => key_and_args(t).map(|k| k.1).unwrap_or_default(),
+                    Type::Result(id) => vec![GArg::Type(result_types(id).0), GArg::Type(result_types(id).1)],
+                    _ => Vec::new(),
+                };
+                let args = args.into_iter().map(|a| match a {
+                    GArg::Type(t) => Shape::of(t, params),
+                    GArg::Len(n) => Shape::Len(param(a).map_or(Ok(n), Err)),
+                });
+                Shape::Named(name.split('<').next().unwrap_or(&name).to_string(), args.collect())
+            }
+        }
+    }
+}
+
+/// The types inside two types of the same shape (`List<A>` and `List<i32>`: `[A]` and `[i32]`).
+fn type_parts(a: Type, b: Type) -> Option<(Vec<GArg>, Vec<GArg>)> {
+    let types = |v: Vec<Type>| v.into_iter().map(GArg::Type).collect::<Vec<_>>();
+    match (a, b) {
+        (Type::Struct(x), Type::Struct(y)) => {
+            let ((ta, a), (tb, b)) = (instance_of(x)?, instance_of(y)?);
+            (ta == tb).then_some((a, b))
+        }
+        (Type::Enum(x), Type::Enum(y)) => {
+            let ((ta, a), (tb, b)) = (enum_instance_of(x)?, enum_instance_of(y)?);
+            (ta == tb).then_some((a, b))
+        }
+        (Type::Tuple(x), Type::Tuple(y)) => Some((types(tuple_elems(x)), types(tuple_elems(y)))),
+        (Type::Result(x), Type::Result(y)) => {
+            let ((a, b), (c, d)) = (result_types(x), result_types(y));
+            Some((types(vec![a, b]), types(vec![c, d])))
+        }
+        (Type::Array(x), Type::Array(y)) => {
+            let ((a, n), (b, m)) = (array_info(x), array_info(y));
+            Some((vec![GArg::Type(a), GArg::Len(n)], vec![GArg::Type(b), GArg::Len(m)]))
+        }
+        (Type::Slice(x), Type::Slice(y)) => Some((types(vec![slice_elem(x)]), types(vec![slice_elem(y)]))),
+        (Type::Ptr(x), Type::Ptr(y)) => {
+            let ((a, w), (b, v)) = (ptr_info(x), ptr_info(y));
+            (w == v).then(|| (types(vec![a]), types(vec![b])))
+        }
+        (Type::Borrow(x), Type::Borrow(y)) => {
+            let ((a, w), (b, v)) = (borrow_info(x), borrow_info(y));
+            (w == v).then(|| (types(vec![a]), types(vec![b])))
+        }
+        (Type::Func(x), Type::Func(y)) if fn_is_c(x) == fn_is_c(y) => {
+            let ((p, r), (q, s)) = (fn_sig(x), fn_sig(y));
+            let same = p.len() == q.len() && p.iter().chain([&r]).zip(q.iter().chain([&s])).all(|(a, b)| a.reference == b.reference);
+            same.then(|| (types(p.iter().chain([&r]).map(|t| t.base).collect()), types(q.iter().chain([&s]).map(|t| t.base).collect())))
+        }
+        _ => None,
+    }
+}
+
+/// Whether some type is a case of both lists of types (`(A, u16)` and `(string, B)`
+/// are both `(string, u16)`): the type parameters in them stand for any type.
+pub fn types_overlap(a: &[Type], b: &[Type]) -> bool {
+    let mut found = Vec::new();
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| overlap(GArg::Type(*x), GArg::Type(*y), &mut found))
+}
+
+fn overlap(a: GArg, b: GArg, found: &mut Vec<(GArg, GArg)>) -> bool {
+    let is_var = |x: GArg| match x {
+        GArg::Type(t) => matches!(t, Type::Param(_)),
+        GArg::Len(n) => len_param(n).is_some(),
+    };
+    let value = |mut x: GArg, found: &Vec<(GArg, GArg)>| {
+        while let Some((_, v)) = found.iter().find(|(p, _)| *p == x) {
+            x = *v;
+        }
+        x
+    };
+    let (a, b) = (value(a, found), value(b, found));
+    if a == b {
+        return true;
+    }
+    if is_var(a) || is_var(b) {
+        let (p, v) = if is_var(a) { (a, b) } else { (b, a) };
+        // `T` = `List<T>` has no answer.
+        if let (GArg::Type(Type::Param(p)), GArg::Type(v)) = (p, v) {
+            if mentions_through(v, p, found) {
+                return false;
+            }
+        }
+        found.push((p, v));
+        return true;
+    }
+    match (a, b) {
+        (GArg::Type(Type::Unknown), _) | (_, GArg::Type(Type::Unknown)) => true,
+        (GArg::Type(x), GArg::Type(y)) => match type_parts(x, y) {
+            Some((p, q)) => p.len() == q.len() && p.into_iter().zip(q).all(|(x, y)| overlap(x, y, found)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// `mentions_param` that also looks into the values already found for other parameters.
+fn mentions_through(t: Type, p: usize, found: &[(GArg, GArg)]) -> bool {
+    mentions_param(t, p)
+        || found.iter().any(|(q, v)| match (q, v) {
+            (GArg::Type(Type::Param(q)), GArg::Type(v)) => *q != p && mentions_param(t, *q) && mentions_through(*v, p, found),
+            _ => false,
+        })
+}
+
 /// The built-in types an `impl Trait for ...` may name.
 pub const IMPL_BUILTINS: [Type; 18] = [
     Type::I8, Type::I16, Type::I32, Type::I64, Type::I128, Type::Isize,
@@ -753,11 +1065,16 @@ pub fn key_and_args(t: Type) -> Option<(usize, Vec<GArg>)> {
 
 /// Every key the methods and impls of a type may be under, the most exact
 /// first: a slice `u8[]` has its own (`impl X for u8[]`) and the one of all
-/// slices (`impl<T> X for T[]`); other types have one.
+/// slices (`impl<T> X for T[]`), a tuple one for each tuple type of an impl
+/// that it is a case of (`(string, u16)`, `(A, B)`); other types have one.
 pub fn keys_and_args(t: Type) -> Vec<(usize, Vec<GArg>)> {
     let mut v: Vec<_> = key_and_args(t).into_iter().collect();
     if let Type::Slice(id) = t {
         v.push((SLICES_KEY, vec![GArg::Type(slice_elem(id))]));
+    }
+    if let Type::Tuple(_) = t {
+        let entries = TUPLE_TARGETS.with(|x| x.borrow().clone());
+        v.extend(entries.iter().enumerate().filter_map(|(i, (pat, ps))| Some((TUPLE_KEY + i, match_type(*pat, t, ps)?))));
     }
     v
 }
@@ -768,6 +1085,24 @@ pub fn has_impl(t: Type, tr: &str) -> bool {
         return true;
     }
     keys_and_args(t).iter().any(|(key, args)| has_rule(*key, args, tr))
+}
+
+/// The names of the type parameters and of the number parameters in `t`.
+pub fn params_in(t: Type, types: &mut Vec<String>, lens: &mut Vec<String>) {
+    let args = match t {
+        Type::Param(p) => return types.push(param_name(p)),
+        Type::Tuple(id) => tuple_elems(id).into_iter().map(GArg::Type).collect(),
+        Type::Slice(id) => vec![GArg::Type(slice_elem(id))],
+        Type::Borrow(id) => vec![GArg::Type(borrow_info(id).0)],
+        Type::Array(_) | Type::Struct(_) | Type::Enum(_) => key_and_args(t).map(|k| k.1).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for a in args {
+        match a {
+            GArg::Type(t) => params_in(t, types, lens),
+            GArg::Len(n) => lens.extend(len_param(n).map(|c| const_param(c).0)),
+        }
+    }
 }
 
 /// Whether the type parameter `p` occurs in `t` (`Q`, `List<Q>`, `Q[]`).
@@ -902,6 +1237,42 @@ pub fn printable(t: Type) -> bool {
     }
 }
 
+thread_local! {
+    /// The types `not_cloneable` is looking at: a type that contains itself
+    /// (through `List<Node>`) can be copied when everything else in it can.
+    static CLONING: std::cell::RefCell<Vec<Type>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The part of a type because of which `x.copy()` does not work on it (it may be
+/// the type itself), or `None` when it does: the trait `Clone`. A type has it from
+/// `impl Clone`, or when it has no `Drop` and all its parts have it.
+pub fn not_cloneable(t: Type) -> Option<Type> {
+    const CLONE: &str = "std::core::Clone";
+    let own = matches!(t, Type::Struct(_) | Type::Enum(_));
+    if own && CLONING.with(|c| c.borrow().contains(&t)) {
+        return None;
+    }
+    CLONING.with(|c| c.borrow_mut().push(t));
+    let first = |parts: Vec<Type>| parts.into_iter().find_map(not_cloneable);
+    let r = match t {
+        Type::Param(id) => (!param_bounds(id).iter().any(|b| b == CLONE || b == "std::core::Copy")).then_some(t),
+        Type::Struct(_) | Type::Enum(_) if has_impl(t, CLONE) => None,
+        Type::Struct(_) if has_impl(t, "std::core::Drop") || has_impl(t, "std::core::InnerMut") => Some(t),
+        // Which field of a union holds a value is not known (a `copy union` is copied whole).
+        Type::Struct(id) if is_union(id) => (!t.is_copy()).then_some(t),
+        Type::Struct(id) => first(struct_fields(id)),
+        Type::Enum(id) => first(enum_payloads(id)),
+        Type::Tuple(id) => first(tuple_elems(id)),
+        Type::Array(id) => not_cloneable(array_info(id).0),
+        Type::Result(id) => first(vec![result_types(id).0, result_types(id).1]),
+        Type::Borrow(id) => borrow_info(id).1.then_some(t),
+        Type::Slice(_) | Type::Writer => Some(t),
+        _ => None,
+    };
+    CLONING.with(|c| c.borrow_mut().pop());
+    r
+}
+
 /// Whether `==` / `!=` work on this type (arrays element by element; not slices).
 pub fn equatable(t: Type) -> bool {
     match t {
@@ -958,13 +1329,15 @@ pub fn implements(t: Type, tr: &str) -> bool {
     }
     match t {
         Type::Unknown => true,
-        Type::Param(id) => param_bounds(id).iter().any(|b| b == tr),
+        // What is copied by itself has `copy()` too.
+        Type::Param(id) => param_bounds(id).iter().any(|b| b == tr || (tr == "std::core::Clone" && b == "std::core::Copy")),
         _ if tr == "std::core::Copy" => t.is_copy(),
+        _ if tr == "std::core::Clone" => not_cloneable(t).is_none(),
         Type::Struct(_) => has_impl(t, tr),
         Type::Enum(_) if has_impl(t, tr) => true,
         Type::Enum(id) if tr == "std::core::Enum" => enum_payloads(id).is_empty(),
         _ if builtin_op_trait(t, tr) => true,
-        _ if type_key(t).is_some() && has_impl(t, tr) => true,
+        _ if (type_key(t).is_some() || matches!(t, Type::Tuple(_))) && has_impl(t, tr) => true,
         _ => match tr {
             "std::core::Printable" => printable(t),
             "std::core::Equatable" => equatable(t),

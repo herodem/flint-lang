@@ -28,8 +28,8 @@
     "declarations": {
       "patterns": [
         {
-          "comment": "copy struct Point / struct Person",
-          "match": "\\b(?:(copy)\\s+)?(struct)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "comment": "copy struct Point / struct Person / union Bits",
+          "match": "\\b(?:(copy)\\s+)?(struct|union)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.modifier.copy.flint" },
             "2": { "name": "storage.type.struct.flint" },
@@ -198,7 +198,7 @@
         { "name": "variable.language.this.flint", "match": "\\bthis\\b" },
         { "name": "constant.language.boolean.flint", "match": "\\b(true|false)\\b" },
         { "name": "meta.attribute.flint", "match": "#\\[[^\\]]*\\]" },
-        { "name": "keyword.other.unsafe.flint", "match": "\\b(unsafe|undefined|extern|asm)\\b" },
+        { "name": "keyword.other.unsafe.flint", "match": "\\b(unsafe|extern|asm)\\b" },
         { "name": "invalid.deprecated.flint", "match": "\\bref\\b" }
       ]
     },

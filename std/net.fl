@@ -1,0 +1,1257 @@
+// std::net – TCP and UDP sockets (like Rust's `std::net`).
+//
+//     use std::net::{TcpListener, TcpStream};
+//     use std::io::{Read, Write};
+//
+//     // a client
+//     mut s := own TcpStream::connect("example.com:80").unwrap();
+//     s.writeAll("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n".bytes()).unwrap();
+//     mut answer := own String::new();
+//     s.readToString(mut answer).unwrap();
+//
+//     // a server
+//     l := own TcpListener::bind("127.0.0.1:8080").unwrap();
+//     foreach (item in l.incoming()) {
+//         mut client := own item.unwrap();
+//         client.writeAll("hello\n".bytes()).unwrap();
+//     }
+//
+// An address is anything with `ToSocketAddrs`: a text `"host:port"`, a pair
+// `(host, port)` (`("example.com", 80)`, the host is a text or an IP address),
+// a `SocketAddr`, or a slice of them. Errors are `io::Error`. A socket closes
+// itself when its owner ends. Needs the heap and an operating system.
+
+use std::hash::{Hash, Hasher};
+use std::heap::{List, String};
+use std::io::{Error, ErrorKind, Read, Write};
+use std::time::Duration;
+
+// An address travels as 28 bytes: 4 or 6, 0, the port (2 bytes, high first),
+// the IP address (4 or 16 bytes), the flow info and the scope id of IPv6
+// (4 bytes each, high first, from byte 20). Results are numbers >= 0, or
+// minus the system's error code.
+extern "C" i64 fn flint_net_lookup(*const u8 host, i64 len);
+extern "C" i32 fn flint_net_lookup_next(i64 found, *mut u8 addr);
+extern "C" void fn flint_net_lookup_end(i64 found);
+extern "C" i64 fn flint_net_lookup_error(*mut u8 buf, i64 cap);
+extern "C" i64 fn flint_net_connect(*const u8 addr, i64 timeoutMicros);
+extern "C" i64 fn flint_net_listen(*const u8 addr);
+extern "C" i64 fn flint_net_accept(i64 handle, *mut u8 addr);
+extern "C" i64 fn flint_net_udp(*const u8 addr);
+extern "C" i32 fn flint_net_udp_connect(i64 handle, *const u8 addr);
+extern "C" i64 fn flint_net_recv(i64 handle, *mut u8 buf, i64 len, i32 peek);
+extern "C" i64 fn flint_net_send(i64 handle, *const u8 buf, i64 len);
+extern "C" i64 fn flint_net_recv_from(i64 handle, *mut u8 buf, i64 len, i32 peek, *mut u8 addr);
+extern "C" i64 fn flint_net_send_to(i64 handle, *const u8 buf, i64 len, *const u8 addr);
+extern "C" i32 fn flint_net_addr(i64 handle, i32 peer, *mut u8 addr);
+extern "C" i32 fn flint_net_shutdown(i64 handle, i32 how);
+extern "C" i64 fn flint_net_clone(i64 handle);
+extern "C" i32 fn flint_net_close(i64 handle);
+extern "C" i32 fn flint_net_set(i64 handle, i32 option, i64 value);
+extern "C" i32 fn flint_net_get(i64 handle, i32 option, *mut i64 value);
+extern "C" i32 fn flint_net_multicast(i64 handle, i32 join, *const u8 group, u32 iface);
+
+// The options of `flint_net_set` / `flint_net_get`.
+const i32 NONBLOCKING = 1;
+const i32 NODELAY = 2;
+const i32 TTL = 3;
+const i32 BROADCAST = 4;
+const i32 READ_TIMEOUT = 5;
+const i32 WRITE_TIMEOUT = 6;
+const i32 TAKE_ERROR = 7;
+const i32 MULTICAST_LOOP_V4 = 8;
+const i32 MULTICAST_TTL_V4 = 9;
+const i32 MULTICAST_LOOP_V6 = 10;
+
+// ---------------------------------------------------------------- IP addresses
+
+/// Why a text is not an address (like Rust's `AddrParseError`).
+pub copy struct AddrParseError {
+    string what;
+}
+
+impl Printable for AddrParseError {
+    void fn write(this, mut Writer out) {
+        out.format("invalid {0} syntax", this.what);
+    }
+}
+
+/// An IPv4 address: `Ipv4Addr::new(192, 168, 1, 10)`.
+pub copy struct Ipv4Addr {
+    u8[4] o;
+}
+
+impl Ipv4Addr {
+    pub const Ipv4Addr fn new(u8 a, u8 b, u8 c, u8 d) {
+        return Ipv4Addr { o = [a, b, c, d] };
+    }
+
+    /// `127.0.0.1`, this computer (Rust's `Ipv4Addr::LOCALHOST`).
+    pub const Ipv4Addr fn localhost() { return Ipv4Addr { o = [127, 0, 0, 1] }; }
+
+    /// `0.0.0.0`, for a server: all addresses of this computer (Rust's `UNSPECIFIED`).
+    pub const Ipv4Addr fn unspecified() { return Ipv4Addr { o = [0, 0, 0, 0] }; }
+
+    /// `255.255.255.255` (Rust's `BROADCAST`).
+    pub const Ipv4Addr fn broadcast() { return Ipv4Addr { o = [255, 255, 255, 255] }; }
+
+    /// Reads `"192.168.1.10"`.
+    pub Result<Ipv4Addr, AddrParseError> fn parse(string text) {
+        mut p := own AddrParser { t = text, i = 0 };
+        match (p.ipv4()) {
+            Some(a) => { if (p.atEnd()) { return Ok(a); } }
+            None => { }
+        }
+        return Err(AddrParseError { what = "IPv4 address" });
+    }
+
+    /// The four numbers.
+    pub u8[4] fn octets(this) { return this.o; }
+
+    /// The address as one number, `1.2.3.4` = `0x01020304`.
+    pub u32 fn toBits(this) {
+        return ((u32)this.o[0] << 24) | ((u32)this.o[1] << 16) | ((u32)this.o[2] << 8) | (u32)this.o[3];
+    }
+
+    pub Ipv4Addr fn fromBits(u32 bits) {
+        return Ipv4Addr { o = [(u8)(bits >> 24), (u8)(bits >> 16), (u8)(bits >> 8), (u8)bits] };
+    }
+
+    pub bool fn isUnspecified(this) { return this.toBits() == 0; }
+    pub bool fn isLoopback(this) { return this.o[0] == 127; }
+    pub bool fn isBroadcast(this) { return this.toBits() == 0xFFFF_FFFF; }
+    pub bool fn isMulticast(this) { return this.o[0] >= 224 && this.o[0] <= 239; }
+    pub bool fn isLinkLocal(this) { return this.o[0] == 169 && this.o[1] == 254; }
+
+    /// `10.x.x.x`, `172.16.x.x` to `172.31.x.x`, `192.168.x.x`.
+    pub bool fn isPrivate(this) {
+        a := this.o[0];
+        b := this.o[1];
+        return a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+    }
+
+    /// `::ffff:a.b.c.d`.
+    pub Ipv6Addr fn toIpv6Mapped(this) {
+        o := this.o;
+        return Ipv6Addr { o = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, o[0], o[1], o[2], o[3]] };
+    }
+}
+
+/// An IPv6 address: `Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)`.
+pub copy struct Ipv6Addr {
+    u8[16] o;
+}
+
+impl Ipv6Addr {
+    /// From the eight parts written between `:`.
+    pub Ipv6Addr fn new(u16 a, u16 b, u16 c, u16 d, u16 e, u16 f, u16 g, u16 h) {
+        return fromSegments([a, b, c, d, e, f, g, h]);
+    }
+
+    /// `::1`, this computer (Rust's `Ipv6Addr::LOCALHOST`).
+    pub const Ipv6Addr fn localhost() {
+        return Ipv6Addr { o = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] };
+    }
+
+    /// `::`, for a server: all addresses of this computer (Rust's `UNSPECIFIED`).
+    pub const Ipv6Addr fn unspecified() { return Ipv6Addr { o = [0; 16] }; }
+
+    /// Reads `"2001:db8::1"`.
+    pub Result<Ipv6Addr, AddrParseError> fn parse(string text) {
+        mut p := own AddrParser { t = text, i = 0 };
+        match (p.ipv6()) {
+            Some(a) => { if (p.atEnd()) { return Ok(a); } }
+            None => { }
+        }
+        return Err(AddrParseError { what = "IPv6 address" });
+    }
+
+    /// The sixteen bytes.
+    pub u8[16] fn octets(this) { return this.o; }
+
+    /// The eight parts written between `:`.
+    pub u16[8] fn segments(this) {
+        mut u16[8] s = [0; 8];
+        foreach (i in (usize)0..<8) {
+            s[i] = ((u16)this.o[2 * i] << 8) | (u16)this.o[2 * i + 1];
+        }
+        return s;
+    }
+
+    pub bool fn isUnspecified(this) { return this == Ipv6Addr::unspecified(); }
+    pub bool fn isLoopback(this) { return this == Ipv6Addr::localhost(); }
+    pub bool fn isMulticast(this) { return this.o[0] == 0xFF; }
+
+    /// The IPv4 address of `::ffff:a.b.c.d`, else `None`.
+    pub Option<Ipv4Addr> fn toIpv4Mapped(this) {
+        foreach (i in (usize)0..<10) {
+            if (this.o[i] != 0) { return None; }
+        }
+        if (this.o[10] != 0xFF || this.o[11] != 0xFF) { return None; }
+        return Some(Ipv4Addr { o = [this.o[12], this.o[13], this.o[14], this.o[15]] });
+    }
+}
+
+Ipv6Addr fn fromSegments(u16[8] s) {
+    mut u8[16] o = [0; 16];
+    foreach (i in (usize)0..<8) {
+        o[2 * i] = (u8)(s[i] >> 8);
+        o[2 * i + 1] = (u8)s[i];
+    }
+    return Ipv6Addr { o = o };
+}
+
+/// An IPv4 or IPv6 address.
+pub copy enum IpAddr {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+}
+
+impl IpAddr {
+    /// Reads `"127.0.0.1"` or `"::1"`.
+    pub Result<IpAddr, AddrParseError> fn parse(string text) {
+        match (Ipv4Addr::parse(text)) {
+            Ok(a) => { return Ok(IpAddr::V4(a)); }
+            Err(_) => { }
+        }
+        match (Ipv6Addr::parse(text)) {
+            Ok(a) => { return Ok(IpAddr::V6(a)); }
+            Err(_) => { return Err(AddrParseError { what = "IP address" }); }
+        }
+    }
+
+    pub bool fn isIpv4(this) { match (this) { V4(_) => { return true; } V6(_) => { return false; } } }
+    pub bool fn isIpv6(this) { return !this.isIpv4(); }
+    pub bool fn isUnspecified(this) { match (this) { V4(a) => { return a.isUnspecified(); } V6(a) => { return a.isUnspecified(); } } }
+    pub bool fn isLoopback(this) { match (this) { V4(a) => { return a.isLoopback(); } V6(a) => { return a.isLoopback(); } } }
+    pub bool fn isMulticast(this) { match (this) { V4(a) => { return a.isMulticast(); } V6(a) => { return a.isMulticast(); } } }
+}
+
+impl Printable for Ipv4Addr {
+    void fn write(this, mut Writer out) {
+        out.format("{0}.{1}.{2}.{3}", this.o[0], this.o[1], this.o[2], this.o[3]);
+    }
+}
+
+/// The shortest form: the longest run of zeros is written `::`.
+impl Printable for Ipv6Addr {
+    void fn write(this, mut Writer out) {
+        match (this.toIpv4Mapped()) {
+            Some(v4) => {
+                out.format("::ffff:{0}", v4);
+                return;
+            }
+            None => { }
+        }
+        s := this.segments();
+        mut usize start = 0;
+        mut usize len = 0;
+        mut usize run = 0;
+        foreach (i in (usize)0..<8) {
+            if (s[i] == 0) {
+                run += 1;
+                if (run > len) { len = run; start = i + 1 - run; }
+            } else {
+                run = 0;
+            }
+        }
+        if (len < 2) { start = 8; len = 0; }
+        mut usize i = 0;
+        while (i < 8) {
+            if (i == start) {
+                out.write("::");
+                i += len;
+                continue;
+            }
+            if (i > 0 && i != start + len) { out.write(":"); }
+            out.format("{0:x}", s[i]);
+            i += 1;
+        }
+    }
+}
+
+impl Printable for IpAddr {
+    void fn write(this, mut Writer out) {
+        match (this) { V4(a) => { out.write(a); } V6(a) => { out.write(a); } }
+    }
+}
+
+i32 fn compareBytes(u8[] a, u8[] b) {
+    foreach (i in 0..<a.len) {
+        if (a[i] != b[i]) { return a[i] < b[i] ? -1 : 1; }
+    }
+    return 0;
+}
+
+impl Equatable for Ipv4Addr { bool fn equals(this, Ipv4Addr other) { return this.o == other.o; } }
+impl Equatable for Ipv6Addr { bool fn equals(this, Ipv6Addr other) { return this.o == other.o; } }
+impl Comparable for Ipv4Addr { i32 fn compare(this, Ipv4Addr other) { return compareBytes(this.o, other.o); } }
+impl Comparable for Ipv6Addr { i32 fn compare(this, Ipv6Addr other) { return compareBytes(this.o, other.o); } }
+impl Hash for Ipv4Addr { void fn hash<H>(this, mut H state) where H : Hasher { this.o.hash(mut state); } }
+impl Hash for Ipv6Addr { void fn hash<H>(this, mut H state) where H : Hasher { this.o.hash(mut state); } }
+
+impl Equatable for IpAddr {
+    bool fn equals(this, IpAddr other) { return this.compare(other) == 0; }
+}
+
+/// Every IPv4 address comes before every IPv6 address.
+impl Comparable for IpAddr {
+    i32 fn compare(this, IpAddr other) {
+        match (this) {
+            V4(a) => { match (other) { V4(b) => { return a.compare(b); } V6(_) => { return -1; } } }
+            V6(a) => { match (other) { V4(_) => { return 1; } V6(b) => { return a.compare(b); } } }
+        }
+    }
+}
+
+impl Hash for IpAddr {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        match (this) {
+            V4(a) => { state.writeU8(4); a.hash(mut state); }
+            V6(a) => { state.writeU8(6); a.hash(mut state); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- socket addresses
+
+/// An IPv4 address and a port.
+pub copy struct SocketAddrV4 {
+    Ipv4Addr addr;
+    u16 num;
+}
+
+impl SocketAddrV4 {
+    pub const SocketAddrV4 fn new(Ipv4Addr ip, u16 port) { return SocketAddrV4 { addr = ip, num = port }; }
+
+    /// Reads `"127.0.0.1:80"`.
+    pub Result<SocketAddrV4, AddrParseError> fn parse(string text) {
+        mut p := own AddrParser { t = text, i = 0 };
+        match (p.socketV4()) {
+            Some(a) => { if (p.atEnd()) { return Ok(a); } }
+            None => { }
+        }
+        return Err(AddrParseError { what = "IPv4 socket address" });
+    }
+
+    pub Ipv4Addr fn ip(this) { return this.addr; }
+    pub u16 fn port(this) { return this.num; }
+    pub void fn setIp(mut this, Ipv4Addr ip) { this.addr = ip; }
+    pub void fn setPort(mut this, u16 port) { this.num = port; }
+}
+
+/// An IPv6 address, a port, the flow info and the scope id (the number of the
+/// network interface, for addresses `fe80::...`); the last two are usually 0.
+pub copy struct SocketAddrV6 {
+    Ipv6Addr addr;
+    u16 num;
+    u32 flow;
+    u32 scope;
+}
+
+impl SocketAddrV6 {
+    pub const SocketAddrV6 fn new(Ipv6Addr ip, u16 port, u32 flowinfo, u32 scopeId) {
+        return SocketAddrV6 { addr = ip, num = port, flow = flowinfo, scope = scopeId };
+    }
+
+    /// Reads `"[::1]:80"` or `"[fe80::1%3]:80"` (3 is the scope id).
+    pub Result<SocketAddrV6, AddrParseError> fn parse(string text) {
+        mut p := own AddrParser { t = text, i = 0 };
+        match (p.socketV6()) {
+            Some(a) => { if (p.atEnd()) { return Ok(a); } }
+            None => { }
+        }
+        return Err(AddrParseError { what = "IPv6 socket address" });
+    }
+
+    pub Ipv6Addr fn ip(this) { return this.addr; }
+    pub u16 fn port(this) { return this.num; }
+    pub u32 fn flowinfo(this) { return this.flow; }
+    pub u32 fn scopeId(this) { return this.scope; }
+    pub void fn setIp(mut this, Ipv6Addr ip) { this.addr = ip; }
+    pub void fn setPort(mut this, u16 port) { this.num = port; }
+    pub void fn setFlowinfo(mut this, u32 flowinfo) { this.flow = flowinfo; }
+    pub void fn setScopeId(mut this, u32 scopeId) { this.scope = scopeId; }
+}
+
+/// An IP address and a port, where a socket is or connects to.
+pub copy enum SocketAddr {
+    V4(SocketAddrV4),
+    V6(SocketAddrV6),
+}
+
+impl SocketAddr {
+    pub SocketAddr fn new(IpAddr ip, u16 port) {
+        match (ip) {
+            V4(a) => { return SocketAddr::V4(SocketAddrV4::new(a, port)); }
+            V6(a) => { return SocketAddr::V6(SocketAddrV6::new(a, port, 0, 0)); }
+        }
+    }
+
+    /// Reads `"127.0.0.1:80"` or `"[::1]:80"` (no names; a name like
+    /// `"localhost:80"` is looked up with `toSocketAddrs()`).
+    pub Result<SocketAddr, AddrParseError> fn parse(string text) {
+        match (SocketAddrV4::parse(text)) {
+            Ok(a) => { return Ok(SocketAddr::V4(a)); }
+            Err(_) => { }
+        }
+        match (SocketAddrV6::parse(text)) {
+            Ok(a) => { return Ok(SocketAddr::V6(a)); }
+            Err(_) => { return Err(AddrParseError { what = "socket address" }); }
+        }
+    }
+
+    pub IpAddr fn ip(this) {
+        match (this) { V4(a) => { return IpAddr::V4(a.ip()); } V6(a) => { return IpAddr::V6(a.ip()); } }
+    }
+
+    pub u16 fn port(this) { match (this) { V4(a) => { return a.port(); } V6(a) => { return a.port(); } } }
+
+    pub void fn setIp(mut this, IpAddr ip) { this = SocketAddr::new(ip, this.port()); }
+
+    pub void fn setPort(mut this, u16 port) {
+        match (this) {
+            V4(a) => { this = SocketAddr::V4(SocketAddrV4::new(a.ip(), port)); }
+            V6(a) => { this = SocketAddr::V6(SocketAddrV6::new(a.ip(), port, a.flowinfo(), a.scopeId())); }
+        }
+    }
+
+    pub bool fn isIpv4(this) { match (this) { V4(_) => { return true; } V6(_) => { return false; } } }
+    pub bool fn isIpv6(this) { return !this.isIpv4(); }
+}
+
+impl Printable for SocketAddrV4 {
+    void fn write(this, mut Writer out) { out.format("{0}:{1}", this.addr, this.num); }
+}
+
+impl Printable for SocketAddrV6 {
+    void fn write(this, mut Writer out) {
+        if (this.scope != 0) {
+            out.format("[{0}%{1}]:{2}", this.addr, this.scope, this.num);
+        } else {
+            out.format("[{0}]:{1}", this.addr, this.num);
+        }
+    }
+}
+
+impl Printable for SocketAddr {
+    void fn write(this, mut Writer out) {
+        match (this) { V4(a) => { out.write(a); } V6(a) => { out.write(a); } }
+    }
+}
+
+i32 fn compareNums(u32 a, u32 b) { return a < b ? -1 : a > b ? 1 : 0; }
+
+impl Comparable for SocketAddrV4 {
+    i32 fn compare(this, SocketAddrV4 other) {
+        c := this.addr.compare(other.addr);
+        return c != 0 ? c : compareNums((u32)this.num, (u32)other.num);
+    }
+}
+
+impl Comparable for SocketAddrV6 {
+    i32 fn compare(this, SocketAddrV6 other) {
+        mut i32 c = this.addr.compare(other.addr);
+        if (c == 0) { c = compareNums((u32)this.num, (u32)other.num); }
+        if (c == 0) { c = compareNums(this.flow, other.flow); }
+        if (c == 0) { c = compareNums(this.scope, other.scope); }
+        return c;
+    }
+}
+
+impl Comparable for SocketAddr {
+    i32 fn compare(this, SocketAddr other) {
+        match (this) {
+            V4(a) => { match (other) { V4(b) => { return a.compare(b); } V6(_) => { return -1; } } }
+            V6(a) => { match (other) { V4(_) => { return 1; } V6(b) => { return a.compare(b); } } }
+        }
+    }
+}
+
+impl Equatable for SocketAddrV4 { bool fn equals(this, SocketAddrV4 other) { return this.compare(other) == 0; } }
+impl Equatable for SocketAddrV6 { bool fn equals(this, SocketAddrV6 other) { return this.compare(other) == 0; } }
+impl Equatable for SocketAddr { bool fn equals(this, SocketAddr other) { return this.compare(other) == 0; } }
+
+impl Hash for SocketAddrV4 {
+    void fn hash<H>(this, mut H state) where H : Hasher { this.addr.hash(mut state); this.num.hash(mut state); }
+}
+
+impl Hash for SocketAddrV6 {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        this.addr.hash(mut state);
+        this.num.hash(mut state);
+        this.flow.hash(mut state);
+        this.scope.hash(mut state);
+    }
+}
+
+impl Hash for SocketAddr {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        match (this) {
+            V4(a) => { state.writeU8(4); a.hash(mut state); }
+            V6(a) => { state.writeU8(6); a.hash(mut state); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- reading addresses
+
+/// Reads addresses from the start of a text (the rules of Rust's parser).
+/// After `None` the position is where it was.
+struct AddrParser {
+    string t;
+    usize i;
+}
+
+impl AddrParser {
+    bool fn atEnd(this) { return this.i == this.t.len(); }
+
+    bool fn eat(mut this, u8 c) {
+        if (this.i < this.t.len() && this.t[this.i] == c) {
+            this.i += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// A number of at most `digits` digits (0 = any count) up to `max`.
+    Option<u32> fn number(mut this, u32 radix, usize digits, u32 max, bool leadingZero) {
+        start := this.i;
+        mut u64 v = 0;
+        while (this.i < this.t.len()) {
+            c := this.t[this.i];
+            mut u32 d = 99;
+            if (c >= b'0' && c <= b'9') { d = (u32)(c - b'0'); }
+            else if (c >= b'a' && c <= b'f') { d = (u32)(c - b'a') + 10; }
+            else if (c >= b'A' && c <= b'F') { d = (u32)(c - b'A') + 10; }
+            if (d >= radix) { break; }
+            v = v * (u64)radix + (u64)d;
+            this.i += 1;
+            if (v > (u64)max || (digits != 0 && this.i - start > digits)) {
+                this.i = start;
+                return None;
+            }
+        }
+        n := this.i - start;
+        if (n == 0 || (!leadingZero && n > 1 && this.t[start] == b'0')) {
+            this.i = start;
+            return None;
+        }
+        return Some((u32)v);
+    }
+
+    Option<Ipv4Addr> fn ipv4(mut this) {
+        start := this.i;
+        mut u8[4] o = [0; 4];
+        foreach (k in (usize)0..<4) {
+            if (k > 0 && !this.eat(b'.')) {
+                this.i = start;
+                return None;
+            }
+            match (this.number(10, 3, 255, false)) {
+                Some(v) => { o[k] = (u8)v; }
+                None => {
+                    this.i = start;
+                    return None;
+                }
+            }
+        }
+        return Some(Ipv4Addr { o = o });
+    }
+
+    /// Up to `limit` parts of an IPv6 address into `parts` from `at`; how many
+    /// there were, and whether the last two were written as an IPv4 address.
+    (usize, bool) fn groups(mut this, mut u16[8] parts, usize at, usize limit) {
+        foreach (k in 0..<limit) {
+            start := this.i;
+            if (k > 0 && !this.eat(b':')) { return (k, false); }
+            if (k + 1 < limit) {
+                match (this.ipv4()) {
+                    Some(a) => {
+                        o := a.octets();
+                        parts[at + k] = ((u16)o[0] << 8) | (u16)o[1];
+                        parts[at + k + 1] = ((u16)o[2] << 8) | (u16)o[3];
+                        return (k + 2, true);
+                    }
+                    None => { }
+                }
+            }
+            match (this.number(16, 4, 0xFFFF, true)) {
+                Some(v) => { parts[at + k] = (u16)v; }
+                None => {
+                    this.i = start;
+                    return (k, false);
+                }
+            }
+        }
+        return (limit, false);
+    }
+
+    Option<Ipv6Addr> fn ipv6(mut this) {
+        start := this.i;
+        mut u16[8] head = [0; 8];
+        n, v4 := this.groups(mut head, 0, 8);
+        if (n == 8) { return Some(fromSegments(head)); }
+        // Fewer parts: `::` stands for the zeros between them.
+        if (v4 || !this.eat(b':') || !this.eat(b':')) {
+            this.i = start;
+            return None;
+        }
+        mut u16[8] tail = [0; 8];
+        m, _ := this.groups(mut tail, 0, 7 - n);
+        foreach (k in 0..<m) {
+            head[8 - m + k] = tail[k];
+        }
+        return Some(fromSegments(head));
+    }
+
+    /// `:80`
+    Option<u16> fn port(mut this) {
+        if (!this.eat(b':')) { return None; }
+        match (this.number(10, 0, 0xFFFF, true)) {
+            Some(v) => { return Some((u16)v); }
+            None => { return None; }
+        }
+    }
+
+    Option<SocketAddrV4> fn socketV4(mut this) {
+        match (this.ipv4()) {
+            Some(ip) => {
+                match (this.port()) {
+                    Some(port) => { return Some(SocketAddrV4::new(ip, port)); }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+
+    Option<SocketAddrV6> fn socketV6(mut this) {
+        if (!this.eat(b'[')) { return None; }
+        match (this.ipv6()) {
+            Some(ip) => {
+                mut u32 scope = 0;
+                if (this.eat(b'%')) {
+                    match (this.number(10, 0, 0xFFFF_FFFF, true)) {
+                        Some(v) => { scope = v; }
+                        None => { return None; }
+                    }
+                }
+                if (!this.eat(b']')) { return None; }
+                match (this.port()) {
+                    Some(port) => { return Some(SocketAddrV6::new(ip, port, 0, scope)); }
+                    None => { return None; }
+                }
+            }
+            None => { return None; }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- names of computers
+
+/// What can be turned into socket addresses (like Rust's `ToSocketAddrs`).
+/// A name (`"example.com:80"`) may give several.
+pub trait ToSocketAddrs {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this);
+}
+
+/// Socket addresses, one after another.
+pub struct SocketAddrs {
+    List<SocketAddr> list;
+    usize at;
+}
+
+impl SocketAddrs {
+    /// The addresses of a list, for an own `impl ToSocketAddrs`.
+    pub own SocketAddrs fn of(own List<SocketAddr> list) {
+        return SocketAddrs { list = own list, at = 0 };
+    }
+}
+
+impl Iterator for SocketAddrs {
+    type Item = SocketAddr;
+    Option<SocketAddr> fn next(mut this) {
+        if (this.at >= this.list.len()) { return None; }
+        this.at += 1;
+        return Some(this.list[this.at - 1]);
+    }
+}
+
+own SocketAddrs fn oneAddr(SocketAddr a) {
+    mut list := own List<SocketAddr>::new();
+    list.push(a);
+    return SocketAddrs::of(own list);
+}
+
+impl ToSocketAddrs for SocketAddr {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return Ok(own oneAddr(this)); }
+}
+
+impl ToSocketAddrs for SocketAddrV4 {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return Ok(own oneAddr(SocketAddr::V4(this))); }
+}
+
+impl ToSocketAddrs for SocketAddrV6 {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return Ok(own oneAddr(SocketAddr::V6(this))); }
+}
+
+impl ToSocketAddrs for SocketAddr[] {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return Ok(own SocketAddrs::of(own List<SocketAddr>::of(this))); }
+}
+
+/// `"127.0.0.1:80"`, `"[::1]:80"`, or a name that the system looks up: `"example.com:80"`.
+impl ToSocketAddrs for string {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) {
+        match (SocketAddr::parse(this)) {
+            Ok(a) => { return Ok(own oneAddr(a)); }
+            Err(_) => { }
+        }
+        mut usize colon = this.len();
+        while (colon > 0 && this[colon - 1] != b':') { colon -= 1; }
+        if (colon == 0) {
+            return Err(own Error::new(ErrorKind::InvalidInput, "invalid socket address"));
+        }
+        mut p := own AddrParser { t = this, i = colon - 1 };
+        port := p.port();
+        if (!p.atEnd()) {
+            return Err(own Error::new(ErrorKind::InvalidInput, "invalid port value"));
+        }
+        match (port) {
+            Some(n) => { return lookup(this[0..<colon - 1], n); }
+            None => { return Err(own Error::new(ErrorKind::InvalidInput, "invalid port value")); }
+        }
+    }
+}
+
+impl ToSocketAddrs for String {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return this.asStr().toSocketAddrs(); }
+}
+
+impl ToSocketAddrs for (IpAddr, u16) {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return Ok(own oneAddr(SocketAddr::new(this.0, this.1))); }
+}
+
+impl ToSocketAddrs for (Ipv4Addr, u16) {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return Ok(own oneAddr(SocketAddr::new(IpAddr::V4(this.0), this.1))); }
+}
+
+impl ToSocketAddrs for (Ipv6Addr, u16) {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return Ok(own oneAddr(SocketAddr::new(IpAddr::V6(this.0), this.1))); }
+}
+
+/// `("127.0.0.1", 80)`, `("::1", 80)`, or a name that the system looks up: `("example.com", 80)`.
+impl ToSocketAddrs for (string, u16) {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) {
+        match (IpAddr::parse(this.0)) {
+            Ok(ip) => { return Ok(own oneAddr(SocketAddr::new(ip, this.1))); }
+            Err(_) => { return lookup(this.0, this.1); }
+        }
+    }
+}
+
+impl ToSocketAddrs for (String, u16) {
+    own Result<SocketAddrs, Error> fn toSocketAddrs(this) { return (this.0.asStr(), this.1).toSocketAddrs(); }
+}
+
+/// Asks the system for the addresses of a name.
+own Result<SocketAddrs, Error> fn lookup(string host, u16 port) {
+    b := host.bytes();
+    u8[1] none = [0];
+    mut i64 found = 0;
+    unsafe { found = flint_net_lookup(b.len == 0 ? &none[0] : &b[0], (i64)b.len); }
+    if (found < 0) {
+        return Err(own osError(found));
+    }
+    if (found == 0) {
+        // Not an error number of the system: the runtime has its text.
+        mut u8[256] buf = [0; 256];
+        mut i64 n = 0;
+        unsafe { n = flint_net_lookup_error(&mut buf[0], 256); }
+        mut text := own String::from("failed to lookup address information: ");
+        match (String::fromUtf8(buf[0..<(usize)n])) {
+            Ok(t) => { text.append(t.asStr()); }
+            Err(_) => { text.append("unknown error"); }
+        }
+        return Err(own Error::other(text));
+    }
+    mut list := own List<SocketAddr>::new();
+    mut u8[28] raw = [0; 28];
+    while (true) {
+        mut i32 more = 0;
+        unsafe { more = flint_net_lookup_next(found, &mut raw[0]); }
+        if (more == 0) { break; }
+        mut a := unpack(raw);
+        a.setPort(port);
+        list.push(a);
+    }
+    unsafe { flint_net_lookup_end(found); }
+    return Ok(own SocketAddrs::of(own list));
+}
+
+/// The bytes of an address for the runtime.
+u8[28] fn pack(SocketAddr a) {
+    mut u8[28] r = [0; 28];
+    p := a.port();
+    r[2] = (u8)(p >> 8);
+    r[3] = (u8)p;
+    match (a) {
+        V4(v) => {
+            r[0] = 4;
+            o := v.ip().octets();
+            foreach (i in (usize)0..<4) { r[4 + i] = o[i]; }
+        }
+        V6(v) => {
+            r[0] = 6;
+            o := v.ip().octets();
+            foreach (i in (usize)0..<16) { r[4 + i] = o[i]; }
+            foreach (i in (usize)0..<4) {
+                shift := 24 - 8 * (u32)i;
+                r[20 + i] = (u8)(v.flowinfo() >> shift);
+                r[24 + i] = (u8)(v.scopeId() >> shift);
+            }
+        }
+    }
+    return r;
+}
+
+SocketAddr fn unpack(u8[28] r) {
+    port := ((u16)r[2] << 8) | (u16)r[3];
+    if (r[0] == 6) {
+        mut u8[16] o = [0; 16];
+        foreach (i in (usize)0..<16) { o[i] = r[4 + i]; }
+        mut u32 flow = 0;
+        mut u32 scope = 0;
+        foreach (i in (usize)0..<4) {
+            flow = (flow << 8) | (u32)r[20 + i];
+            scope = (scope << 8) | (u32)r[24 + i];
+        }
+        return SocketAddr::V6(SocketAddrV6::new(Ipv6Addr { o = o }, port, flow, scope));
+    }
+    return SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(r[4], r[5], r[6], r[7]), port));
+}
+
+// ---------------------------------------------------------------- the common part of sockets
+
+/// A negative result of the runtime is the error number.
+own Error fn osError(i64 negative) {
+    return Error::fromRawOsError((i32)(0 - negative));
+}
+
+own Result<void, Error> fn check(i32 code) {
+    if (code != 0) {
+        return Err(own Error::fromRawOsError(code));
+    }
+    return Ok();
+}
+
+own Result<usize, Error> fn count(i64 n) {
+    if (n < 0) {
+        return Err(own osError(n));
+    }
+    return Ok((usize)n);
+}
+
+/// No address worked: the error of the last one, or that there was none.
+own Error fn noAddress(own Option<Error> last) {
+    match (own last) {
+        Some(e) => { return e; }
+        None => { return Error::new(ErrorKind::InvalidInput, "could not resolve to any addresses"); }
+    }
+}
+
+/// Whole microseconds, at least 1 (a shorter wait is rounded up).
+i64 fn micros(Duration d) {
+    if (d.asSecs() >= 9_000_000_000_000) { return 9_000_000_000_000_000_000; }
+    return (i64)(d.asSecs() * 1_000_000) + (i64)((d.subsecNanos() + 999) / 1000);
+}
+
+/// An open socket of the system. It closes when its owner ends.
+struct Socket {
+    i64 handle;
+}
+
+impl Socket {
+    own Result<Socket, Error> fn from(i64 handle) {
+        if (handle < 0) {
+            return Err(own osError(handle));
+        }
+        return Ok(Socket { handle = handle });
+    }
+
+    own Result<Socket, Error> fn tryClone(this) {
+        mut i64 h = 0;
+        unsafe { h = flint_net_clone(this.handle); }
+        return Socket::from(h);
+    }
+
+    own Result<SocketAddr, Error> fn addr(this, bool peer) {
+        mut u8[28] raw = [0; 28];
+        mut i32 c = 0;
+        unsafe { c = flint_net_addr(this.handle, (i32)peer, &mut raw[0]); }
+        try check(c);
+        return Ok(unpack(raw));
+    }
+
+    own Result<usize, Error> fn recv(this, mut u8[] buf, bool peek) {
+        mut u8[1] none = [0];
+        mut i64 n = 0;
+        unsafe { n = flint_net_recv(this.handle, buf.len == 0 ? &mut none[0] : &mut buf[0], (i64)buf.len, (i32)peek); }
+        return count(n);
+    }
+
+    own Result<usize, Error> fn send(this, u8[] buf) {
+        u8[1] none = [0];
+        mut i64 n = 0;
+        unsafe { n = flint_net_send(this.handle, buf.len == 0 ? &none[0] : &buf[0], (i64)buf.len); }
+        return count(n);
+    }
+
+    own Result<void, Error> fn set(this, i32 option, i64 value) {
+        mut i32 c = 0;
+        unsafe { c = flint_net_set(this.handle, option, value); }
+        return check(c);
+    }
+
+    own Result<i64, Error> fn get(this, i32 option) {
+        mut i64 v = 0;
+        mut i32 c = 0;
+        unsafe { c = flint_net_get(this.handle, option, &mut v); }
+        try check(c);
+        return Ok(v);
+    }
+
+    own Result<void, Error> fn setTimeout(this, i32 option, Option<Duration> wait) {
+        match (wait) {
+            Some(d) => {
+                if (d.isZero()) {
+                    return Err(own Error::new(ErrorKind::InvalidInput, "cannot set a 0 duration timeout"));
+                }
+                return this.set(option, micros(d));
+            }
+            None => { return this.set(option, 0); }
+        }
+    }
+
+    own Result<Option<Duration>, Error> fn timeout(this, i32 option) {
+        us := try this.get(option);
+        if (us == 0) { return Ok(None); }
+        return Ok(Some(Duration::fromMicros((u64)us)));
+    }
+
+    own Result<Option<Error>, Error> fn takeError(this) {
+        c := try this.get(TAKE_ERROR);
+        if (c == 0) { return Ok(None); }
+        return Ok(Some(own Error::fromRawOsError((i32)c)));
+    }
+}
+
+impl Drop for Socket {
+    void fn drop(mut this) {
+        if (this.handle >= 0) {
+            unsafe { flint_net_close(this.handle); }
+            this.handle = -1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- TcpStream
+
+/// Which direction `shutdown` closes (like Rust's `Shutdown`).
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+/// A TCP connection (like Rust's `TcpStream`): `Read` and `Write`. It closes
+/// when its owner ends.
+pub struct TcpStream {
+    Socket s;
+}
+
+impl TcpStream {
+    /// Connects to a server: `TcpStream::connect("example.com:80")`. When a
+    /// name has several addresses, the first that works is used.
+    pub own Result<TcpStream, Error> fn connect<A>(A addr) where A : ToSocketAddrs {
+        mut Option<Error> last = None;
+        foreach (a in try addr.toSocketAddrs()) {
+            match (connectOne(a, 0)) {
+                Ok(s) => { return Ok(TcpStream { s = own s }); }
+                Err(e) => { last = own Some(own e); }
+            }
+        }
+        return Err(own noAddress(own last));
+    }
+
+    /// Connects to one address, but waits at most `timeout`; `TimedOut` after it.
+    pub own Result<TcpStream, Error> fn connectTimeout(SocketAddr addr, Duration timeout) {
+        if (timeout.isZero()) {
+            return Err(own Error::new(ErrorKind::InvalidInput, "cannot set a 0 duration timeout"));
+        }
+        s := try connectOne(addr, micros(timeout));
+        return Ok(TcpStream { s = own s });
+    }
+
+    /// The address of the other side.
+    pub own Result<SocketAddr, Error> fn peerAddr(this) { return this.s.addr(true); }
+
+    /// The address of this side.
+    pub own Result<SocketAddr, Error> fn localAddr(this) { return this.s.addr(false); }
+
+    /// Ends reading, writing or both. After `Shutdown::Write` the other side
+    /// reads the end, and this side can still read the answer.
+    pub own Result<void, Error> fn shutdown(this, Shutdown how) {
+        mut i32 c = 0;
+        unsafe { c = flint_net_shutdown(this.s.handle, (i32)how); }
+        return check(c);
+    }
+
+    /// Another owner of the same connection; it closes when both end.
+    pub own Result<TcpStream, Error> fn tryClone(this) {
+        s := try this.s.tryClone();
+        return Ok(TcpStream { s = own s });
+    }
+
+    /// Like `read`, but the bytes stay and the next `read` gives them again.
+    pub own Result<usize, Error> fn peek(this, mut u8[] buf) { return this.s.recv(mut buf, true); }
+
+    /// The longest wait of `read`, `None` = forever. After it `read` gives an
+    /// error of the kind `WouldBlock` (on Windows `TimedOut`).
+    pub own Result<void, Error> fn setReadTimeout(this, Option<Duration> wait) { return this.s.setTimeout(READ_TIMEOUT, wait); }
+    pub own Result<void, Error> fn setWriteTimeout(this, Option<Duration> wait) { return this.s.setTimeout(WRITE_TIMEOUT, wait); }
+    pub own Result<Option<Duration>, Error> fn readTimeout(this) { return this.s.timeout(READ_TIMEOUT); }
+    pub own Result<Option<Duration>, Error> fn writeTimeout(this) { return this.s.timeout(WRITE_TIMEOUT); }
+
+    /// `true`: small pieces are sent at once instead of waiting for more data.
+    pub own Result<void, Error> fn setNodelay(this, bool on) { return this.s.set(NODELAY, (i64)on); }
+    pub own Result<bool, Error> fn nodelay(this) { v := try this.s.get(NODELAY); return Ok(v != 0); }
+
+    /// How many routers a packet may pass.
+    pub own Result<void, Error> fn setTtl(this, u32 ttl) { return this.s.set(TTL, (i64)ttl); }
+    pub own Result<u32, Error> fn ttl(this) { v := try this.s.get(TTL); return Ok((u32)v); }
+
+    /// `true`: what would have to wait gives `WouldBlock` instead.
+    pub own Result<void, Error> fn setNonblocking(this, bool on) { return this.s.set(NONBLOCKING, (i64)on); }
+
+    /// The error waiting in the socket; it is cleared.
+    pub own Result<Option<Error>, Error> fn takeError(this) { return this.s.takeError(); }
+}
+
+/// `timeout` in microseconds, 0 = as long as the system waits.
+own Result<Socket, Error> fn connectOne(SocketAddr a, i64 timeout) {
+    raw := pack(a);
+    mut i64 h = 0;
+    unsafe { h = flint_net_connect(&raw[0], timeout); }
+    return Socket::from(h);
+}
+
+// Like Rust's `impl Read for &TcpStream`: reading and writing need no `mut`.
+impl Read for TcpStream {
+    own Result<usize, Error> fn read(this, mut u8[] buf) { return this.s.recv(mut buf, false); }
+}
+
+impl Write for TcpStream {
+    own Result<usize, Error> fn write(this, u8[] buf) { return this.s.send(buf); }
+
+    /// A `TcpStream` keeps nothing in buffers, so there is nothing to send.
+    own Result<void, Error> fn flush(this) { return Ok(); }
+}
+
+// ---------------------------------------------------------------- TcpListener
+
+/// A server that waits for TCP connections (like Rust's `TcpListener`).
+pub struct TcpListener {
+    Socket s;
+}
+
+impl TcpListener {
+    /// Listens at an address: `"127.0.0.1:8080"` (only this computer),
+    /// `"0.0.0.0:8080"` (from everywhere). Port 0 lets the system choose a
+    /// free one, see `localAddr()`.
+    pub own Result<TcpListener, Error> fn bind<A>(A addr) where A : ToSocketAddrs {
+        mut Option<Error> last = None;
+        foreach (a in try addr.toSocketAddrs()) {
+            raw := pack(a);
+            mut i64 h = 0;
+            unsafe { h = flint_net_listen(&raw[0]); }
+            match (Socket::from(h)) {
+                Ok(s) => { return Ok(TcpListener { s = own s }); }
+                Err(e) => { last = own Some(own e); }
+            }
+        }
+        return Err(own noAddress(own last));
+    }
+
+    pub own Result<SocketAddr, Error> fn localAddr(this) { return this.s.addr(false); }
+
+    /// Waits for a client; gives the connection and the client's address.
+    pub own Result<(TcpStream, SocketAddr), Error> fn accept(this) {
+        mut u8[28] raw = [0; 28];
+        mut i64 h = 0;
+        unsafe { h = flint_net_accept(this.s.handle, &mut raw[0]); }
+        s := try Socket::from(h);
+        return Ok((TcpStream { s = own s }, unpack(raw)));
+    }
+
+    /// The clients one after another, without end:
+    /// `foreach (client in l.incoming()) { ... }`.
+    pub own Incoming fn incoming(this) { return Incoming { l = this }; }
+
+    /// Another owner of the same listening socket.
+    pub own Result<TcpListener, Error> fn tryClone(this) {
+        s := try this.s.tryClone();
+        return Ok(TcpListener { s = own s });
+    }
+
+    pub own Result<void, Error> fn setTtl(this, u32 ttl) { return this.s.set(TTL, (i64)ttl); }
+    pub own Result<u32, Error> fn ttl(this) { v := try this.s.get(TTL); return Ok((u32)v); }
+
+    /// `true`: `accept` gives `WouldBlock` when no client waits.
+    pub own Result<void, Error> fn setNonblocking(this, bool on) { return this.s.set(NONBLOCKING, (i64)on); }
+
+    pub own Result<Option<Error>, Error> fn takeError(this) { return this.s.takeError(); }
+}
+
+/// The clients of a `TcpListener` (like Rust's `Incoming`).
+pub struct Incoming {
+    'a TcpListener l;
+}
+
+impl Iterator for Incoming {
+    type Item = Result<TcpStream, Error>;
+    own Option<Result<TcpStream, Error>> fn next(mut this) {
+        match (this.l.accept()) {
+            Ok(both) => {
+                client, _ := own both;
+                return Some(Ok(own client));
+            }
+            Err(e) => { return Some(Err(own e)); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- UdpSocket
+
+/// A UDP socket (like Rust's `UdpSocket`): sends and receives single packets.
+pub struct UdpSocket {
+    Socket s;
+}
+
+impl UdpSocket {
+    /// A socket at an address of this computer; `"0.0.0.0:0"` for a client.
+    pub own Result<UdpSocket, Error> fn bind<A>(A addr) where A : ToSocketAddrs {
+        mut Option<Error> last = None;
+        foreach (a in try addr.toSocketAddrs()) {
+            raw := pack(a);
+            mut i64 h = 0;
+            unsafe { h = flint_net_udp(&raw[0]); }
+            match (Socket::from(h)) {
+                Ok(s) => { return Ok(UdpSocket { s = own s }); }
+                Err(e) => { last = own Some(own e); }
+            }
+        }
+        return Err(own noAddress(own last));
+    }
+
+    /// Waits for a packet; gives its length and who sent it. What does not
+    /// fit into `buf` is lost (on Windows an error).
+    pub own Result<(usize, SocketAddr), Error> fn recvFrom(this, mut u8[] buf) { return this.receive(mut buf, false); }
+
+    /// Like `recvFrom`, but the packet stays for the next call.
+    pub own Result<(usize, SocketAddr), Error> fn peekFrom(this, mut u8[] buf) { return this.receive(mut buf, true); }
+
+    own Result<(usize, SocketAddr), Error> fn receive(this, mut u8[] buf, bool peek) {
+        mut u8[1] none = [0];
+        mut u8[28] raw = [0; 28];
+        mut i64 n = 0;
+        unsafe {
+            n = flint_net_recv_from(this.s.handle, buf.len == 0 ? &mut none[0] : &mut buf[0], (i64)buf.len, (i32)peek, &mut raw[0]);
+        }
+        size := try count(n);
+        return Ok((size, unpack(raw)));
+    }
+
+    /// Sends one packet to an address (the first one of a name).
+    pub own Result<usize, Error> fn sendTo<A>(this, u8[] buf, A addr) where A : ToSocketAddrs {
+        mut addrs := try addr.toSocketAddrs();
+        match (addrs.next()) {
+            Some(a) => {
+                raw := pack(a);
+                u8[1] none = [0];
+                mut i64 n = 0;
+                unsafe { n = flint_net_send_to(this.s.handle, buf.len == 0 ? &none[0] : &buf[0], (i64)buf.len, &raw[0]); }
+                return count(n);
+            }
+            None => { return Err(own Error::new(ErrorKind::InvalidInput, "no addresses to send data to")); }
+        }
+    }
+
+    /// Sets the other side for `send` and `recv`; packets from others are ignored.
+    pub own Result<void, Error> fn connect<A>(this, A addr) where A : ToSocketAddrs {
+        mut Option<Error> last = None;
+        foreach (a in try addr.toSocketAddrs()) {
+            raw := pack(a);
+            mut i32 c = 0;
+            unsafe { c = flint_net_udp_connect(this.s.handle, &raw[0]); }
+            match (check(c)) {
+                Ok(_) => { return Ok(); }
+                Err(e) => { last = own Some(own e); }
+            }
+        }
+        return Err(own noAddress(own last));
+    }
+
+    /// After `connect`: sends one packet / waits for one / looks at one.
+    pub own Result<usize, Error> fn send(this, u8[] buf) { return this.s.send(buf); }
+    pub own Result<usize, Error> fn recv(this, mut u8[] buf) { return this.s.recv(mut buf, false); }
+    pub own Result<usize, Error> fn peek(this, mut u8[] buf) { return this.s.recv(mut buf, true); }
+
+    pub own Result<SocketAddr, Error> fn localAddr(this) { return this.s.addr(false); }
+    pub own Result<SocketAddr, Error> fn peerAddr(this) { return this.s.addr(true); }
+
+    /// Another owner of the same socket.
+    pub own Result<UdpSocket, Error> fn tryClone(this) {
+        s := try this.s.tryClone();
+        return Ok(UdpSocket { s = own s });
+    }
+
+    /// The longest wait for a packet, `None` = forever. After it an error of
+    /// the kind `WouldBlock` (on Windows `TimedOut`).
+    pub own Result<void, Error> fn setReadTimeout(this, Option<Duration> wait) { return this.s.setTimeout(READ_TIMEOUT, wait); }
+    pub own Result<void, Error> fn setWriteTimeout(this, Option<Duration> wait) { return this.s.setTimeout(WRITE_TIMEOUT, wait); }
+    pub own Result<Option<Duration>, Error> fn readTimeout(this) { return this.s.timeout(READ_TIMEOUT); }
+    pub own Result<Option<Duration>, Error> fn writeTimeout(this) { return this.s.timeout(WRITE_TIMEOUT); }
+
+    /// Whether packets may be sent to a broadcast address.
+    pub own Result<void, Error> fn setBroadcast(this, bool on) { return this.s.set(BROADCAST, (i64)on); }
+    pub own Result<bool, Error> fn broadcast(this) { v := try this.s.get(BROADCAST); return Ok(v != 0); }
+
+    pub own Result<void, Error> fn setTtl(this, u32 ttl) { return this.s.set(TTL, (i64)ttl); }
+    pub own Result<u32, Error> fn ttl(this) { v := try this.s.get(TTL); return Ok((u32)v); }
+
+    /// Whether packets sent to a multicast group come back to this computer.
+    pub own Result<void, Error> fn setMulticastLoopV4(this, bool on) { return this.s.set(MULTICAST_LOOP_V4, (i64)on); }
+    pub own Result<bool, Error> fn multicastLoopV4(this) { v := try this.s.get(MULTICAST_LOOP_V4); return Ok(v != 0); }
+    pub own Result<void, Error> fn setMulticastLoopV6(this, bool on) { return this.s.set(MULTICAST_LOOP_V6, (i64)on); }
+    pub own Result<bool, Error> fn multicastLoopV6(this) { v := try this.s.get(MULTICAST_LOOP_V6); return Ok(v != 0); }
+    pub own Result<void, Error> fn setMulticastTtlV4(this, u32 ttl) { return this.s.set(MULTICAST_TTL_V4, (i64)ttl); }
+    pub own Result<u32, Error> fn multicastTtlV4(this) { v := try this.s.get(MULTICAST_TTL_V4); return Ok((u32)v); }
+
+    /// Joins / leaves a multicast group. The interface is an address of this
+    /// computer (`unspecified()` = the system chooses), for IPv6 its number (0).
+    pub own Result<void, Error> fn joinMulticastV4(this, Ipv4Addr group, Ipv4Addr interface) { return this.multicast(true, IpAddr::V4(group), interface.toBits()); }
+    pub own Result<void, Error> fn leaveMulticastV4(this, Ipv4Addr group, Ipv4Addr interface) { return this.multicast(false, IpAddr::V4(group), interface.toBits()); }
+    pub own Result<void, Error> fn joinMulticastV6(this, Ipv6Addr group, u32 interface) { return this.multicast(true, IpAddr::V6(group), interface); }
+    pub own Result<void, Error> fn leaveMulticastV6(this, Ipv6Addr group, u32 interface) { return this.multicast(false, IpAddr::V6(group), interface); }
+
+    own Result<void, Error> fn multicast(this, bool join, IpAddr group, u32 interface) {
+        raw := pack(SocketAddr::new(group, 0));
+        mut i32 c = 0;
+        unsafe { c = flint_net_multicast(this.s.handle, (i32)join, &raw[0], interface); }
+        return check(c);
+    }
+
+    pub own Result<void, Error> fn setNonblocking(this, bool on) { return this.s.set(NONBLOCKING, (i64)on); }
+    pub own Result<Option<Error>, Error> fn takeError(this) { return this.s.takeError(); }
+}

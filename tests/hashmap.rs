@@ -647,3 +647,39 @@ void fn main() {
 "#);
     assert_eq!(out, "[] 0\n0\n0\n0\n2\n1\n0 2 2\n");
 }
+
+/// An enum as a key, found again (`equals` of the enum through the blanket
+/// `Borrow`), and a function of the enum as the argument.
+#[test]
+fn enum_keys() {
+    let out = run_both(
+        r#"
+use std::heap::HashMap;
+use std::hash::{Hash, Hasher};
+copy enum Key { Id(i32), Any }
+impl Key { Result<Key, string> fn read(i32 n) { return n > 0 ? Ok(Key::Id(n)) : Ok(Key::Any); } }
+impl Equatable for Key {
+    bool fn equals(this, Key other) {
+        match (this) {
+            Id(a) => { match (other) { Id(b) => { return a == b; } Any => { return false; } } }
+            Any => { match (other) { Id(_) => { return false; } Any => { return true; } } }
+        }
+    }
+}
+impl Hash for Key {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        match (this) { Id(a) => { a.hash(mut state); } Any => { state.writeU8(0); } }
+    }
+}
+void fn main() {
+    mut m := own HashMap<Key, i32>::new();
+    m.insert(Key::Id(1), 10);
+    m.insert(Key::Any, 20);
+    println("{0}", m.insert(Key::Id(1), 11));
+    println("{0} {1}", m.len(), m.get(Key::read(1).unwrap()));
+    println("{0}", m.get(Key::read(0).unwrap()));
+}
+"#,
+    );
+    assert_eq!(out, "Some(10)\n2 Some(11)\nSome(20)\n");
+}

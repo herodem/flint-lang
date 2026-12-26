@@ -31,7 +31,7 @@ pub void fn println<Args...>(const string fmt, Args... args) where Args : Printa
 
 /// A `Writer` for the standard output: the buffer of this thread, kept from
 /// line to line (provided by the compiler; only inside `unsafe { }`).
-pub extern own Writer fn writerOut();
+pub unsafe extern own Writer fn writerOut();
 /// Writes the text of the `Writer` to the standard output (with a line end) and frees it
 /// (provided by the compiler; only inside `unsafe { }`).
-pub extern void fn writerPrint(own Writer w, bool newline);
+pub unsafe extern void fn writerPrint(own Writer w, bool newline);

@@ -153,6 +153,11 @@ pub struct StructDecl {
     pub c_layout: bool,
     /// `#[packed]` – no unused bytes between the fields (Rust's `repr(packed)`).
     pub packed: bool,
+    /// `union Name { ... }`: all fields share one place (Rust's `union`).
+    pub union: bool,
+    /// `#[align(16)]` – the address of a value is a multiple of this number, at
+    /// least (Rust's `repr(align(16))`).
+    pub align: Option<Spanned<u64>>,
     pub generics: Vec<GenericParam>,
     pub wheres: Vec<WhereClause>,
     pub fields: Vec<FieldDecl>,
@@ -205,6 +210,8 @@ pub struct EnumDecl {
     /// The number type after `:` (`enum Status : u8`).
     pub repr: Option<Spanned<String>>,
     pub variants: Vec<VariantDecl>,
+    /// `#[align(16)]`, as on a struct.
+    pub align: Option<Spanned<u64>>,
     /// `= Unknown;` after the braces: the variant used when a number fits none.
     pub default: Option<Spanned<String>>,
 }
@@ -258,6 +265,9 @@ pub struct ImplBlock {
     /// take one: the type of the key).
     pub trait_args: Vec<Spanned<TypeExpr>>,
     pub target: Spanned<String>,
+    /// The type itself when the target is a tuple (`impl Trait for (string, u16)`);
+    /// `target` is then its text.
+    pub target_tuple: Option<Spanned<TypeExpr>>,
     /// `<T>` in `impl<T> Pair<T>`.
     pub target_args: Vec<Spanned<TypeExpr>>,
     pub wheres: Vec<WhereClause>,
@@ -479,11 +489,17 @@ impl std::fmt::Display for TypeExpr {
 pub struct Func {
     /// `const i32 fn f(...)` – may be called where a value must be known when compiling.
     pub is_const: bool,
+    /// `unsafe T fn f(...)` – called only inside `unsafe { }`: the caller must keep
+    /// rules the compiler cannot check. The body is not `unsafe` by itself.
+    pub is_unsafe: bool,
+    /// `#[trackCaller]` – a panic inside reports the place of the call (Rust's
+    /// `#[track_caller]`).
+    pub track_caller: bool,
     /// `extern "C" i32 fn abs(i32 x);` – a function of a C library (no body;
     /// called only inside `unsafe`, only in native programs).
     pub c_abi: bool,
     /// `extern T fn atomicLoad<T>(...);` in the standard library: a function
-    /// without a body that the compiler provides (called only inside `unsafe`).
+    /// without a body that the compiler provides.
     pub intrinsic: bool,
     /// `extern "C" i32 fn printf(u8* fmt, ...);` – more arguments may follow.
     pub variadic: bool,
@@ -923,7 +939,8 @@ pub enum Expr {
     },
     /// `$` inside `[ ]` – the index of the last element.
     Dollar,
-    /// `undefined` in `[undefined; N]` (only inside `unsafe`): elements without a value yet.
+    /// No value: the result of `out(reg) x` of `asm`, and a placeholder while the
+    /// tree is rebuilt. Written in a program, `undefined` is an error with a hint.
     Undefined,
     /// `Point { x = 1, y = 2 }`, `Pair<i32, string> { ... }` (`targs`)
     StructLit {
@@ -1023,6 +1040,22 @@ pub fn variant_name(method: &str, args: &[Spanned<TypeExpr>]) -> String {
         return method.to_string();
     }
     format!("{method}[{}]", args.iter().map(|a| type_expr_text(&a.0)).collect::<Vec<_>>().join(", "))
+}
+
+/// The type and the method of a full name: `(std::net::IpAddr, u16)` and
+/// `asRef[std::path::Path]`; a `::` inside brackets belongs to an argument.
+pub fn split_method(full: &str) -> Option<(&str, &str)> {
+    let b = full.as_bytes();
+    let mut depth = 0;
+    for i in (1..b.len()).rev() {
+        match b[i] {
+            b')' | b']' | b'>' => depth += 1,
+            b'(' | b'[' | b'<' => depth -= 1,
+            b':' if depth == 0 && b[i - 1] == b':' => return Some((&full[..i - 1], &full[i + 1..])),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The name of a method as written (`mul` of `mul[f64]`).

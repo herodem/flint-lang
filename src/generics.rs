@@ -104,8 +104,19 @@ pub(super) struct ImplInfo {
     pub extra_outer: Vec<(usize, String, Vec<Type>)>,
 }
 
+/// What `impl_header` finds about an `impl` for a tuple type.
+struct TupleHeader {
+    key: usize,
+    params: Vec<(String, GP)>,
+    scope: HashMap<String, GScope>,
+    self_ty: Type,
+    extra: Vec<(String, GP)>,
+    extra_scope: HashMap<String, GScope>,
+    extra_outer: Vec<(usize, String, Vec<Type>)>,
+}
+
 /// Whether a type has a type parameter somewhere (`T`, `T[]`, `List<T>`).
-fn has_param(t: Type) -> bool {
+pub(super) fn has_param(t: Type) -> bool {
     match t {
         Type::Param(_) | Type::Unknown => true,
         Type::Slice(_) | Type::Array(_) => t.elem().is_some_and(has_param),
@@ -126,12 +137,25 @@ fn mentions_name(t: &TypeExpr, name: &str) -> bool {
     type_expr_text(t).split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name)
 }
 
+/// The empty value of a type as the interpreter keeps it: places without a value.
+#[derive(Clone, Debug)]
+pub enum EmptyShape {
+    Empty,
+    /// The struct's name (without type arguments), its fields, and what is kept after them (`struct_targs`).
+    Struct(String, Vec<EmptyShape>, Vec<ConstArg>),
+    Tuple(Vec<EmptyShape>),
+    Array(ConstArg, Box<EmptyShape>),
+}
+
 /// The value of a constant parameter passed to a call, as the interpreter needs it.
 #[derive(Clone, Debug)]
 pub enum ConstArg {
     Value(i128),
     /// The constant parameter of the calling function with this name.
     Param(String),
+    /// A type made of type parameters of the calling function (`(T, i32)`): its name,
+    /// the type parameters and the number parameters in it.
+    Type(String, Vec<String>, Vec<String>),
 }
 
 /// Whether two types are made from the same generic struct (`Range<usize>`, `Range<i32>`).
@@ -296,7 +320,7 @@ impl Checker {
                     self.err(span, format!("trait `{}` already has a method `{name}`", t.name.0));
                     continue;
                 }
-                if BUILTIN_METHODS.contains(&name.as_str()) {
+                if BUILTIN_METHODS.contains(&name.as_str()) && t.name.0 != "std::core::Clone" {
                     self.err(span, format!("`{name}` is a built-in method of every type and cannot be redefined"));
                     continue;
                 }
@@ -511,6 +535,12 @@ impl Checker {
         if s.packed {
             crate::types::set_packed(id);
         }
+        if s.union {
+            crate::types::set_union(id);
+        }
+        if let Some((n, _)) = s.align {
+            crate::types::set_align(Type::Struct(id), n);
+        }
         set_instance(id, id, args.clone());
         self.instances.insert((id, args), id);
         self.struct_ids.insert(name.clone(), id);
@@ -542,6 +572,12 @@ impl Checker {
         let id = register_struct(&name, crate::types::struct_is_copy(template));
         if crate::types::is_packed(template) {
             crate::types::set_packed(id);
+        }
+        if crate::types::is_union(template) {
+            crate::types::set_union(id);
+        }
+        if let Some(n) = crate::types::align_attr(Type::Struct(template)) {
+            crate::types::set_align(Type::Struct(id), n);
         }
         set_instance(id, template, args.clone());
         self.instances.insert((template, args), id);
@@ -807,10 +843,12 @@ impl Checker {
                 let help = match t {
                     Type::Param(_) => format!("add `where {t} : {b}` to the code that uses it"),
                     _ if b == "std::core::Enum" => "only enums whose variants carry no data have `Enum` (e.g. `enum Color { Red, Green, Blue }`)".to_string(),
+                    _ if b == "std::core::Clone" => self.clone_help(t),
                     _ if b == "std::core::Copy" => format!("`{t}` is not copied automatically; numbers, `bool`, pointers, copy structs and data-less enums are `Copy`"),
                     Type::Struct(_) | Type::Enum(_) => {
                         format!("add `{} {{ ... }}`{}", self.impl_header_example_t(t, &b), self.trait_methods_hint(&b))
                     }
+                    _ if !self.from_std(&b) && (matches!(t, Type::Tuple(_)) || crate::types::IMPL_BUILTINS.contains(&t)) => format!("add `impl {b} for {t} {{ ... }}`{}", self.trait_methods_hint(&b)),
                     _ if t.is_numeric() || t == Type::Bool => match b.trim_start_matches("std::core::").trim_end_matches("Assign") {
                         "Add" | "Sub" | "Mul" | "Div" | "Rem" => "only numbers have `+ - * / %`".to_string(),
                         "BitAnd" | "BitOr" | "BitXor" | "Not" => "only integers and `bool` have `& | ^ !`".to_string(),
@@ -986,22 +1024,18 @@ impl Checker {
     }
 
     /// For every constant parameter of a generic struct: the field whose
-    /// length it is (the interpreter reads the value from there).
+    /// length it is (the interpreter reads the value from there). The others are
+    /// kept after the fields of a value, like the types of `Enum` parameters.
     pub(super) fn find_const_fields(&mut self, s: &StructDecl) {
         let Some(g) = self.generic_structs.get(&s.name.0).cloned() else { return };
         let fields = self.structs[&g.template].fields.clone();
         let mut found = Vec::new();
-        for (i, (pname, gp)) in g.params.iter().enumerate() {
+        for (_, gp) in &g.params {
             let GP::Const(c) = gp else { continue };
-            let idx = fields.iter().position(|(_, t)| matches!(t.base, Type::Array(a) if array_info(a).1 == PARAM_LEN + c));
-            match idx {
-                Some(f) => found.push((*c, f)),
-                None => {
-                    let span = s.generics[i].name.1.clone();
-                    self.err(&span, format!("`{pname}` must be the length of a field, e.g. `T[{pname}] items;`"))
-                        .label("not used as a length")
-                        .help("a struct keeps its number parameters only in the lengths of its arrays");
-                }
+            // (a field of a union may be empty)
+            let idx = fields.iter().position(|(_, t)| !s.union && matches!(t.base, Type::Array(a) if array_info(a).1 == PARAM_LEN + c));
+            if let Some(f) = idx {
+                found.push((*c, f));
             }
         }
         self.generic_structs.get_mut(&s.name.0).unwrap().const_fields = found;
@@ -1046,7 +1080,7 @@ impl Checker {
             if (self.struct_ids.contains_key(elem) || self.enum_ids.contains_key(elem)) && !self.from_std(elem) {
                 return true;
             }
-        } else if kind != "builtin" && kind != "array" && kind != "slices" && kind != "blanket" && !self.from_std(&imp.target.0) {
+        } else if kind != "builtin" && kind != "tuple" && kind != "array" && kind != "slices" && kind != "blanket" && !self.from_std(&imp.target.0) {
             return true;
         }
         fn names(t: &TypeExpr, out: &mut Vec<String>) {
@@ -1068,8 +1102,14 @@ impl Checker {
 
     fn impl_header(&mut self, imp: &ImplBlock) -> Option<ImplInfo> {
         let (target, tspan) = &imp.target;
+        let mut tuple = match &imp.target_tuple {
+            Some(t) => Some(self.tuple_header(imp, t)?),
+            None => None,
+        };
         // The target: a struct or an enum, maybe generic (its template and parameters).
-        let (key, generic, kind): (usize, Option<(usize, Vec<(String, GP)>)>, &str) = if let Some(&sid) = self.struct_ids.get(target) {
+        let (key, generic, kind): (usize, Option<(usize, Vec<(String, GP)>)>, &str) = if let Some(t) = &tuple {
+            (t.key, None, "tuple")
+        } else if let Some(&sid) = self.struct_ids.get(target) {
             (sid, self.generic_structs.get(target).map(|g| (g.template, g.params.clone())), "struct")
         } else if let Some(&eid) = self.enum_ids.get(target) {
             if target == "Option" {
@@ -1167,6 +1207,13 @@ impl Checker {
         let mut extra_scope: HashMap<String, GScope> = HashMap::new();
         let mut extra_outer: Vec<(usize, String, Vec<Type>)> = Vec::new();
         let (params, mut scope, self_ty) = match &generic {
+            None if tuple.is_some() => {
+                let t = tuple.take().unwrap();
+                extra = t.extra;
+                extra_scope = t.extra_scope;
+                extra_outer = t.extra_outer;
+                (t.params, t.scope, t.self_ty)
+            }
             None => {
                 // `impl<Q> Index<Q> for Bag`: parameters only the trait's arguments use (like Rust).
                 let only_trait = (kind == "struct" || kind == "enum")
@@ -1292,6 +1339,12 @@ impl Checker {
         if let Some((tr, trspan)) = &imp.trait_name {
             if !self.orphan_ok(imp, tr, kind) {
                 let t = trspan.clone();
+                if kind == "tuple" {
+                    self.err(&t, format!("`impl {} for {target}`: the trait comes from the standard library and a tuple is a type of the language", tr.rsplit("::").next().unwrap_or(tr)))
+                        .label("only the standard library may write this impl")
+                        .help(format!("like Rust's orphan rule, a tuple is not your own type, even with your types inside: declare a trait of yours (`trait MyTrait {{ ... }}` + `impl MyTrait for {target}`), or a struct of yours instead of the tuple"));
+                    return None;
+                }
                 self.err(&t, format!("`impl {} for {target}`: both the trait and the type come from the standard library", tr.rsplit("::").next().unwrap_or(tr)))
                     .label("only the standard library may write this impl")
                     .help(format!("like Rust's orphan rule, the trait or the type must be your own: declare a trait of yours (`trait MyTrait {{ ... }}` + `impl MyTrait for {target}`), or wrap the value in a struct of yours"));
@@ -1303,7 +1356,9 @@ impl Checker {
                 return None;
             }
             if tr == "std::core::Copy" {
-                let help = if kind == "struct" {
+                let help = if kind == "tuple" {
+                    "a tuple is a copy type when all its parts are".to_string()
+                } else if kind == "struct" {
                     format!("declare the struct as `copy struct {target}` (all its fields must be copy types)")
                 } else {
                     format!("declare the enum as `copy enum {target}` (all its data must be copy types)")
@@ -1316,6 +1371,13 @@ impl Checker {
                     .label("a change through a read-only borrow would land in a copy")
                     .help(format!("declare `{target}` without `copy`"));
                 return None;
+            }
+            if tr == "std::core::NoDrop" {
+                if kind != "struct" || self_ty.is_copy() {
+                    let why = if kind == "struct" { "a copy type has nothing to clean up" } else { "it says that the fields of a struct are not cleaned up" };
+                    self.err(trspan, "only a struct or a union without `copy` can have `NoDrop`").label(why);
+                    return None;
+                }
             }
             if tr == "std::core::Drop" {
                 if kind != "struct" {
@@ -1406,6 +1468,22 @@ impl Checker {
                     return None;
                 }
             }
+            if kind == "tuple" {
+                // `impl X for (A, u16)` next to `impl X for (string, B)`: both would fit
+                // `(string, u16)` (an error in Rust too).
+                let mut mine = vec![self_ty];
+                self.generic_scope.push(scope.clone());
+                mine.extend(imp.trait_args.iter().map(|a| self.resolve_type(a, false, false).map(|t| t.base).unwrap_or(Type::Unknown)));
+                self.generic_scope.pop();
+                if let Some((_, _, other, first)) = self.tuple_impls.iter().find(|(t, types, ..)| t == tr && crate::types::types_overlap(types, &mine)).cloned() {
+                    let what = if other == *target { format!("`{target}` already has `impl {tr_key}`") } else { format!("`impl {tr} for {target}` and `impl {tr} for {other}` fit the same tuple") };
+                    self.err(trspan, what)
+                        .note(first, "the other impl is here")
+                        .help("keep only one of them (like Rust)");
+                    return None;
+                }
+                self.tuple_impls.push((tr.clone(), mine, target.clone(), trspan.clone()));
+            }
             if let Some(first) = self.trait_impls.get(&(key, tr_key.clone())).cloned() {
                 self.err(trspan, format!("`{target}` already has `impl {tr_key}`"))
                     .note(first, "first here");
@@ -1422,6 +1500,53 @@ impl Checker {
             add_impl_rule(tr, key, bounds);
         }
         Some(ImplInfo { owner: target.clone(), template: key, self_ty, params, scope, extra, extra_scope, extra_outer })
+    }
+
+    /// The header of `impl<A, B> MyTrait for (A, B)`, of any tuple type: its
+    /// parts may be parameters, other types (`(string, u16)`) or both (`(A, u16)`).
+    fn tuple_header(&mut self, imp: &ImplBlock, te: &Spanned<TypeExpr>) -> Option<TupleHeader> {
+        let target = &imp.target.0;
+        if imp.trait_name.is_none() {
+            self.err(&imp.target.1, format!("a tuple cannot get methods of its own: `impl {target}` is not allowed"))
+                .help(format!("give it a trait instead: `impl MyTrait for {target} {{ ... }}`, or declare a struct"));
+            return None;
+        }
+        if !matches!(te.0, TypeExpr::Tuple { .. }) {
+            self.err(&imp.target.1, format!("an `impl` cannot be written for `{target}`"))
+                .help("an `impl` is for a struct, an enum, a built-in type, a tuple, an array (`T[N]`) or a slice (`Point[]`)");
+            return None;
+        }
+        // Parameters only the trait's arguments use (`impl<Q> Index<Q> for (i32, i32)`)
+        // are parameters of the methods, like for a struct.
+        let (base, only_trait): (Vec<GenericParam>, Vec<GenericParam>) = imp.generics.iter().cloned().partition(|g| mentions_name(&te.0, &g.name.0));
+        if let Some(g) = only_trait.iter().find(|g| g.const_ty.is_some() || !imp.trait_args.iter().any(|a| mentions_name(&a.0, &g.name.0))) {
+            self.err(&g.name.1, format!("`{}` is not used by the type `{target}` or the trait's arguments", g.name.0))
+                .help("a parameter of an `impl` must appear in the type or in the trait's arguments, otherwise nothing says what it is");
+            return None;
+        }
+        let about_extra = |w: &WhereClause| only_trait.iter().any(|g| g.name.0 == w.param.0 || w.trait_args.iter().flatten().any(|a| mentions_name(&a.0, &g.name.0)));
+        let (extra_wheres, wheres): (Vec<WhereClause>, Vec<WhereClause>) = imp.wheres.iter().cloned().partition(about_extra);
+        let (params, mut scope) = self.make_generic_params(&base, &wheres, &[], "impl");
+        if params.len() != base.len() {
+            return None;
+        }
+        self.generic_scope.push(scope.clone());
+        let self_ty = self.resolve_type(te, false, false).map(|t| t.base);
+        let mut extra = (Vec::new(), HashMap::new());
+        let mut extra_outer = Vec::new();
+        if !only_trait.is_empty() {
+            self.outer_pending.clear();
+            extra = self.make_generic_params(&only_trait, &extra_wheres, &[], "method");
+            extra_outer = std::mem::take(&mut self.outer_pending);
+        }
+        self.generic_scope.pop();
+        let self_ty = self_ty?;
+        scope.extend(extra.1.clone());
+        let (key, order) = crate::types::tuple_target(self_ty, &params.iter().map(|p| garg_of(p.1)).collect::<Vec<_>>());
+        // In the order in which `keys_and_args` gives the values.
+        let params: Vec<(String, GP)> = order.iter().filter_map(|a| params.iter().find(|p| garg_of(p.1) == *a).cloned()).collect();
+        self.tuple_owners.push((target.clone(), self_ty, params.iter().map(|p| (p.0.clone(), garg_of(p.1))).collect()));
+        Some(TupleHeader { key, params, scope, self_ty, extra: extra.0, extra_scope: extra.1, extra_outer })
     }
 
     /// Checks that every `impl Trait for X` has exactly the trait's methods.
@@ -1543,8 +1668,12 @@ impl Checker {
                             .help("write `void fn write(this, mut Writer out) { out.format(\"...\", this.x); }` – `out.write(value)` adds one value, `out.format(text, args...)` formatted text");
                         continue;
                     }
-                    self.err(&m.func.name.1, format!("`{}` is not a method of trait `{tr}`", crate::ast::base_method_name(&m.func.name.0)))
-                        .help(format!("put it into a separate `impl {} {{ ... }}`", imp.target.0));
+                    let e = self.err(&m.func.name.1, format!("`{}` is not a method of trait `{tr}`", crate::ast::base_method_name(&m.func.name.0)));
+                    if imp.target_tuple.is_some() {
+                        e.help("a tuple has only the methods of its traits: put it into another trait");
+                        continue;
+                    }
+                    e.help(format!("put it into a separate `impl {} {{ ... }}`", imp.target.0));
                 }
             }
         }
@@ -1815,22 +1944,40 @@ impl Checker {
         plain(if method.0 == "count" { Type::Usize } else { t })
     }
 
-    /// For a value of a generic struct with `Enum` type parameters: their
-    /// types, which the interpreter keeps after the fields.
-    pub(super) fn record_struct_targs(&mut self, sid: usize, span: &Span) {
-        let Some((template, gargs)) = instance_of(sid) else { return };
-        let Some(name) = self.struct_names.get(&template).cloned() else { return };
-        let Some(g) = self.generic_structs.get(&name).cloned() else { return };
+    /// The parameters of a generic struct that the interpreter keeps after the
+    /// fields of a value: `Enum` types, and numbers that are no length of a field.
+    pub(super) fn kept_params(g: &GenericStruct) -> Vec<GP> {
+        let kept = |gp: &GP| match gp {
+            GP::Type(p) => param_bounds(*p).iter().any(|b| b == "std::core::Enum"),
+            GP::Const(c) => !g.const_fields.iter().any(|(c2, _)| c2 == c),
+        };
+        g.params.iter().map(|(_, gp)| *gp).filter(kept).collect()
+    }
+
+    /// What the interpreter keeps after the fields of a value of this struct.
+    pub(super) fn kept_args(&mut self, sid: usize) -> Vec<ConstArg> {
+        let Some((template, gargs)) = instance_of(sid) else { return Vec::new() };
+        let Some(g) = self.struct_names.get(&template).and_then(|n| self.generic_structs.get(n)).cloned() else { return Vec::new() };
+        let kept = Self::kept_params(&g);
         let mut out = Vec::new();
         for ((_, gp), arg) in g.params.iter().zip(&gargs) {
-            if let (GP::Type(p), GArg::Type(t)) = (gp, arg) {
-                if param_bounds(*p).iter().any(|b| b == "std::core::Enum") {
-                    if let Some(a) = self.rt_enum_arg(*t) {
-                        out.push(a);
-                    }
-                }
+            if !kept.contains(gp) {
+                continue;
+            }
+            match arg {
+                GArg::Type(t) => out.extend(self.rt_enum_arg(*t)),
+                GArg::Len(n) => out.push(match len_param(*n) {
+                    Some(c) => ConstArg::Param(const_param(c).0),
+                    None => ConstArg::Value(*n as i128),
+                }),
             }
         }
+        out
+    }
+
+    /// For a literal of a generic struct: what the interpreter keeps after the fields.
+    pub(super) fn record_struct_targs(&mut self, sid: usize, span: &Span) {
+        let out = self.kept_args(sid);
         if !out.is_empty() {
             self.struct_targs.insert((span.start, span.end), out);
         }
@@ -1950,10 +2097,17 @@ impl Checker {
         }
         let keys = crate::types::keys_and_args(t);
         let all: Vec<_> = self.impl_assoc.iter().filter(|e| e.0 == tr && keys.iter().any(|k| k.0 == e.1) && e.3 == name).cloned().collect();
+        // The values of the impl's type parameters.
+        let targs_of = |key: usize| -> Vec<Type> {
+            if matches!(t, Type::Tuple(_)) {
+                return keys.iter().filter(|k| k.0 == key).flat_map(|k| k.1.iter()).filter_map(|a| if let GArg::Type(x) = a { Some(*x) } else { None }).collect();
+            }
+            Self::type_args_of(t)
+        };
         let pick = match want {
             Some(w) if all.len() > 1 => {
-                let targs = Self::type_args_of(t);
                 all.into_iter().find(|e| {
+                    let targs = targs_of(e.1);
                     let mut env = Env::default();
                     for (p, a) in e.2.iter().zip(&targs) {
                         env.types.insert(*p, *a);
@@ -1964,8 +2118,8 @@ impl Checker {
             }
             _ => all.into_iter().next(),
         };
-        let (_, _, ps, _, at, _) = pick?;
-        let targs = Self::type_args_of(t);
+        let (_, key, ps, _, at, _) = pick?;
+        let targs = targs_of(key);
         let mut env = Env::default();
         for (p, a) in ps.iter().zip(targs) {
             env.types.insert(*p, a);
@@ -2157,19 +2311,28 @@ impl Checker {
                 let statics = param_bounds(*p).iter().any(|b| self.traits.get(b).is_some_and(|t| t.methods.iter().any(|(_, s)| s.receiver.is_none())));
                 // An argument of a generic trait in a bound (`Q` of `K : Borrow<Q>`) picks the impl's method.
                 let in_bound = self.hint_params.contains(p);
-                if statics {
+                // `alloc<T>` counts the bytes of `T`.
+                let sizes = crate::modules::HEAP_SIZES.load(std::sync::atomic::Ordering::Relaxed);
+                if statics || sizes && !in_bound {
                     // `T::default()` with `T = List<i32>`: the whole type, with its arguments.
                     if let Some(t) = env.types.get(p).copied() {
-                        if let Type::Param(q) = t {
-                            out.push((n.clone(), ConstArg::Param(param_name(q))));
-                        } else if t != Type::Unknown {
-                            let name = self.rt_full_name(t);
-                            out.push((n.clone(), ConstArg::Value(self.rt_id(name) as i128)));
+                        if t != Type::Unknown {
+                            if let (true, Some((size, _))) = (sizes, crate::types::size_and_align(t)) {
+                                let name = self.rt_full_name(t);
+                                self.rt_sizes.insert(name, size);
+                            }
+                            out.push((n.clone(), self.rt_type_arg(t)));
                         }
                     }
                 } else if param_bounds(*p).iter().any(|b| b == "std::core::Enum") || in_bound {
                     if let Some(a) = env.types.get(p).and_then(|t| self.rt_enum_arg(*t)) {
                         out.push((n.clone(), a));
+                    }
+                } else if self.may_be_tuple(*p) {
+                    // `x.describe()` with `T` = `(List<i32>, u8)`: the values do not know all of the type.
+                    match env.types.get(p).copied() {
+                        Some(t @ (Type::Param(_) | Type::Tuple(_))) => out.push((n.clone(), self.rt_type_arg(t))),
+                        _ => {}
                     }
                 }
             }
@@ -2178,7 +2341,26 @@ impl Checker {
         out
     }
 
-    fn rt_id(&mut self, name: String) -> usize {
+    /// The run-time value of a type argument: the number of its whole name.
+    pub(super) fn rt_type_arg(&mut self, t: Type) -> ConstArg {
+        if let Type::Param(q) = t {
+            return ConstArg::Param(param_name(q));
+        }
+        let (mut types, mut lens) = (Vec::new(), Vec::new());
+        crate::types::params_in(t, &mut types, &mut lens);
+        let name = self.rt_full_name(t);
+        if types.is_empty() && lens.is_empty() {
+            return ConstArg::Value(self.rt_id(name) as i128);
+        }
+        ConstArg::Type(name, types, lens)
+    }
+
+    /// Whether a type parameter has a trait that some tuple type has an impl of.
+    pub(super) fn may_be_tuple(&self, p: usize) -> bool {
+        !self.tuple_impls.is_empty() && param_bounds(p).iter().any(|b| self.tuple_impls.iter().any(|i| i.0 == *b))
+    }
+
+    pub(super) fn rt_id(&mut self, name: String) -> usize {
         match self.rt_enums.iter().position(|n| *n == name) {
             Some(i) => i,
             None => {
@@ -2224,6 +2406,10 @@ impl Checker {
                 let en = self.rt_full_name(e);
                 self.rt_id(en.clone());
                 format!("{en}[{n}]")
+            }
+            Type::Tuple(id) => {
+                let parts: Vec<String> = tuple_elems(id).into_iter().map(|e| self.rt_full_name(e)).collect();
+                format!("({})", parts.join(", "))
             }
             t => t.to_string(),
         }
@@ -2638,10 +2824,70 @@ impl Checker {
                         .help(format!("write the types after the name, e.g. `{}<{}>(...)`", key.split("::").last().unwrap_or(&key), names.join(", ")));
                     return None;
                 }
+                self.literals_in_tuples(args, &g.sig, &mut env);
                 if !self.check_bounds(&g.params, &env, span, &what) {
                     return None;
                 }
         Some(env)
+    }
+
+    /// `connect(("localhost", 80))` with `impl ... for (string, u16)`: number literals
+    /// in a tuple take the types of the only impl that fits, like Rust's inference.
+    /// When the type they have anyway (`i32`) has the trait, it stays.
+    fn literals_in_tuples(&mut self, args: &[Spanned<Expr>], sig: &[Ty], env: &mut Env) {
+        for (a, p) in args.iter().zip(sig) {
+            let Type::Param(q) = p.base else { continue };
+            let Some(&t) = env.types.get(&q) else { continue };
+            let a = strip_marker(a);
+            let bounds = param_bounds(q);
+            if !matches!((&a.0, t), (Expr::Tuple(_), Type::Tuple(_))) || bounds.iter().all(|b| implements(t, b)) {
+                continue;
+            }
+            let mut fit: Vec<Type> = Vec::new();
+            for (tr, types, ..) in self.tuple_impls.clone() {
+                if bounds.contains(&tr) {
+                    let with = self.literals_as(&a, t, types[0]);
+                    if !fit.contains(&with) && bounds.iter().all(|b| implements(with, b)) {
+                        fit.push(with);
+                    }
+                }
+            }
+            if let [only] = fit.as_slice() {
+                env.types.insert(q, *only);
+                self.note_tuple_lits(&a, *only);
+            }
+        }
+    }
+
+    /// The type `t` of `e` with its number literals (also in inner tuples) of the types in `want`.
+    fn literals_as(&self, e: &Spanned<Expr>, t: Type, want: Type) -> Type {
+        match (&e.0, t, want) {
+            (Expr::Tuple(items), Type::Tuple(have), Type::Tuple(want)) => {
+                let (have, want) = (tuple_elems(have), tuple_elems(want));
+                if items.len() != have.len() || have.len() != want.len() {
+                    return t;
+                }
+                intern_tuple(items.iter().zip(have).zip(want).map(|((e, h), w)| self.literals_as(e, h, w)).collect())
+            }
+            (Expr::Int(_), ..) if want.is_numeric() => want,
+            (Expr::Float(_), ..) if want.is_float() => want,
+            (Expr::Unary(UnOp::Neg, inner), ..) if matches!(inner.0, Expr::Int(_) | Expr::Float(_)) => self.literals_as(inner, t, want),
+            // `port := 80;`: a variable from a bare literal takes its type from its use.
+            (Expr::Var(n), ..) if want.is_int() && self.lookup(n).is_some_and(|id| self.vars[id].lit && self.vars[id].ty.base.is_int()) => want,
+            _ => t,
+        }
+    }
+
+    fn note_tuple_lits(&mut self, e: &Spanned<Expr>, want: Type) {
+        match (&e.0, want) {
+            (Expr::Tuple(items), Type::Tuple(id)) => {
+                for (e, w) in items.iter().zip(tuple_elems(id)) {
+                    self.note_tuple_lits(e, w);
+                }
+            }
+            (Expr::Var(_), _) => self.note_lit(e, want),
+            _ => {}
+        }
     }
 
     /// `Pair::make(1, 2)`, `List<u8, 16>::empty()` – a function without `this`

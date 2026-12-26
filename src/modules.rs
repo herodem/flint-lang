@@ -79,6 +79,9 @@ pub static MODULE_MAP: std::sync::Mutex<std::collections::BTreeMap<String, PathB
 /// `--no-heap`: the program may not use `std::heap` (for targets without a heap).
 pub static NO_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `--heap-limit`, `--heap-stats`: the interpreter needs the sizes of types.
+pub static HEAP_SIZES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn find_std() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FLINT_STD") {
         let p = PathBuf::from(p);
@@ -510,8 +513,9 @@ impl Loader<'_> {
         } else {
             (self.root.clone(), &segs[..], String::new())
         };
-        if is_std && rest.first() == Some(&"heap") && NO_HEAP.load(std::sync::atomic::Ordering::Relaxed) {
-            let mut d = Diag::new(whole, if NO_STD.load(std::sync::atomic::Ordering::Relaxed) { "a `#![noStd]` program has no heap, so `std::heap` cannot be used" } else { "the heap is turned off (`--no-heap`), so `std::heap` cannot be used" });
+        if let Some(m) = rest.first().filter(|m| is_std && matches!(**m, "heap" | "alloc") && NO_HEAP.load(std::sync::atomic::Ordering::Relaxed)) {
+            let why = if NO_STD.load(std::sync::atomic::Ordering::Relaxed) { "a `#![noStd]` program has no heap" } else { "the heap is turned off (`--no-heap`)" };
+            let mut d = Diag::new(whole, format!("{why}, so `std::{m}` cannot be used"));
             d.label("needs the heap");
             d.help("use the fixed-capacity types of `std::heapless` instead (e.g. `use std::heapless::List;`), or run without `--no-heap`");
             self.errors.push(d);
@@ -750,6 +754,9 @@ impl Loader<'_> {
                     (Token::Struct, Token::Ident(n)) => {
                         x.structs.insert(n.clone());
                     }
+                    (Token::Ident(u), Token::Ident(n)) if u == "union" => {
+                        x.structs.insert(n.clone());
+                    }
                     (Token::Enum, Token::Ident(n)) => {
                         x.enums.insert(n.clone());
                     }
@@ -759,6 +766,11 @@ impl Loader<'_> {
             for w in t.windows(3) {
                 if let (Token::Fn | Token::Struct | Token::Enum, Token::Ident(n), Token::Lt) = (&w[0].0, &w[1].0, &w[2].0) {
                     x.generics.insert(n.clone());
+                }
+                if let (Token::Ident(u), Token::Ident(n), Token::Lt) = (&w[0].0, &w[1].0, &w[2].0) {
+                    if u == "union" {
+                        x.generics.insert(n.clone());
+                    }
                 }
             }
             decl_names.push(x);
@@ -849,6 +861,7 @@ impl Loader<'_> {
         }
 
         // Check what each `use` brings in, then rename.
+        let main_items: HashMap<String, bool> = self.mods[0].program.iter().flat_map(item_names).map(|(n, k)| (n, !matches!(k, Kind::Func | Kind::Global))).collect();
         for i in 0..self.mods.len() {
             let module = self.files[self.mods[i].file].module.clone();
             let own: HashSet<String> = item_names(self.mods[i].program.as_ref().unwrap()).into_iter().map(|x| x.0).collect();
@@ -907,6 +920,7 @@ impl Loader<'_> {
                 aliases: self.mods[i].aliases.iter().map(|(a, (m, _))| (a.clone(), m.clone())).collect(),
                 table: &table,
                 scopes: Vec::new(),
+                main_items: &main_items,
                 errors: Vec::new(),
                 files: &self.files,
                 by_module: &self.by_module,
@@ -937,7 +951,7 @@ impl Loader<'_> {
         let mut out = Program {
             aliases: Vec::new(),
             structs: Vec::new(),
-            enums: vec![parser::option_decl()],
+            enums: vec![parser::option_decl(if main_items.contains_key("T") { "Tʹ" } else { "T" })],
             impls: Vec::new(),
             traits: Vec::new(),
             funcs: Vec::new(),
@@ -1009,6 +1023,14 @@ impl Loader<'_> {
         }
         if !self.errors.is_empty() {
             return Err(std::mem::take(&mut self.errors));
+        }
+        // `#[trackCaller]` on a method of a trait holds for every impl of it (as in Rust).
+        let tracked: HashSet<(String, String)> = out.traits.iter().flat_map(|t| t.methods.iter().filter(|m| m.func.track_caller).map(|m| (t.name.0.clone(), m.func.name.0.clone()))).collect();
+        for imp in &mut out.impls {
+            let Some((tr, _)) = &imp.trait_name else { continue };
+            for m in &mut imp.methods {
+                m.func.track_caller |= tracked.contains(&(tr.clone(), crate::ast::base_method_name(&m.func.name.0).to_string()));
+            }
         }
         Ok(out)
     }
@@ -1289,6 +1311,10 @@ fn merge_paths(tokens: Vec<(Token, Span)>, aliases: &HashMap<String, (String, Sp
 
 // ----- renaming ----------------------------------------------------------------
 
+/// Ends the name of a type parameter that had to be renamed. It counts as a
+/// letter, so the name stays one word, but no program writes it.
+const PARAM_MARK: char = '\u{2B9}';
+
 /// Gives every use of a top-level name its full name (`std.math.max`) and
 /// checks that names from other modules are `pub`.
 struct Renamer<'a> {
@@ -1299,8 +1325,12 @@ struct Renamer<'a> {
     /// Module names of this file (`m` → `std.math`).
     aliases: HashMap<String, String>,
     table: &'a HashMap<String, ItemInfo>,
-    /// Local variables and type parameters (they hide top-level names).
-    scopes: Vec<HashSet<String>>,
+    /// Local variables and type parameters (they hide top-level names), with
+    /// the name each one gets (see `generics`).
+    scopes: Vec<HashMap<String, String>>,
+    /// The items of the main file, whose names stay as written; `true` for a
+    /// type or a trait, `false` for a function or a global.
+    main_items: &'a HashMap<String, bool>,
     errors: Vec<Diag>,
     files: &'a [SourceFile],
     by_module: &'a HashMap<String, usize>,
@@ -1312,8 +1342,9 @@ struct Renamer<'a> {
 }
 
 impl Renamer<'_> {
-    fn is_local(&self, n: &str) -> bool {
-        self.scopes.iter().any(|s| s.contains(n))
+    /// The name of a local variable or a type parameter in the merged program.
+    fn local(&self, n: &str) -> Option<&String> {
+        self.scopes.iter().rev().find_map(|s| s.get(n))
     }
 
     fn declare(&mut self, n: &Spanned<String>) {
@@ -1323,12 +1354,12 @@ impl Renamer<'_> {
             self.errors.push(d);
         }
         if let Some(s) = self.scopes.last_mut() {
-            s.insert(n.0.clone());
+            s.insert(n.0.clone(), n.0.clone());
         }
     }
 
     fn push(&mut self) {
-        self.scopes.push(HashSet::new());
+        self.scopes.push(HashMap::new());
     }
 
     fn pop(&mut self) {
@@ -1343,8 +1374,12 @@ impl Renamer<'_> {
         }
         if n.contains("::") {
             // `T::Output`: an associated type of a type parameter.
-            let first = n.split("::").next().unwrap_or_default().to_string();
-            if first == "Self" || self.is_local(&first) {
+            let (first, rest) = n.split_once("::").unwrap_or_default();
+            if first == "Self" {
+                return;
+            }
+            if let Some(l) = self.local(first) {
+                *n = format!("{l}::{rest}");
                 return;
             }
             // `physics::Body`, made from `physics :: Body` by `merge_paths`.
@@ -1353,7 +1388,8 @@ impl Renamer<'_> {
             }
             return;
         }
-        if self.is_local(n) {
+        if let Some(l) = self.local(n) {
+            *n = l.clone();
             return;
         }
         if let Some(full) = self.names.get(n.as_str()) {
@@ -1368,16 +1404,30 @@ impl Renamer<'_> {
         }
     }
 
-    fn generics(&mut self, g: &[GenericParam]) {
+    /// Declares type parameters. The items of the main file have no module in
+    /// front, so a parameter `T` of another file (`std::heap::List<T>`) gets
+    /// another name (`Tʹ`, see `PARAM_MARK`) when the main file has an
+    /// item `T`: they have nothing in common. A function or a global of the
+    /// main file is no type either, so there `T` may be a parameter too.
+    fn generics(&mut self, g: &mut [GenericParam]) {
         for p in g {
+            let written = p.name.0.clone();
+            if self.main_items.get(&written).is_some_and(|is_type| !self.module.is_empty() || !is_type) {
+                p.name.0.push(PARAM_MARK);
+            }
             if let Some(s) = self.scopes.last_mut() {
-                s.insert(p.name.0.clone());
+                s.insert(written, p.name.0.clone());
             }
         }
     }
 
     fn wheres(&mut self, w: &mut [WhereClause]) {
         for c in w {
+            // `T`, `T::Item`
+            let (first, rest) = c.param.0.split_at(c.param.0.find("::").unwrap_or(c.param.0.len()));
+            if let Some(l) = self.local(first) {
+                c.param.0 = format!("{l}{rest}");
+            }
             for t in &mut c.traits {
                 self.name(&mut t.0, &t.1);
             }
@@ -1395,7 +1445,7 @@ impl Renamer<'_> {
         for s in &mut p.structs {
             self.decl(&mut s.name.0);
             self.push();
-            self.generics(&s.generics);
+            self.generics(&mut s.generics);
             self.wheres(&mut s.wheres);
             for f in &mut s.fields {
                 self.ty(&mut f.ty);
@@ -1405,7 +1455,7 @@ impl Renamer<'_> {
         for e in &mut p.enums {
             self.decl(&mut e.name.0);
             self.push();
-            self.generics(&e.generics);
+            self.generics(&mut e.generics);
             self.wheres(&mut e.wheres);
             for v in &mut e.variants {
                 match &mut v.data {
@@ -1422,7 +1472,7 @@ impl Renamer<'_> {
                 self.name(&mut s.0, &s.1);
             }
             self.push();
-            self.generics(&t.generics);
+            self.generics(&mut t.generics);
             for m in &mut t.methods {
                 self.func(&mut m.func, false);
             }
@@ -1430,13 +1480,17 @@ impl Renamer<'_> {
         }
         for imp in &mut p.impls {
             self.push();
-            self.generics(&imp.generics);
+            self.generics(&mut imp.generics);
             if let Some(t) = &mut imp.trait_name {
                 self.name(&mut t.0, &t.1);
             }
-            if let Some((elem, len)) = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')).filter(|(_, l)| !l.is_empty()) {
+            if let Some(t) = &mut imp.target_tuple {
+                // `impl MyTrait for (Point, i32)`: the parts may be types of the program.
+                self.ty(t);
+                imp.target.0 = crate::ast::type_expr_text(&t.0);
+            } else if let Some((elem, len)) = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')).filter(|(_, l)| !l.is_empty()) {
                 // `impl<T, usize N> ... for T[N]`: the element may be a type of the program too.
-                let (mut e, len) = (elem.to_string(), len.to_string());
+                let (mut e, len) = (elem.to_string(), self.local(len).cloned().unwrap_or(len.to_string()));
                 self.name(&mut e, &imp.target.1);
                 imp.target.0 = format!("{e}[{len}]");
             } else if let Some(elem) = imp.target.0.strip_suffix("[]") {
@@ -1498,7 +1552,7 @@ impl Renamer<'_> {
             self.decl(&mut f.name.0);
         }
         self.push();
-        self.generics(&f.generics);
+        self.generics(&mut f.generics);
         self.wheres(&mut f.wheres);
         self.ty(&mut f.ret);
         for p in &mut f.params {

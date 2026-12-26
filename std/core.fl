@@ -16,6 +16,14 @@ use std::ptr;
 /// enums without data have it; it cannot be written with `impl`.
 pub trait Copy { }
 
+/// `x.copy()`: another value like `x`, with memory of its own. A type gets it by
+/// itself when all its parts have it (so do numbers, tuples, arrays and enums).
+/// A type with `Drop` has none until it says with `impl Clone` how to copy what
+/// it owns. Generic code asks for it: `where T : Clone`.
+pub trait Clone {
+    own Self fn copy(this);
+}
+
 /// `==` and `!=`.
 pub trait Equatable {
     bool fn equals(this, Self other);
@@ -185,6 +193,11 @@ pub trait OneAccessPerStatement { }
 /// its methods may make a writable pointer into it.
 pub trait InnerMut { }
 
+/// The fields of the struct are not cleaned up when the value ends: whoever has
+/// it does that itself (`std::mem::ManuallyDrop`). Such a struct may be a field
+/// of a `union`. It cannot have `Drop`.
+pub trait NoDrop { }
+
 /// `a + b` with `b` of type `T`.
 pub trait Add<T> { type Output; own Output fn add(this, T other); }
 /// `a - b`.
@@ -230,36 +243,36 @@ pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
 // must not be changed in other ways at the same time.
 
 /// Reads the value.
-pub extern T fn atomicLoad<T>(*const T p, Ordering order) where T : Copy;
+pub unsafe extern T fn atomicLoad<T>(*const T p, Ordering order) where T : Copy;
 
 /// Writes a new value.
-pub extern void fn atomicStore<T>(*mut T p, T value, Ordering order) where T : Copy;
+pub unsafe extern void fn atomicStore<T>(*mut T p, T value, Ordering order) where T : Copy;
 
 /// Writes a new value and gives back the old one.
-pub extern T fn atomicSwap<T>(*mut T p, T value, Ordering order) where T : Copy;
+pub unsafe extern T fn atomicSwap<T>(*mut T p, T value, Ordering order) where T : Copy;
 
 /// Writes `desired` only if the value is `expected` (compared bit by bit):
 /// `Ok(old)` when it was written, `Err(current)` when the value was different.
-pub extern Result<T, T> fn atomicCompareExchange<T>(*mut T p, T expected, T desired, Ordering order) where T : Copy;
+pub unsafe extern Result<T, T> fn atomicCompareExchange<T>(*mut T p, T expected, T desired, Ordering order) where T : Copy;
 
 /// Adds to the value (numbers; integers wrap around), gives back the old one.
-pub extern T fn atomicAdd<T>(*mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
+pub unsafe extern T fn atomicAdd<T>(*mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
 
 /// Subtracts from the value (numbers; integers wrap around), gives back the old one.
-pub extern T fn atomicSub<T>(*mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
+pub unsafe extern T fn atomicSub<T>(*mut T p, T value, Ordering order) where T : Copy, Add<T>, Sub<T>;
 
 /// Bitwise AND with the value (integers and `bool`), gives back the old one.
-pub extern T fn atomicAnd<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+pub unsafe extern T fn atomicAnd<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
 
 /// Bitwise OR with the value (integers and `bool`), gives back the old one.
-pub extern T fn atomicOr<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+pub unsafe extern T fn atomicOr<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
 
 /// Bitwise XOR with the value (integers and `bool`), gives back the old one.
-pub extern T fn atomicXor<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
+pub unsafe extern T fn atomicXor<T>(*mut T p, T value, Ordering order) where T : Copy, BitAnd<T>, BitOr<T>, BitXor<T>;
 
 /// Whether the processor does atomic operations on this value without a
 /// lock (1, 2, 4 or 8 bytes usually are).
-pub extern bool fn atomicIsLockFree<T>(*const T p) where T : Copy;
+pub unsafe extern bool fn atomicIsLockFree<T>(*const T p) where T : Copy;
 
 // ----- Text: ranges, length, parts ------------------------------------------
 
@@ -499,21 +512,21 @@ pub trait Len {
 // inside `unsafe { }`. Text methods are built on them.
 
 /// The number of bytes of the text.
-pub const extern usize fn textLen(string text);
+pub const unsafe extern usize fn textLen(string text);
 
 /// Byte `i` of the text (panics when `i` is out of the text).
-pub const extern u8 fn textByte(string text, usize i);
+pub const unsafe extern u8 fn textByte(string text, usize i);
 
 /// Bytes `start` up to `end` (without it) as text; panics when the range is
 /// out of the text or does not start and end at the start of a character.
-pub const extern string fn textSlice(string text, usize start, usize end);
+pub const unsafe extern string fn textSlice(string text, usize start, usize end);
 
 /// The bytes as text, without checking that they are UTF-8 (like Rust's
 /// `str::from_utf8_unchecked`): only inside `unsafe`.
-pub extern string fn textFromBytes(u8[] bytes);
+pub unsafe extern string fn textFromBytes(u8[] bytes);
 
 /// The bytes of the text as `u8[]` (they borrow the text).
-pub extern u8[] fn textBytes(string text);
+pub unsafe extern u8[] fn textBytes(string text);
 
 /// `text.len()`: the number of bytes (like Rust's `str::len`).
 impl Len for string {

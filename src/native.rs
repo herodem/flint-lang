@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-57";
+const CODEGEN_VERSION: &str = "flint-native-66";
 
 pub struct Options {
     /// Where the executable goes.
@@ -56,6 +56,15 @@ pub struct Options {
 }
 
 impl Options {
+    /// The size of a pointer of the target in bytes.
+    fn ptr_size(&self) -> u64 {
+        let from_flags = || self.target_flags.iter().find_map(|f| f.strip_prefix("--target="));
+        let Some(t) = self.target.as_deref().or_else(from_flags) else { return if cfg!(target_pointer_width = "32") { 4 } else { 8 } };
+        let arch = t.split('-').next().unwrap_or(t);
+        let small = ["riscv32", "xtensa", "arm", "thumb", "i386", "i486", "i586", "i686", "wasm32", "mips"];
+        if small.iter().any(|a| arch.starts_with(a)) && !arch.starts_with("arm64") && !arch.starts_with("mips64") { 4 } else { 8 }
+    }
+
     /// The clang options for compiling one file.
     fn cflags(&self) -> Vec<String> {
         let mut v: Vec<String> = if self.release { vec!["-O3".into()] } else { vec!["-O0".into(), "-g".into()] };
@@ -166,10 +175,9 @@ enum Ty {
     Func(Vec<(Mode, Ty)>, Box<Ty>, Ret, bool),
 }
 
-/// The heap types of `std::heap`, built into the native compiler.
+/// The type of new text (`toString()`, `a + b`): known to the compiler by its name
+/// (its memory is the one of a text of the C runtime: data, length, capacity).
 const H_STRING: &str = "std::heap::String";
-const H_LIST: &str = "std::heap::List";
-const H_BOX: &str = "std::heap::Box";
 
 /// A type as text, for the names of generic instances (`Pair<i32,f64>`).
 fn mangle(t: &Ty) -> String {
@@ -266,8 +274,16 @@ struct Ctx {
     structs: RefCell<HashMap<String, (bool, Vec<(String, Ty)>)>>,
     /// Fields that keep a borrow (`'a Player p;`): stored as the address.
     borrow_fields: HashSet<(String, String)>,
+    /// Unions (without type arguments).
+    unions: HashSet<String>,
+    /// Structs with `impl NoDrop` (without type arguments).
+    no_drop: HashSet<String>,
+    /// The size of a pointer of the target in bytes.
+    ptr_size: u64,
     /// Structs marked `#[packed]` (without type arguments).
     packed: HashSet<String>,
+    /// `#[align(N)]` of structs and enums (without type arguments).
+    aligned: HashMap<String, u64>,
     /// Spans of variant data types that keep a borrow.
     borrow_types: HashSet<(usize, usize)>,
     /// Generic structs by name.
@@ -280,6 +296,8 @@ struct Ctx {
     defaults: HashMap<String, String>,
     /// The targets of impls for every slice as written (`T[]` of `impl<T> X for T[]`).
     slice_owners: Vec<String>,
+    /// The tuple types of impls: as written, the impl's parameters and the type.
+    tuple_owners: Vec<(String, Vec<String>, TypeExpr)>,
     /// Methods of impls for built-in types (`i32::twice`) → the module (file) they are in.
     builtin_impls: HashMap<String, usize>,
     /// The type parameters of generic traits (`Convert` → `[T]`).
@@ -304,6 +322,8 @@ struct Ctx {
     c_variadic: HashSet<String>,
     /// Structs (or generic structs) with `impl Drop`.
     drop_types: HashSet<String>,
+    /// Types with `impl Clone`: `x.copy()` calls it.
+    clone_types: HashSet<String>,
     /// `const`/`static` by full name: type and the file it is in.
     globals: HashMap<String, (Ty, usize)>,
     /// Values of whole-number constants (for array lengths `i32[MAX]`).
@@ -341,6 +361,67 @@ fn const_int(e: &Expr, consts: &HashMap<String, i128>) -> Option<i128> {
     }
 }
 
+/// An LLVM constant (type and value) made of these parts one after another.
+fn const_struct(parts: &[(String, String)], packed: bool) -> (String, String) {
+    let types: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();
+    let values: Vec<String> = parts.iter().map(|(t, v)| format!("{t} {v}")).collect();
+    let (open, close) = if packed { ("<{", "}>") } else { ("{", "}") };
+    (format!("{open} {} {close}", types.join(", ")), format!("{open} {} {close}", values.join(", ")))
+}
+
+/// An LLVM constant array. Unions with different fields set have different types,
+/// so their values lie one after another in a struct.
+fn const_array(items: &[(String, String)], elem: &str) -> (String, String) {
+    if items.iter().any(|i| i.0 != items[0].0) {
+        return const_struct(items, false);
+    }
+    let t = items.first().map_or(elem, |i| i.0.as_str());
+    let values: Vec<String> = items.iter().map(|(t, v)| format!("{t} {v}")).collect();
+    (format!("[{} x {t}]", items.len()), format!("[{}]", values.join(", ")))
+}
+
+/// Size and alignment of the LLVM type `t` as LLVM lays it out (`ptr` = size of a pointer).
+fn ll_layout(t: &str, ptr: u64) -> (u64, u64) {
+    fn part(t: &mut &str, ptr: u64) -> (u64, u64) {
+        let packed = t.starts_with("<{");
+        if packed || t.starts_with('{') {
+            *t = &t[if packed { 2 } else { 1 }..];
+            let (mut size, mut align) = (0u64, 1);
+            loop {
+                *t = t.trim_start_matches([' ', ',']);
+                if let Some(rest) = t.strip_prefix('}') {
+                    *t = if packed { &rest[1..] } else { rest };
+                    return (size.next_multiple_of(align), align);
+                }
+                let (s, a) = part(t, ptr);
+                let a = if packed { 1 } else { a };
+                size = size.next_multiple_of(a) + s;
+                align = align.max(a);
+            }
+        }
+        if t.starts_with(['[', '<']) {
+            let vector = t.starts_with('<');
+            let (n, rest) = t[1..].split_once(" x ").expect("an array type");
+            let n: u64 = n.parse().expect("the length of an array");
+            *t = rest;
+            let (s, a) = part(t, ptr);
+            *t = &t[1..];
+            return if vector { (n * s, n * s) } else { (n * s, a) };
+        }
+        let end = t.find([' ', ',', '}', ']', '>']).unwrap_or(t.len());
+        let word = &t[..end];
+        *t = &t[end..];
+        let n = match word {
+            "float" => 4,
+            "double" => 8,
+            "ptr" => ptr,
+            _ => word[1..].parse::<u64>().expect("an integer type").div_ceil(8).next_power_of_two(),
+        };
+        (n, n)
+    }
+    part(&mut &*t, ptr)
+}
+
 /// One variant of an enum as laid out in memory.
 struct VariantLayout {
     name: String,
@@ -361,14 +442,30 @@ impl Ctx {
             Ty::Bool => "i1".into(),
             Ty::Char => "i32".into(),
             Ty::Void => "void".into(),
-            Ty::Struct(_) if self.heap_kind(t).is_some() => {
-                if self.heap_kind(t).unwrap().0 == H_BOX { "{ ptr }".into() } else { "{ ptr, i64, i64 }".into() }
-            }
             Ty::Str => "{ ptr, i64 }".into(),
             Ty::Writer => "{ ptr, i64, i64 }".into(),
             Ty::Func(..) => "ptr".into(),
+            // A union: empty arrays give it the alignment of every field, then its bytes.
+            Ty::Struct(n) if self.is_union(n) => {
+                let packed = self.packed.contains(&self.template(n));
+                let mut parts: Vec<String> = Vec::new();
+                let (mut size, mut align) = (0, 1);
+                for (_, t) in self.sfields(n) {
+                    let t = self.ll(&t);
+                    let (s, a) = ll_layout(&t, self.ptr_size);
+                    size = size.max(s);
+                    if !packed {
+                        align = align.max(a);
+                        parts.push(format!("[0 x {t}]"));
+                    }
+                }
+                parts.push(format!("[{} x i8]", size.next_multiple_of(align)));
+                parts.extend(self.align_mark(&self.template(n)));
+                if packed { format!("<{{ {} }}>", parts.join(", ")) } else { format!("{{ {} }}", parts.join(", ")) }
+            }
             Ty::Struct(n) => {
-                let fields: Vec<String> = self.sfields(n).iter().map(|(_, t)| self.ll(t)).collect();
+                let mut fields: Vec<String> = self.sfields(n).iter().map(|(_, t)| self.ll(t)).collect();
+                fields.extend(self.align_mark(&self.template(n)));
                 if self.packed.contains(&self.template(n)) {
                     return format!("<{{ {} }}>", fields.join(", "));
                 }
@@ -386,6 +483,9 @@ impl Ctx {
                 for v in &vs {
                     parts.extend(v.fields.iter().map(|(_, t)| self.ll(t)));
                 }
+                if let Ty::Enum(n, _) = t {
+                    parts.extend(self.align_mark(n));
+                }
                 format!("{{ {} }}", parts.join(", "))
             }
             Ty::Result(ok, err) => format!("{{ i1, {}, {} }}", self.ll_field(ok), self.ll_field(err)),
@@ -394,20 +494,21 @@ impl Ctx {
         }
     }
 
-    /// `String`, `List<T>`, `Box<T>`: which one, and the type of the values.
-    fn heap_kind(&self, t: &Ty) -> Option<(&'static str, Option<Ty>)> {
-        let Ty::Struct(n) = t else { return None };
-        if n == H_STRING {
-            return Some((H_STRING, None));
-        }
-        let insts = self.insts.borrow();
-        let (g, args) = insts.get(n)?;
-        let k = match g.as_str() {
-            H_LIST => H_LIST,
-            H_BOX => H_BOX,
-            _ => return None,
-        };
-        Some((k, args.first().cloned()))
+    fn is_union(&self, n: &str) -> bool {
+        !self.unions.is_empty() && self.unions.contains(&self.template(n))
+    }
+
+    /// Whether the fields of the struct are never cleaned up (`union`, `impl NoDrop`).
+    fn keeps_fields(&self, n: &str) -> bool {
+        let t = self.template(n);
+        self.unions.contains(&t) || self.no_drop.contains(&t)
+    }
+
+    /// `#[align(N)]`: an empty array of vectors of `N` bytes as the last part. It
+    /// takes no room, but LLVM then places the whole value (in a variable, a
+    /// field, an array) at a multiple of `N` and rounds its size up.
+    fn align_mark(&self, name: &str) -> Option<String> {
+        self.aligned.get(name).map(|n| format!("[0 x <{n} x i8>]"))
     }
 
     /// `std::heapless::String<N>`: its capacity `N`.
@@ -430,10 +531,10 @@ impl Ctx {
     fn needs_drop(&self, t: &Ty) -> bool {
         match t {
             Ty::Struct(n) => {
-                if self.heap_kind(t).is_some() || self.drop_types.contains(&self.template(n)) {
+                if self.drop_types.contains(&self.template(n)) {
                     return true;
                 }
-                self.sfields(n).iter().any(|(_, t)| self.needs_drop(t))
+                !self.keeps_fields(n) && self.sfields(n).iter().any(|(_, t)| self.needs_drop(t))
             }
             Ty::Tuple(items) => items.iter().any(|t| self.needs_drop(t)),
             Ty::Array(e, _) => self.needs_drop(e),
@@ -444,10 +545,33 @@ impl Ctx {
         }
     }
 
+    /// Whether the type has its own `impl Clone`.
+    fn clones_itself(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Struct(n) => self.clone_types.contains(&self.template(n)),
+            Ty::Enum(n, _) => self.clone_types.contains(n),
+            _ => false,
+        }
+    }
+
+    /// Whether copying a value of this type runs any code (`impl Clone`).
+    fn needs_clone(&self, t: &Ty) -> bool {
+        self.clones_itself(t)
+            || match t {
+                Ty::Struct(n) => !self.is_union(n) && self.sfields(n).iter().any(|(_, t)| self.needs_clone(t)),
+                Ty::Tuple(items) => items.iter().any(|t| self.needs_clone(t)),
+                Ty::Array(e, _) => self.needs_clone(e),
+                Ty::Result(a, b) => self.needs_clone(a) || self.needs_clone(b),
+                Ty::Enum(..) => self.layout(t).1.iter().any(|v| v.fields.iter().any(|(_, t)| self.needs_clone(t))),
+                _ => false,
+            }
+    }
+
     /// How a function with this result type gives it back.
     fn ret_how(&self, ret: &Ty, mark: Mode) -> Ret {
-        if !ret.is_mem() && mark == Mode::Mut && *ret != Ty::Void {
-            // `mut i32 fn`: the address of the number.
+        if !ret.is_mem() && mark == Mode::Mut && !matches!(ret, Ty::Void | Ty::Slice(_)) {
+            // `mut i32 fn`: the address of the number. (A slice already is one:
+            // its value is given back, also for `mut T[] fn`.)
             Ret::Borrow
         } else if !ret.is_mem() {
             Ret::Value
@@ -581,6 +705,9 @@ impl Ctx {
         if let Ty::Slice(_) = t {
             bases.extend(self.slice_owners.iter().cloned());
         }
+        if let Ty::Tuple(_) = t {
+            bases = self.tuple_names(t);
+        }
         let all = bases.into_iter().find_map(|b| self.impl_assoc.get(&(b, tr.to_string(), name.to_string())))?;
         for (ips, target, at, targs) in all {
             let mut ienv = Vec::new();
@@ -594,6 +721,16 @@ impl Ctx {
             return self.ty_in(at, &ienv);
         }
         None
+    }
+
+    /// The tuple types of impls that `t` is a case of (`(A, u16)` for `(string, u16)`).
+    fn tuple_names(&self, t: &Ty) -> Vec<String> {
+        let fits = |params: &[String], te: &TypeExpr| {
+            let mut env = Vec::new();
+            unify(self, te, t, params, &mut env);
+            self.ty_in(te, &env).as_ref() == Some(t)
+        };
+        self.tuple_owners.iter().filter(|(_, ps, te)| fits(ps, te)).map(|(o, ..)| o.clone()).collect()
     }
 
     fn ty_in(&self, t: &TypeExpr, env: &[(String, Ty)]) -> Option<Ty> {
@@ -685,6 +822,8 @@ struct ModState {
     helpers: BTreeMap<String, (String, Ty)>,
     /// Lambdas of this module: name → (the function, type arguments of the code around).
     lambdas: BTreeMap<String, (Func, Vec<(String, Ty)>)>,
+    /// `#[trackCaller]` functions used as values: name → the function in between.
+    values: BTreeMap<String, String>,
 }
 
 impl ModState {
@@ -725,6 +864,9 @@ struct Sig {
     /// Called the C way (`extern "C" i32 fn f(...) { ... }` or a value of such a type):
     /// small integers and `bool` are widened as C does.
     c: bool,
+    /// `#[trackCaller]`: the last argument is the place of the call (`file:line:col`),
+    /// reported when the program stops inside. The span is the function's name.
+    track: Option<Span>,
 }
 
 /// How C passes a small integer or `bool` (LLVM attribute, with a leading space).
@@ -754,6 +896,9 @@ impl Sig {
             ps.push("ptr".into());
         }
         ps.extend(self.params.iter().map(|(m, t)| format!("{}{}", Self::param_ll(ctx, *m, t), if self.c { c_attr(t) } else { "" })));
+        if self.track.is_some() {
+            ps.push("ptr".into());
+        }
         format!("{} {}({})", self.ret_ll(ctx), symbol(name), ps.join(", "))
     }
 }
@@ -811,7 +956,7 @@ fn signature(ctx: &Ctx, f: &Func, receiver: Option<(Mode, Ty)>, env: &[(String, 
             None => return Err(unsupported(p.ty.1.clone(), "a parameter of this type")),
         }
     }
-    Ok(Sig { ret, how, params, c: f.c_export })
+    Ok(Sig { ret, how, params, c: f.c_export, track: f.track_caller.then(|| f.name.1.clone()) })
 }
 
 /// The name of a pack of types (`Args` of `Args... args`).
@@ -882,8 +1027,6 @@ struct Gen<'a> {
     /// The type the next expression must have, when the place it goes to
     /// knows it (`Option<i32> x = None;`, `return Ok(1);`).
     hint: Option<Ty>,
-    /// The address of a method's receiver, already found (through `deref`).
-    recv_override: Option<String>,
     /// The next call of a `mut i32 fn` gives the address of the number, not its value.
     want_addr: bool,
     /// The type arguments of the generic code being compiled (`T` = `i32`, `N` = 4).
@@ -965,6 +1108,8 @@ impl<'a> Gen<'a> {
                 // `impl X for u8[]`, else `impl<T> X for T[]`.
                 return std::iter::once(mangle(t)).chain(self.ctx.slice_owners.iter().cloned()).find_map(|n| self.named_method_target(t, method, n, None));
             }
+            // `impl MyTrait for (string, u16)`, `impl<A, B> MyTrait for (A, B)`.
+            Ty::Tuple(_) => return self.ctx.tuple_names(t).into_iter().find_map(|n| self.named_method_target(t, method, n, None)),
             _ => return None,
         };
         self.named_method_target(t, method, name, template)
@@ -983,6 +1128,7 @@ impl<'a> Gen<'a> {
             if let Some(o) = &g.owner {
                 unify(self.ctx, o, t, &g.params, &mut env);
             }
+            env.push(("Self".to_string(), t.clone()));
             return Some((key, env));
         }
         // The default body of a trait method, with `Self` = this type.
@@ -1205,8 +1351,23 @@ impl<'a> Gen<'a> {
         format!("{}:{line}:{col}", f.name)
     }
 
+    /// The address of the text `file:line:col` for an error at `span`: inside a
+    /// `#[trackCaller]` function it is the place of the call.
+    fn at(&mut self, span: &Span) -> String {
+        if self.sig.track.is_some() {
+            return "%caller".to_string();
+        }
+        let loc = self.loc(span);
+        self.st.string(&loc)
+    }
+
     /// Stops the program with `msg` when `cond` (an `i1`) is true.
     fn panic_if(&mut self, cond: &str, msg: &str, span: &Span) {
+        if self.sig.track.is_some() {
+            let s = self.st.string(msg);
+            self.rt("declare void @flint_runtime_error(ptr, i64, ptr)");
+            return self.panic_call_if(cond, &format!("call void @flint_runtime_error(ptr {s}, i64 {}, ptr %caller)", msg.len()));
+        }
         let text = format!("runtime error: {msg} (at {})", self.loc(span));
         let s = self.st.string(&text);
         self.st.decls.insert("declare void @flint_panic(ptr)".into());
@@ -1275,8 +1436,9 @@ impl<'a> Gen<'a> {
     }
 
     /// The LLVM constant for the value of a `const`/`static` (`decls`: all globals by
-    /// name), if it can be data in the program image.
-    fn const_value(&self, e: &Spanned<Expr>, t: &Ty, decls: &HashMap<&str, &GlobalDecl>, depth: u32) -> Option<String> {
+    /// name), if it can be data in the program image, with its LLVM type before it. The
+    /// type is that of `t`, except that a union shows the field that is set.
+    fn const_value(&self, e: &Spanned<Expr>, t: &Ty, decls: &HashMap<&str, &GlobalDecl>, depth: u32) -> Option<(String, String)> {
         if depth > 64 {
             return None;
         }
@@ -1292,7 +1454,7 @@ impl<'a> Gen<'a> {
             }
         };
         let is_zero = |v: &str| matches!(v, "0" | "false" | "null" | "zeroinitializer" | "0x0000000000000000");
-        match (t, &e.0) {
+        let v = match (t, &e.0) {
             (Ty::Bool, Expr::Bool(b)) => Some(b.to_string()),
             (Ty::Char, Expr::Char(c)) => Some((*c as u32).to_string()),
             (Ty::F32 | Ty::F64, Expr::Unary(UnOp::Neg, x)) => Some(Self::float_const(-float(&x.0)?, t)),
@@ -1302,37 +1464,57 @@ impl<'a> Gen<'a> {
                 let v = const_int(&inner.0, &self.ctx.consts)?;
                 Some(if v == 0 { "null".into() } else { format!("inttoptr (i64 {} to ptr)", Self::int_const(v as u128, 64)) })
             }
-            (Ty::Struct(n), Expr::StructLit { targs, fields, .. }) if targs.is_empty() && self.ctx.heap_kind(t).is_none() => {
+            (Ty::Struct(n), Expr::StructLit { targs, fields, .. }) if targs.is_empty() && self.ctx.is_union(n) => {
+                let [(fname, fe)] = &fields[..] else { return None };
+                let (_, ft) = self.ctx.sfields(n).into_iter().find(|(f, _)| *f == fname.0)?;
+                let (vt, v) = self.const_value(fe, &ft, decls, depth + 1)?;
+                let whole = self.ll(t);
+                if v == "zeroinitializer" {
+                    return Some((whole, v));
+                }
+                // The value instead of the bytes, and unused bytes up to the size of the union.
+                let (size, used) = (ll_layout(&whole, self.ctx.ptr_size).0, ll_layout(&vt, self.ctx.ptr_size).0);
+                let packed = whole.starts_with('<');
+                let empty = if packed { Vec::new() } else { self.ctx.sfields(n).iter().map(|(_, f)| format!("[0 x {}]", self.ll(f))).collect::<Vec<_>>() };
+                let mut parts: Vec<(String, String)> = empty.into_iter().map(|t| (t, "zeroinitializer".to_string())).collect();
+                parts.push((vt, v));
+                parts.push((format!("[{} x i8]", size - used), "zeroinitializer".to_string()));
+                parts.extend(self.ctx.align_mark(&self.ctx.template(n)).map(|m| (m, "zeroinitializer".to_string())));
+                return Some(const_struct(&parts, packed));
+            }
+            (Ty::Struct(n), Expr::StructLit { targs, fields, .. }) if targs.is_empty() => {
                 let mut parts = Vec::new();
                 for (fname, ft) in self.ctx.sfields(n) {
                     let (_, fe) = fields.iter().find(|(f, _)| f.0 == fname)?;
-                    parts.push(format!("{} {}", self.ll(&ft), self.const_value(fe, &ft, decls, depth + 1)?));
+                    parts.push(self.const_value(fe, &ft, decls, depth + 1)?);
                 }
-                if self.ctx.packed.contains(&self.ctx.template(n)) {
-                    return Some(format!("<{{ {} }}>", parts.join(", ")));
+                let packed = self.ctx.packed.contains(&self.ctx.template(n));
+                if !packed {
+                    parts.extend(self.ctx.align_mark(&self.ctx.template(n)).map(|m| (m, "zeroinitializer".to_string())));
                 }
-                Some(format!("{{ {} }}", parts.join(", ")))
+                return Some(const_struct(&parts, packed));
             }
             (Ty::Tuple(ts), Expr::Tuple(items)) if ts.len() == items.len() => {
-                let parts: Option<Vec<String>> = ts.iter().zip(items).map(|(t, i)| Some(format!("{} {}", self.ll(t), self.const_value(i, t, decls, depth + 1)?))).collect();
-                Some(format!("{{ {} }}", parts?.join(", ")))
+                let parts: Option<Vec<_>> = ts.iter().zip(items).map(|(t, i)| self.const_value(i, t, decls, depth + 1)).collect();
+                return Some(const_struct(&parts?, false));
             }
             (Ty::Array(et, n), Expr::Array(items)) if *n as usize == items.len() => {
-                let parts: Option<Vec<String>> = items.iter().map(|i| Some(format!("{} {}", self.ll(et), self.const_value(i, et, decls, depth + 1)?))).collect();
-                Some(format!("[{}]", parts?.join(", ")))
+                let parts: Option<Vec<_>> = items.iter().map(|i| self.const_value(i, et, decls, depth + 1)).collect();
+                return Some(const_array(&parts?, &self.ll(et)));
             }
             (Ty::Array(et, n), Expr::ArrayRepeat { value, counts }) if counts.len() == 1 => {
-                let v = if matches!(value.0, Expr::Undefined) { "zeroinitializer".to_string() } else { self.const_value(value, et, decls, depth + 1)? };
-                if is_zero(&v) {
+                let v = self.const_value(value, et, decls, depth + 1)?;
+                if is_zero(&v.1) {
                     Some("zeroinitializer".into())
                 } else if *n <= 65536 {
-                    Some(format!("[{}]", vec![format!("{} {v}", self.ll(et)); *n as usize].join(", ")))
+                    return Some(const_array(&vec![v; *n as usize], &self.ll(et)));
                 } else {
                     None
                 }
             }
             _ => None,
-        }
+        };
+        v.map(|v| (self.ll(t), v))
     }
 
     fn int_const(v: u128, bits: u32) -> String {
@@ -1352,10 +1534,6 @@ impl<'a> Gen<'a> {
             Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_) => self.info.borrows.contains(&(e.1.start, e.1.end)),
             // `m.get(k).unwrap()` of an `Option` that keeps a borrow.
             Expr::MethodCall { .. } if self.info.kept_borrows.contains(&(e.1.start, e.1.end)) => true,
-            Expr::MethodCall { recv, method, path: false, .. } if self.call_sig(e).is_none() => {
-                // `b.get()`, `b.getMut()` of a `Box` lend its value.
-                self.static_ty(recv).and_then(|t| self.ctx.heap_kind(&t)).is_some_and(|k| k.0 == H_BOX && (method.0 == "get" || method.0 == "getMut"))
-            }
             Expr::Call(..) | Expr::MethodCall { .. } => self.call_sig(e).is_some_and(|s| s.how == Ret::Borrow),
             _ => false,
         }
@@ -1465,6 +1643,9 @@ impl<'a> Gen<'a> {
             self.drop_at(addr, t);
             return;
         };
+        if self.ctx.keeps_fields(n) {
+            return;
+        }
         for (fname, _) in self.ctx.sfields(n) {
             let sub: Vec<(Vec<String>, String)> = parts
                 .iter()
@@ -1617,7 +1798,7 @@ impl<'a> Gen<'a> {
 
     /// A copy of the value at `src` in `dst` with its own heap memory (`x.copy()`).
     fn deep_copy(&mut self, dst: &str, src: &str, t: &Ty) {
-        if !self.ctx.needs_drop(t) {
+        if !self.ctx.needs_clone(t) {
             self.copy_mem(dst, src, t);
             return;
         }
@@ -2004,7 +2185,7 @@ impl<'a> Gen<'a> {
             let (a, t) = self.addr_of(items)?;
             let Some((key, env)) = self.method_target(&t, "iter") else { return self.fail(&items.1, "a loop over this value") };
             let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(&items.1, "a loop over this value") };
-            let (v, vt) = self.emit_call(&name, &sig, vec![format!("ptr {a}")])?;
+            let (v, vt) = self.emit_call(&name, &sig, vec![format!("ptr {a}")], &items.1)?;
             self.view_of(v, vt, &items.1)?
         } else {
             self.view(items)?
@@ -2180,7 +2361,7 @@ impl<'a> Gen<'a> {
             for (a, (m, t)) in a.iter().zip(&sig.params) {
                 vals.push(self.arg(a, *m, t)?);
             }
-            return self.emit_call(&name, &sig, vals);
+            return self.emit_call(&name, &sig, vals, span);
         };
         // The type: written, not generic, or known from the context.
         let mut t = if decl.generics.is_empty() {
@@ -2446,8 +2627,7 @@ impl<'a> Gen<'a> {
         self.push_lit(&buf, &format!("{ename} has no variant at index "));
         self.write_value(&buf, &i, &I64, span)?;
         let (p, l) = (self.load_field(&buf, 0), self.load_field(&buf, 1));
-        let loc = self.loc(span);
-        let at = self.st.string(&loc);
+        let at = self.at(span);
         self.rt("declare void @flint_runtime_error(ptr, i64, ptr)");
         self.emit(&format!("call void @flint_runtime_error(ptr {p}, i64 {l}, ptr {at})"));
         self.term("unreachable");
@@ -2621,61 +2801,7 @@ impl<'a> Gen<'a> {
     }
 
     fn is_text(&self, t: &Ty) -> bool {
-        matches!(t, Ty::Str | Ty::Writer) || self.ctx.heap_kind(t).is_some_and(|k| k.0 == H_STRING) || self.ctx.fixed_string(t).is_some()
-    }
-
-    /// `String<N>` of `std::heapless`: `from`, `append`, `tryAppend`.
-    fn fixed_string_call(&mut self, owner: &Ty, recv: Option<&Spanned<Expr>>, method: &str, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
-        let n = self.ctx.fixed_string(owner).unwrap();
-        let tl = self.ll(owner);
-        let (a, fresh) = match recv {
-            Some(r) => (self.recv_addr(r)?, false),
-            None => (self.alloca(owner, "text"), true),
-        };
-        if fresh {
-            self.emit(&format!("store {tl} zeroinitializer, ptr {a}"));
-        }
-        let (v, t) = self.expr(&args[0])?;
-        let Some((p, l)) = self.text_parts(&v, &t) else { return self.fail(&args[0].1, "this text") };
-        let (bytes, countp) = (self.tmp(), self.tmp());
-        self.emit(&format!("{bytes} = getelementptr {tl}, ptr {a}, i32 0, i32 0"));
-        self.emit(&format!("{countp} = getelementptr {tl}, ptr {a}, i32 0, i32 1"));
-        let count = self.tmp();
-        self.emit(&format!("{count} = load i64, ptr {countp}"));
-        let (total, bad) = (self.tmp(), self.tmp());
-        self.emit(&format!("{total} = add i64 {count}, {l}"));
-        self.emit(&format!("{bad} = icmp ugt i64 {total}, {n}"));
-        let res_t = Ty::Result(Box::new(Ty::Void), Box::new(Ty::Str));
-        let res = if method == "tryAppend" { Some(self.alloca(&res_t, "result")) } else { None };
-        let (no, ok, end) = (self.new_label("toolong"), self.new_label("fits"), self.new_label("appended"));
-        self.term(&format!("br i1 {bad}, label %{no}, label %{ok}"));
-        self.start(&no);
-        if let Some(r) = &res {
-            let msg = self.str_const("the string is full");
-            self.write_variant(r, &res_t, "Err", &[(msg, Ty::Str)]);
-            self.br(&end);
-        } else {
-            let loc = self.loc(span);
-            let at = self.st.string(&loc);
-            self.rt("declare void @flint_fixed_full(i32, i64, i64, i64, ptr)");
-            self.emit(&format!("call void @flint_fixed_full(i32 {}, i64 {l}, i64 {count}, i64 {n}, ptr {at})", (method == "from") as i32));
-            self.term("unreachable");
-        }
-        self.start(&ok);
-        let dst = self.tmp();
-        self.emit(&format!("{dst} = getelementptr i8, ptr {bytes}, i64 {count}"));
-        self.memmove(&dst, &p, &l);
-        self.emit(&format!("store i64 {total}, ptr {countp}"));
-        if let Some(r) = &res {
-            self.write_variant(r, &res_t, "Ok", &[]);
-        }
-        self.br(&end);
-        self.start(&end);
-        match (method, res) {
-            ("from", _) => Ok((a, owner.clone())),
-            (_, Some(r)) => Ok((r, res_t)),
-            _ => Ok(("0".into(), Ty::Void)),
-        }
+        matches!(t, Ty::Str | Ty::Writer) || matches!(t, Ty::Struct(n) if n == H_STRING) || self.ctx.fixed_string(t).is_some()
     }
 
     /// A text literal as a `string` value.
@@ -2768,21 +2894,14 @@ impl<'a> Gen<'a> {
         self.push_bytes(out, &g, &text.len().to_string());
     }
 
-    fn free(&mut self, p: &str) {
-        self.rt("declare void @free(ptr)");
-        self.emit(&format!("call void @free(ptr {p})"));
-    }
-
-    fn alloc_bytes(&mut self, n: &str) -> String {
-        self.rt("declare ptr @flint_alloc(i64)");
-        let r = self.tmp();
-        self.emit(&format!("{r} = call ptr @flint_alloc(i64 {n})"));
-        r
-    }
-
     /// The size of a value of type `t` in bytes (a constant).
     fn size_of(&self, t: &Ty) -> String {
         format!("ptrtoint (ptr getelementptr ({}, ptr null, i32 1) to i64)", self.ll(t))
+    }
+
+    /// The alignment of a type in bytes (a constant): where it lies after one byte.
+    fn align_of(&self, t: &Ty) -> String {
+        format!("ptrtoint (ptr getelementptr ({{ i8, {} }}, ptr null, i32 0, i32 1) to i64)", self.ll(t))
     }
 
     /// Calls `f` with the address of every element of `data[0..len]`.
@@ -2843,7 +2962,7 @@ impl<'a> Gen<'a> {
                 // `impl Printable`: its `write` adds the text.
                 let (key, env) = self.method_target(t, "write").unwrap();
                 let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "printing this") };
-                self.emit_call(&name, &sig, vec![format!("ptr {v}"), format!("ptr {out}")])?;
+                self.emit_call(&name, &sig, vec![format!("ptr {v}"), format!("ptr {out}")], span)?;
             }
             Ty::Enum(n, _) if !self.ctx.has_data(n) => {
                 let p = self.enum_name_ptr(v, t);
@@ -2961,41 +3080,16 @@ impl<'a> Gen<'a> {
 
     /// The body of `#drop.T`: cleans up the value at `p`.
     fn drop_body(&mut self, p: &str, t: &Ty, span: &Span) -> R<()> {
-        if let Some((kind, el)) = self.ctx.heap_kind(t) {
-            match kind {
-                H_BOX => {
-                    let el = el.unwrap();
-                    let b = self.tmp();
-                    self.emit(&format!("{b} = load ptr, ptr {p}"));
-                    self.drop_at(&b, &el);
-                    self.free(&b);
-                }
-                H_LIST => {
-                    let el = el.unwrap();
-                    let data = self.load_field(p, 0);
-                    if self.ctx.needs_drop(&el) {
-                        let len = self.load_field(p, 1);
-                        self.each_elem(&data, &len, &el, |g, a| {
-                            g.drop_at(a, &el);
-                            Ok(())
-                        })?;
-                    }
-                    self.free(&data);
-                }
-                _ => {
-                    let data = self.load_field(p, 0);
-                    self.free(&data);
-                }
-            }
-            return Ok(());
-        }
         match t {
             Ty::Struct(n) => {
                 if self.ctx.drop_types.contains(&self.ctx.template(n)) {
                     // `impl Drop`: its `drop` runs first, then the fields are cleaned up.
                     let Some((key, env)) = self.method_target(t, "drop") else { return self.fail(span, "this `drop`") };
                     let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this `drop`") };
-                    self.emit_call(&name, &sig, vec![format!("ptr {p}")])?;
+                    self.emit_call(&name, &sig, vec![format!("ptr {p}")], span)?;
+                }
+                if self.ctx.keeps_fields(n) {
+                    return Ok(());
                 }
                 let tl = self.ll(t);
                 for (i, (_, ft)) in self.ctx.sfields(n).iter().enumerate() {
@@ -3023,7 +3117,7 @@ impl<'a> Gen<'a> {
                     Ok(())
                 })?;
             }
-            Ty::Enum(..) | Ty::Result(..) => self.each_variant_field(p, t, |g, a, ft| {
+            Ty::Enum(..) | Ty::Result(..) => self.each_variant_field(p, t, Ctx::needs_drop, |g, a, ft| {
                 g.drop_at(a, ft);
                 Ok(())
             })?,
@@ -3032,15 +3126,15 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
-    /// Calls `f` for every field (that needs cleaning up) of the variant the value at `p` is.
-    fn each_variant_field(&mut self, p: &str, t: &Ty, mut f: impl FnMut(&mut Self, &str, &Ty) -> R<()>) -> R<()> {
+    /// Calls `f` for every field (for which `which` holds) of the variant the value at `p` is.
+    fn each_variant_field(&mut self, p: &str, t: &Ty, which: fn(&Ctx, &Ty) -> bool, mut f: impl FnMut(&mut Self, &str, &Ty) -> R<()>) -> R<()> {
         let (tag_ty, vs) = self.variants_of(t).unwrap();
         let (tag, _) = self.load_tag(p, t);
         let end = self.new_label("endvariants");
         let gl = self.ll(&tag_ty);
         let mut r = Ok(());
         for var in &vs {
-            if !var.fields.iter().any(|(_, ft)| self.ctx.needs_drop(ft)) {
+            if !var.fields.iter().any(|(_, ft)| which(self.ctx, ft)) {
                 continue;
             }
             let (yes, no) = (self.new_label("variant"), self.new_label("next"));
@@ -3049,7 +3143,7 @@ impl<'a> Gen<'a> {
             self.term(&format!("br i1 {c}, label %{yes}, label %{no}"));
             self.start(&yes);
             for (i, (_, ft)) in var.fields.iter().enumerate() {
-                if self.ctx.needs_drop(ft) {
+                if which(self.ctx, ft) {
                     let (a, _) = self.variant_field(p, t, &var.name, i);
                     if f(self, &a, ft).is_err() {
                         r = Err(());
@@ -3066,54 +3160,30 @@ impl<'a> Gen<'a> {
 
     /// The body of `#copy.T`: a copy of the value at `src` in `dst` with its own heap memory.
     fn copy_body(&mut self, dst: &str, src: &str, t: &Ty, span: &Span) -> R<()> {
-        self.copy_mem(dst, src, t);
-        if let Some((kind, el)) = self.ctx.heap_kind(t) {
-            if kind == H_BOX {
-                let el = el.unwrap();
-                let b = self.tmp();
-                self.emit(&format!("{b} = load ptr, ptr {src}"));
-                let size = self.size_of(&el);
-                let nb = self.alloc_bytes(&size);
-                self.deep_copy(&nb, &b, &el);
-                self.emit(&format!("store ptr {nb}, ptr {dst}"));
+        if self.ctx.clones_itself(t) {
+            // `impl Clone`: its `copy` makes the new value right in its place.
+            let Some((key, env)) = self.method_target(t, "copy") else { return self.fail(span, "this `copy`") };
+            let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this `copy`") };
+            if sig.how != Ret::Sret {
+                let this = if t.is_mem() { format!("ptr {src}") } else { format!("{} {}", self.ll(t), self.load(src, t)) };
+                let (v, _) = self.emit_call(&name, &sig, vec![this], span)?;
+                self.store(dst, &v, t);
                 return Ok(());
             }
-            // `String`, `List`: new memory for exactly the values there are.
-            let el = el.unwrap_or(Ty::Int(8, false));
-            let (data, len) = (self.load_field(src, 0), self.load_field(src, 1));
-            let size = self.size_of(&el);
-            let bytes = self.tmp();
-            self.emit(&format!("{bytes} = mul i64 {len}, {size}"));
-            let nd = self.alloc_bytes(&bytes);
-            if self.ctx.needs_drop(&el) {
-                let ell = self.ll(&el);
-                self.each_elem(&data, &len, &el, |g, a| {
-                    let off = g.tmp();
-                    g.emit(&format!("{off} = ptrtoint ptr {a} to i64"));
-                    let base = g.tmp();
-                    g.emit(&format!("{base} = ptrtoint ptr {data} to i64"));
-                    let k = g.tmp();
-                    g.emit(&format!("{k} = sub i64 {off}, {base}"));
-                    let d = g.tmp();
-                    g.emit(&format!("{d} = getelementptr i8, ptr {nd}, i64 {k}"));
-                    let _ = &ell;
-                    g.deep_copy(&d, a, &el);
-                    Ok(())
-                })?;
-            } else {
-                self.st.decls.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
-                self.emit(&format!("call void @llvm.memmove.p0.p0.i64(ptr {nd}, ptr {data}, i64 {bytes}, i1 false)"));
-            }
-            let (f0, f2) = (self.heap_field(dst, 0), self.heap_field(dst, 2));
-            self.emit(&format!("store ptr {nd}, ptr {f0}"));
-            self.emit(&format!("store i64 {len}, ptr {f2}"));
+            self.declare_fn(&name, &sig);
+            let at = match &sig.track {
+                Some(own) => format!(", ptr {}", self.at(own)),
+                None => String::new(),
+            };
+            self.emit(&format!("call {} {}(ptr {dst}, ptr {src}{at})", sig.ret_ll(self.ctx), symbol(&name)));
             return Ok(());
         }
+        self.copy_mem(dst, src, t);
         let tl = self.ll(t);
         match t {
             Ty::Struct(n) => {
                 for (i, (_, ft)) in self.ctx.sfields(n).iter().enumerate() {
-                    if self.ctx.needs_drop(ft) {
+                    if self.ctx.needs_clone(ft) {
                         let (d, s) = (self.tmp(), self.tmp());
                         self.emit(&format!("{d} = getelementptr {tl}, ptr {dst}, i32 0, i32 {i}"));
                         self.emit(&format!("{s} = getelementptr {tl}, ptr {src}, i32 0, i32 {i}"));
@@ -3123,7 +3193,7 @@ impl<'a> Gen<'a> {
             }
             Ty::Tuple(items) => {
                 for (i, ft) in items.iter().enumerate() {
-                    if self.ctx.needs_drop(ft) {
+                    if self.ctx.needs_clone(ft) {
                         let (d, s) = (self.tmp(), self.tmp());
                         self.emit(&format!("{d} = getelementptr {tl}, ptr {dst}, i32 0, i32 {i}"));
                         self.emit(&format!("{s} = getelementptr {tl}, ptr {src}, i32 0, i32 {i}"));
@@ -3145,7 +3215,7 @@ impl<'a> Gen<'a> {
                     Ok(())
                 })?;
             }
-            Ty::Enum(..) | Ty::Result(..) => self.each_variant_field(src, t, |g, a, ft| {
+            Ty::Enum(..) | Ty::Result(..) => self.each_variant_field(src, t, Ctx::needs_clone, |g, a, ft| {
                 let (x, y, k, d) = (g.tmp(), g.tmp(), g.tmp(), g.tmp());
                 g.emit(&format!("{x} = ptrtoint ptr {a} to i64"));
                 g.emit(&format!("{y} = ptrtoint ptr {src} to i64"));
@@ -3210,8 +3280,7 @@ impl<'a> Gen<'a> {
             self.format_into(&buf, args, span)?;
         }
         let (p, l) = (self.load_field(&buf, 0), self.load_field(&buf, 1));
-        let loc = self.loc(span);
-        let at = self.st.string(&loc);
+        let at = self.at(span);
         self.rt("declare void @flint_panic_text(ptr, i64, ptr)");
         self.emit(&format!("call void @flint_panic_text(ptr {p}, i64 {l}, ptr {at})"));
         self.term("unreachable");
@@ -3344,10 +3413,6 @@ impl<'a> Gen<'a> {
                 return Some(h.clone());
             }
         }
-        if ty == H_BOX && name == "new" {
-            let t = self.static_ty(args.first()?)?;
-            return self.ctx.instance(H_BOX, vec![t]);
-        }
         // From the arguments: `Set::of([Day::Sat])`, `List::of([1, 2])`.
         let g = self.ctx.gfns.get(&format!("{ty}::{name}"))?;
         let decl = self.ctx.gstructs.get(ty)?;
@@ -3362,295 +3427,9 @@ impl<'a> Gen<'a> {
         self.ctx.instance(ty, targs?)
     }
 
-    /// `String::from(..)`, `List<T>::new()`, `Box::new(..)`...: the built-in functions of the heap types.
-    fn heap_static(&mut self, owner: &Ty, name: &str, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
-        let (kind, el) = self.ctx.heap_kind(owner).unwrap();
-        let a = self.alloca(owner, "heap");
-        match (kind, name) {
-            (H_STRING, "new") | (H_LIST, "new") => {
-                self.emit(&format!("store {{ ptr, i64, i64 }} zeroinitializer, ptr {a}"));
-            }
-            (H_STRING, "withCapacity") | (H_LIST, "withCapacity") => {
-                let (n, nt) = self.expr(&args[0])?;
-                let n = self.to_i64(&n, &nt);
-                let (neg, cap) = (self.tmp(), self.tmp());
-                self.emit(&format!("{neg} = icmp slt i64 {n}, 0"));
-                self.emit(&format!("{cap} = select i1 {neg}, i64 0, i64 {n}"));
-                let size = self.size_of(&el.clone().unwrap_or(Ty::Int(8, false)));
-                let bytes = self.tmp();
-                self.emit(&format!("{bytes} = mul i64 {cap}, {size}"));
-                let p = self.alloc_bytes(&bytes);
-                let (f0, f1, f2) = (self.heap_field(&a, 0), self.heap_field(&a, 1), self.heap_field(&a, 2));
-                self.emit(&format!("store ptr {p}, ptr {f0}"));
-                self.emit(&format!("store i64 0, ptr {f1}"));
-                self.emit(&format!("store i64 {cap}, ptr {f2}"));
-            }
-            (H_STRING, "from") => {
-                let (v, t) = self.expr(&args[0])?;
-                let Some((p, l)) = self.text_parts(&v, &t) else { return self.fail(&args[0].1, "this text") };
-                let d = self.alloc_bytes(&l);
-                self.st.decls.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
-                self.emit(&format!("call void @llvm.memmove.p0.p0.i64(ptr {d}, ptr {p}, i64 {l}, i1 false)"));
-                let (f0, f1, f2) = (self.heap_field(&a, 0), self.heap_field(&a, 1), self.heap_field(&a, 2));
-                self.emit(&format!("store ptr {d}, ptr {f0}"));
-                self.emit(&format!("store i64 {l}, ptr {f1}"));
-                self.emit(&format!("store i64 {l}, ptr {f2}"));
-            }
-            (H_STRING, "fromC") => {
-                let (v, _) = self.expr(&args[0])?;
-                self.rt("declare void @flint_str_fromc(ptr, ptr)");
-                self.emit(&format!("call void @flint_str_fromc(ptr {a}, ptr {v})"));
-            }
-            (H_BOX, "new") => {
-                let el = el.unwrap();
-                let (v, _) = self.expr_with(&args[0], Some(el.clone()))?;
-                let size = self.size_of(&el);
-                let p = self.alloc_bytes(&size);
-                self.store(&p, &v, &el);
-                self.emit(&format!("store ptr {p}, ptr {a}"));
-            }
-            _ => return self.fail(span, "this function"),
-        }
-        self.temp(&a, owner);
-        Ok((a, owner.clone()))
-    }
-
-    /// Stops the program when `i` is not in `0..=last` (`List::insert`/`remove`).
-    fn list_check(&mut self, method: &str, i: &str, len: &str, inclusive: bool, span: &Span) {
-        let bad = self.tmp();
-        self.emit(&format!("{bad} = icmp {} i64 {i}, {len}", if inclusive { "ugt" } else { "uge" }));
-        let loc = self.loc(span);
-        let at = self.st.string(&loc);
-        let m = self.st.string(method);
-        self.rt("declare void @flint_panic_list(ptr, i64, i64, ptr)");
-        self.panic_call_if(&bad, &format!("call void @flint_panic_list(ptr {m}, i64 {i}, i64 {len}, ptr {at})"));
-    }
-
     fn memmove(&mut self, dst: &str, src: &str, bytes: &str) {
         self.st.decls.insert("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)".into());
         self.emit(&format!("call void @llvm.memmove.p0.p0.i64(ptr {dst}, ptr {src}, i64 {bytes}, i1 false)"));
-    }
-
-    /// The built-in methods of `String`, `List<T>`, `Box<T>` (`push`, `append`, `get`...).
-    fn heap_method(&mut self, owner: &Ty, recv: &Spanned<Expr>, method: &str, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
-        let (kind, el) = self.ctx.heap_kind(owner).unwrap();
-        let a = self.recv_addr(recv)?;
-        let void = Ok(("0".to_string(), Ty::Void));
-        match (kind, method) {
-            (H_STRING, "append") => {
-                let (v, t) = self.expr(&args[0])?;
-                let Some((p, l)) = self.text_parts(&v, &t) else { return self.fail(&args[0].1, "this text") };
-                self.push_bytes(&a, &p, &l);
-                void
-            }
-            (H_STRING, "len") | (H_STRING, "capacity") | (H_LIST, "capacity") => {
-                let x = self.load_field(&a, if method == "len" { 1 } else { 2 });
-                Ok((x, USIZE))
-            }
-            (H_STRING, "asStr") => {
-                let (p, l) = (self.load_field(&a, 0), self.load_field(&a, 1));
-                let (r1, r2) = (self.tmp(), self.tmp());
-                self.emit(&format!("{r1} = insertvalue {{ ptr, i64 }} poison, ptr {p}, 0"));
-                self.emit(&format!("{r2} = insertvalue {{ ptr, i64 }} {r1}, i64 {l}, 1"));
-                Ok((r2, Ty::Str))
-            }
-            (H_STRING, "cText") => {
-                self.rt("declare ptr @flint_str_ctext(ptr)");
-                let r = self.tmp();
-                self.emit(&format!("{r} = call ptr @flint_str_ctext(ptr {a})"));
-                Ok((r, Ty::Ptr(Box::new(Ty::Int(8, false)))))
-            }
-            (H_STRING, "clear") => {
-                let f = self.heap_field(&a, 1);
-                self.emit(&format!("store i64 0, ptr {f}"));
-                void
-            }
-            (H_STRING, "equals") => {
-                let b = self.expr(&args[0])?;
-                let c = self.text_cmp(&(a.clone(), owner.clone()), &b);
-                let r = self.tmp();
-                self.emit(&format!("{r} = icmp eq i32 {c}, 0"));
-                Ok((r, Ty::Bool))
-            }
-            (H_LIST, "slice") => {
-                let (p, l) = (self.load_field(&a, 0), self.load_field(&a, 1));
-                let (s1, s2) = (self.tmp(), self.tmp());
-                self.emit(&format!("{s1} = insertvalue {{ ptr, i64 }} poison, ptr {p}, 0"));
-                self.emit(&format!("{s2} = insertvalue {{ ptr, i64 }} {s1}, i64 {l}, 1"));
-                Ok((s2, Ty::Slice(Box::new(el.unwrap()))))
-            }
-            (H_LIST, "push") | (H_LIST, "insert") => {
-                let el = el.unwrap();
-                let index = if method == "insert" {
-                    let (i, it) = self.expr(&args[0])?;
-                    Some(self.to_i64(&i, &it))
-                } else {
-                    None
-                };
-                let (v, _) = self.expr_with(args.last().unwrap(), Some(el.clone()))?;
-                let len = self.load_field(&a, 1);
-                if let Some(i) = &index {
-                    self.list_check("insert", i, &len, true, span);
-                }
-                let size = self.size_of(&el);
-                self.rt("declare void @flint_list_grow(ptr, i64)");
-                self.emit(&format!("call void @flint_list_grow(ptr {a}, i64 {size})"));
-                let data = self.load_field(&a, 0);
-                let ell = self.ll(&el);
-                let at = index.clone().unwrap_or(len.clone());
-                let slot = self.tmp();
-                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {at}"));
-                if index.is_some() {
-                    // The values from `at` on move one place on.
-                    let (rest, bytes) = (self.tmp(), self.tmp());
-                    self.emit(&format!("{rest} = sub i64 {len}, {at}"));
-                    self.emit(&format!("{bytes} = mul i64 {rest}, {size}"));
-                    let dst = self.tmp();
-                    self.emit(&format!("{dst} = getelementptr {ell}, ptr {slot}, i64 1"));
-                    self.memmove(&dst, &slot, &bytes);
-                }
-                self.store(&slot, &v, &el);
-                let (n, f) = (self.tmp(), self.heap_field(&a, 1));
-                self.emit(&format!("{n} = add i64 {len}, 1"));
-                self.emit(&format!("store i64 {n}, ptr {f}"));
-                void
-            }
-            (H_LIST, "pop") => {
-                let el = el.unwrap();
-                let ot = Ty::Enum("Option".into(), vec![el.clone()]);
-                let res = self.alloca(&ot, "popped");
-                let len = self.load_field(&a, 1);
-                let empty = self.tmp();
-                self.emit(&format!("{empty} = icmp eq i64 {len}, 0"));
-                let (none, some, end) = (self.new_label("none"), self.new_label("some"), self.new_label("popped"));
-                self.term(&format!("br i1 {empty}, label %{none}, label %{some}"));
-                self.start(&none);
-                self.write_variant(&res, &ot, "None", &[]);
-                self.br(&end);
-                self.start(&some);
-                let (n, f) = (self.tmp(), self.heap_field(&a, 1));
-                self.emit(&format!("{n} = sub i64 {len}, 1"));
-                self.emit(&format!("store i64 {n}, ptr {f}"));
-                let data = self.load_field(&a, 0);
-                let slot = self.tmp();
-                let ell = self.ll(&el);
-                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {n}"));
-                let x = self.load(&slot, &el);
-                self.write_variant(&res, &ot, "Some", &[(x, el.clone())]);
-                self.br(&end);
-                self.start(&end);
-                self.temp(&res, &ot);
-                Ok((res, ot))
-            }
-            (H_LIST, "remove") => {
-                let el = el.unwrap();
-                let (i, it) = self.expr(&args[0])?;
-                let i = self.to_i64(&i, &it);
-                let len = self.load_field(&a, 1);
-                self.list_check("remove", &i, &len, false, span);
-                let data = self.load_field(&a, 0);
-                let ell = self.ll(&el);
-                let slot = self.tmp();
-                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {i}"));
-                let res = self.alloca(&el, "removed");
-                self.copy_mem(&res, &slot, &el);
-                let (next, rest, bytes, n) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
-                self.emit(&format!("{next} = getelementptr {ell}, ptr {slot}, i64 1"));
-                self.emit(&format!("{n} = sub i64 {len}, 1"));
-                self.emit(&format!("{rest} = sub i64 {n}, {i}"));
-                let size = self.size_of(&el);
-                self.emit(&format!("{bytes} = mul i64 {rest}, {size}"));
-                self.memmove(&slot, &next, &bytes);
-                let f = self.heap_field(&a, 1);
-                self.emit(&format!("store i64 {n}, ptr {f}"));
-                if el.is_mem() {
-                    self.temp(&res, &el);
-                }
-                Ok((self.load(&res, &el), el))
-            }
-            (H_LIST, "swapRemove") => {
-                // The last value moves into the place of the removed one.
-                let el = el.unwrap();
-                let (i, it) = self.expr(&args[0])?;
-                let i = self.to_i64(&i, &it);
-                let len = self.load_field(&a, 1);
-                self.list_check("swapRemove", &i, &len, false, span);
-                let data = self.load_field(&a, 0);
-                let ell = self.ll(&el);
-                let (slot, last, n) = (self.tmp(), self.tmp(), self.tmp());
-                self.emit(&format!("{slot} = getelementptr {ell}, ptr {data}, i64 {i}"));
-                self.emit(&format!("{n} = sub i64 {len}, 1"));
-                self.emit(&format!("{last} = getelementptr {ell}, ptr {data}, i64 {n}"));
-                let res = self.alloca(&el, "removed");
-                self.copy_mem(&res, &slot, &el);
-                let size = self.size_of(&el);
-                self.memmove(&slot, &last, &size);
-                let f = self.heap_field(&a, 1);
-                self.emit(&format!("store i64 {n}, ptr {f}"));
-                if el.is_mem() {
-                    self.temp(&res, &el);
-                }
-                Ok((self.load(&res, &el), el))
-            }
-            (H_LIST, "clear") => {
-                let el = el.unwrap();
-                if self.ctx.needs_drop(&el) {
-                    let (data, len) = (self.load_field(&a, 0), self.load_field(&a, 1));
-                    self.each_elem(&data, &len, &el, |g, x| {
-                        g.drop_at(x, &el);
-                        Ok(())
-                    })?;
-                }
-                let f = self.heap_field(&a, 1);
-                self.emit(&format!("store i64 0, ptr {f}"));
-                void
-            }
-            (H_BOX, "get") | (H_BOX, "getMut") => {
-                let el = el.unwrap();
-                let p = self.tmp();
-                self.emit(&format!("{p} = load ptr, ptr {a}"));
-                Ok((self.load(&p, &el), el))
-            }
-            (H_BOX, "set") => {
-                let el = el.unwrap();
-                let (v, _) = self.expr_with(&args[0], Some(el.clone()))?;
-                let p = self.tmp();
-                self.emit(&format!("{p} = load ptr, ptr {a}"));
-                self.drop_at(&p, &el);
-                self.store(&p, &v, &el);
-                void
-            }
-            (H_BOX, "take") => {
-                let el = el.unwrap();
-                self.claim(&a, owner);
-                let p = self.tmp();
-                self.emit(&format!("{p} = load ptr, ptr {a}"));
-                let res = self.alloca(&el, "taken");
-                self.copy_mem(&res, &p, &el);
-                self.free(&p);
-                if el.is_mem() {
-                    self.temp(&res, &el);
-                }
-                Ok((self.load(&res, &el), el))
-            }
-            _ => self.fail(span, "this method"),
-        }
-    }
-
-    /// The type of a call of a built-in heap function or method, without generating code.
-    fn heap_ret(&self, owner: &Ty, method: &str) -> Option<Ty> {
-        let (kind, el) = self.ctx.heap_kind(owner)?;
-        Some(match (kind, method) {
-            (_, "new") | (_, "withCapacity") | (H_STRING, "from") | (H_STRING, "fromC") => owner.clone(),
-            (H_STRING, "cText") => Ty::Ptr(Box::new(Ty::Int(8, false))),
-            (H_STRING, "asStr") => Ty::Str,
-            (_, "len") | (_, "capacity") => USIZE,
-            (_, "equals") => Ty::Bool,
-            (H_LIST, "slice") => Ty::Slice(Box::new(el?)),
-            (H_LIST, "pop") => Ty::Enum("Option".into(), vec![el?]),
-            (H_LIST, "remove") | (H_LIST, "swapRemove") | (H_BOX, "get") | (H_BOX, "getMut") | (H_BOX, "take") => el?,
-            _ => Ty::Void,
-        })
     }
 
     /// `x == y` for any type (an `i1`).
@@ -3674,7 +3453,7 @@ impl<'a> Gen<'a> {
             Ty::Struct(_) | Ty::Enum(..) if self.method_target(t, "equals").is_some() => {
                 let (key, env) = self.method_target(t, "equals").unwrap();
                 let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "`==` on these values") };
-                return Ok(self.emit_call(&name, &sig, vec![format!("ptr {x}"), format!("ptr {y}")])?.0);
+                return Ok(self.emit_call(&name, &sig, vec![format!("ptr {x}"), format!("ptr {y}")], span)?.0);
             }
             Ty::Enum(n, _) if !self.ctx.has_data(n) => {
                 let (tx, tt) = self.load_tag(x, t);
@@ -3796,16 +3575,11 @@ impl<'a> Gen<'a> {
     fn view_of(&mut self, v: String, t: Ty, span: &Span) -> R<(String, String, Ty)> {
         match t {
             Ty::Array(el, n) => Ok((v, n.to_string(), *el)),
-            Ty::Struct(_) if self.ctx.heap_kind(&t).is_some_and(|k| k.0 == H_LIST) => {
-                let el = self.ctx.heap_kind(&t).unwrap().1.unwrap();
-                let (p, l) = (self.load_field(&v, 0), self.load_field(&v, 1));
-                Ok((p, l, el))
-            }
             Ty::Struct(_) if self.method_target(&t, "slice").is_some() => {
                 // `impl Sliceable`: indexed through its `slice()`.
                 let (key, env) = self.method_target(&t, "slice").unwrap();
                 let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "indexing this value") };
-                let (s, st) = self.emit_call(&name, &sig, vec![format!("ptr {v}")])?;
+                let (s, st) = self.emit_call(&name, &sig, vec![format!("ptr {v}")], span)?;
                 self.view_of(s, st, span)
             }
             Ty::Struct(_) if self.derefs_to_view(&t) => {
@@ -3892,8 +3666,7 @@ impl<'a> Gen<'a> {
                         self.start(&no);
                         let msg = format!("format `D`/`X` works only on whole numbers, but the value is `{}`", mangle(&t));
                         let m = self.st.string(&msg);
-                        let at = self.loc(span);
-                        let at = self.st.string(&at);
+                        let at = self.at(span);
                         self.rt("declare void @flint_panic_text(ptr, i64, ptr)");
                         self.emit(&format!("call void @flint_panic_text(ptr {m}, i64 {}, ptr {at})", msg.len()));
                         self.term("unreachable");
@@ -3905,8 +3678,7 @@ impl<'a> Gen<'a> {
                     _ => {
                         let msg = format!("formats like `F2` work only on numbers, but the value is `{}`", mangle(&t));
                         let m = self.st.string(&msg);
-                        let at = self.loc(span);
-                        let at = self.st.string(&at);
+                        let at = self.at(span);
                         self.rt("declare void @flint_panic_text(ptr, i64, ptr)");
                         self.emit(&format!("call void @flint_panic_text(ptr {m}, i64 {}, ptr {at})", msg.len()));
                         self.term("unreachable");
@@ -3918,6 +3690,32 @@ impl<'a> Gen<'a> {
             _ => return self.fail(span, "this function"),
         }
         Ok(())
+    }
+
+    /// `alloc<T>`, `realloc<T>`, `dealloc<T>` of std::alloc: the runtime gets the
+    /// size and the alignment of `T`.
+    fn alloc_intrinsic(&mut self, name: &str, sig: &Sig) {
+        let of = if name == "alloc" { Some(&sig.ret) } else { sig.params.first().map(|p| &p.1) };
+        let Some(Ty::Ptr(el)) = of else { return };
+        let (size, align) = (self.size_of(el), self.align_of(el));
+        match name {
+            "dealloc" => {
+                self.rt("declare void @flint_heap_dealloc(ptr, i64)");
+                self.emit(&format!("call void @flint_heap_dealloc(ptr %a.p, i64 {align})"));
+            }
+            "alloc" => {
+                self.rt("declare noalias ptr @flint_heap_alloc(i64, i64, i64)");
+                let r = self.tmp();
+                self.emit(&format!("{r} = call ptr @flint_heap_alloc(i64 %a.count, i64 {size}, i64 {align})"));
+                self.term(&format!("ret ptr {r}"));
+            }
+            _ => {
+                self.rt("declare ptr @flint_heap_realloc(ptr, i64, i64, i64, i64)");
+                let r = self.tmp();
+                self.emit(&format!("{r} = call ptr @flint_heap_realloc(ptr %a.p, i64 %a.oldCount, i64 %a.newCount, i64 {size}, i64 {align})"));
+                self.term(&format!("ret ptr {r}"));
+            }
+        }
     }
 
     fn ptr_intrinsic(&mut self, name: &str, sig: &Sig) {
@@ -3932,6 +3730,27 @@ impl<'a> Gen<'a> {
                 let ll = self.ll(&t);
                 self.emit(&format!("ret {ll} {v}"));
                 self.terminated = true;
+            }
+            return;
+        }
+        if name == "copy" {
+            // `count` values; the two places may overlap.
+            if let Some((_, Ty::Ptr(el))) = sig.params.first() {
+                let size = self.size_of(el);
+                let bytes = self.tmp();
+                self.emit(&format!("{bytes} = mul i64 %a.count, {size}"));
+                self.memmove("%a.to", "%a.from", &bytes);
+            }
+            return;
+        }
+        if name == "dropInPlace" {
+            if let Some((_, Ty::Ptr(el))) = sig.params.first() {
+                if self.ctx.needs_drop(el) {
+                    let _ = self.each_elem("%a.p", "%a.count", el, |g, a| {
+                        g.drop_at(a, el);
+                        Ok(())
+                    });
+                }
             }
             return;
         }
@@ -3958,8 +3777,7 @@ impl<'a> Gen<'a> {
         let (p, len) = (self.tmp(), self.tmp());
         self.emit(&format!("{p} = extractvalue {{ ptr, i64 }} %a.text, 0"));
         self.emit(&format!("{len} = extractvalue {{ ptr, i64 }} %a.text, 1"));
-        let loc = self.loc(span);
-        let s = self.st.string(&loc);
+        let s = self.at(span);
         match name {
             "textLen" => {
                 self.emit(&format!("ret i64 {len}"));
@@ -4005,8 +3823,7 @@ impl<'a> Gen<'a> {
         let bad = self.tmp();
         // Negative indexes are huge when compared without sign.
         self.emit(&format!("{bad} = icmp uge i64 {i}, {len}"));
-        let loc = self.loc(&index.1);
-        let s = self.st.string(&loc);
+        let s = self.at(&index.1);
         self.st.decls.insert("declare void @flint_panic_index(i64, i64, ptr)".into());
         self.panic_call_if(&bad, &format!("call void @flint_panic_index(i64 {i}, i64 {len}, ptr {s})"));
         let a = self.tmp();
@@ -4052,6 +3869,10 @@ impl<'a> Gen<'a> {
             },
             _ => return self.fail(&name.1, "this field"),
         };
+        if matches!(t, Ty::Struct(n) if self.ctx.is_union(n)) {
+            // Every field of a union lies at its start.
+            return Ok((base.to_string(), ft, kept));
+        }
         let a = self.tmp();
         let tl = self.ll(t);
         self.emit(&format!("{a} = getelementptr {tl}, ptr {base}, i32 0, i32 {i}"));
@@ -4207,7 +4028,7 @@ impl<'a> Gen<'a> {
         // A built-in type (`string`) is passed as its value, not its address.
         let this = if t.is_mem() { format!("ptr {addr}") } else { format!("{} {}", self.ll(&t), self.load(&addr, &t)) };
         self.want_addr = true;
-        let r = self.emit_call(&fname, &sig, vec![this, key]);
+        let r = self.emit_call(&fname, &sig, vec![this, key], &index.1);
         self.want_addr = false;
         let (v, vt) = r?;
         if vt.is_mem() || sig.how == Ret::Borrow {
@@ -4217,14 +4038,6 @@ impl<'a> Gen<'a> {
         let a = self.alloca(&vt, "idx");
         self.store(&a, &v, &vt);
         Ok((a, vt))
-    }
-
-    /// The address of a method's receiver (found earlier through `deref`, or of `recv`).
-    fn recv_addr(&mut self, recv: &Spanned<Expr>) -> R<String> {
-        if let Some(a) = self.recv_override.take() {
-            return Ok(a);
-        }
-        Ok(self.addr_of(recv)?.0)
     }
 
     /// The address of the value of `e`; values not in memory are put into a temporary.
@@ -4324,8 +4137,7 @@ impl<'a> Gen<'a> {
                 let Some(var) = self.var(name) else {
                     // A function as a value.
                     let Some(sig) = self.ctx.fns.get(name).cloned() else { return self.fail(span, "this name as a value") };
-                    self.declare_fn(name, &sig);
-                    return Ok((symbol(name), Self::fn_ty(&sig)));
+                    return Ok((self.fn_value(name, &sig), Self::fn_ty(&sig)));
                 };
                 let a = self.var_addr(&var);
                 self.moved(&var, span);
@@ -4484,20 +4296,6 @@ impl<'a> Gen<'a> {
                         None => return self.fail(&c.1, "this count"),
                     }
                 }
-                if let Expr::Undefined = value.0 {
-                    // `[undefined; N]`: the memory is not filled.
-                    let mut el = hint.clone();
-                    for _ in &ns {
-                        el = match el {
-                            Some(Ty::Array(e, _)) => Some(*e),
-                            _ => None,
-                        };
-                    }
-                    let Some(el) = el else { return self.fail(span, "`undefined` here") };
-                    let t = ns.iter().rev().fold(el, |t, n| Ty::Array(Box::new(t), *n));
-                    let a = self.alloca(&t, "array");
-                    return Ok((a, t));
-                }
                 let (v, el) = self.expr(value)?;
                 let t = ns.iter().rev().fold(el.clone(), |t, n| Ty::Array(Box::new(t), *n));
                 let total: u64 = ns.iter().product();
@@ -4525,7 +4323,12 @@ impl<'a> Gen<'a> {
                 Ok((a, t))
             }
             Expr::Slice { base, lo, hi, inclusive, .. } => {
-                let (p, len, el) = self.view(base)?;
+                let from_ptr = matches!(self.static_ty(base), Some(Ty::Ptr(_)));
+                let (p, len, el) = match self.static_ty(base) {
+                    // From a raw pointer: how many values there are is not known.
+                    Some(Ty::Ptr(el)) => (self.expr(base)?.0, i64::MAX.to_string(), *el),
+                    _ => self.view(base)?,
+                };
                 let last = self.tmp();
                 self.emit(&format!("{last} = sub i64 {len}, 1"));
                 self.dollars.push(last);
@@ -4541,17 +4344,20 @@ impl<'a> Gen<'a> {
                 } else {
                     h.clone()
                 };
-                let (b1, b2, b3, b4) = (self.tmp(), self.tmp(), self.tmp(), self.tmp());
-                self.emit(&format!("{b1} = icmp slt i64 {l}, 0"));
-                self.emit(&format!("{b2} = icmp sgt i64 {end}, {len}"));
-                self.emit(&format!("{b3} = icmp sgt i64 {l}, {end}"));
-                self.emit(&format!("{b4} = or i1 {b1}, {b2}"));
-                let b5 = self.tmp();
-                self.emit(&format!("{b5} = or i1 {b4}, {b3}"));
-                let loc = self.loc(span);
-                let s = self.st.string(&loc);
+                // Without a sign, so an index below 0 is a very big one.
+                let b1 = self.tmp();
+                self.emit(&format!("{b1} = icmp ugt i64 {l}, {end}"));
+                let bad = if from_ptr {
+                    b1
+                } else {
+                    let (b2, b3) = (self.tmp(), self.tmp());
+                    self.emit(&format!("{b2} = icmp ugt i64 {end}, {len}"));
+                    self.emit(&format!("{b3} = or i1 {b1}, {b2}"));
+                    b3
+                };
+                let s = self.at(span);
                 self.st.decls.insert("declare void @flint_panic_slice(i64, i64, i1, i64, ptr)".into());
-                self.panic_call_if(&b5, &format!("call void @flint_panic_slice(i64 {l}, i64 {h}, i1 {inclusive}, i64 {len}, ptr {s})"));
+                self.panic_call_if(&bad, &format!("call void @flint_panic_slice(i64 {l}, i64 {h}, i1 {inclusive}, i64 {len}, ptr {s})"));
                 let (q, n) = (self.tmp(), self.tmp());
                 let ell = self.ll(&el);
                 self.emit(&format!("{q} = getelementptr {ell}, ptr {p}, i64 {l}"));
@@ -4626,6 +4432,10 @@ impl<'a> Gen<'a> {
                 let tl = self.ll(&t);
                 for (fname, (v, vt)) in vals {
                     let Some(i) = decl.iter().position(|(n, _)| *n == fname) else { return self.fail(span, "this field") };
+                    if self.ctx.is_union(sn) {
+                        self.store(&a, &v, &vt);
+                        continue;
+                    }
                     let f = self.tmp();
                     self.emit(&format!("{f} = getelementptr {tl}, ptr {a}, i32 0, i32 {i}"));
                     self.store(&f, &v, &vt);
@@ -4828,6 +4638,20 @@ impl<'a> Gen<'a> {
                 found.extend(all);
             }
         }
+        if let Ty::Tuple(_) = t {
+            // `impl<A, B> Convert<A> for (A, B)`: with `A` = the type of this part.
+            for (o, params, te) in self.ctx.tuple_owners.iter().filter(|o| self.ctx.tuple_names(t).contains(&o.0)) {
+                let prefix = format!("{o}::{method}[");
+                let mut env = Vec::new();
+                unify(self.ctx, te, t, params, &mut env);
+                let args = |k: &str| env.iter().fold(k[prefix.len()..k.len() - 1].to_string(), |a, (n, t)| replace_word(&a, n, &mangle(t)));
+                let mut all: Vec<(String, String)> =
+                    self.ctx.fns.keys().chain(self.ctx.gfns.keys()).filter(|k| k.starts_with(&prefix)).map(|k| (k[o.len() + 2..].to_string(), args(k))).collect();
+                all.sort();
+                all.dedup();
+                found.extend(all);
+            }
+        }
         // Methods of blanket impls (`impl<T> Borrow<T> for T`), with `T` = this type.
         let tn = name.unwrap_or_else(|| mangle(t));
         let mut blanket: Vec<(String, String)> = self
@@ -4866,6 +4690,11 @@ impl<'a> Gen<'a> {
                 let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
                 self.call_target(&callee, args)?
             }
+            Expr::MethodCall { method, .. } if self.info.trait_statics.contains_key(&(e.1.start, e.1.end)) => {
+                // `T::make()`: the function of the type `T` is here.
+                let param = &self.info.trait_statics[&(e.1.start, e.1.end)];
+                self.method_target(&self.env.iter().find(|(n, _)| n == param)?.1, &method.0)?
+            }
             Expr::MethodCall { recv, method, path, args } => self.method_target_of(recv, method, *path, args)?,
             _ => return None,
         };
@@ -4899,7 +4728,7 @@ impl<'a> Gen<'a> {
             Expr::Tuple(items) => Some(Ty::Tuple(items.iter().map(|i| self.static_ty(i)).collect::<Option<_>>()?)),
             Expr::Array(items) => Some(Ty::Array(Box::new(self.static_ty(items.first()?)?), items.len() as u64)),
             Expr::Slice { base, .. } => match self.static_ty(base)? {
-                Ty::Array(e, _) | Ty::Slice(e) => Some(Ty::Slice(e)),
+                Ty::Array(e, _) | Ty::Slice(e) | Ty::Ptr(e) => Some(Ty::Slice(e)),
                 // A `Sliceable` type (`list[1..$]`): what its `slice` method gives.
                 t if matches!(t, Ty::Struct(_)) && self.method_target(&t, "slice").is_some() => {
                     let (key, env) = self.method_target(&t, "slice")?;
@@ -4947,6 +4776,12 @@ impl<'a> Gen<'a> {
                 self.ctx.instance(&name.0, args?)
             }
             Expr::StructLit { name, .. } => Some(Ty::Struct(name.0.clone())),
+            // `Color::parse(text)` – a function of the enum, not a variant.
+            Expr::Variant { ty, targs, variant, .. }
+                if targs.is_empty() && self.ctx.enums.get(&ty.0).is_some_and(|(d, ..)| d.variants.iter().all(|v| v.name.0 != variant.0)) =>
+            {
+                self.ctx.fns.get(&format!("{}::{}", ty.0, variant.0)).map(|s| s.ret.clone())
+            }
             Expr::Variant { ty, targs, .. } if targs.is_empty() => self.named_ty(&ty.0),
             Expr::Variant { ty, targs, .. } => self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read }),
             Expr::MethodCall { recv, method, path, .. } if self.info.builtins.contains(&(e.1.start, e.1.end)) => match method.0.as_str() {
@@ -4971,19 +4806,17 @@ impl<'a> Gen<'a> {
             Expr::Call(callee, args) if self.call_sig(e).is_none() => match &callee.0 {
                 Expr::Path { ty, targs, name } => {
                     let owner = self.path_owner(&ty.0, targs, &name.0, args, None)?;
-                    match self.method_target(&owner, &name.0) {
-                        Some((key, env)) => self.peek_sig(&key, &env).map(|s| s.ret),
-                        None => self.heap_ret(&owner, &name.0),
-                    }
+                    let (key, env) = self.method_target(&owner, &name.0)?;
+                    self.peek_sig(&key, &env).map(|s| s.ret)
                 }
                 _ => None,
             },
-            Expr::MethodCall { recv, method, path: false, .. } if self.call_sig(e).is_none() => {
-                let owner = self.static_ty(recv)?;
-                self.heap_ret(&owner, &method.0)
-            }
             Expr::Call(..) | Expr::MethodCall { .. } => self.call_sig(e).map(|s| s.ret),
             Expr::Own(i) | Expr::MutOf(i) => self.static_ty(i),
+            Expr::Try(i) => match self.static_ty(i)? {
+                Ty::Result(ok, _) => Some(*ok),
+                _ => None,
+            },
             Expr::MutRef(p) => self.static_ty(&p.to_expr()),
             _ => None,
         }
@@ -5021,8 +4854,6 @@ impl<'a> Gen<'a> {
         if let Expr::Path { ty, targs, name } = &callee.0 {
             if let Some(owner) = self.path_owner(&ty.0, targs, &name.0, args, hint.as_ref()) {
                 match self.method_target(&owner, &name.0) {
-                    None if self.ctx.fixed_string(&owner).is_some() && name.0 == "from" => return self.fixed_string_call(&owner, None, "from", args, span),
-                    None if self.ctx.heap_kind(&owner).is_some() => return self.heap_static(&owner, &name.0, args, span),
                     Some((key, env)) if targs.is_empty() && self.named_ty(&ty.0).is_none() => {
                         // A function of a generic struct; its type arguments come from the place the result goes to.
                         let Some((fname, sig)) = self.resolve(&key, env) else { return self.fail(span, "this call") };
@@ -5030,7 +4861,7 @@ impl<'a> Gen<'a> {
                         for (a, (m, t)) in args.iter().zip(&sig.params) {
                             vals.push(self.arg(a, *m, t)?);
                         }
-                        return self.emit_call(&fname, &sig, vals);
+                        return self.emit_call(&fname, &sig, vals, span);
                     }
                     _ => {}
                 }
@@ -5092,7 +4923,7 @@ impl<'a> Gen<'a> {
             }
             self.c_extra = Some(extra);
         }
-        self.emit_call(&name, &sig, vals)
+        self.emit_call(&name, &sig, vals, span)
     }
 
     fn method_call(&mut self, recv: &Spanned<Expr>, method: &Spanned<String>, args: &[Spanned<Expr>], path: bool, span: &Span) -> R<(String, Ty)> {
@@ -5108,7 +4939,13 @@ impl<'a> Gen<'a> {
             // `x.copy()`: a new value.
             let (v, t) = self.expr(recv)?;
             if !t.is_mem() {
-                return Ok((v, t));
+                if !self.ctx.needs_clone(&t) {
+                    return Ok((v, t));
+                }
+                let (a, b) = (self.alloca(&t, "copied"), self.alloca(&t, "copy"));
+                self.store(&a, &v, &t);
+                self.deep_copy(&b, &a, &t);
+                return Ok((self.load(&b, &t), t));
             }
             let a = self.alloca(&t, "copy");
             self.deep_copy(&a, &v, &t);
@@ -5130,7 +4967,7 @@ impl<'a> Gen<'a> {
             for (a, (m, t)) in args.iter().zip(&sig.params) {
                 vals.push(self.arg(a, *m, t)?);
             }
-            return self.emit_call(&fname, &sig, vals);
+            return self.emit_call(&fname, &sig, vals, span);
         }
         if (method.0 == "readVolatile" || method.0 == "writeVolatile") && !path && self.info.builtins.contains(&(span.start, span.end)) {
             let (p, pt) = self.expr(recv)?;
@@ -5225,22 +5062,6 @@ impl<'a> Gen<'a> {
             }
             return self.builtin_method(recv, &method.0, args, span);
         }
-        if !path && self.deref_steps(&method.1).is_some() {
-            // `g.push(5)` on a guard of a `List`: a built-in method of the value inside.
-            let Some(inner) = self.static_ty(recv).and_then(|t| self.derefed_ty(t, &method.1)) else { return self.fail(span, "this method call") };
-            if self.method_target(&inner, &method.0).is_none() {
-                let (a, t) = self.addr_of(recv)?;
-                let (a, _) = self.open_derefs(a, t, &method.1)?;
-                self.recv_override = Some(a);
-                if self.ctx.fixed_string(&inner).is_some() && (method.0 == "append" || method.0 == "tryAppend") {
-                    return self.fixed_string_call(&inner, Some(recv), &method.0, args, span);
-                }
-                if self.ctx.heap_kind(&inner).is_some() {
-                    return self.heap_method(&inner, recv, &method.0, args, span);
-                }
-                self.recv_override = None;
-            }
-        }
         if !path && self.deref_steps(&method.1).is_none() {
             if let Some(Ty::Struct(n)) = self.static_ty(recv) {
                 if let Some((_, ft @ Ty::Func(..))) = self.ctx.sfields(&n).into_iter().find(|(f, _)| *f == method.0) {
@@ -5254,16 +5075,6 @@ impl<'a> Gen<'a> {
                         vals.push(self.arg(a, *m, t)?);
                     }
                     return self.emit_call_to(&f, &sig, vals);
-                }
-            }
-            if let Some(owner) = self.static_ty(recv).filter(|t| self.ctx.fixed_string(t).is_some()) {
-                if self.method_target(&owner, &method.0).is_none() && (method.0 == "append" || method.0 == "tryAppend") {
-                    return self.fixed_string_call(&owner, Some(recv), &method.0, args, span);
-                }
-            }
-            if let Some(owner) = self.static_ty(recv).filter(|t| self.ctx.heap_kind(t).is_some()) {
-                if self.method_target(&owner, &method.0).is_none() && self.method_variant(&owner, &method.0, &method.1).is_none() {
-                    return self.heap_method(&owner, recv, &method.0, args, span);
                 }
             }
         }
@@ -5292,7 +5103,7 @@ impl<'a> Gen<'a> {
         for (a, (m, t)) in args.iter().zip(params) {
             vals.push(self.arg(a, *m, t)?);
         }
-        self.emit_call(&name, &sig, vals)
+        self.emit_call(&name, &sig, vals, span)
     }
 
     /// What is lent as the slice `t`: a slice, an array, a `List`.
@@ -5361,7 +5172,8 @@ impl<'a> Gen<'a> {
         Ok(format!("{} {v}", self.ll(t)))
     }
 
-    fn emit_call(&mut self, name: &str, sig: &Sig, vals: Vec<String>) -> R<(String, Ty)> {
+    /// Calls the function `name`; `span` is the place of the call (for `#[trackCaller]`).
+    fn emit_call(&mut self, name: &str, sig: &Sig, mut vals: Vec<String>, span: &Span) -> R<(String, Ty)> {
         if let Some(c) = self.ctx.c_fns.get(name).cloned() {
             // A C function: its own name, and small integers / `bool` widened as C does.
             let attr = |t: &Ty| match t {
@@ -5422,6 +5234,11 @@ impl<'a> Gen<'a> {
             return Ok((r, sig.ret.clone()));
         }
         self.declare_fn(name, sig);
+        if let Some(own) = &sig.track {
+            // (Code made by the compiler has no place in the program.)
+            let at = self.at(if span.end == 0 { own } else { span });
+            vals.push(format!("ptr {at}"));
+        }
         self.emit_call_to(&symbol(name), sig, vals)
     }
 
@@ -5432,6 +5249,29 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A named function as a value. A `#[trackCaller]` function takes one more
+    /// argument, which a call through a value does not give: a small function in
+    /// between reports the function itself, like in Rust.
+    fn fn_value(&mut self, name: &str, sig: &Sig) -> String {
+        self.declare_fn(name, sig);
+        let Some(own) = &sig.track else { return symbol(name) };
+        let value = format!("{name}#value");
+        let loc = self.loc(own);
+        let at = self.st.string(&loc);
+        let mut ps: Vec<String> = Vec::new();
+        if sig.how == Ret::Sret {
+            ps.push("ptr".into());
+        }
+        ps.extend(sig.params.iter().map(|(m, t)| Sig::param_ll(self.ctx, *m, t)));
+        let decl: Vec<String> = ps.iter().enumerate().map(|(i, t)| format!("{t} %{i}")).collect();
+        let args: Vec<String> = decl.iter().cloned().chain([format!("ptr {at}")]).collect();
+        let ret = sig.ret_ll(self.ctx);
+        let call = format!("call {ret} {}({})", symbol(name), args.join(", "));
+        let body = if ret == "void" { format!("  {call}\n  ret void") } else { format!("  %r = {call}\n  ret {ret} %r") };
+        self.st.values.insert(value.clone(), format!("define internal {ret} {}({}) {{\nentry:\n{body}\n}}\n\n", symbol(&value), decl.join(", ")));
+        symbol(&value)
+    }
+
     /// The type of a function as a value.
     fn fn_ty(sig: &Sig) -> Ty {
         Ty::Func(sig.params.clone(), Box::new(sig.ret.clone()), sig.how, sig.c)
@@ -5439,7 +5279,7 @@ impl<'a> Gen<'a> {
 
     fn sig_of(t: &Ty) -> Option<Sig> {
         match t {
-            Ty::Func(ps, r, how, c) => Some(Sig { ret: (**r).clone(), how: *how, params: ps.clone(), c: *c }),
+            Ty::Func(ps, r, how, c) => Some(Sig { ret: (**r).clone(), how: *how, params: ps.clone(), c: *c, track: None }),
             _ => None,
         }
     }
@@ -5489,17 +5329,6 @@ impl<'a> Gen<'a> {
         match &e.0 {
             Expr::MutRef(p) => self.place_addr(p),
             Expr::MutOf(inner) | Expr::Own(inner) => self.ret_addr(inner),
-            Expr::MethodCall { recv, method, path: false, .. }
-                if (method.0 == "getMut" || method.0 == "get") && self.static_ty(recv).and_then(|t| self.ctx.heap_kind(&t)).is_some_and(|k| k.0 == H_BOX) =>
-            {
-                // `this.getMut()` of a `Box`: where it keeps the value.
-                let t = self.static_ty(recv).unwrap();
-                let el = self.ctx.heap_kind(&t).unwrap().1.unwrap();
-                let (a, _) = self.addr_of(recv)?;
-                let p = self.tmp();
-                self.emit(&format!("{p} = load ptr, ptr {a}"));
-                Ok((p, el))
-            }
             Expr::Call(..) | Expr::MethodCall { .. } => {
                 self.want_addr = true;
                 let r = self.expr(e);
@@ -5636,7 +5465,7 @@ impl<'a> Gen<'a> {
             let method = if matches!(op, BinOp::Eq | BinOp::Ne) { "equals" } else { "compare" };
             let Some((key, env)) = self.method_target(&t, method) else { return self.fail(span, "this operator on these values") };
             let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this operator on these values") };
-            let (r, _) = self.emit_call(&name, &sig, vec![format!("ptr {x}"), format!("ptr {y}")])?;
+            let (r, _) = self.emit_call(&name, &sig, vec![format!("ptr {x}"), format!("ptr {y}")], span)?;
             let out = self.tmp();
             let line = match op {
                 BinOp::Eq => return Ok((r, Ty::Bool)),
@@ -5861,7 +5690,7 @@ fn unify(ctx: &Ctx, te: &TypeExpr, t: &Ty, params: &[String], env: &mut Vec<(Str
 }
 
 /// Every non-generic function of a module: plain functions and methods (`Type::name`).
-fn module_fns<'p>(program: &'p Program, project: &Project, file: usize) -> Vec<(String, &'p Func, Option<Spanned<Mode>>, Option<String>)> {
+fn module_fns<'p>(program: &'p Program, project: &Project, file: usize) -> Vec<(String, &'p Func, Option<Spanned<Mode>>, Option<TypeExpr>)> {
     let mut out = Vec::new();
     for f in program.funcs.iter().filter(|f| f.name.1.start < f.name.1.end && module_of(project, f.name.1.start) == file && f.generics.is_empty()) {
         out.push((f.name.0.clone(), f, None, None));
@@ -5871,10 +5700,15 @@ fn module_fns<'p>(program: &'p Program, project: &Project, file: usize) -> Vec<(
             continue;
         }
         for m in imp.methods.iter().filter(|m| m.has_body && !m.is_extern && m.func.generics.is_empty()) {
-            out.push((format!("{}::{}", imp.target.0, m.func.name.0), &m.func, m.receiver.clone(), Some(imp.target.0.clone())));
+            out.push((format!("{}::{}", imp.target.0, m.func.name.0), &m.func, m.receiver.clone(), Some(impl_target(imp))));
         }
     }
     out
+}
+
+/// `Self` in the methods of a type that is not generic.
+fn self_env(ctx: &Ctx, owner: Option<&TypeExpr>) -> Vec<(String, Ty)> {
+    owner.and_then(|o| ctx.ty_of(o)).map(|t| ("Self".to_string(), t)).into_iter().collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5911,7 +5745,6 @@ fn new_gen<'a>(
         unaligned: HashSet::new(),
         sig: sig.clone(),
         hint: None,
-        recv_override: None,
         want_addr: false,
         env,
         pack: None,
@@ -5931,7 +5764,7 @@ fn emit_helper(
     kind: &str,
     t: &Ty,
 ) -> (String, Vec<Diag>) {
-    let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false };
+    let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None };
     let mut g = new_gen(project, info, ctx, file, st, externs, &sig, Vec::new());
     let span: Span = 0..0;
     let params = match kind {
@@ -6012,6 +5845,9 @@ fn emit_fn(
             let _ = writeln!(g.allocas, "  store {ll} {arg}, ptr {slot}");
         }
     }
+    if sig.track.is_some() {
+        params.push("ptr %caller".to_string());
+    }
     if f.intrinsic && name.starts_with("std::core::text") {
         g.text_intrinsic(name.rsplit("::").next().unwrap_or(name), &f.name.1);
     } else if f.intrinsic && f.name.0 == "std::heap::writerString" {
@@ -6024,6 +5860,8 @@ fn emit_fn(
         g.term("ret void");
     } else if f.intrinsic && (f.name.0.starts_with("std::fmt::") || f.name.0.starts_with("std::console::")) {
         let _ = g.fmt_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), &f.name.1);
+    } else if f.intrinsic && f.name.0.starts_with("std::alloc::") {
+        g.alloc_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), sig);
     } else if f.intrinsic && name.starts_with("std::ptr::") {
         g.ptr_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), sig);
     } else {
@@ -6043,9 +5881,30 @@ fn emit_fn(
     (text, g.errs)
 }
 
+/// A function with its receiver and the type of its `impl`, as in `module_fns`.
+type SmallFn<'p> = (&'p Func, Option<Spanned<Mode>>, Option<TypeExpr>);
+
+/// Functions at most this long (bytes of source) are given to every module that calls them.
+const SMALL_FN: usize = 500;
+
+/// The small functions of `file` that the optimizer may put into the code of
+/// other modules (like Rust, which does it across crates): their module still
+/// has the real one, the others get a copy marked `available_externally`.
+fn small_fns<'p>(program: &'p Program, project: &Project, file: usize) -> Vec<(String, SmallFn<'p>)> {
+    let len = |f: &Func| match (f.body.first(), f.body.last()) {
+        (Some(a), Some(b)) => b.1.end.saturating_sub(a.1.start),
+        _ => 0,
+    };
+    module_fns(program, project, file)
+        .into_iter()
+        .filter(|(name, f, ..)| name != "main" && !f.c_abi && !f.export && f.section.is_none() && !f.panic_handler && len(f) <= SMALL_FN)
+        .map(|(name, f, r, o)| (name, (f, r, o)))
+        .collect()
+}
+
 /// LLVM IR of one module: its functions, the instances of generic code it
 /// uses, and declarations of the functions of other modules it calls.
-fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, file: usize) -> Result<String, Vec<Diag>> {
+fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, file: usize, inline: &HashMap<String, SmallFn>) -> Result<String, Vec<Diag>> {
     let mut st = ModState::default();
     let mut externs: BTreeMap<String, String> = BTreeMap::new();
     let mut body = String::new();
@@ -6060,9 +5919,9 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     // image; the rest is set by the module's init function. A program without the C
     // `main` of `flint build` (e.g. on a microcontroller) has only the data.
     let decls: HashMap<&str, &GlobalDecl> = program.globals.iter().map(|d| (d.name.0.as_str(), d)).collect();
-    let mut data: HashMap<String, String> = HashMap::new();
+    let mut data: HashMap<String, (String, String)> = HashMap::new();
     {
-        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false };
+        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None };
         let g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
         for &i in &mine {
             let decl = &program.globals[i];
@@ -6079,10 +5938,12 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     for (name, (t, f)) in ctx.globals.iter().collect::<BTreeMap<_, _>>() {
         // a `const` stored as data never changes: LLVM may put its value into the code
         let fixed = *f == file && data.contains_key(name.as_str()) && decls.get(name.as_str()).is_some_and(|d| d.kind == GlobalKind::Const);
-        let _ = writeln!(globals, "{} = {} {}", symbol(name), if fixed { "constant" } else if *f == file { "global" } else { "external global" }, ctx.ll(t));
+        let value = if *f == file { data.get(name.as_str()) } else { None };
+        let ty = value.map_or_else(|| ctx.ll(t), |v| v.0.clone());
+        let _ = writeln!(globals, "{} = {} {ty}", symbol(name), if fixed { "constant" } else if *f == file { "global" } else { "external global" });
         if *f == file {
             globals.pop();
-            let _ = write!(globals, " {}", data.get(name.as_str()).map(String::as_str).unwrap_or("zeroinitializer"));
+            let _ = write!(globals, " {}", value.map_or("zeroinitializer", |v| &v.1));
             if let Some(sec) = decls.get(name.as_str()).and_then(|d| d.section.as_ref()) {
                 let _ = write!(globals, ", section \"{sec}\"");
             }
@@ -6097,7 +5958,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         }
     }
     if !mine.is_empty() {
-        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false };
+        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None };
         let mut g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
         for &i in &mine {
             let decl = &program.globals[i];
@@ -6136,7 +5997,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         }
         let Some(sig) = ctx.fns.get(&name).cloned() else { continue };
         let has_this = receiver.is_some() && owner.is_some();
-        let (mut text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, &sig, Vec::new(), "");
+        let (mut text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, &sig, self_env(ctx, owner.as_ref()), "");
         if let Some(sec) = &f.section {
             text = text.replacen(" {\nentry:\n", &format!(" section \"{sec}\" {{\nentry:\n"), 1);
         }
@@ -6189,7 +6050,20 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
             continue;
         }
         let next = st.instances.iter().find(|(k, _)| !done.contains(*k)).map(|(k, v)| (k.clone(), v.clone()));
-        let Some((inst, (key, env))) = next else { break };
+        let Some((inst, (key, env))) = next else {
+            // Small functions of other modules that are called here.
+            let Some(name) = externs.keys().find(|k| inline.contains_key(*k)).cloned() else { break };
+            externs.remove(&name);
+            let (f, receiver, owner) = &inline[&name];
+            if let (true, Some(sig)) = (done.insert(name.clone()), ctx.fns.get(&name)) {
+                let has_this = receiver.is_some() && owner.is_some();
+                let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, sig, self_env(ctx, owner.as_ref()), "available_externally ");
+                body.push_str(&text);
+                body.push('\n');
+                errs.append(&mut e);
+            }
+            continue;
+        };
         done.insert(inst.clone());
         let g = &ctx.gfns[&key];
         let receiver = match (&g.receiver, &g.owner) {
@@ -6219,6 +6093,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     out.push_str(&globals);
     out.push('\n');
     out.push_str(&body);
+    st.values.values().for_each(|v| out.push_str(v));
     if !used.is_empty() {
         let list: Vec<String> = used.iter().map(|u| format!("ptr {u}")).collect();
         let _ = writeln!(out, "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"", used.len(), list.join(", "));
@@ -6303,7 +6178,6 @@ void flint_panic(const char *msg) {
 
 void flint_panic_index(int64_t i, int64_t len, const char *at) { (void)i; (void)len; panic_at("index out of bounds", 19, at); }
 void flint_panic_slice(int64_t lo, int64_t hi, _Bool inclusive, int64_t len, const char *at) { (void)lo; (void)hi; (void)inclusive; (void)len; panic_at("slice out of bounds", 19, at); }
-void flint_panic_list(const char *method, int64_t i, int64_t len, const char *at) { (void)method; (void)i; (void)len; panic_at("list index out of bounds", 24, at); }
 void flint_panic_text(const char *p, int64_t n, const char *at) { panic_at(p, n, at); }
 char *flint_text_slice(char *p, int64_t len, int64_t a, int64_t b, const char *at) {
     if (a < 0 || b > len || a > b) panic_at("text slice out of bounds", 24, at);
@@ -6311,7 +6185,6 @@ char *flint_text_slice(char *p, int64_t len, int64_t a, int64_t b, const char *a
     return p + a;
 }
 void flint_runtime_error(const char *p, int64_t n, const char *at) { panic_at(p, n, at); }
-void flint_fixed_full(int32_t from, int64_t add, int64_t count, int64_t n, const char *at) { (void)from; (void)add; (void)count; (void)n; panic_at("string is full", 14, at); }
 
 int32_t flint_str_cmp(const char *a, int64_t an, const char *b, int64_t bn) {
     int64_t n = an < bn ? an : bn;
@@ -6399,6 +6272,9 @@ fn interface(program: &Program, project: &Project, file: usize) -> String {
 
 /// The type an `impl` is for, as a type: `T[N]`, `T[]`, `u8[]`, `Pair<A, B>`, `Player`.
 fn impl_target(imp: &ImplBlock) -> TypeExpr {
+    if let Some(t) = &imp.target_tuple {
+        return t.0.clone();
+    }
     if let Some((elem, len)) = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')) {
         return TypeExpr::Array {
             elem: Box::new((TypeExpr::Named { name: elem.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
@@ -6417,6 +6293,14 @@ fn impl_target(imp: &ImplBlock) -> TypeExpr {
 fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet<usize>, errs: &mut Vec<Diag>) -> Ctx {
     let mut ctx = Ctx {
         structs: RefCell::new(HashMap::new()),
+        aligned: {
+            let structs = program.structs.iter().map(|s| (&s.name.0, &s.align));
+            let enums = program.enums.iter().map(|e| (&e.name.0, &e.align));
+            structs.chain(enums).filter_map(|(n, a)| Some((n.clone(), a.as_ref()?.0))).collect()
+        },
+        unions: program.structs.iter().filter(|s| s.union).map(|s| s.name.0.clone()).collect(),
+        no_drop: program.impls.iter().filter(|i| i.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::NoDrop")).map(|i| i.target.0.clone()).collect(),
+        ptr_size: 8,
         packed: program.structs.iter().filter(|s| s.packed).map(|s| s.name.0.clone()).collect(),
         borrow_fields: info.borrow_fields.clone(),
         borrow_types: info.borrow_types.clone(),
@@ -6427,6 +6311,17 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
         slice_owners: {
             let mut v: Vec<String> = info.slice_owners.iter().cloned().collect();
             v.sort();
+            v
+        },
+        tuple_owners: {
+            let mut v: Vec<(String, Vec<String>, TypeExpr)> = Vec::new();
+            for i in program.impls.iter().filter(|i| i.target_tuple.is_some()) {
+                let params: Vec<String> = i.generics.iter().map(|g| g.name.0.clone()).collect();
+                // (the same text with other parameters is another type: `(T, U)` with `T` a struct)
+                if !v.iter().any(|(o, p, _)| *o == i.target.0 && *p == params) {
+                    v.push((i.target.0.clone(), params, impl_target(i)));
+                }
+            }
             v
         },
         builtin_impls: program
@@ -6469,6 +6364,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
         c_fns: HashMap::new(),
         c_variadic: HashSet::new(),
         drop_types: program.impls.iter().filter(|i| i.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::Drop")).map(|i| i.target.0.clone()).collect(),
+        clone_types: program.impls.iter().filter(|i| i.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::Clone")).map(|i| i.target.0.clone()).collect(),
         globals: HashMap::new(),
         consts: HashMap::new(),
         aliases: program.aliases.iter().map(|a| (a.name.0.clone(), a.target.0.clone())).collect(),
@@ -6535,30 +6431,11 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
     }
     for i in (0..project.files.len()).filter(|i| mods.contains(i)) {
         for (name, f, recv, owner) in module_fns(program, project, i) {
+            let self_ty = self_env(&ctx, owner.as_ref());
             let receiver = match (recv, owner) {
-                (Some(m), Some(o)) => match (ctx.has_struct(&o), ctx.enums.get(&o).is_some_and(|e| e.0.generics.is_empty())) {
-                    (true, _) => Some((m.0, Ty::Struct(o))),
-                    (_, true) => Some((m.0, Ty::Enum(o, Vec::new()))),
-                    // `impl Twice for i32`, `impl Index<Range> for string`.
-                    _ if crate::types::Type::from_name(&o).is_some_and(|t| crate::types::IMPL_BUILTINS.contains(&t)) || o.ends_with("[]") => {
-                        let te = match o.strip_suffix("[]") {
-                            // `impl AsBytes for u8[]`.
-                            Some(e) => TypeExpr::Array {
-                                elem: Box::new((TypeExpr::Named { name: e.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
-                                len: None,
-                                mark: Mode::Read,
-                            },
-                            None => TypeExpr::Named { name: o.clone(), mark: Mode::Read, legacy: None },
-                        };
-                        match ctx.ty_of(&te) {
-                            Some(t) => Some((m.0, t)),
-                            None => {
-                                errs.push(unsupported(f.name.1.clone(), "a method of this type"));
-                                continue;
-                            }
-                        }
-                    }
-                    _ => {
+                (Some(m), Some(o)) => match ctx.ty_of(&o) {
+                    Some(t) => Some((m.0, t)),
+                    None => {
                         errs.push(unsupported(f.name.1.clone(), "a method of this type"));
                         continue;
                     }
@@ -6572,7 +6449,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
                     ctx.c_variadic.insert(name.clone());
                 }
             }
-            match signature(&ctx, f, receiver, &[]) {
+            match signature(&ctx, f, receiver, &self_ty) {
                 Ok(s) => {
                     ctx.fns.insert(name, s);
                 }
@@ -6610,7 +6487,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
 
 /// `Type::name`: a method (its errors are reported where it is called).
 fn owner_is_method(name: &str) -> bool {
-    name.contains("::") && name.rsplit_once("::").is_some_and(|(o, _)| o.chars().last().is_some_and(|c| c.is_alphanumeric()))
+    name.contains("::") && name.rsplit_once("::").is_some_and(|(o, _)| o.chars().last().is_some_and(|c| c.is_alphanumeric() || c == ')'))
 }
 
 fn struct_names(t: &Ty) -> Vec<String> {
@@ -6658,7 +6535,13 @@ fn run_clang(clang: &str, args: &[&str]) -> Result<(), Failure> {
 }
 
 /// Small C runtime: printing and stopping on errors. Compiled once into `build/`.
-const RUNTIME_C: &str = r#"#include <stdio.h>
+const RUNTIME_C: &str = r#"#ifdef _WIN32
+/* Winsock 2 must come before windows.h. */
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <errno.h>
+#endif
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -6768,7 +6651,6 @@ void flint_panic(const char *msg) {
 /* ----- the heap and text ----- */
 
 typedef struct { char *data; int64_t len, cap; } FlStr;
-typedef struct { char *data; int64_t len, cap; } FlList;
 
 void *flint_alloc(int64_t n) {
     void *p = malloc(n > 0 ? (size_t)n : 1);
@@ -6778,6 +6660,51 @@ void *flint_alloc(int64_t n) {
 static void *grow(void *p, int64_t n) {
     void *q = realloc(p, n > 0 ? (size_t)n : 1);
     if (!q) { fflush(stdout); fprintf(stderr, "runtime error: panic: out of memory (could not allocate %lld more bytes)\n", (long long)n); exit(1); }
+    return q;
+}
+
+/* ----- std::alloc: room for `count` values of `size` bytes; NULL when the heap is full. ----- */
+
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+/* What `malloc` guarantees; a bigger alignment (`#[align(64)]`) needs its own functions. */
+#define FL_MALLOC_ALIGN ((int64_t)(2 * sizeof(void *)))
+static int fl_bytes(int64_t count, int64_t size, size_t *out) {
+    uint64_t n;
+    if (__builtin_mul_overflow((uint64_t)count, (uint64_t)size, &n) || n > (uint64_t)PTRDIFF_MAX) return 0;
+    *out = n > 0 ? (size_t)n : 1;
+    return 1;
+}
+static void *fl_aligned_alloc(size_t n, size_t align) {
+#ifdef _WIN32
+    return _aligned_malloc(n, align);
+#else
+    void *p;
+    return posix_memalign(&p, align, n) == 0 ? p : NULL;
+#endif
+}
+void flint_heap_dealloc(void *p, int64_t align) {
+#ifdef _WIN32
+    if (align > FL_MALLOC_ALIGN) { _aligned_free(p); return; }
+#endif
+    (void)align;
+    free(p);
+}
+void *flint_heap_alloc(int64_t count, int64_t size, int64_t align) {
+    size_t n;
+    if (!fl_bytes(count, size, &n)) return NULL;
+    return align > FL_MALLOC_ALIGN ? fl_aligned_alloc(n, (size_t)align) : malloc(n);
+}
+void *flint_heap_realloc(void *p, int64_t old, int64_t count, int64_t size, int64_t align) {
+    size_t n, o;
+    if (!fl_bytes(count, size, &n)) return NULL;
+    if (align <= FL_MALLOC_ALIGN) return realloc(p, n);
+    void *q = fl_aligned_alloc(n, (size_t)align);
+    if (!q) return NULL;
+    if (!fl_bytes(old, size, &o)) o = 0;
+    memcpy(q, p, o < n ? o : n);
+    flint_heap_dealloc(p, align);
     return q;
 }
 
@@ -6795,20 +6722,6 @@ void flint_str_push(FlStr *s, const char *p, int64_t n) {
     flint_str_reserve(s, n);
     memcpy(s->data + s->len, p, (size_t)n);
     s->len += n;
-}
-/* `s.cText()`: the text followed by a 0 byte (not counted in the length). */
-char *flint_str_ctext(FlStr *s) {
-    flint_str_reserve(s, 1);
-    s->data[s->len] = 0;
-    return s->data;
-}
-/* `String::fromC(p)`: a copy of the C text at `p`. */
-void flint_str_fromc(FlStr *s, const char *p) {
-    int64_t n = (int64_t)strlen(p);
-    s->data = n > 0 ? flint_alloc(n) : NULL;
-    if (n > 0) memcpy(s->data, p, (size_t)n);
-    s->len = n;
-    s->cap = n;
 }
 static void push_c(FlStr *s, const char *p) { flint_str_push(s, p, (int64_t)strlen(p)); }
 static void push_rep(FlStr *s, char c, int64_t n) { for (int64_t i = 0; i < n; i++) flint_str_push(s, &c, 1); }
@@ -6982,14 +6895,6 @@ void flint_out_print(FlStr *w, _Bool nl) {
     fl_out_pool.len = 0;
 }
 
-void flint_fixed_full(int32_t from, int64_t add, int64_t count, int64_t n, const char *at) {
-    fflush(stdout);
-    if (from)
-        fprintf(stderr, "runtime error: panic: String::from: the text has %lld bytes, but the string has room for only %lld (at %s)\n", (long long)add, (long long)n, at);
-    else
-        fprintf(stderr, "runtime error: panic: String::append: %lld more bytes do not fit (length %lld, capacity %lld) (at %s)\n", (long long)add, (long long)count, (long long)n, at);
-    exit(1);
-}
 
 void flint_runtime_error(const char *p, int64_t n, const char *at) {
     fflush(stdout);
@@ -7010,14 +6915,6 @@ int32_t flint_str_cmp(const char *a, int64_t an, const char *b, int64_t bn) {
     return an < bn ? -1 : an > bn ? 1 : 0;
 }
 
-/* Room for one more value in a list (like the interpreter: double, at least 4). */
-void flint_list_grow(FlList *l, int64_t elem) {
-    if (l->len < l->cap) return;
-    int64_t cap = l->cap * 2 > 4 ? l->cap * 2 : 4;
-    l->data = grow(l->data, cap * elem);
-    l->cap = cap;
-}
-
 /* ----- std::sync: the lock of `Atomic<T>` values without atomic instructions ----- */
 
 static volatile int flint_atomic_guard;
@@ -7031,12 +6928,6 @@ void flint_atomic_unlock(void) {
     __atomic_store_n(&flint_atomic_guard, 0, __ATOMIC_RELEASE);
 }
 
-void flint_panic_list(const char *method, int64_t i, int64_t len, const char *at) {
-    fflush(stdout);
-    fprintf(stderr, "runtime error: panic: List::%s: index %lld is out of bounds (length %lld) (at %s)\n",
-            method, (long long)i, (long long)len, at);
-    exit(1);
-}
 
 /* ----- parse ----- */
 
@@ -7147,8 +7038,27 @@ int32_t flint_term_key(void) {
     }
     return c;
 }
-void flint_time_sleep(int32_t ms) { if (ms > 0) Sleep((DWORD)ms); }
-int64_t flint_time_now(void) { return (int64_t)GetTickCount64(); }
+/* The precise clock, in milliseconds (`GetTickCount64` moves only every 10 to 16 ms). */
+int64_t flint_time_now(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return c.QuadPart / f.QuadPart * 1000 + c.QuadPart % f.QuadPart * 1000 / f.QuadPart;
+}
+/* Never waits less than `ms`: `Sleep` may end a little early, then the rest is waited too. */
+void flint_time_sleep(int32_t ms) {
+    LARGE_INTEGER f, c;
+    if (ms <= 0) return;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    int64_t end = c.QuadPart + (ms * f.QuadPart + 999) / 1000;
+    for (;;) {
+        int64_t left = end - c.QuadPart;
+        if (left <= 0) return;
+        Sleep((DWORD)((left * 1000 + f.QuadPart - 1) / f.QuadPart));
+        QueryPerformanceCounter(&c);
+    }
+}
 /* Threads (Win32): the start function and its argument travel in a small block. */
 typedef struct { void (*f)(void *); void *arg; } FlThreadStart;
 static DWORD WINAPI thread_start(LPVOID p) {
@@ -7458,6 +7368,20 @@ int32_t flint_fs_kind(int32_t c) {
         case 39: case 112: return 7;
         case 87: case 123: return 8;
         case 50: case 120: return 13;
+        case WSAEACCES: return 1;
+        case WSAEINVAL: return 8;
+        case WSAECONNREFUSED: return 15;
+        case WSAECONNRESET: return 16;
+        case WSAEHOSTUNREACH: return 17;
+        case WSAENETUNREACH: return 18;
+        case WSAECONNABORTED: return 19;
+        case WSAENOTCONN: return 20;
+        case WSAEADDRINUSE: return 21;
+        case WSAEADDRNOTAVAIL: return 22;
+        case WSAENETDOWN: return 23;
+        case ERROR_BROKEN_PIPE: case ERROR_NO_DATA: return 24;
+        case WSAEWOULDBLOCK: return 25;
+        case WSAETIMEDOUT: case ERROR_SEM_TIMEOUT: case WAIT_TIMEOUT: return 26;
         default: return 14;
     }
 }
@@ -7654,6 +7578,18 @@ int32_t flint_fs_kind(int32_t c) {
         case EINVAL: case ENAMETOOLONG: return 8;
         case EINTR: return 12;
         case ENOSYS: return 13;
+        case ECONNREFUSED: return 15;
+        case ECONNRESET: return 16;
+        case EHOSTUNREACH: return 17;
+        case ENETUNREACH: return 18;
+        case ECONNABORTED: return 19;
+        case ENOTCONN: return 20;
+        case EADDRINUSE: return 21;
+        case EADDRNOTAVAIL: return 22;
+        case ENETDOWN: return 23;
+        case EPIPE: return 24;
+        case EAGAIN: return 25;
+        case ETIMEDOUT: return 26;
         default: return 14;
     }
 }
@@ -7674,6 +7610,432 @@ void flint_time_system(int64_t *out) {
     out[1] = (int64_t)t.tv_nsec;
 }
 #endif
+/* ---- std::net: TCP and UDP sockets ----
+   An address travels as 28 bytes: 4 or 6, 0, the port (2 bytes, high first),
+   the IP address (4 or 16 bytes), from byte 20 the flow info and the scope id
+   (4 bytes each, high first). Results: a number >= 0, or minus the system's
+   error code (errno / WSAGetLastError). */
+#ifdef _WIN32
+typedef SOCKET FlSock;
+#define FL_NOSOCK INVALID_SOCKET
+#define FL_SEND_FLAGS 0
+#define FL_NET_INTR WSAEINTR
+#define FL_OPT(p) ((const char *)(p))
+#define FL_OPT_OUT(p) ((char *)(p))
+static INIT_ONCE net_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK net_start(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
+    (void)once; (void)arg; (void)ctx;
+    WSADATA d;
+    return WSAStartup(MAKEWORD(2, 2), &d) == 0;
+}
+static int net_error(void) { int e = WSAGetLastError(); return e ? e : WSAEINVAL; }
+static void net_close(FlSock s) { closesocket(s); }
+static int net_nonblocking(FlSock s, int on) {
+    u_long v = on ? 1 : 0;
+    return ioctlsocket(s, FIONBIO, &v) == 0 ? 0 : net_error();
+}
+static FlSock net_socket(int family, int type) {
+    if (!InitOnceExecuteOnce(&net_once, net_start, NULL, NULL)) { WSASetLastError(WSASYSNOTREADY); return FL_NOSOCK; }
+    return WSASocketW(family, type, 0, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+}
+#else
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
+#include <poll.h>
+typedef int FlSock;
+#define FL_NOSOCK (-1)
+#ifdef MSG_NOSIGNAL
+#define FL_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define FL_SEND_FLAGS 0
+#endif
+#define FL_NET_INTR EINTR
+#define FL_OPT(p) (p)
+#define FL_OPT_OUT(p) (p)
+static int net_error(void) { return errno; }
+static void net_close(FlSock s) { close(s); }
+static int net_nonblocking(FlSock s, int on) {
+    int f = fcntl(s, F_GETFL);
+    if (f < 0) return errno;
+    f = on ? f | O_NONBLOCK : f & ~O_NONBLOCK;
+    return fcntl(s, F_SETFL, f) == 0 ? 0 : errno;
+}
+/* Not given to programs this one starts; writing to a closed connection is an
+   error, not a signal that ends the program. */
+static FlSock net_ready(FlSock s) {
+    if (s < 0) return s;
+    fcntl(s, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    return s;
+}
+static FlSock net_socket(int family, int type) { return net_ready(socket(family, type, 0)); }
+#endif
+static int net_fail(FlSock s, int e) { net_close(s); return e; }
+static uint32_t net_u32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static void net_put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static socklen_t net_to_sys(const uint8_t *a, struct sockaddr_storage *st) {
+    memset(st, 0, sizeof *st);
+    if (a[0] == 6) {
+        struct sockaddr_in6 *s = (struct sockaddr_in6 *)st;
+        s->sin6_family = AF_INET6;
+        memcpy(&s->sin6_port, a + 2, 2);
+        memcpy(&s->sin6_addr, a + 4, 16);
+        s->sin6_flowinfo = net_u32(a + 20);
+        s->sin6_scope_id = net_u32(a + 24);
+        return sizeof *s;
+    }
+    struct sockaddr_in *s = (struct sockaddr_in *)st;
+    s->sin_family = AF_INET;
+    memcpy(&s->sin_port, a + 2, 2);
+    memcpy(&s->sin_addr, a + 4, 4);
+    return sizeof *s;
+}
+static void net_from_sys(const struct sockaddr_storage *st, uint8_t *a) {
+    memset(a, 0, 28);
+    if (st->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)st;
+        a[0] = 6;
+        memcpy(a + 2, &s->sin6_port, 2);
+        memcpy(a + 4, &s->sin6_addr, 16);
+        net_put32(a + 20, s->sin6_flowinfo);
+        net_put32(a + 24, s->sin6_scope_id);
+        return;
+    }
+    const struct sockaddr_in *s = (const struct sockaddr_in *)st;
+    a[0] = 4;
+    memcpy(a + 2, &s->sin_port, 2);
+    memcpy(a + 4, &s->sin_addr, 4);
+}
+
+/* The addresses of a name: a handle for flint_net_lookup_next, or 0 when
+   flint_net_lookup_error has the reason. */
+static _Thread_local char net_lookup_text[256];
+#ifdef _WIN32
+typedef struct { ADDRINFOW *all, *next; } FlFound;
+#else
+typedef struct { struct addrinfo *all, *next; } FlFound;
+#endif
+int64_t flint_net_lookup(const uint8_t *host, int64_t n) {
+    if (memchr(host, 0, (size_t)n)) {
+        strcpy(net_lookup_text, "file name contained an unexpected NUL byte");
+        return 0;
+    }
+    FlFound *f = calloc(1, sizeof *f);
+    if (!f) return -ENOMEM;
+#ifdef _WIN32
+    FlSock probe = net_socket(AF_INET, SOCK_DGRAM); /* starts Winsock */
+    if (probe != FL_NOSOCK) net_close(probe);
+    wchar_t *name = fl_wpath(host, n);
+    ADDRINFOW hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    int e = name ? GetAddrInfoW(name, NULL, &hints, &f->all) : WSAEINVAL;
+    free(name);
+    if (e != 0) { free(f); return -(int64_t)e; }
+#else
+    char *name = fl_cpath(host, n);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    int e = name ? getaddrinfo(name, NULL, &hints, &f->all) : EAI_MEMORY;
+    int sys = errno;
+    free(name);
+    if (e != 0) {
+        free(f);
+        if (e == EAI_SYSTEM) return -(int64_t)sys;
+        snprintf(net_lookup_text, sizeof net_lookup_text, "%s", gai_strerror(e));
+        return 0;
+    }
+#endif
+    f->next = f->all;
+    return (int64_t)(intptr_t)f;
+}
+int32_t flint_net_lookup_next(int64_t h, uint8_t *addr) {
+    FlFound *f = (FlFound *)(intptr_t)h;
+    while (f->next) {
+        struct sockaddr *a = f->next->ai_addr;
+        size_t len = (size_t)f->next->ai_addrlen;
+        f->next = f->next->ai_next;
+        if (a && (a->sa_family == AF_INET || a->sa_family == AF_INET6)) {
+            struct sockaddr_storage st;
+            memset(&st, 0, sizeof st);
+            memcpy(&st, a, len < sizeof st ? len : sizeof st);
+            net_from_sys(&st, addr);
+            return 1;
+        }
+    }
+    return 0;
+}
+void flint_net_lookup_end(int64_t h) {
+    FlFound *f = (FlFound *)(intptr_t)h;
+#ifdef _WIN32
+    if (f->all) FreeAddrInfoW(f->all);
+#else
+    if (f->all) freeaddrinfo(f->all);
+#endif
+    free(f);
+}
+int64_t flint_net_lookup_error(uint8_t *buf, int64_t cap) {
+    int64_t n = (int64_t)strlen(net_lookup_text);
+    if (n > cap) n = cap;
+    memcpy(buf, net_lookup_text, (size_t)n);
+    return n;
+}
+
+/* Waits until a started connection is made: 0 or the error; us < 0 = forever. */
+static int net_wait_connected(FlSock s, int64_t us) {
+#ifdef _WIN32
+    fd_set wr, ex;
+    FD_ZERO(&wr); FD_SET(s, &wr);
+    FD_ZERO(&ex); FD_SET(s, &ex);
+    if (us > 2000000000000000) us = 2000000000000000;
+    struct timeval tv = { (long)(us / 1000000), (long)(us % 1000000) };
+    int r = select(0, NULL, &wr, &ex, us < 0 ? NULL : &tv);
+    if (r < 0) return net_error();
+    if (r == 0) return WSAETIMEDOUT;
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t start = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, ms = us / 1000 + (us % 1000 > 0);
+    for (;;) {
+        int64_t left = -1;
+        if (us >= 0) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            left = ms - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 - start);
+            if (left <= 0) return ETIMEDOUT;
+            if (left > 0x7FFFFFFF) left = 0x7FFFFFFF;
+        }
+        struct pollfd p = { s, POLLOUT, 0 };
+        int r = poll(&p, 1, (int)left);
+        if (r > 0) break;
+        if (r < 0 && errno != EINTR) return errno;
+    }
+#endif
+    int e = 0;
+    socklen_t len = sizeof e;
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, FL_OPT_OUT(&e), &len) != 0) return net_error();
+    return e;
+}
+int64_t flint_net_connect(const uint8_t *addr, int64_t us) {
+    struct sockaddr_storage st;
+    socklen_t len = net_to_sys(addr, &st);
+    FlSock s = net_socket(st.ss_family, SOCK_STREAM);
+    if (s == FL_NOSOCK) return -(int64_t)net_error();
+    int e = us > 0 ? net_nonblocking(s, 1) : 0;
+    if (e) return -(int64_t)net_fail(s, e);
+    if (connect(s, (struct sockaddr *)&st, len) != 0) {
+        e = net_error();
+#ifdef _WIN32
+        if (e == WSAEWOULDBLOCK) e = net_wait_connected(s, us);
+#else
+        if (e == EINPROGRESS || e == EINTR) e = net_wait_connected(s, us > 0 ? us : -1);
+#endif
+        if (e) return -(int64_t)net_fail(s, e);
+    }
+    if (us > 0 && (e = net_nonblocking(s, 0))) return -(int64_t)net_fail(s, e);
+    return (int64_t)s;
+}
+static int64_t net_bound(const uint8_t *addr, int type) {
+    struct sockaddr_storage st;
+    socklen_t len = net_to_sys(addr, &st);
+    FlSock s = net_socket(st.ss_family, type);
+    if (s == FL_NOSOCK) return -(int64_t)net_error();
+#ifndef _WIN32
+    /* A server can start again at once after it ended (on Windows this option
+       would let two programs share the port). */
+    int one = 1;
+    if (type == SOCK_STREAM && setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0) return -(int64_t)net_fail(s, errno);
+#endif
+    if (bind(s, (struct sockaddr *)&st, len) != 0) return -(int64_t)net_fail(s, net_error());
+    if (type == SOCK_STREAM && listen(s, 128) != 0) return -(int64_t)net_fail(s, net_error());
+    return (int64_t)s;
+}
+int64_t flint_net_listen(const uint8_t *addr) { return net_bound(addr, SOCK_STREAM); }
+int64_t flint_net_udp(const uint8_t *addr) { return net_bound(addr, SOCK_DGRAM); }
+int64_t flint_net_accept(int64_t h, uint8_t *addr) {
+    struct sockaddr_storage st;
+    FlSock s;
+    do {
+        socklen_t len = sizeof st;
+        memset(&st, 0, sizeof st);
+        s = accept((FlSock)h, (struct sockaddr *)&st, &len);
+    } while (s == FL_NOSOCK && net_error() == FL_NET_INTR);
+    if (s == FL_NOSOCK) return -(int64_t)net_error();
+#ifndef _WIN32
+    net_ready(s);
+#ifdef __APPLE__
+    net_nonblocking(s, 0); /* macOS copies it from the listener */
+#endif
+#else
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    /* Windows copies it from the listener too; Rust leaves that as it is. */
+#endif
+    net_from_sys(&st, addr);
+    return (int64_t)s;
+}
+int32_t flint_net_udp_connect(int64_t h, const uint8_t *addr) {
+    struct sockaddr_storage st;
+    socklen_t len = net_to_sys(addr, &st);
+    int r;
+    do { r = connect((FlSock)h, (struct sockaddr *)&st, len); } while (r != 0 && net_error() == FL_NET_INTR);
+    return r == 0 ? 0 : net_error();
+}
+/* Reading after the reading side was closed is the end (0), also on Windows. */
+static int64_t net_read_error(void) {
+    int e = net_error();
+#ifdef _WIN32
+    if (e == WSAESHUTDOWN) return 0;
+#endif
+    return -(int64_t)e;
+}
+static int net_len(int64_t n) { return (int)(n > 0x40000000 ? 0x40000000 : n); }
+int64_t flint_net_recv(int64_t h, uint8_t *buf, int64_t n, int32_t peek) {
+    int64_t r;
+    do { r = recv((FlSock)h, (void *)buf, net_len(n), peek ? MSG_PEEK : 0); } while (r < 0 && net_error() == FL_NET_INTR);
+    return r < 0 ? net_read_error() : r;
+}
+int64_t flint_net_send(int64_t h, const uint8_t *buf, int64_t n) {
+    int64_t r;
+    do { r = send((FlSock)h, (const void *)buf, net_len(n), FL_SEND_FLAGS); } while (r < 0 && net_error() == FL_NET_INTR);
+    return r < 0 ? -(int64_t)net_error() : r;
+}
+int64_t flint_net_recv_from(int64_t h, uint8_t *buf, int64_t n, int32_t peek, uint8_t *addr) {
+    struct sockaddr_storage st;
+    int64_t r;
+    do {
+        socklen_t len = sizeof st;
+        memset(&st, 0, sizeof st);
+        r = recvfrom((FlSock)h, (void *)buf, net_len(n), peek ? MSG_PEEK : 0, (struct sockaddr *)&st, &len);
+    } while (r < 0 && net_error() == FL_NET_INTR);
+    if (r < 0) {
+        r = net_read_error();
+        if (r < 0) return r;
+    }
+    net_from_sys(&st, addr);
+    return r;
+}
+int64_t flint_net_send_to(int64_t h, const uint8_t *buf, int64_t n, const uint8_t *addr) {
+    struct sockaddr_storage st;
+    socklen_t len = net_to_sys(addr, &st);
+    int64_t r;
+    do { r = sendto((FlSock)h, (const void *)buf, net_len(n), FL_SEND_FLAGS, (struct sockaddr *)&st, len); } while (r < 0 && net_error() == FL_NET_INTR);
+    return r < 0 ? -(int64_t)net_error() : r;
+}
+int32_t flint_net_addr(int64_t h, int32_t peer, uint8_t *addr) {
+    struct sockaddr_storage st;
+    socklen_t len = sizeof st;
+    memset(&st, 0, sizeof st);
+    int r = peer ? getpeername((FlSock)h, (struct sockaddr *)&st, &len) : getsockname((FlSock)h, (struct sockaddr *)&st, &len);
+    if (r != 0) return net_error();
+    net_from_sys(&st, addr);
+    return 0;
+}
+/* how: 0 reading, 1 writing, 2 both */
+int32_t flint_net_shutdown(int64_t h, int32_t how) {
+#ifdef _WIN32
+    int w = how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH;
+#else
+    int w = how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR;
+#endif
+    return shutdown((FlSock)h, w) == 0 ? 0 : net_error();
+}
+int64_t flint_net_clone(int64_t h) {
+#ifdef _WIN32
+    WSAPROTOCOL_INFOW info;
+    if (WSADuplicateSocketW((FlSock)h, GetCurrentProcessId(), &info) != 0) return -(int64_t)net_error();
+    FlSock s = WSASocketW(info.iAddressFamily, info.iSocketType, info.iProtocol, &info, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    return s == FL_NOSOCK ? -(int64_t)net_error() : (int64_t)s;
+#else
+    int s = fcntl((int)h, F_DUPFD_CLOEXEC, 3);
+    return s < 0 ? -(int64_t)errno : s;
+#endif
+}
+int32_t flint_net_close(int64_t h) { net_close((FlSock)h); return 0; }
+/* The options of std/net.fl that are plain numbers of the system. */
+static int net_option(int32_t option, int *level, int *name) {
+    switch (option) {
+        case 2: *level = IPPROTO_TCP; *name = TCP_NODELAY; return 1;
+        case 3: *level = IPPROTO_IP; *name = IP_TTL; return 1;
+        case 4: *level = SOL_SOCKET; *name = SO_BROADCAST; return 1;
+        case 5: *level = SOL_SOCKET; *name = SO_RCVTIMEO; return 1;
+        case 6: *level = SOL_SOCKET; *name = SO_SNDTIMEO; return 1;
+        case 7: *level = SOL_SOCKET; *name = SO_ERROR; return 1;
+        case 8: *level = IPPROTO_IP; *name = IP_MULTICAST_LOOP; return 1;
+        case 9: *level = IPPROTO_IP; *name = IP_MULTICAST_TTL; return 1;
+        case 10: *level = IPPROTO_IPV6; *name = IPV6_MULTICAST_LOOP; return 1;
+        default: return 0;
+    }
+}
+#ifdef _WIN32
+#define FL_BADOPT WSAENOPROTOOPT
+#else
+#define FL_BADOPT ENOPROTOOPT
+#endif
+int32_t flint_net_set(int64_t h, int32_t option, int64_t value) {
+    int level, name, r;
+    if (option == 1) return net_nonblocking((FlSock)h, value != 0);
+    if (!net_option(option, &level, &name)) return FL_BADOPT;
+    if (option == 5 || option == 6) {
+#ifdef _WIN32
+        int64_t ms = value / 1000 + (value % 1000 > 0);
+        DWORD v = ms > 0xFFFFFFFE ? 0xFFFFFFFE : (DWORD)ms;
+#else
+        struct timeval v;
+        v.tv_sec = (time_t)(value / 1000000);
+        v.tv_usec = value % 1000000;
+#endif
+        r = setsockopt((FlSock)h, level, name, FL_OPT(&v), sizeof v);
+    } else {
+        int v = (int)value;
+        r = setsockopt((FlSock)h, level, name, FL_OPT(&v), sizeof v);
+    }
+    return r == 0 ? 0 : net_error();
+}
+int32_t flint_net_get(int64_t h, int32_t option, int64_t *value) {
+    int level, name;
+    if (!net_option(option, &level, &name)) return FL_BADOPT;
+    if (option == 5 || option == 6) {
+#ifdef _WIN32
+        DWORD v = 0;
+#else
+        struct timeval v = { 0, 0 };
+#endif
+        socklen_t len = sizeof v;
+        if (getsockopt((FlSock)h, level, name, FL_OPT_OUT(&v), &len) != 0) return net_error();
+#ifdef _WIN32
+        *value = (int64_t)v * 1000;
+#else
+        *value = (int64_t)v.tv_sec * 1000000 + v.tv_usec;
+#endif
+        return 0;
+    }
+    int v = 0;
+    socklen_t len = sizeof v;
+    if (getsockopt((FlSock)h, level, name, FL_OPT_OUT(&v), &len) != 0) return net_error();
+    *value = v;
+    return 0;
+}
+int32_t flint_net_multicast(int64_t h, int32_t join, const uint8_t *group, uint32_t iface) {
+    int r;
+    if (group[0] == 6) {
+        struct ipv6_mreq m;
+        memcpy(&m.ipv6mr_multiaddr, group + 4, 16);
+        m.ipv6mr_interface = iface;
+        r = setsockopt((FlSock)h, IPPROTO_IPV6, join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, FL_OPT(&m), sizeof m);
+    } else {
+        struct ip_mreq m;
+        memcpy(&m.imr_multiaddr, group + 4, 4);
+        m.imr_interface.s_addr = htonl(iface);
+        r = setsockopt((FlSock)h, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, FL_OPT(&m), sizeof m);
+    }
+    return r == 0 ? 0 : net_error();
+}
 "#;
 
 /// The `clang` to call: `FLINT_CLANG`, else `clang` on PATH, else (Windows)
@@ -7697,11 +8059,23 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
     // What the main file reaches through `use` and the prelude.
     let mods = project.reachable(0);
     let mut errs = check_items(program, project, &mods);
-    let ctx = program_ctx(program, project, info, &mods, &mut errs);
+    let mut ctx = program_ctx(program, project, info, &mods, &mut errs);
+    ctx.ptr_size = opts.ptr_size();
+    // The vectors behind `#[align(N)]` (`Ctx::align_mark`): on 32-bit ARM LLVM
+    // places those of 16 bytes only at multiples of 8.
+    if opts.target.as_deref().is_some_and(|t| t.starts_with("arm") || t.starts_with("thumb")) {
+        let aligns = program.structs.iter().filter_map(|s| s.align.as_ref()).chain(program.enums.iter().filter_map(|e| e.align.as_ref()));
+        for (_, span) in aligns.filter(|a| a.0 == 16) {
+            let mut d = Diag::new(span.clone(), "`#[align(16)]` is not supported on 32-bit ARM yet");
+            d.help("use `#[align(32)]`, whose addresses are multiples of 16 too");
+            errs.push(d);
+        }
+    }
     let n = project.files.len();
     let mut code = HashMap::new();
+    let small: HashMap<String, SmallFn> = if opts.release { (0..n).filter(|i| mods.contains(i)).flat_map(|i| small_fns(program, project, i)).collect() } else { HashMap::new() };
     for i in (0..n).filter(|i| mods.contains(i)) {
-        match emit_module(program, project, info, &ctx, i) {
+        match emit_module(program, project, info, &ctx, i, &small) {
             Ok(c) => {
                 code.insert(i, c);
             }
@@ -7825,6 +8199,9 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
         let windows = opts.target.as_deref().map_or(cfg!(windows), |t| t.contains("windows"));
         if !windows {
             args.push("-pthread");
+        } else {
+            // Sockets (`flint_net_*`).
+            args.push("-lws2_32");
         }
     }
     // Leave out functions and data nothing uses (each is in its own section).

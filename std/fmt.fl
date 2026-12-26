@@ -192,12 +192,12 @@ impl WriteFormat for Writer {
 // What the compiler provides (only inside `unsafe { }`).
 
 /// A new empty `Writer` (its text is on the heap, or in a buffer without it).
-pub extern own Writer fn writerNew();
+pub unsafe extern own Writer fn writerNew();
 /// The number of bytes written so far.
-pub extern usize fn writerLen(mut Writer out);
+pub unsafe extern usize fn writerLen(mut Writer out);
 /// Pads what was written from byte `start` with spaces to `width` characters
 /// (positive: on the left, negative: on the right).
-pub extern void fn writerAlign(mut Writer out, usize start, i64 width);
+pub unsafe extern void fn writerAlign(mut Writer out, usize start, i64 width);
 /// Writes a value in a format (`F2`: letter `F`, digits 2; letter 0 = as `write`).
 /// A format letter on a value that is not a number panics.
-pub extern void fn writeValue<T>(mut Writer out, T value, u8 letter, i32 digits) where T : Printable;
+pub unsafe extern void fn writeValue<T>(mut Writer out, T value, u8 letter, i32 digits) where T : Printable;

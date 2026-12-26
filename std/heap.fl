@@ -11,33 +11,74 @@
 // the heap (a fixed capacity `N`). Programs run with `--no-heap` cannot use
 // this module.
 //
+// Everything here is ordinary Flint on top of `std::alloc` and `std::ptr`: a
+// program can write such a type itself, in the same way.
+//
 // The interpreter only simulates the heap: it counts allocations and reports
 // memory that is never freed (`flint run --heap-stats`, `--heap-limit BYTES`).
+
+use std::alloc;
+use std::mem;
+use std::ptr;
 
 /// One value on the heap. Use it for recursive types:
 /// `enum Expr { Num(i32), Add(Box<Expr>, Box<Expr>) }`.
 pub struct Box<T> {
-    u64 block;
+    /// Memory from `alloc` with the value.
+    *mut T data;
 }
 
 impl<T> Box<T> {
     /// Moves the value to the heap: `b := own Box::new(own big);`
-    pub extern own Box<T> fn new(own T value);
+    #[trackCaller]
+    pub own Box<T> fn new(own T value) {
+        unsafe {
+            p := alloc::alloc<T>(1);
+            if (p.isNull()) {
+                panic("out of memory");
+            }
+            ptr::write(p, own value);
+            return Box<T> { data = p };
+        }
+    }
 
     /// Like `new`, but a full heap gives the value back in `Err`.
-    pub extern own Result<Box<T>, T> fn tryNew(own T value);
+    pub own Result<Box<T>, T> fn tryNew(own T value) {
+        unsafe {
+            p := alloc::alloc<T>(1);
+            if (p.isNull()) {
+                return Err(own value);
+            }
+            ptr::write(p, own value);
+            return Ok(Box<T> { data = p });
+        }
+    }
 
     /// The value (borrowed): `b.get().x`, `println(b.get())`.
-    pub extern T fn get(this);
+    pub T fn get(this) {
+        unsafe { return *this.data; }
+    }
 
     /// The value, for changing: `v := mut b.getMut(); v.x = 5;`
-    pub extern mut T fn getMut(mut this);
+    pub mut T fn getMut(mut this) {
+        unsafe { return *this.data; }
+    }
 
     /// Puts a new value in; the old one is cleaned up.
-    pub extern void fn set(mut this, own T value);
+    pub void fn set(mut this, own T value) {
+        unsafe { *this.data = own value; }
+    }
 
     /// Takes the value out; the heap memory is freed.
-    pub extern own T fn take(own this);
+    pub own T fn take(own this) {
+        p := this.data;
+        mem::forget(own this);
+        unsafe {
+            value := own ptr::read(p);
+            alloc::dealloc(p, 1);
+            return value;
+        }
+    }
 }
 
 /// `b.name`, `b.heal(5)`: fields and methods of the value inside can be used
@@ -57,7 +98,18 @@ impl<T> DerefMut for Box<T> {
 }
 
 impl<T> Drop for Box<T> {
-    extern void fn drop(mut this);
+    void fn drop(mut this) {
+        unsafe {
+            ptr::dropInPlace(this.data, 1);
+            alloc::dealloc(this.data, 1);
+        }
+    }
+}
+
+impl<T> Clone for Box<T> where T : Clone {
+    own Box<T> fn copy(this) {
+        return Box::new(own this.get().copy());
+    }
 }
 
 impl<T> Printable for Box<T> where T : Printable {
@@ -76,69 +128,194 @@ impl<T> Equatable for Box<T> where T : Equatable {
 /// `list[i]`, `list[$]`, `list.len()`, `list[1..3]`, `foreach (x in list)`,
 /// `foreach (mut x in list)`, pass it where `T[]` is expected.
 pub struct List<T> {
-    u64 block;
+    /// Memory from `alloc` with room for `cap` values; null when `cap` is 0.
+    *mut T data;
+    /// The first `count` places hold values.
+    usize count;
+    usize cap;
 }
 
 impl<T> List<T> {
     /// An empty list (no heap memory until the first value comes).
-    pub const extern own List<T> fn new();
+    pub const own List<T> fn new() {
+        return List<T> { data = ptr::nullMut(), count = 0, cap = 0 };
+    }
 
     /// An empty list with room for `capacity` values.
-    pub extern own List<T> fn withCapacity(usize capacity);
-
-    /// A list with copies of the values: `List<i32>::of([1, 2, 3])`.
-    pub own List<T> fn of(T[] values) {
-        mut list := own List<T>::withCapacity(values.len);
-        foreach (v in values) {
-            list.push(own v.copy());
+    #[trackCaller]
+    pub own List<T> fn withCapacity(usize capacity) {
+        mut list := own List<T>::new();
+        if (capacity > 0 && !list.resize(capacity)) {
+            panic("out of memory");
         }
         return list;
     }
 
+    /// Moves the values to memory with room for `newCap` values (at least
+    /// `count` and 1). `false` when the heap is full; then nothing changes.
+    bool fn resize(mut this, usize newCap) {
+        unsafe {
+            p := this.cap == 0 ? alloc::alloc<T>(newCap) : alloc::realloc(this.data, this.cap, newCap);
+            if (p.isNull()) {
+                return false;
+            }
+            this.data = p;
+        }
+        this.cap = newCap;
+        return true;
+    }
+
+    /// Makes room for one more value; `false` when the heap is full.
+    bool fn makeRoom(mut this) {
+        if (this.count < this.cap) {
+            return true;
+        }
+        newCap := this.cap == 0 ? 4 : this.cap * 2;
+        return this.resize(newCap);
+    }
+
     /// How many values the list has.
     pub usize fn len(this) {
-        return this.slice().len;
+        return this.count;
     }
 
     /// How many values fit in before the list must grow.
-    pub extern usize fn capacity(this);
+    pub usize fn capacity(this) {
+        return this.cap;
+    }
 
     /// Whether the list has no values.
     pub bool fn isEmpty(this) {
-        return this.len() == 0;
+        return this.count == 0;
     }
 
     /// Adds a value at the end (the list grows when needed).
-    pub extern void fn push(mut this, own T value);
+    #[trackCaller]
+    pub void fn push(mut this, own T value) {
+        if (!this.makeRoom()) {
+            panic("out of memory");
+        }
+        unsafe { ptr::write(this.data + this.count, own value); }
+        this.count += 1;
+    }
 
     /// Adds a value at the end; a full heap gives the value back in `Err`.
-    pub extern own Result<void, T> fn tryPush(mut this, own T value);
+    pub own Result<void, T> fn tryPush(mut this, own T value) {
+        if (!this.makeRoom()) {
+            return Err(own value);
+        }
+        unsafe { ptr::write(this.data + this.count, own value); }
+        this.count += 1;
+        return Ok();
+    }
 
     /// Takes the last value out (`None` when the list is empty).
-    pub extern own Option<T> fn pop(mut this);
+    pub own Option<T> fn pop(mut this) {
+        if (this.count == 0) {
+            return None;
+        }
+        this.count -= 1;
+        unsafe { return Some(own ptr::read(this.data + this.count)); }
+    }
 
     /// Puts a value at `index` (0 to `len()`); the values from there move one place on.
-    pub extern void fn insert(mut this, usize index, own T value);
+    #[trackCaller]
+    pub void fn insert(mut this, usize index, own T value) {
+        if (index > this.count) {
+            panic("List::insert: index {0} is out of bounds (length {1})", index, this.count);
+        }
+        if (!this.makeRoom()) {
+            panic("out of memory");
+        }
+        this.putAt(index, own value);
+    }
 
     /// Like `insert`, but a full heap gives the value back in `Err`.
-    pub extern own Result<void, T> fn tryInsert(mut this, usize index, own T value);
+    #[trackCaller]
+    pub own Result<void, T> fn tryInsert(mut this, usize index, own T value) {
+        if (index > this.count) {
+            panic("List::tryInsert: index {0} is out of bounds (length {1})", index, this.count);
+        }
+        if (!this.makeRoom()) {
+            return Err(own value);
+        }
+        this.putAt(index, own value);
+        return Ok();
+    }
+
+    /// The value goes to `index` (at most `count`); there is room for it.
+    void fn putAt(mut this, usize index, own T value) {
+        unsafe {
+            p := this.data + index;
+            ptr::copy(p, p + 1, this.count - index);
+            ptr::write(p, own value);
+        }
+        this.count += 1;
+    }
 
     /// Takes the value at `index` out; the values after it move one place back.
     /// An index outside the list stops the program.
-    pub extern own T fn remove(mut this, usize index);
+    #[trackCaller]
+    pub own T fn remove(mut this, usize index) {
+        if (index >= this.count) {
+            panic("List::remove: index {0} is out of bounds (length {1})", index, this.count);
+        }
+        this.count -= 1;
+        unsafe {
+            p := this.data + index;
+            value := own ptr::read(p);
+            ptr::copy(p + 1, p, this.count - index);
+            return value;
+        }
+    }
 
     /// Removes all values (the capacity stays).
-    pub extern void fn clear(mut this);
+    pub void fn clear(mut this) {
+        this.truncate(0);
+    }
 
     /// Takes the value at `index` out and puts the last value in its place
     /// (fast, but the order changes). An index outside the list stops the program.
-    pub extern own T fn swapRemove(mut this, usize index);
+    #[trackCaller]
+    pub own T fn swapRemove(mut this, usize index) {
+        if (index >= this.count) {
+            panic("List::swapRemove: index {0} is out of bounds (length {1})", index, this.count);
+        }
+        this.count -= 1;
+        unsafe {
+            p := this.data + index;
+            value := own ptr::read(p);
+            ptr::copy(this.data + this.count, p, 1);
+            return value;
+        }
+    }
 
     /// Keeps only the first `len` values (the others are cleaned up).
     pub void fn truncate(mut this, usize len) {
-        while (this.len() > len) {
-            this.pop();
+        if (len < this.count) {
+            rest := this.count - len;
+            this.count = len;
+            unsafe { ptr::dropInPlace(this.data + len, rest); }
         }
+    }
+}
+
+impl<T> List<T> where T : Clone {
+    /// A list with copies of the values: `List<i32>::of([1, 2, 3])`.
+    #[trackCaller]
+    pub own List<T> fn of(T[] values) {
+        mut list := own List<T>::withCapacity(values.len);
+        foreach (v in values) {
+            unsafe { ptr::write(list.data + list.count, own v.copy()); }
+            list.count += 1;
+        }
+        return list;
+    }
+}
+
+impl<T> Clone for List<T> where T : Clone {
+    own List<T> fn copy(this) {
+        return List<T>::of(this.slice());
     }
 }
 
@@ -155,11 +332,20 @@ impl<T> DerefMut for List<T> {
 
 impl<T> Sliceable for List<T> {
     type Item = T;
-    extern T[] fn slice(this);
+    T[] fn slice(this) {
+        unsafe { return this.data[0..<this.count]; }
+    }
 }
 
 impl<T> Drop for List<T> {
-    extern void fn drop(mut this);
+    void fn drop(mut this) {
+        if (this.cap > 0) {
+            unsafe {
+                ptr::dropInPlace(this.data, this.count);
+                alloc::dealloc(this.data, this.cap);
+            }
+        }
+    }
 }
 
 impl<T> Printable for List<T> where T : Printable {
@@ -187,51 +373,132 @@ impl<T> Equatable for List<T> where T : Equatable {
 /// Text that grows on the heap (like Rust's `String`). It can be passed where
 /// a `string` is read: `println(name)`, `greet(name)`.
 pub struct String {
-    u64 block;
+    /// The bytes of the text (UTF-8).
+    List<u8> bytes;
 }
 
 impl String {
     /// An empty string (no heap memory until text comes).
-    pub const extern own String fn new();
+    pub const own String fn new() {
+        return String { bytes = own List::new() };
+    }
 
     /// An empty string with room for `capacity` bytes.
-    pub extern own String fn withCapacity(usize capacity);
+    #[trackCaller]
+    pub own String fn withCapacity(usize capacity) {
+        return String { bytes = own List::withCapacity(capacity) };
+    }
 
     /// A string with a copy of the text: `String::from("Hello")`.
-    pub extern own String fn from(string text);
+    #[trackCaller]
+    pub own String fn from(string text) {
+        from := text.bytes();
+        mut s := own String::withCapacity(from.len);
+        if (from.len > 0) {
+            unsafe { ptr::copy(&from[0], s.bytes.data, from.len); }
+            s.bytes.count = from.len;
+        }
+        return s;
+    }
 
     /// Adds text at the end (the string grows when needed).
-    pub extern void fn append(mut this, string text);
+    #[trackCaller]
+    pub void fn append(mut this, string text) {
+        if (!this.add(text)) {
+            panic("out of memory");
+        }
+    }
 
     /// Like `append`, but a full heap gives `Err` (and changes nothing).
-    pub extern Result<void, string> fn tryAppend(mut this, string text);
+    pub Result<void, string> fn tryAppend(mut this, string text) {
+        if (!this.add(text)) {
+            return Err("out of memory");
+        }
+        return Ok();
+    }
+
+    /// Adds text at the end; `false` when the heap is full.
+    bool fn add(mut this, string text) {
+        from := text.bytes();
+        if (from.len == 0) {
+            return true;
+        }
+        old := this.bytes.count;
+        need := old + from.len;
+        if (!this.reserve(need)) {
+            return false;
+        }
+        unsafe { ptr::copy(&from[0], this.bytes.data + old, from.len); }
+        this.bytes.count = need;
+        return true;
+    }
+
+    /// Makes room for `need` bytes in all; `false` when the heap is full.
+    bool fn reserve(mut this, usize need) {
+        if (need <= this.bytes.cap) {
+            return true;
+        }
+        mut cap := this.bytes.cap * 2;
+        if (cap < 8) { cap = 8; }
+        if (cap < need) { cap = need; }
+        return this.bytes.resize(cap);
+    }
 
     /// The length in bytes.
-    pub extern usize fn len(this);
+    pub usize fn len(this) {
+        return this.bytes.count;
+    }
 
     /// How many bytes fit in before the string must grow.
-    pub extern usize fn capacity(this);
+    pub usize fn capacity(this) {
+        return this.bytes.cap;
+    }
 
     /// Whether the string has no text.
     pub bool fn isEmpty(this) {
-        return this.len() == 0;
+        return this.bytes.count == 0;
     }
 
     /// Removes all text (the capacity stays).
-    pub extern void fn clear(mut this);
+    pub void fn clear(mut this) {
+        this.bytes.clear();
+    }
 
     /// The text for a C function: a pointer to the bytes followed by a 0 byte.
     /// It points into the string, so it is valid only until the string changes
-    /// or is dropped. (Native programs only.)
-    pub extern *const u8 fn cText(mut this);
+    /// or is dropped.
+    #[trackCaller]
+    pub *const u8 fn cText(mut this) {
+        end := this.bytes.count;
+        if (!this.reserve(end + 1)) {
+            panic("out of memory");
+        }
+        unsafe { ptr::write(this.bytes.data + end, 0); }
+        return this.bytes.data;
+    }
 
     /// The text as a `string` that borrows this string (like Rust's `as_str`).
-    pub extern string fn asStr(this);
+    pub string fn asStr(this) {
+        // Only whole texts come in, so the bytes are UTF-8.
+        unsafe { return textFromBytes(this.bytes.slice()); }
+    }
 
     /// A new string with a copy of C text: the bytes at `text` up to the first
     /// 0 byte. Only inside `unsafe` (the pointer must point to such text).
-    /// (Native programs only.)
-    pub extern own String fn fromC(*const u8 text);
+    #[trackCaller]
+    pub unsafe own String fn fromC(*const u8 text) {
+        mut usize n = 0;
+        unsafe {
+            while (*(text + n) != 0) { n += 1; }
+            return String::from(textFromBytes(text[0..<n]));
+        }
+    }
+}
+
+impl Clone for String {
+    own String fn copy(this) {
+        return String::from(this.asStr());
+    }
 }
 
 impl String {
@@ -436,10 +703,6 @@ impl string {
     }
 }
 
-impl Drop for String {
-    extern void fn drop(mut this);
-}
-
 impl Printable for String {
     void fn write(this, mut Writer out) {
         out.write(this);
@@ -447,7 +710,9 @@ impl Printable for String {
 }
 
 impl Equatable for String {
-    extern bool fn equals(this, String other);
+    bool fn equals(this, String other) {
+        return this.asStr() == other.asStr();
+    }
 }
 
 // ----- HashMap and HashSet (like Rust's `std::collections`) -------------------
@@ -1146,4 +1411,4 @@ impl Format for string {
 }
 
 /// The text of a `Writer` as a `String` (provided by the compiler).
-pub extern own String fn writerString(own Writer w);
+pub unsafe extern own String fn writerString(own Writer w);

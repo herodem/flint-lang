@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Changes when the generated text changes, so old caches are made again.
-const VERSION: &str = "flint-cimport-5";
+const VERSION: &str = "flint-cimport-6";
 
 /// Extra flags for clang from the command line (`-I DIR`, `-D NAME`).
 pub static C_FLAGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -317,7 +317,6 @@ struct Types<'a> {
     typedefs: &'a HashMap<String, String>,
     /// Struct tag (or typedef name of an anonymous struct) → record index.
     records: &'a HashMap<String, usize>,
-    recs: &'a [Record],
     /// Flint name of each record.
     names: &'a [String],
     enums: &'a HashSet<String>,
@@ -366,7 +365,6 @@ impl Types<'_> {
                 return CType::Int(32, true);
             }
             return match self.records.get(name) {
-                Some(&r) if self.recs[r].union => CType::Bad(format!("the union `{name}`")),
                 Some(&r) => CType::Struct(self.names[r].clone()),
                 None => CType::Bad(format!("the {kind} `{name}`")),
             };
@@ -377,7 +375,7 @@ impl Types<'_> {
                     if !td.starts_with("struct ") && !td.starts_with("union ") {
                         return self.resolve(td, depth + 1);
                     }
-                    return if self.recs[r].union { CType::Bad(format!("the union `{}`", words[0])) } else { CType::Struct(self.names[r].clone()) };
+                    return CType::Struct(self.names[r].clone());
                 }
                 if self.enums.contains(words[0]) {
                     return CType::Int(32, true);
@@ -451,6 +449,79 @@ fn ident(name: &str) -> bool {
 
 // ---------------------------------------------------------------- generation
 
+/// The struct, union or enum declared inside a typedef: clang id, kind and tag.
+/// clang up to 20 wraps the type in an `ElaboratedType` with `ownedTagDecl`;
+/// newer clang (no `ElaboratedType`) gives the `RecordType`/`EnumType` with its `decl`.
+fn typedef_tag(n: &Json) -> Option<(String, String, String)> {
+    let first = n.items("inner").first()?;
+    let tag = |d: &Json| Some((d.str("id")?.to_string(), d.str("kind")?.to_string(), d.str("name").unwrap_or("").to_string()));
+    first.get("ownedTagDecl").and_then(tag).or_else(|| {
+        let decl = first.get("decl").filter(|_| matches!(first.str("kind"), Some("RecordType" | "EnumType")))?;
+        tag(decl).filter(|(_, _, name)| name.is_empty())
+    })
+}
+
+/// `union Event::(unnamed at ev.h:6:3)[2]` → (`union`, `[2]`): the type of a field
+/// whose struct or union has no name.
+fn unnamed_type(q: &str) -> Option<(&str, &str)> {
+    if !q.contains("(unnamed") && !q.contains("(anonymous") {
+        return None;
+    }
+    let kind = ["union", "struct"].into_iter().find(|k| q.split_whitespace().any(|w| w == *k))?;
+    Some((kind, &q[q.rfind(')')? + 1..]))
+}
+
+/// Remembers a struct or a union and those declared inside it. One without a name
+/// is called after its field: `struct Event { union { ... } data; }` has the type
+/// `Event_data`; a field without a name is `anon1`, `anon2`...
+fn add_record(n: &Json, name: &str, recs: &mut Vec<Record>, records: &mut HashMap<String, usize>) -> usize {
+    let mut fields = Vec::new();
+    let mut unnamed: Option<&Json> = None;
+    let mut count = 0;
+    for f in n.items("inner") {
+        match f.str("kind") {
+            Some("RecordDecl") => match f.str("name") {
+                Some(inner) if !inner.is_empty() => {
+                    add_record(f, inner, recs, records);
+                }
+                _ => unnamed = Some(f),
+            },
+            Some("FieldDecl") => {
+                let mut fname = f.str("name").unwrap_or("").to_string();
+                let mut text = f.qual().unwrap_or("").to_string();
+                if let (Some((kind, rest)), Some(decl)) = (unnamed_type(&text), unnamed) {
+                    if fname.is_empty() {
+                        count += 1;
+                        fname = format!("anon{count}");
+                    }
+                    let inner = format!("{name}_{fname}");
+                    text = format!("{kind} {inner}{rest}");
+                    add_record(decl, &inner, recs, records);
+                }
+                fields.push((fname, text, f.flag("isBitfield")));
+            }
+            _ => {}
+        }
+    }
+    let rec = Record { name: name.to_string(), union: n.str("tagUsed") == Some("union"), complete: n.flag("completeDefinition"), fields };
+    // A later full definition replaces an earlier forward declaration.
+    match records.get(name).copied().filter(|_| !name.is_empty()) {
+        Some(i) => {
+            if rec.complete || !recs[i].complete {
+                recs[i] = rec;
+            }
+            i
+        }
+        None => {
+            recs.push(rec);
+            if !name.is_empty() {
+                records.insert(name.to_string(), recs.len() - 1);
+            }
+            recs.len() - 1
+        }
+    }
+}
+
 fn generate(ast: &Json, macros: &str) -> String {
     let top = ast.items("inner");
     let mut typedefs: HashMap<String, String> = HashMap::new();
@@ -461,64 +532,30 @@ fn generate(ast: &Json, macros: &str) -> String {
     let mut enum_consts: Vec<(String, i128)> = Vec::new();
     let mut funcs: Vec<&Json> = Vec::new();
 
+    // `typedef struct { ... } name;` – the unnamed struct gets the typedef's name (clang id → name).
+    let typedef_names: HashMap<String, String> = top
+        .iter()
+        .filter(|n| n.str("kind") == Some("TypedefDecl"))
+        .filter_map(|n| typedef_tag(n).filter(|(_, _, tag)| tag.is_empty()).and_then(|(id, _, _)| Some((id, n.str("name")?.to_string()))))
+        .collect();
+
     for n in top {
         if n.flag("isImplicit") {
             continue;
         }
         match n.str("kind").unwrap_or("") {
             "RecordDecl" => {
-                let id = n.str("id").unwrap_or("").to_string();
-                let name = n.str("name").unwrap_or("").to_string();
-                let complete = n.flag("completeDefinition");
-                let fields = n
-                    .items("inner")
-                    .iter()
-                    .filter(|f| f.str("kind") == Some("FieldDecl"))
-                    .map(|f| (f.str("name").unwrap_or("").to_string(), f.qual().unwrap_or("").to_string(), f.flag("isBitfield")))
-                    .collect::<Vec<_>>();
-                let has_inner_record = n.items("inner").iter().any(|f| f.str("kind") == Some("RecordDecl"));
-                let rec = Record { name: name.clone(), union: n.str("tagUsed") == Some("union"), complete: complete && !has_inner_record, fields };
-                // A later full definition replaces an earlier forward declaration.
-                let at = if !name.is_empty() { records.get(&name).copied() } else { None };
-                let idx = match at {
-                    Some(i) if !recs[i].complete || rec.complete => {
-                        if rec.complete || !recs[i].complete {
-                            recs[i] = rec;
-                        }
-                        i
-                    }
-                    Some(i) => i,
-                    None => {
-                        recs.push(rec);
-                        recs.len() - 1
-                    }
-                };
-                rec_ids.insert(id, idx);
-                if !name.is_empty() {
-                    records.insert(name, idx);
-                }
+                let id = n.str("id").unwrap_or("");
+                let name = n.str("name").or_else(|| typedef_names.get(id).map(String::as_str)).unwrap_or("");
+                let r = add_record(n, name, &mut recs, &mut records);
+                rec_ids.insert(id.to_string(), r);
             }
             "TypedefDecl" => {
                 let Some(name) = n.str("name") else { continue };
                 let q = n.qual().unwrap_or("").to_string();
-                // `typedef struct { ... } name;` – the anonymous struct gets the typedef's name.
-                // clang up to 20 wraps the type in an `ElaboratedType` with `ownedTagDecl`;
-                // newer clang (no `ElaboratedType`) gives the `RecordType`/`EnumType` with its `decl`.
-                let first = n.items("inner").first();
-                let tag = |d: &Json| Some((d.str("id")?.to_string(), d.str("kind")?.to_string(), d.str("name").unwrap_or("").to_string()));
-                let owned = first.and_then(|e| e.get("ownedTagDecl")).and_then(tag).or_else(|| {
-                    first
-                        .filter(|e| matches!(e.str("kind"), Some("RecordType" | "EnumType")))
-                        .and_then(|e| e.get("decl"))
-                        .and_then(tag)
-                        .filter(|(_, _, name)| name.is_empty())
-                });
-                if let Some((id, kind, tag)) = owned {
+                if let Some((id, kind, _)) = typedef_tag(n) {
                     if kind == "RecordDecl" {
                         if let Some(&r) = rec_ids.get(&id) {
-                            if tag.is_empty() {
-                                recs[r].name = name.to_string();
-                            }
                             records.entry(name.to_string()).or_insert(r);
                         }
                     } else if kind == "EnumDecl" {
@@ -568,7 +605,7 @@ fn generate(ast: &Json, macros: &str) -> String {
             if fn_names.contains(&r.name) { format!("struct_{}", r.name) } else { base }
         })
         .collect();
-    let types = Types { typedefs: &typedefs, records: &records, recs: &recs, names: &names, enums: &enums };
+    let types = Types { typedefs: &typedefs, records: &records, names: &names, enums: &enums };
 
     // Functions.
     let mut seen: HashSet<String> = HashSet::new();
@@ -592,7 +629,7 @@ fn generate(ast: &Json, macros: &str) -> String {
         };
         let check = |t: &CType| -> Result<String, String> {
             match t {
-                CType::Struct(_) => Err("it takes or returns a struct by value (Flint passes structs to C by pointer)".into()),
+                CType::Struct(_) => Err("it takes or returns a struct or a union by value (Flint passes them to C by pointer)".into()),
                 CType::Array(..) => Err("it takes an array by value".into()),
                 t => t.flint().ok_or_else(|| format!("it uses {}", t.why())),
             }
@@ -634,9 +671,9 @@ fn generate(ast: &Json, macros: &str) -> String {
         fn_out.push((name.to_string(), format!("pub extern \"C\" {ret} fn {name}({});", params.join(", "))));
     }
 
-    // Structs: a struct is written out with its fields only when every field
+    // Structs and unions: one is written out with its fields only when every field
     // can be used; otherwise it is opaque (only pointers to it are used).
-    let mut opaque: Vec<bool> = recs.iter().map(|r| !r.complete || r.union || r.fields.iter().any(|f| f.2 || f.0.is_empty())).collect();
+    let mut opaque: Vec<bool> = recs.iter().map(|r| !r.complete || r.fields.is_empty() && r.union || r.fields.iter().any(|f| f.2 || f.0.is_empty())).collect();
     let mut field_types: Vec<Vec<Option<String>>> = recs.iter().map(|r| r.fields.iter().map(|f| types.resolve(&f.1, 0).flint()).collect()).collect();
     loop {
         let mut changed = false;
@@ -655,19 +692,23 @@ fn generate(ast: &Json, macros: &str) -> String {
             break;
         }
     }
+    // Structs and unions that lie in a union.
+    let in_union: HashSet<String> = recs.iter().filter(|r| r.union).flat_map(|r| &r.fields).filter_map(|f| by_value(&types.resolve(&f.1, 0))).collect();
     let mut out = String::new();
     let mut struct_out = Vec::new();
     let mut struct_seen = HashSet::new();
     for (i, r) in recs.iter().enumerate() {
         let name = &names[i];
         // Every struct is written (also `_IO_FILE`): other declarations may point to it.
-        if r.union || !ident(&r.name) || !struct_seen.insert(name.clone()) || taken.contains(name) {
+        if !ident(&r.name) || !struct_seen.insert(name.clone()) || taken.contains(name) {
             continue;
         }
         taken.insert(name.clone());
-        let mut text = format!("pub extern \"C\" struct {name} {{");
+        // (a union must have a field, so an opaque one is an empty struct)
+        let kind = if r.union && !opaque[i] { "union" } else { "struct" };
+        let mut text = format!("pub extern \"C\" {kind} {name} {{");
         if opaque[i] {
-            if r.complete && !r.union {
+            if r.complete {
                 text.push_str(" } // fields not usable from Flint: only pointers to it");
             } else {
                 text.push_str(" } // its fields are not in the header: only pointers to it");
@@ -683,6 +724,10 @@ fn generate(ast: &Json, macros: &str) -> String {
                 let _ = writeln!(text, "    pub {} {n};", t.take().unwrap_or_default());
             }
             text.push('}');
+        }
+        if in_union.contains(name) && !opaque[i] {
+            // A union does not clean up its fields; a C type has nothing to clean up.
+            let _ = write!(text, "\nimpl NoDrop for {name} {{ }}");
         }
         struct_out.push(text);
     }

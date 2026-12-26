@@ -32,6 +32,19 @@ pub enum ErrorKind {
     Interrupted,
     Unsupported,
     Other,
+    // The kinds of the network (`std::net`).
+    ConnectionRefused,
+    ConnectionReset,
+    HostUnreachable,
+    NetworkUnreachable,
+    ConnectionAborted,
+    NotConnected,
+    AddrInUse,
+    AddrNotAvailable,
+    NetworkDown,
+    BrokenPipe,
+    WouldBlock,
+    TimedOut,
 }
 
 impl ErrorKind {
@@ -53,6 +66,18 @@ impl ErrorKind {
             Interrupted => { return "operation interrupted"; }
             Unsupported => { return "unsupported"; }
             Other => { return "other error"; }
+            ConnectionRefused => { return "connection refused"; }
+            ConnectionReset => { return "connection reset"; }
+            HostUnreachable => { return "host unreachable"; }
+            NetworkUnreachable => { return "network unreachable"; }
+            ConnectionAborted => { return "connection aborted"; }
+            NotConnected => { return "not connected"; }
+            AddrInUse => { return "address in use"; }
+            AddrNotAvailable => { return "address not available"; }
+            NetworkDown => { return "network down"; }
+            BrokenPipe => { return "broken pipe"; }
+            WouldBlock => { return "operation would block"; }
+            TimedOut => { return "timed out"; }
         }
     }
 }

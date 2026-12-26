@@ -172,17 +172,17 @@ fn binary_trait(op: BinOp) -> Option<(&'static str, &'static str, &'static str)>
 impl Checker {
     /// The signature of method `name` of type `t` (with its type arguments), without checking anything.
     fn op_sig(&mut self, t: Type, name: &str) -> Option<MethodSig> {
-        let template = type_key(t)?;
+        let (template, args) = match t {
+            Type::Tuple(_) => self.method_at(t, name)?,
+            Type::Struct(sid) => (type_key(t)?, instance_of(sid).map(|i| i.1).unwrap_or_default()),
+            _ => (type_key(t)?, Vec::new()),
+        };
         let sig = self.methods.get(&(template, name.to_string())).cloned()?;
         let Some(&i) = self.method_impl.get(&(template, name.to_string())) else { return Some(sig) };
         let Some(Some(info)) = self.impl_infos.get(i).cloned() else { return Some(sig) };
         if info.params.is_empty() {
             return Some(sig);
         }
-        let args = match t {
-            Type::Struct(sid) => instance_of(sid).map(|i| i.1).unwrap_or_default(),
-            _ => Vec::new(),
-        };
         let env = Self::env_of(&info.params, &args);
         Some(MethodSig {
             receiver: sig.receiver,
@@ -233,7 +233,7 @@ impl Checker {
         self.lookup(root)?;
         let t = self.raw_place_type(e).base;
         let any = OP_TRAITS.iter().any(|tr| has_impl(t, tr)) || BINARY_TRAITS.iter().any(|tr| has_impl(t, tr.0));
-        (matches!(t, Type::Struct(_) | Type::Enum(_)) && any).then_some(t)
+        (matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) && any).then_some(t)
     }
 
     /// Checks the place itself (as the receiver of the method it becomes).
@@ -336,10 +336,13 @@ impl Checker {
     /// `a + b` where `a` is a struct or an enum: its `Add<T>` (`a.add(b)`). `None`: not such a use.
     pub(super) fn op_binary(&mut self, lt: Ty, op: BinOp, r: &Spanned<Expr>, span: &Span) -> Option<Type> {
         let t = lt.base;
-        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_)) {
+        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) {
             return None;
         }
         let (tr, method, sym) = binary_trait(op)?;
+        if matches!(t, Type::Tuple(_)) && !has_impl(t, tr) {
+            return None;
+        }
         // Joining texts with `+` is still built in (to be moved to an `impl Add` in std).
         if op == BinOp::Add && self.is_text(t) && !has_impl(t, tr) {
             return None;
@@ -363,7 +366,7 @@ impl Checker {
 
     /// `-a` / `!a` where `a` is a struct or an enum: its `Neg` / `Not` (`a.neg()`).
     pub(super) fn op_unary(&mut self, t: Type, not: bool, span: &Span) -> Option<Type> {
-        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_)) {
+        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) {
             return None;
         }
         let (tr, method, sym) = UNARY_TRAITS[not as usize];

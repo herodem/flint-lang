@@ -33,12 +33,12 @@ impl Interpreter<'_> {
     /// Follows a `.field` step from a location, through `deref` when recorded.
     pub(super) fn step_field(&mut self, loc: (Slot, Vec<usize>), field: &Spanned<String>) -> RResult<(Slot, Vec<usize>)> {
         if !self.info.derefs.contains_key(&(field.1.start, field.1.end)) {
-            return Ok(self.step(loc, &field.0));
+            return self.step(loc, field);
         }
         let loc = match self.open_derefs(&field.1, Value::Ref(loc.0, loc.1))? {
             Value::Ref(s, path) => (s, path),
             v => (slot(v), Vec::new()),
         };
-        Ok(self.step(loc, &field.0))
+        self.step(loc, field)
     }
 }
