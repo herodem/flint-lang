@@ -13,7 +13,8 @@ void fn main() {
     mut l2 := own List<Node>::new();
     foreach (i in 1..5)
     {
-        l2.push(own Node { Val = i });
+        n := own Node { Val = i };
+        l2.push(own n);
         //println("{0}", i);
     }
     //
