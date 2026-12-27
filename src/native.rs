@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-72";
+const CODEGEN_VERSION: &str = "flint-native-73";
 
 pub struct Options {
     /// Where the executable goes.
@@ -6445,7 +6445,7 @@ void flint_panic(const char *msg) {
     int64_t n = text_len(msg), k = n;
     while (k > i + 4 && !(msg[k - 5] == '(' && msg[k - 4] == 'a' && msg[k - 3] == 't' && msg[k - 2] == ' ' )) k--;
     if (k > i + 4 && msg[n - 1] == ')') {
-        static char at[256];
+        static char at[256] = { 0 };   // given a value: a bootloader may not clear .bss
         int64_t m = 0;
         for (int64_t j = k - 1; j < n - 1 && m < 255; j++) at[m++] = msg[j];
         at[m] = 0;
@@ -6472,7 +6472,7 @@ int32_t flint_str_cmp(const char *a, int64_t an, const char *b, int64_t bn) {
 }
 
 /* Wide atomics without atomic instructions: a spin lock (one core, no interrupts sharing it). */
-static volatile int flint_atomic_guard;
+static volatile int flint_atomic_guard = 0;
 void flint_atomic_lock(void) { while (flint_atomic_guard) { } flint_atomic_guard = 1; }
 void flint_atomic_unlock(void) { flint_atomic_guard = 0; }
 
@@ -7196,7 +7196,7 @@ int32_t flint_str_cmp(const char *a, int64_t an, const char *b, int64_t bn) {
 
 /* ----- std::sync: the lock of `Atomic<T>` values without atomic instructions ----- */
 
-static volatile int flint_atomic_guard;
+static volatile int flint_atomic_guard = 0;
 
 void flint_atomic_lock(void) {
     while (__atomic_exchange_n(&flint_atomic_guard, 1, __ATOMIC_ACQUIRE)) {
@@ -8468,7 +8468,11 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
     let script = opts.linker_script.as_ref().map(|p| p.to_string_lossy().to_string());
     if opts.no_std {
         // No C library, no start files: the linker script says where everything goes.
-        args.extend(["-nostdlib", "-ffreestanding", "-fuse-ld=lld"]);
+        args.extend(["-nostdlib", "-ffreestanding"]);
+        // lld unless `[target] flags` name another linker (e.g. `-fuse-ld=bfd`)
+        if !opts.target_flags.iter().any(|f| f.starts_with("-fuse-ld=")) {
+            args.push("-fuse-ld=lld");
+        }
         if let Some(sc) = &script {
             args.push("-T");
             args.push(sc);

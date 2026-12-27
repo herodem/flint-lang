@@ -1290,9 +1290,9 @@ fn blink_example_builds_for_esp32c3() {
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("build").current_dir(&dir).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let elf = std::fs::read(dir.join("main.elf")).unwrap_or_else(|_| std::fs::read(dir.join("esp32_blink.elf")).unwrap());
-    // ELF entry point (32-bit little-endian, offset 24) = app_main in IRAM
+    // ELF entry point (32-bit little-endian, offset 24) = app_main
     let entry = u32::from_le_bytes(elf[24..28].try_into().unwrap());
-    assert!((0x4038_0000..0x4039_0000).contains(&entry), "{entry:#x}");
+    assert!((0x4200_0000..0x4240_0000).contains(&entry), "{entry:#x}");   // code in flash (IROM)
     // the app description: magic word 0xABCD5432 in the image
     assert!(elf.windows(4).any(|w| w == 0xABCD5432u32.to_le_bytes()));
     // without the flag something lands in .bss and the linker script refuses it

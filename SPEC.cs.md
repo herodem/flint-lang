@@ -2773,6 +2773,7 @@ board = "boards/esp32.fl"     # `use board;` znamená tento soubor
 ```
 
 - `[modules]`: `use board;` / `use board::Led;` načte soubor uvedený u `board` (jako přejmenování závislosti v Cargo.toml), takže stejný program se pro jinou desku sestaví změnou jednoho řádku. Jméno je jménem modulu v programu (`board::Led`). Znamená jeden soubor (bez modulů uvnitř); `std` přejmenovat nejde.
+- `[target] flags` dostane každé volání clangu, překlad i linkování. Program `#![noStd]` se linkuje přes `ld.lld`; příznak `-fuse-ld=...` ve `flags` místo něj vybere jiný linker (např. `-fuse-ld=bfd` pro GNU linker z toolchainu GCC).
 - `[windows] console = false` je pro programy s vlastními okny (v Rustu `#![windows_subsystem = "windows"]`): Windows jim neotevře konzoli. Co takový program vypíše, pak není vidět, ani hláška při panice. Mění jen `flint build` pro Windows; `flint run` konzoli nechává, takže při vývoji je všechno vidět, a na jiných systémech nedělá nic.
 - Cesty jsou relativní ke složce s `flint.toml`. Přepínače na příkazové řádce se k hodnotám ze souboru přidají.
 - Čte se jen tato část TOML: `[sekce]`, `klíč = "text"`, seznamy `["a", "b"]` (i přes více řádků), komentáře `#`. Neznámá sekce nebo klíč je chyba s číslem řádku, aby se překlep tiše neignoroval.

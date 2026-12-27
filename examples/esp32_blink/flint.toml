@@ -10,15 +10,18 @@ main = "main.fl"
 
 [modules]
 # the board module the program uses as `board` (Cargo-like rename)
-#board = "boards/esp32.fl"                 # ESP32 (Xtensa), LED on GPIO2
-board = "boards/esp32c3.fl"             # ESP32-C3 (RISC-V), LED on GPIO8
+board = "boards/esp32.fl"                  # ESP32 (Xtensa), LED on GPIO2
+# board = "boards/esp32c3.fl"             # ESP32-C3 (RISC-V), LED on GPIO8
 
 [target]
 # ESP32: Espressif's clang (FLINT_CLANG), which knows Xtensa
-#triple = "xtensa-esp-elf"
-#flags = ["-mcpu=esp32", "-fno-zero-initialized-in-bss"]
-#linkerScript = "boards/esp32.ld"
+triple = "xtensa-esp-elf"
+flags = ["-mcpu=esp32", "-fno-zero-initialized-in-bss"]
+# if Espressif's clang cannot link (no ld.lld for Xtensa), use the GNU linker of
+# Espressif's GCC (xtensa-esp-elf\bin on PATH):
+# flags = ["-mcpu=esp32", "-fno-zero-initialized-in-bss", "-fuse-ld=bfd"]
+linkerScript = "boards/esp32.ld"
 # ESP32-C3: a normal clang is enough
-triple = "riscv32-unknown-none-elf"
-flags = ["-march=rv32imc", "-mabi=ilp32", "-fno-zero-initialized-in-bss"]
-linkerScript = "boards/esp32c3.ld"
+# triple = "riscv32-unknown-none-elf"
+# flags = ["-march=rv32imc", "-mabi=ilp32", "-fno-zero-initialized-in-bss"]
+# linkerScript = "boards/esp32c3.ld"

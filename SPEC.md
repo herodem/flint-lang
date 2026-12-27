@@ -2773,6 +2773,7 @@ board = "boards/esp32.fl"     # `use board;` means this file
 ```
 
 - `[modules]`: `use board;` / `use board::Led;` load the file given for `board` (like renaming a dependency in Cargo.toml), so the same program is built for another board by changing one line. The name is the module's name in the program (`board::Led`). It names one file (no modules inside); `std` cannot be renamed.
+- `[target] flags` go to every clang call, compiling and linking. A `#![noStd]` program links with `ld.lld`; a flag `-fuse-ld=...` in `flags` picks another linker instead (e.g. `-fuse-ld=bfd` for the GNU linker of a GCC toolchain).
 - `[windows] console = false` is for programs with windows of their own (Rust's `#![windows_subsystem = "windows"]`): Windows opens no console for them. What such a program prints is then not seen, neither is the message of a panic. It changes only `flint build` for Windows; `flint run` keeps the console, so while developing everything is seen, and on other systems it does nothing.
 - Paths are relative to the folder of `flint.toml`. Flags on the command line are added to the values of the file.
 - Only this part of TOML is read: `[section]`, `key = "text"`, lists `["a", "b"]` (also over several lines), `#` comments. An unknown section or key is an error with its line, so a typo is not silently ignored.
