@@ -339,9 +339,11 @@ fn borrows_of_structs() {
     u.s.append("y"); u.s += "z"; u.l.push(3); u.l[0] += 1;
     w := &mut u.s; w.append("!"); text(w);
     println("{0} {1}", t.s, t.l[0]);
-    mut all := own List<&mut Pl>::new();
-    all.push(&mut a); all.push(&mut b);
-    foreach (i in 0..<all.len()) { all[i].hp = (i32)i; all[i].add(1); }
+    {
+        mut all := own List<&mut Pl>::new();
+        all.push(&mut a); all.push(&mut b);
+        foreach (i in 0..<all.len()) { all[i].hp = (i32)i; all[i].add(1); }
+    }
     println("{0} {1}", a.hp, b.hp);
     mut bx := own Box<Pl>::new(own Pl { hp = 1 });
     heal(bx.getMut()); heal2(mut bx.getMut()); heal(&mut *bx); bx.getMut().add(1);

@@ -521,12 +521,32 @@ fn where_clauses() -> impl Parser<Token, Vec<WhereClause>, Error = PErr> + Clone
             None => (n, s),
         }))
         .then_ignore(just(Token::Colon))
-        .then(ident().then(type_args().or_not()).separated_by(just(Token::Comma)).at_least(1))
+        .then(fn_bound().or(ident().then(type_args().or_not()).map(|(t, a)| (t, a.unwrap_or_default()))).separated_by(just(Token::Comma)).at_least(1))
         .map(|(param, items)| {
-            let (traits, trait_args) = items.into_iter().map(|(t, a)| (t, a.unwrap_or_default())).unzip();
+            let (traits, trait_args) = items.into_iter().unzip();
             WhereClause { param, traits, trait_args }
         })
         .repeated()
+}
+
+/// `bool Fn(i32)`, `own U FnMut(T)`: what can be called, with the result in front
+/// like in the type `bool fn(i32)`, which is kept as the argument of the trait.
+fn fn_bound() -> impl Parser<Token, (Spanned<String>, Vec<Spanned<TypeExpr>>), Error = PErr> + Clone {
+    let name = ident().try_map(|(n, at), span: Span| {
+        if crate::types::FN_TRAITS.iter().any(|t| t.rsplit("::").next() == Some(n.as_str())) {
+            Ok((n, at))
+        } else {
+            Err(Simple::expected_input_found(span, None, None))
+        }
+    });
+    let param = mode().then(type_expr()).map(|(m, mut t)| {
+        let m = old_ptr_slot(m, &mut t);
+        (m.map(|m| m.0).unwrap_or(Mode::Read), t)
+    });
+    type_expr()
+        .then(name)
+        .then(param.separated_by(just(Token::Comma)).allow_trailing().delimited_by(just(Token::LParen), just(Token::RParen)))
+        .map_with_span(|((ret, name), params), span: Span| (name, vec![(TypeExpr::Func { ret: Box::new(ret), params, c_abi: false }, span)]))
 }
 
 /// Type arguments in an expression: `<i32>`, `<u8, 16>`.
@@ -567,7 +587,7 @@ enum Suffix {
 /// A lambda whose return type has no `own` / `mut` yet.
 fn lambda_takes_mark(e: &Spanned<Expr>) -> bool {
     match &e.0 {
-        Expr::Lambda(f) => matches!(
+        Expr::Lambda(f) => !f.by_move && matches!(
             f.ret.0,
             TypeExpr::Named { mark: Mode::Read, .. }
                 | TypeExpr::Tuple { mark: Mode::Read, .. }
@@ -635,10 +655,26 @@ where
         .then_ignore(just(Token::Fn))
         .then(params())
         .then_ignore(just(Token::FatArrow))
-        .then(lambda_body)
-        .map_with_span(|((ret, params), body), span| {
+        .then(lambda_body);
+    // `move own String fn() => ...` takes the variables it uses. (`move` is a word
+    // only here, so a function or a variable can have this name.)
+    let moving = ident()
+        .try_map(|(n, _), span: Span| if n == "move" { Ok(()) } else { Err(Simple::expected_input_found(span, None, None)) })
+        .ignore_then(just(Token::Own).to(Mode::Own).or(just(Token::Mut).to(Mode::Mut)).map_with_span(|m, span: Span| (m, span)).or_not())
+        .then(lambda.clone())
+        .map(|(mark, ((mut ret, params), body))| {
+            if let Some((m, at)) = mark {
+                set_mark(&mut ret.0, m);
+                ret.1 = at.start..ret.1.end;
+            }
+            (true, ((ret, params), body))
+        });
+    let lambda = moving
+        .or(lambda.map(|l| (false, l)))
+        .map_with_span(|(by_move, ((ret, params), body)), span| {
             Expr::Lambda(Box::new(Func {
                 is_const: false,
+                by_move,
                 is_unsafe: false,
                 track_caller: false,
                 c_abi: false,
@@ -1894,6 +1930,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(block.clone().labelled("function body"))
         .map(|(((((((c, u), ret), name), generics), params), wheres), body)| Func {
             is_const: c.is_some(),
+            by_move: false,
             is_unsafe: u.is_some(),
             track_caller: false,
             c_abi: false,
@@ -1952,6 +1989,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         })
         .map(|((((u, ret), name), (params, variadic)), body)| Func {
             is_const: false,
+            by_move: false,
             is_unsafe: u.is_some(),
             track_caller: false,
             c_abi: body.is_none(),
@@ -1985,6 +2023,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then_ignore(just(Token::Semi).labelled("`;` (an `extern` function has no body)"))
         .map(|((((((c, u), ret), name), generics), params), wheres)| Func {
             is_const: c.is_some(),
+            by_move: false,
             is_unsafe: u.is_some(),
             track_caller: false,
             c_abi: false,
@@ -2137,6 +2176,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             pub_span,
             func: Func {
                 is_const: c.is_some(),
+                by_move: false,
                 is_unsafe: u.is_some(),
                 track_caller: false,
                 c_abi: false,
@@ -2252,6 +2292,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 pub_span: None,
                 func: Func {
                     is_const: false,
+                    by_move: false,
                     is_unsafe: u.is_some(),
                     track_caller: false,
                     c_abi: false,

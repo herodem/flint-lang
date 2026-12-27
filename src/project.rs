@@ -11,6 +11,9 @@
 //! link = ["sqlite3.lib", "lib/util.c"] # files to link (--link)
 //! libs = ["m"]                     # libraries by name (-l)
 //! libDirs = ["C:/sqlite/lib"]      # where `libs` are looked for (-L)
+//!
+//! [windows]
+//! console = false        # `flint build` makes a program without a console window
 //! ```
 //!
 //! Paths are relative to the folder of `flint.toml`. Only this small part of
@@ -37,6 +40,8 @@ pub struct Config {
     pub linker_script: Option<PathBuf>,
     /// `[target] flags = ["-march=rv32imc"]` – more clang options (CPU, ABI) for compiling and linking.
     pub target_flags: Vec<String>,
+    /// `[windows] console = false` – a Windows program that opens no console window.
+    pub no_console: bool,
     /// `[modules] board = "boards/esp32.fl"` – module names that stand for files.
     pub modules: Vec<(String, PathBuf)>,
 }
@@ -87,21 +92,26 @@ impl Config {
                 ("target", "triple") => c.triple = Some(text()?),
                 ("target", "linkerScript") => c.linker_script = Some(path(&text()?)),
                 ("target", "flags") => c.target_flags = list()?,
+                ("windows", "console") => match v {
+                    Value::Bool(b) => c.no_console = !b,
+                    _ => return Err(at(format!("`{key}` must be `true` or `false`"))),
+                },
                 ("modules", name) => {
                     if name == "std" || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') || name.starts_with(|ch: char| ch.is_ascii_digit()) {
                         return Err(at(format!("`{name}` cannot be a module name")));
                     }
                     c.modules.push((name.to_string(), path(&text()?)));
                 }
-                ("project" | "c" | "target", _) => {
+                ("project" | "c" | "target" | "windows", _) => {
                     let known = match section.as_str() {
                         "project" => "name, main",
                         "c" => "include, defines, link, libs, libDirs",
+                        "windows" => "console",
                         _ => "triple, linkerScript, flags",
                     };
                     return Err(at(format!("unknown key `{key}` in [{section}] (known: {known})")));
                 }
-                _ => return Err(at(format!("unknown section [{section}] (known: [project], [c], [target], [modules])"))),
+                _ => return Err(at(format!("unknown section [{section}] (known: [project], [c], [target], [windows], [modules])"))),
             }
         }
         Ok(c)
@@ -127,6 +137,7 @@ impl Config {
 enum Value {
     Text(String),
     List(Vec<String>),
+    Bool(bool),
     Other,
 }
 
@@ -248,7 +259,10 @@ fn parse_value(v: &str) -> Option<Value> {
         }
         return Some(Value::List(items));
     }
-    (v == "true" || v == "false" || v.parse::<f64>().is_ok()).then_some(Value::Other)
+    if let Ok(b) = v.parse::<bool>() {
+        return Some(Value::Bool(b));
+    }
+    v.parse::<f64>().is_ok().then_some(Value::Other)
 }
 
 /// A path from `canonicalize` without the Windows `\\?\` prefix (like the

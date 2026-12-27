@@ -191,6 +191,7 @@
       "patterns": [
         { "name": "keyword.control.flint", "match": "\\b(if|else|while|do|foreach|for|in|break|continue|return|match|try|using)\\b" },
         { "name": "storage.modifier.flint", "match": "\\b(mut|own|copy|const|static)\\b" },
+        { "name": "storage.modifier.flint", "match": "\\bmove\\b(?=[^;,=(){}]*\\bfn\\s*\\()" },
         { "name": "storage.type.flint", "match": "\\b(fn|struct|enum|impl|type|trait)\\b" },
         { "name": "keyword.other.where.flint", "match": "\\bwhere\\b" },
         { "name": "keyword.other.import.flint", "match": "\\b(use|as)\\b" },
@@ -211,7 +212,7 @@
         {
           "comment": "built-in traits and Self",
           "name": "support.type.trait.flint",
-          "match": "\\b(Comparable|Equatable|Printable|Copy|Sliceable|Iterable|Iterator|AsRef|Step|Enum|Drop|Deref|DerefMut|Index|IndexMut|Self)\\b"
+          "match": "\\b(Comparable|Equatable|Printable|Copy|Sliceable|Iterable|Iterator|AsRef|Step|Enum|Drop|Deref|DerefMut|Index|IndexMut|FnOnce|FnMut|Fn|Self)\\b"
         },
         {
           "comment": "user types start with a capital letter by convention",

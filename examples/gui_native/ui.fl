@@ -1,0 +1,563 @@
+// ui – windows with the native look of the system, over the C library libui-ng.
+//
+//     use ui::{App, Window, Column, Label, TextField, Button};
+//
+//     void fn main() {
+//         mut app := own App::new().unwrap();
+//         label := Label::new("What is your name?");
+//         name := TextField::new();
+//         hello := Button::new("Say hello");
+//         app.onClick(hello, move void fn() => {
+//             label.setText(string::format("Hello, {0}!", name.text()));
+//         });
+//
+//         column := Column::new();
+//         column.add(label);
+//         column.add(name);
+//         column.add(hello);
+//         window := Window::new("Flint", 320, 160);
+//         window.setContent(column);
+//         window.show();
+//         app.run();
+//     }
+//
+// Widgets (`Label`, `Button`...) are small values that only name the widget of
+// the system; they are copied like numbers, so a closure takes its own copy
+// with `move`. The widgets themselves belong to the `App` and end with it.
+// Using one afterwards stops the program (panic), it never touches freed memory.
+//
+// What a closure borrows is borrowed by the `App`: a local variable used by
+// `onClick` without `move` must be made before the `App` and cannot be used
+// while the `App` is.
+//
+// This is a plain Flint module, nothing in the compiler knows it. All of it
+// must be used from the thread that made the `App` (a rule of the systems).
+
+use std::alloc;
+use std::heap::{List, String};
+use std::ptr;
+use std::sync::Atomic;
+
+extern "C" struct InitOptions { u64 size; }
+
+extern "C" *const u8 fn uiInit(*mut InitOptions options);
+extern "C" void fn uiUninit();
+extern "C" void fn uiFreeInitError(*const u8 text);
+extern "C" void fn uiMain();
+extern "C" void fn uiQuit();
+extern "C" void fn uiOnShouldQuit(extern "C" i32 fn(*mut void) f, *mut void data);
+extern "C" void fn uiTimer(i32 milliseconds, extern "C" i32 fn(*mut void) f, *mut void data);
+extern "C" void fn uiFreeText(*mut u8 text);
+
+extern "C" void fn uiControlDestroy(*mut void c);
+extern "C" *mut void fn uiControlParent(*mut void c);
+extern "C" i32 fn uiControlToplevel(*mut void c);
+extern "C" i32 fn uiControlVisible(*mut void c);
+extern "C" void fn uiControlShow(*mut void c);
+extern "C" void fn uiControlHide(*mut void c);
+extern "C" i32 fn uiControlEnabled(*mut void c);
+extern "C" void fn uiControlEnable(*mut void c);
+extern "C" void fn uiControlDisable(*mut void c);
+
+extern "C" *mut void fn uiNewWindow(*const u8 title, i32 width, i32 height, i32 hasMenubar);
+extern "C" *mut u8 fn uiWindowTitle(*mut void w);
+extern "C" void fn uiWindowSetTitle(*mut void w, *const u8 title);
+extern "C" void fn uiWindowSetChild(*mut void w, *mut void child);
+extern "C" void fn uiWindowSetMargined(*mut void w, i32 margined);
+extern "C" void fn uiWindowOnClosing(*mut void w, extern "C" i32 fn(*mut void, *mut void) f, *mut void data);
+extern "C" void fn uiMsgBox(*mut void parent, *const u8 title, *const u8 text);
+extern "C" void fn uiMsgBoxError(*mut void parent, *const u8 title, *const u8 text);
+
+extern "C" *mut void fn uiNewVerticalBox();
+extern "C" *mut void fn uiNewHorizontalBox();
+extern "C" void fn uiBoxAppend(*mut void b, *mut void child, i32 stretchy);
+extern "C" void fn uiBoxSetPadded(*mut void b, i32 padded);
+
+extern "C" *mut void fn uiNewLabel(*const u8 text);
+extern "C" *mut u8 fn uiLabelText(*mut void l);
+extern "C" void fn uiLabelSetText(*mut void l, *const u8 text);
+
+extern "C" *mut void fn uiNewButton(*const u8 text);
+extern "C" *mut u8 fn uiButtonText(*mut void b);
+extern "C" void fn uiButtonSetText(*mut void b, *const u8 text);
+extern "C" void fn uiButtonOnClicked(*mut void b, extern "C" void fn(*mut void, *mut void) f, *mut void data);
+
+extern "C" *mut void fn uiNewEntry();
+extern "C" *mut void fn uiNewPasswordEntry();
+extern "C" *mut u8 fn uiEntryText(*mut void e);
+extern "C" void fn uiEntrySetText(*mut void e, *const u8 text);
+extern "C" void fn uiEntrySetReadOnly(*mut void e, i32 readOnly);
+extern "C" void fn uiEntryOnChanged(*mut void e, extern "C" void fn(*mut void, *mut void) f, *mut void data);
+
+extern "C" *mut void fn uiNewCheckbox(*const u8 text);
+extern "C" *mut u8 fn uiCheckboxText(*mut void c);
+extern "C" void fn uiCheckboxSetText(*mut void c, *const u8 text);
+extern "C" i32 fn uiCheckboxChecked(*mut void c);
+extern "C" void fn uiCheckboxSetChecked(*mut void c, i32 checked);
+extern "C" void fn uiCheckboxOnToggled(*mut void c, extern "C" void fn(*mut void, *mut void) f, *mut void data);
+
+// ---------------------------------------------------------------- the program
+
+/// Number of the running `App`, 0 when there is none. A widget remembers the
+/// number of its `App`.
+static Atomic<u32> CURRENT = own Atomic::new(0);
+/// How many `App`s there were.
+static Atomic<u32> LAST = own Atomic::new(0);
+/// Every widget of the running `App`. Only the thread of the `App` uses it.
+static mut List<*mut void> WIDGETS = own List<*mut void>::new();
+
+/// A closure given to the system. Its type is forgotten: `call` and `free` know it.
+struct Handler {
+    *mut void closure;
+    i32 fn(*mut void) call;
+    void fn(*mut void) free;
+    /// The closure is just running (a closure is never entered twice at once).
+    bool busy;
+}
+
+/// The connection to the system's user interface. One at a time.
+pub struct App {
+    u32 number;
+    List<*mut Handler> handlers;
+    /// Nothing is stored here: the lifetime says that an `App` may keep
+    /// closures that borrow (like Rust's `PhantomData<&'a ()>`).
+    'a string borrows;
+}
+
+impl App {
+    /// `Err` with the reason when the system has no user interface (e.g. Linux without a display).
+    pub own Result<App, String> fn new() {
+        if (CURRENT.load(Ordering::SeqCst) != 0) {
+            return Err(own String::from("there is an App already"));
+        }
+        unsafe {
+            mut options := own InitOptions { size = 0 };
+            message := uiInit(&mut options);
+            if (!message.isNull()) {
+                text := own String::fromC(message);
+                uiFreeInitError(message);
+                return Err(own text);
+            }
+            uiOnShouldQuit(allowQuit, ptr::nullMut());
+        }
+        number := LAST.fetchAdd(1, Ordering::SeqCst) + 1;
+        CURRENT.store(number, Ordering::SeqCst);
+        return Ok(App { number = number, handlers = own List<*mut Handler>::new(), borrows = "" });
+    }
+
+    /// Shows the windows and calls the closures until the last window is
+    /// closed or `ui::quit()` is called. Returns at once when no window is shown.
+    pub void fn run(mut this) {
+        if (anyWindowVisible()) {
+            unsafe { uiMain(); }
+        }
+    }
+
+    /// `action` runs when the button is pressed. A later `onClick` of the same button replaces it.
+    pub void fn onClick<F>(mut this, Button button, own F action) where F : void FnMut() {
+        h := this.keep(own action);
+        unsafe { uiButtonOnClicked(button.c.pointer(), onEvent, (*mut void)h); }
+    }
+
+    /// `action` runs when the user changes the text (not after `setText`).
+    pub void fn onChange<F>(mut this, TextField field, own F action) where F : void FnMut() {
+        h := this.keep(own action);
+        unsafe { uiEntryOnChanged(field.c.pointer(), onEvent, (*mut void)h); }
+    }
+
+    /// `action` runs when the user checks or unchecks the box (not after `setChecked`).
+    pub void fn onToggle<F>(mut this, Checkbox box, own F action) where F : void FnMut() {
+        h := this.keep(own action);
+        unsafe { uiCheckboxOnToggled(box.c.pointer(), onEvent, (*mut void)h); }
+    }
+
+    /// `mayClose` runs when the user closes the window; `false` keeps it open.
+    pub void fn onClose<F>(mut this, Window window, own F mayClose) where F : bool FnMut() {
+        h := this.keepQuestion(own mayClose);
+        unsafe { uiWindowOnClosing(window.c.pointer(), onClosing, (*mut void)h); }
+    }
+
+    /// `action` runs every `milliseconds` until it returns `false`.
+    pub void fn every<F>(mut this, i32 milliseconds, own F action) where F : bool FnMut() {
+        h := this.keepQuestion(own action);
+        unsafe { uiTimer(milliseconds, onTimer, (*mut void)h); }
+    }
+
+    *mut Handler fn keep<F>(mut this, own F f) where F : void FnMut() {
+        call := i32 fn(*mut void p) => { unsafe { (*(*mut F)p)(); } return 1; };
+        return this.store(own f, call);
+    }
+
+    *mut Handler fn keepQuestion<F>(mut this, own F f) where F : bool FnMut() {
+        call := i32 fn(*mut void p) => { unsafe { return (*(*mut F)p)() ? 1 : 0; } };
+        return this.store(own f, call);
+    }
+
+    /// Puts the closure on the heap, where it stays until the `App` ends.
+    *mut Handler fn store<F>(mut this, own F f, i32 fn(*mut void) call) {
+        unsafe {
+            place := alloc::alloc<F>(1);
+            handler := alloc::alloc<Handler>(1);
+            if (place.isNull() || handler.isNull()) {
+                panic("out of memory");
+            }
+            ptr::write(place, own f);
+            free := void fn(*mut void p) => {
+                unsafe {
+                    ptr::dropInPlace((*mut F)p, 1);
+                    alloc::dealloc((*mut F)p, 1);
+                }
+            };
+            ptr::write(handler, own Handler { closure = (*mut void)place, call = call, free = free, busy = false });
+            this.handlers.push(handler);
+            return handler;
+        }
+    }
+}
+
+impl Drop for App {
+    void fn drop(mut this) {
+        CURRENT.store(0, Ordering::SeqCst);
+        unsafe {
+            // A widget inside another one ends with it.
+            mut roots := own List<*mut void>::new();
+            for (mut usize i = 0; i < (*&raw const WIDGETS).len(); i++) {
+                w := (*&raw const WIDGETS)[i];
+                if (uiControlParent(w).isNull()) { roots.push(w); }
+            }
+            (*&raw mut WIDGETS).clear();
+            // GTK wants every widget to have been inside something once.
+            rest := uiNewVerticalBox();
+            foreach (w in roots) {
+                if (uiControlToplevel(w) != 0) { uiControlDestroy(w); } else { uiBoxAppend(rest, w, 0); }
+            }
+            mut none := own String::new();
+            hidden := uiNewWindow(none.cText(), 1, 1, 0);
+            uiWindowSetChild(hidden, rest);
+            uiControlDestroy(hidden);
+            uiUninit();
+            // Only now can no closure be called any more.
+            foreach (h in this.handlers) {
+                free := (*h).free;
+                free((*h).closure);
+                alloc::dealloc(h, 1);
+            }
+        }
+    }
+}
+
+/// Ends `App::run` (e.g. from a button "Quit").
+pub void fn quit() {
+    needApp();
+    unsafe { uiQuit(); }
+}
+
+void fn needApp() {
+    if (CURRENT.load(Ordering::SeqCst) == 0) {
+        panic("ui: make an App first (`mut app := own App::new().unwrap();`)");
+    }
+}
+
+bool fn anyWindowVisible() {
+    unsafe {
+        for (mut usize i = 0; i < (*&raw const WIDGETS).len(); i++) {
+            w := (*&raw const WIDGETS)[i];
+            if (uiControlToplevel(w) != 0 && uiControlVisible(w) != 0) { return true; }
+        }
+    }
+    return false;
+}
+
+// What the system calls.
+
+/// Runs the closure; `ifBusy` when it is running already (a message box
+/// inside a closure lets other events in).
+i32 fn call(*mut void data, i32 ifBusy) {
+    unsafe {
+        h := (*mut Handler)data;
+        if (CURRENT.load(Ordering::SeqCst) == 0 || (*h).busy) { return ifBusy; }
+        (*h).busy = true;
+        f := (*h).call;
+        result := f((*h).closure);
+        (*h).busy = false;
+        return result;
+    }
+}
+
+extern "C" void fn onEvent(*mut void sender, *mut void data) {
+    call(data, 0);
+}
+
+extern "C" i32 fn onTimer(*mut void data) {
+    return call(data, 1);
+}
+
+extern "C" i32 fn allowQuit(*mut void data) {
+    return 1;
+}
+
+/// A closed window is only hidden, so its widgets stay valid; the last one ends `run`.
+extern "C" i32 fn onClosing(*mut void window, *mut void data) {
+    if (data.isNull() || call(data, 0) != 0) {
+        unsafe {
+            uiControlHide(window);
+            if (!anyWindowVisible()) { uiQuit(); }
+        }
+    }
+    return 0;
+}
+
+// -------------------------------------------------------------------- widgets
+
+/// Any widget of the system. Only this module can make one.
+pub copy struct Control {
+    *mut void p;
+    u32 app;
+}
+
+impl Control {
+    #[trackCaller]
+    *mut void fn pointer(this) {
+        if (this.app != CURRENT.load(Ordering::SeqCst)) {
+            panic("ui: the App of this widget has ended");
+        }
+        return this.p;
+    }
+}
+
+Control fn control(*mut void p) {
+    unsafe { (*&raw mut WIDGETS).push(p); }
+    return Control { p = p, app = CURRENT.load(Ordering::SeqCst) };
+}
+
+/// Text from the system into a `String`.
+own String fn take(*mut u8 text) {
+    unsafe {
+        s := own String::fromC(text);
+        uiFreeText(text);
+        return s;
+    }
+}
+
+/// `child` is going into `parent`.
+#[trackCaller]
+void fn checkFree(*mut void parent, *mut void child) {
+    unsafe {
+        if (!uiControlParent(child).isNull()) {
+            panic("ui: this widget is already inside another one");
+        }
+        mut p := parent;
+        while (!p.isNull()) {
+            if (p == child) { panic("ui: a widget cannot be put inside itself"); }
+            p = uiControlParent(p);
+        }
+    }
+}
+
+/// Everything that can be put in a window. A struct of several widgets can be
+/// one too: its `control()` gives the outermost of them.
+pub trait Widget {
+    Control fn control(this);
+
+    void fn enable(this) { unsafe { uiControlEnable(this.control().pointer()); } }
+    void fn disable(this) { unsafe { uiControlDisable(this.control().pointer()); } }
+    bool fn isEnabled(this) { unsafe { return uiControlEnabled(this.control().pointer()) != 0; } }
+    void fn show(this) { unsafe { uiControlShow(this.control().pointer()); } }
+    void fn hide(this) { unsafe { uiControlHide(this.control().pointer()); } }
+    bool fn isVisible(this) { unsafe { return uiControlVisible(this.control().pointer()) != 0; } }
+}
+
+/// A window of the system. It is not visible until `show()`.
+pub copy struct Window { Control c; }
+
+impl Window {
+    /// The size is that of the content; the window is never smaller than its widgets need.
+    pub Window fn new(string title, i32 width, i32 height) {
+        needApp();
+        mut t := own String::from(title);
+        unsafe {
+            p := uiNewWindow(t.cText(), width, height, 0);
+            uiWindowSetMargined(p, 1);
+            uiWindowOnClosing(p, onClosing, ptr::nullMut());
+            return Window { c = control(p) };
+        }
+    }
+
+    pub own String fn title(this) { unsafe { return take(uiWindowTitle(this.c.pointer())); } }
+
+    pub void fn setTitle(this, string title) {
+        mut t := own String::from(title);
+        unsafe { uiWindowSetTitle(this.c.pointer(), t.cText()); }
+    }
+
+    /// Puts a widget (usually a `Column`) in the window. The one before is taken out.
+    #[trackCaller]
+    pub void fn setContent<W>(this, W content) where W : Widget {
+        child := content.control().pointer();
+        checkFree(this.c.pointer(), child);
+        unsafe { uiWindowSetChild(this.c.pointer(), child); }
+    }
+
+    pub void fn show(this) { unsafe { uiControlShow(this.c.pointer()); } }
+    pub void fn hide(this) { unsafe { uiControlHide(this.c.pointer()); } }
+
+    /// Shows a message of the system and waits until the user closes it.
+    pub void fn message(this, string title, string text) {
+        mut a := own String::from(title);
+        mut b := own String::from(text);
+        unsafe { uiMsgBox(this.c.pointer(), a.cText(), b.cText()); }
+    }
+
+    /// Like `message`, with the look of an error.
+    pub void fn error(this, string title, string text) {
+        mut a := own String::from(title);
+        mut b := own String::from(text);
+        unsafe { uiMsgBoxError(this.c.pointer(), a.cText(), b.cText()); }
+    }
+}
+
+/// Widgets under each other.
+pub copy struct Column { Control c; }
+
+impl Column {
+    pub Column fn new() {
+        needApp();
+        unsafe {
+            p := uiNewVerticalBox();
+            uiBoxSetPadded(p, 1);
+            return Column { c = control(p) };
+        }
+    }
+
+    /// Adds a widget as high as it needs.
+    #[trackCaller]
+    pub void fn add<W>(this, W child) where W : Widget { append(this.c, child.control(), 0); }
+
+    /// Adds a widget that takes the free space.
+    #[trackCaller]
+    pub void fn addStretchy<W>(this, W child) where W : Widget { append(this.c, child.control(), 1); }
+}
+
+/// Widgets next to each other.
+pub copy struct Row { Control c; }
+
+impl Row {
+    pub Row fn new() {
+        needApp();
+        unsafe {
+            p := uiNewHorizontalBox();
+            uiBoxSetPadded(p, 1);
+            return Row { c = control(p) };
+        }
+    }
+
+    /// Adds a widget as wide as it needs.
+    #[trackCaller]
+    pub void fn add<W>(this, W child) where W : Widget { append(this.c, child.control(), 0); }
+
+    /// Adds a widget that takes the free space.
+    #[trackCaller]
+    pub void fn addStretchy<W>(this, W child) where W : Widget { append(this.c, child.control(), 1); }
+}
+
+#[trackCaller]
+void fn append(Control box, Control child, i32 stretchy) {
+    b := box.pointer();
+    c := child.pointer();
+    checkFree(b, c);
+    unsafe { uiBoxAppend(b, c, stretchy); }
+}
+
+/// A line of text the user cannot change.
+pub copy struct Label { Control c; }
+
+impl Label {
+    pub Label fn new(string text) {
+        needApp();
+        mut t := own String::from(text);
+        unsafe { return Label { c = control(uiNewLabel(t.cText())) }; }
+    }
+
+    pub own String fn text(this) { unsafe { return take(uiLabelText(this.c.pointer())); } }
+
+    pub void fn setText(this, string text) {
+        mut t := own String::from(text);
+        unsafe { uiLabelSetText(this.c.pointer(), t.cText()); }
+    }
+}
+
+/// A button; what it does is said by `app.onClick`.
+pub copy struct Button { Control c; }
+
+impl Button {
+    pub Button fn new(string text) {
+        needApp();
+        mut t := own String::from(text);
+        unsafe { return Button { c = control(uiNewButton(t.cText())) }; }
+    }
+
+    pub own String fn text(this) { unsafe { return take(uiButtonText(this.c.pointer())); } }
+
+    pub void fn setText(this, string text) {
+        mut t := own String::from(text);
+        unsafe { uiButtonSetText(this.c.pointer(), t.cText()); }
+    }
+}
+
+/// One line of text the user writes.
+pub copy struct TextField { Control c; }
+
+impl TextField {
+    pub TextField fn new() {
+        needApp();
+        unsafe { return TextField { c = control(uiNewEntry()) }; }
+    }
+
+    /// The written characters are hidden.
+    pub TextField fn password() {
+        needApp();
+        unsafe { return TextField { c = control(uiNewPasswordEntry()) }; }
+    }
+
+    pub own String fn text(this) { unsafe { return take(uiEntryText(this.c.pointer())); } }
+
+    pub void fn setText(this, string text) {
+        mut t := own String::from(text);
+        unsafe { uiEntrySetText(this.c.pointer(), t.cText()); }
+    }
+
+    pub void fn setReadOnly(this, bool readOnly) {
+        unsafe { uiEntrySetReadOnly(this.c.pointer(), readOnly ? 1 : 0); }
+    }
+}
+
+/// A box to check, with a text.
+pub copy struct Checkbox { Control c; }
+
+impl Checkbox {
+    pub Checkbox fn new(string text) {
+        needApp();
+        mut t := own String::from(text);
+        unsafe { return Checkbox { c = control(uiNewCheckbox(t.cText())) }; }
+    }
+
+    pub own String fn text(this) { unsafe { return take(uiCheckboxText(this.c.pointer())); } }
+
+    pub void fn setText(this, string text) {
+        mut t := own String::from(text);
+        unsafe { uiCheckboxSetText(this.c.pointer(), t.cText()); }
+    }
+
+    pub bool fn isChecked(this) { unsafe { return uiCheckboxChecked(this.c.pointer()) != 0; } }
+
+    pub void fn setChecked(this, bool checked) {
+        unsafe { uiCheckboxSetChecked(this.c.pointer(), checked ? 1 : 0); }
+    }
+}
+
+impl Widget for Column { Control fn control(this) { return this.c; } }
+impl Widget for Row { Control fn control(this) { return this.c; } }
+impl Widget for Label { Control fn control(this) { return this.c; } }
+impl Widget for Button { Control fn control(this) { return this.c; } }
+impl Widget for TextField { Control fn control(this) { return this.c; } }
+impl Widget for Checkbox { Control fn control(this) { return this.c; } }

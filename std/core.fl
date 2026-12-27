@@ -45,6 +45,19 @@ pub trait Enum {
     usize fn index(this);
 }
 
+/// What can be called like a function; the result is written in front:
+/// `where F : bool Fn(i32)`. Functions and lambdas have these traits from the
+/// compiler, a lambda by what it does with the variables around it that it
+/// uses; they cannot be written with `impl`. `FnOnce` can be called once: the
+/// lambda gives away something it keeps.
+pub trait FnOnce<S> { }
+
+/// Called any number of times; may change the variables the lambda uses.
+pub trait FnMut<S> : FnOnce { }
+
+/// Called any number of times, changes nothing.
+pub trait Fn<S> : FnMut { }
+
 /// Runs when the owner of the value ends.
 pub trait Drop {
     void fn drop(mut this);

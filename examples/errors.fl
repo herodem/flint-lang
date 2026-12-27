@@ -47,7 +47,7 @@ void fn main() {
 
     owner := own Named { name = own String::from("x") };
     other := own Named { name = owner.name };   // a field cannot be given away
-    add_k := i32 fn(i32 q) => q + k;        // a lambda cannot use `k` (no closures yet)
+    i32 fn(i32) add_k = i32 fn(i32 q) => q + k;  // uses `k`, so it is a closure and not a plain function
 }
 
 struct Named {

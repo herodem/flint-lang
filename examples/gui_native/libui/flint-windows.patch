@@ -1,0 +1,63 @@
+diff --git a/windows/init.cpp b/windows/init.cpp
+index 021ebaa..3860fd3 100644
+--- a/windows/init.cpp
++++ b/windows/init.cpp
+@@ -52,6 +52,29 @@ uiInitOptions uiprivOptions;
+ 	ICC_DATE_CLASSES |		/* date/time picker */		\
+ 	0)
+ 
++// Flint build: the themed controls (Common Controls 6) and sharp text on
++// displays with a scale above 100 % without a manifest in the program itself.
++// The DLL carries the manifest (resource 2); its activation context is put on
++// the UI thread for as long as the program runs.
++static void useOwnManifest(void)
++{
++	static HANDLE ctx = INVALID_HANDLE_VALUE;
++	ACTCTXW a;
++	ULONG_PTR cookie;
++
++	SetProcessDPIAware();		// does nothing if the program's manifest already chose
++	if (ctx != INVALID_HANDLE_VALUE)
++		return;
++	ZeroMemory(&a, sizeof (ACTCTXW));
++	a.cbSize = sizeof (ACTCTXW);
++	a.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_HMODULE_VALID;
++	a.hModule = hInstance;
++	a.lpResourceName = MAKEINTRESOURCEW(2);
++	ctx = CreateActCtxW(&a);
++	if (ctx != INVALID_HANDLE_VALUE)
++		ActivateActCtx(ctx, &cookie);
++}
++
+ const char *uiInit(uiInitOptions *o)
+ {
+ 	STARTUPINFOW si;
+@@ -64,6 +87,8 @@ const char *uiInit(uiInitOptions *o)
+ 
+ 	uiprivOptions = *o;
+ 
++	useOwnManifest();
++
+ 	initAlloc();
+ 
+ 	nCmdShow = SW_SHOWDEFAULT;
+diff --git a/windows/window.cpp b/windows/window.cpp
+index 398ecb9..0c293e4 100644
+--- a/windows/window.cpp
++++ b/windows/window.cpp
+@@ -557,6 +557,15 @@ uiWindow *uiNewWindow(const char *title, int width, int height, int hasMenubar)
+ 	}
+ 
+ 	// and use the proper size
++	// Flint build: the size is given for a display at 100 %
++	{
++		HDC dc = GetDC(NULL);
++		if (dc != NULL) {
++			width = MulDiv(width, GetDeviceCaps(dc, LOGPIXELSX), 96);
++			height = MulDiv(height, GetDeviceCaps(dc, LOGPIXELSY), 96);
++			ReleaseDC(NULL, dc);
++		}
++	}
+ 	setClientSize(w, width, height, hasMenubarBOOL, style, exstyle);
+ 
+ 	uiWindowOnClosing(w, defaultOnClosing, NULL);

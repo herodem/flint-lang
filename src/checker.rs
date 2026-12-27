@@ -27,6 +27,12 @@ mod index_check;
 mod deref_check;
 #[path = "ref_check.rs"]
 mod ref_check;
+#[path = "closures.rs"]
+mod closures;
+#[path = "drop_check.rs"]
+mod drop_check;
+#[path = "two_phase.rs"]
+mod two_phase;
 pub use generics::{ConstArg, EmptyShape};
 use generics::{GScope, GenericEnum, GenericFn, GenericStruct, ImplInfo, TraitInfo, GP};
 use crate::types::{
@@ -36,6 +42,48 @@ use crate::types::{
 
 /// Types of number literals, keyed by the literal's span. Used by the interpreter.
 pub type LitTypes = HashMap<(usize, usize), Type>;
+
+/// What running a closure needs to know.
+#[derive(Debug, Clone)]
+pub struct ClosureInfo {
+    /// The variables it uses, in the order it keeps them.
+    pub captures: Vec<(String, Kept)>,
+    /// It gives away something it keeps, so it is called only once (`FnOnce`).
+    pub once: bool,
+    /// It is copied like a number.
+    pub copy: bool,
+}
+
+/// How a closure keeps a variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// A borrow of the variable.
+    Borrow,
+    /// The borrow the variable holds itself (for changing with `true`), given on by `move`.
+    Lent(bool),
+    Copy,
+    /// The variable gave its value to the closure.
+    Moved,
+}
+
+impl ClosureInfo {
+    fn new(t: Type) -> Self {
+        let Type::Closure(id) = t else { unreachable!("a closure") };
+        let c = crate::types::closure(id);
+        let kept = |c: &crate::types::Captured| {
+            if c.mode != crate::types::Capture::Value {
+                Kept::Borrow
+            } else if c.ty.is_ref() {
+                Kept::Lent(c.ty.reference == RefKind::Mut)
+            } else if c.ty.is_copy() || c.ty.base.amp().is_some() {
+                Kept::Copy
+            } else {
+                Kept::Moved
+            }
+        };
+        ClosureInfo { captures: c.captures.iter().map(|c| (c.name.clone(), kept(c))).collect(), once: c.kind == 2, copy: t.is_copy() }
+    }
+}
 
 /// What the interpreter needs to know from the checker.
 pub struct Info {
@@ -172,6 +220,8 @@ pub struct Info {
     /// `return x`, `match (r)`, `x.take()` with `own this`): the interpreter
     /// empties the variable there, so its value is not cleaned up twice.
     pub moves: HashSet<(usize, usize)>,
+    /// Lambdas that use variables from outside, by their span.
+    pub closures: HashMap<(usize, usize), ClosureInfo>,
 }
 
 /// An enum as the interpreter sees it.
@@ -325,6 +375,9 @@ struct Loan {
     span: Span,
     /// The target is itself a borrow (see [`Origin::Local`]).
     reborrow: bool,
+    /// The holder owns a value whose clean-up may use the borrow (it, or a part
+    /// of it, has `Drop`): the borrow lasts until that value is gone.
+    dropped: bool,
 }
 
 /// What a borrow points to.
@@ -544,6 +597,8 @@ const BUILTIN_METHODS: [&str; 1] = ["copy"];
 /// struct with a `string` field), which may live longer than the borrow.
 const CONTENTS: u64 = 1 << 32;
 const CONTENTS_MASK: u64 = 0xFFFF_FFFF << 32;
+/// In a lambda (which has no `this`), bit 0 stands for the variables from outside.
+const CLOSURE_BIT: u64 = 1;
 
 /// What the result of a function with lifetimes written on it borrows.
 #[derive(Debug, Clone)]
@@ -628,8 +683,19 @@ struct Checker {
     raw_deref: Option<(usize, usize)>,
     /// Type of every named function (and `Type::name` function), for use as a value.
     fn_types: HashMap<String, Ty>,
-    /// Local variables of enclosing functions, inside a lambda.
-    outer_names: HashSet<String>,
+    /// The variables from outside for the body of the lambda checked next, with
+    /// their number there.
+    outer_captures: Vec<(Var, VarState, usize)>,
+    /// What the body of the lambda being checked does with the variables from outside.
+    captured: HashMap<usize, closures::CaptureUse>,
+    /// The lambda being checked returns a borrow of what it uses from outside.
+    closure_lends: Option<Span>,
+    /// What the closure called now borrows, when its result may borrow it.
+    callee_carried: Option<Vec<Origin>>,
+    /// The types of closures by the span of the lambda.
+    closures: HashMap<(usize, usize), Type>,
+    /// The type arguments of the `impl` of the method called now, for its bounds.
+    outer_env: Option<generics::Env>,
     scopes: Vec<HashMap<String, usize>>,
     vars: Vec<Var>,
     /// Ownership state of every variable, indexed like `vars`.
@@ -658,6 +724,8 @@ struct Checker {
     field_contents: HashSet<(usize, usize)>,
     /// Lifetime mistakes already reported (generic code is checked once per use).
     lt_reported: HashSet<(usize, usize)>,
+    /// The next call has a receiver whose borrow for changing starts after its arguments.
+    two_phase: bool,
     /// The parameters that lend something to the function: bit and name.
     lenders: Vec<(u64, String)>,
     /// What the result of a call borrows when it may hold borrowed text (by span of the call).
@@ -1015,7 +1083,12 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         raw_place: false,
         raw_deref: None,
         fn_types: HashMap::new(),
-        outer_names: HashSet::new(),
+        outer_captures: Vec::new(),
+        captured: HashMap::new(),
+        closure_lends: None,
+        callee_carried: None,
+        closures: HashMap::new(),
+        outer_env: None,
         scopes: Vec::new(),
         vars: Vec::new(),
         states: Vec::new(),
@@ -1032,6 +1105,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         call_key: None,
         field_contents: HashSet::new(),
         lt_reported: HashSet::new(),
+        two_phase: false,
         lenders: Vec::new(),
         call_carried: HashMap::new(),
         lent_carried: HashMap::new(),
@@ -1268,6 +1342,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             variant_hints: c.variant_hints,
             struct_targs: c.struct_targs,
             moves: c.moves,
+            closures: c.closures.into_iter().map(|(k, t)| (k, ClosureInfo::new(t))).collect(),
             global_order,
             counts: c.counts,
             ptr_slices: c.ptr_slices,
@@ -1381,8 +1456,8 @@ fn expr_uses(e: &Expr, live: &mut Live) {
                 expr_uses(&a.0, live);
             }
         }
-        // A lambda cannot use local variables of the surrounding function.
-        Expr::Lambda(_) | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+        Expr::Lambda(f) => live.extend(closures::free_vars(f).into_iter().map(|n| n.0)),
+        Expr::Path { .. } | Expr::GenericFn { .. } => {}
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => {}
     }
 }
@@ -1758,13 +1833,21 @@ pub(crate) fn carries_borrow(t: Type) -> bool {
 /// A struct or enum with such a field (or data) borrows too, like a Rust
 /// type with a lifetime parameter, but without writing it.
 fn carries_borrow_in(t: Type, seen: &mut Vec<Type>) -> bool {
-    holds_in(t, seen, &|t| matches!(t, Type::Str | Type::Borrow(_) | Type::Ref(_)))
+    holds_in(t, seen, &|t| match t {
+        Type::Str | Type::Borrow(_) | Type::Ref(_) => true,
+        Type::Closure(id) => crate::types::closure(id).captures.iter().any(|c| c.mode != crate::types::Capture::Value || c.ty.is_ref()),
+        _ => false,
+    })
 }
 
 /// Whether a value of `t` keeps a borrow for changing (`'a mut Player p;`),
 /// which cannot be copied (like Rust's `&mut T`).
 fn keeps_mut_borrow(t: Type) -> bool {
-    holds_in(t, &mut Vec::new(), &|t| matches!(t, Type::Borrow(b) if crate::types::borrow_info(b).1) || matches!(t.amp(), Some((_, true))))
+    holds_in(t, &mut Vec::new(), &|t| match t {
+        Type::Borrow(b) => crate::types::borrow_info(b).1,
+        Type::Closure(id) => crate::types::closure(id).captures.iter().any(|c| c.mode == crate::types::Capture::Mut || c.ty.reference == RefKind::Mut),
+        t => matches!(t.amp(), Some((_, true))),
+    })
 }
 
 /// Whether `t` is, or holds, the type `part`.
@@ -1780,6 +1863,7 @@ fn holds_in(t: Type, seen: &mut Vec<Type>, leaf: &dyn Fn(Type) -> bool) -> bool 
     let carries_borrow_in = |t: Type, seen: &mut Vec<Type>| holds_in(t, seen, leaf);
     match t {
         t if leaf(t) => true,
+        Type::Closure(id) => crate::types::closure(id).captures.into_iter().any(|c| c.mode == crate::types::Capture::Value && !c.ty.is_ref() && carries_borrow_in(c.ty.base, seen)),
         Type::Tuple(id) => tuple_elems(id).into_iter().any(|x| carries_borrow_in(x, seen)),
         Type::Array(_) | Type::Slice(_) => t.elem().is_some_and(|e| carries_borrow_in(e, seen)),
         Type::Result(id) => {
@@ -3559,6 +3643,7 @@ impl Checker {
         self.live.clear();
         live_block(&f.body, Live::new(), &mut self.live, None);
         self.enter_globals();
+        self.enter_captures();
         self.ret_ty = ret;
         let params_copy = params.clone();
 
@@ -3633,6 +3718,10 @@ impl Checker {
         }
         // What a borrowed parameter holds lives at least as long as the borrow.
         self.ret_source |= (self.ret_source & !CONTENTS_MASK) << 32;
+        if !self.captured.is_empty() {
+            // A lambda may also return what the variables it uses lend.
+            self.ret_source |= CLOSURE_BIT | CLOSURE_BIT << 32;
+        }
         self.lenders = lenders;
         let returns = self.check_block(&f.body);
         if f.panic_handler && (!returns || block_has_return(&f.body)) {
@@ -3776,23 +3865,32 @@ impl Checker {
         now != old
     }
 
-    /// Ends borrows whose holder is never used again.
+    /// Ends borrows whose holder is never used again. The clean-up of a holder
+    /// with `Drop` is a use too (at the end of its block).
     fn expire_loans(&mut self, span: &Span) {
         let Some(live) = self.live.get(&(span.start, span.end)) else {
             return;
         };
         let vars = &self.vars;
-        self.loans.retain(|l| match l.holder {
-            None => true,
-            Some(h) => live.contains(&vars[h].name),
-        });
+        let keep: HashSet<usize> = self
+            .loans
+            .iter()
+            .filter(|l| match l.holder {
+                None => true,
+                Some(h) => live.contains(&vars[h].name) || self.drop_uses(l),
+            })
+            .map(|l| l.id)
+            .collect();
+        self.loans.retain(|l| keep.contains(&l.id));
     }
 
     fn add_loan(&mut self, target: usize, mutable: bool, holder: Option<usize>, span: Span, reborrow: bool) {
         let id = self.next_loan;
         self.next_loan += 1;
+        let dropped = holder.is_some_and(|h| !self.vars[h].ty.is_ref() && self.drop_reads(self.vars[h].ty.base));
         self.loans.push(Loan {
             id,
+            dropped,
             target,
             mutable,
             holder,
@@ -4007,10 +4105,7 @@ impl Checker {
 
     /// Reports an unknown variable, with a hint for lambdas.
     fn missing_var(&mut self, name: &str, span: &Span) {
-        if self.outer_names.contains(name) {
-            self.err(span, format!("a lambda cannot use `{name}` from the surrounding function"))
-                .help("pass it as a parameter; capturing variables (closures) is not supported yet");
-        } else if self.fn_types.contains_key(name) {
+        if self.fn_types.contains_key(name) {
             self.err(span, format!("`{name}` is a function, not a variable"));
         } else if name == "this" {
             self.err(span, "`this` can only be used in methods that take `this`");
@@ -4025,6 +4120,7 @@ impl Checker {
 
     /// Checks a direct use of variable `id` against active borrows.
     fn access(&mut self, id: usize, kind: Access, span: &Span) {
+        self.note_capture(id, kind, span);
         if matches!(kind, Access::Borrow | Access::BorrowMut)
             && self.vars[id].global == Some(GlobalKind::Mut)
             && !self.errors.iter().any(|d| d.span.start < span.end && span.start < d.span.end && d.msg.starts_with("cannot borrow the `static mut`"))
@@ -4071,6 +4167,7 @@ impl Checker {
             };
             let holder = loan.holder.map(|h| self.vars[h].name.clone());
             let help = match holder {
+                Some(h) if loan.dropped => format!("`{h}` still uses it, at the latest when it is cleaned up (`Drop`) at the end of its block; end it first with `drop(own {h});` or put it in a block of its own"),
                 Some(h) => format!("`{h}` still uses it later; finish using `{h}` first"),
                 None => "it is already passed to this call".to_string(),
             };
@@ -4092,7 +4189,11 @@ impl Checker {
                 let e = self.err(span, format!("`{name}` was given away and cannot be used any more"))
                     .label("used here")
                     .note(at, "given away here");
-                if !no_copy {
+                if let Type::Closure(c) = t {
+                    if crate::types::closure(c).kind == 2 {
+                        e.help(format!("`{name}` gives away a value it uses, so it can be called only once"));
+                    }
+                } else if !no_copy {
                     e.help(format!("to keep `{name}`, give away a copy instead: `own {name}.copy()`"));
                 }
                 false
@@ -4945,23 +5046,7 @@ impl Checker {
                 returns = true;
             }
         }
-        let scope = self.scopes.pop().unwrap();
-        let ended: HashSet<usize> = scope.values().copied().collect();
-        self.loans
-            .retain(|l| !l.holder.is_some_and(|h| ended.contains(&h)));
-        // A variable outside the block that borrows one of the block's own
-        // variables cannot be used any more (`t = s;` with `s` declared inside).
-        let dangling: Vec<(usize, usize)> = self
-            .loans
-            .iter()
-            // A borrow of a borrow only keeps that variable from being used meanwhile.
-            .filter(|l| ended.contains(&l.target) && !l.reborrow && !self.vars[l.target].ty.is_ref())
-            .filter_map(|l| l.holder.map(|h| (h, l.target)))
-            .collect();
-        for (h, target) in dangling {
-            self.states[h] = VarState::Dangling(self.vars[target].name.clone(), self.vars[target].decl.clone());
-        }
-        self.loans.retain(|l| !ended.contains(&l.target));
+        self.leave_scope();
         returns
     }
 
@@ -5127,9 +5212,7 @@ impl Checker {
                     }
                 }
                 let ends = self.check_loop(cond.as_ref(), body, step, false, None);
-                let scope = self.scopes.pop().unwrap();
-                let ended: HashSet<usize> = scope.values().copied().collect();
-                self.loans.retain(|l| !l.holder.is_some_and(|h| ended.contains(&h)));
+                self.leave_scope();
                 ends
             }
 
@@ -5237,8 +5320,12 @@ impl Checker {
                 }
                 // Borrows held by variables of the body end when the body is left.
                 let body_vars = self.loops.last().unwrap().body_vars;
-                let mut snap = self.snapshot();
-                snap.loans.retain(|l| !l.holder.is_some_and(|h| h >= body_vars));
+                self.check_clean_up(&|v| v >= body_vars);
+                let here = self.snapshot();
+                self.loans.retain(|l| !l.holder.is_some_and(|h| h >= body_vars));
+                self.end_targets(&|v| v >= body_vars);
+                let snap = self.snapshot();
+                self.restore(&here);
                 let ctx = self.loops.last_mut().unwrap();
                 let slot = if is_break { ctx.breaks.take() } else { ctx.continues.take() };
                 let merged = match slot {
@@ -5299,6 +5386,7 @@ impl Checker {
                     }
                 }
                 self.take_origins();
+                self.check_clean_up(&|_| true);
                 true
             }
 
@@ -5944,9 +6032,7 @@ impl Checker {
             }
             let ends = self.check_block(body);
             if each.is_some() {
-                let scope = self.scopes.pop().unwrap();
-                let ended: HashSet<usize> = scope.values().copied().collect();
-                self.loans.retain(|l| !l.holder.is_some_and(|h| ended.contains(&h)));
+                self.leave_scope();
             }
             let ctx = self.loops.pop().unwrap();
 
@@ -6309,9 +6395,7 @@ impl Checker {
                 }
             }
             let returns = self.check_block(&arm.body);
-            let scope = self.scopes.pop().unwrap();
-            let ended: HashSet<usize> = scope.values().copied().collect();
-            self.loans.retain(|l| !l.holder.is_some_and(|h| ended.contains(&h)));
+            self.leave_scope();
             if !returns {
                 ends.push(self.snapshot());
             }
@@ -6516,9 +6600,7 @@ impl Checker {
                 }
             }
             let returns = self.check_block(&arm.body);
-            let scope = self.scopes.pop().unwrap();
-            let ended: HashSet<usize> = scope.values().copied().collect();
-            self.loans.retain(|l| !l.holder.is_some_and(|h| ended.contains(&h)));
+            self.leave_scope();
             if !returns {
                 ends.push(self.snapshot());
             }
@@ -6828,6 +6910,9 @@ impl Checker {
                     if self.vars[*target].global.is_some() {
                         continue;
                     }
+                    if self.returns_captured(*target, keeps_mut_borrow(ret.base), &v.1) {
+                        continue;
+                    }
                     let text = ret.base.to_string().contains("string") || ret.base == Type::Str;
                     let what = if text { "text borrowed from" } else { "a borrow of" };
                     let help = if text {
@@ -6845,6 +6930,9 @@ impl Checker {
                     return;
                 }
                 Origin::Param(bits) => {
+                    if !self.captured.is_empty() && bits & (CLOSURE_BIT | CLOSURE_BIT << 32) != 0 {
+                        self.returns_closure_part(keeps_mut_borrow(ret.base), "what it uses from outside", &v.1);
+                    }
                     self.param_source_check(*bits, v, ret);
                 }
             }
@@ -7062,6 +7150,9 @@ impl Checker {
                 continue;
             }
             if let Origin::Param(bits) = &o {
+                if !self.captured.is_empty() && bits & (CLOSURE_BIT | CLOSURE_BIT << 32) != 0 {
+                    self.returns_closure_part(ret.reference == RefKind::Mut, "what it uses from outside", &v.1);
+                }
                 self.param_source_check(*bits, v, ret);
                 continue;
             }
@@ -7075,6 +7166,9 @@ impl Checker {
                 let name = self.vars[target].name.clone();
                 if self.vars[target].global == Some(GlobalKind::Static) {
                     // An unchanging `static` lives for the whole program (Rust `&'static`).
+                    continue;
+                }
+                if self.returns_captured(target, ret.reference == RefKind::Mut, &v.1) {
                     continue;
                 }
                 if self.vars[target].global.is_some() {
@@ -7161,8 +7255,16 @@ impl Checker {
                     .note(decl, "declared here")
                     .help(help);
             }
-            // A `mut` parameter is the caller's value: `=` replaces it there.
-            Some(Mode::Mut) => {
+            // A borrow from outside of a lambda points where it does there.
+            _ if self.captured.contains_key(&id) && ty.is_ref() && self.vars[id].param != Some(Mode::Mut) => {
+                self.check_expr(value, None, Ctx::Read);
+                self.err(&name.1, format!("a lambda cannot point `{n}`, a borrow from outside, to something else"))
+                    .note(decl, "declared here")
+                    .help("change the value it borrows, or point it elsewhere outside of the lambda");
+            }
+            // A `mut` parameter is the caller's value: `=` replaces it there. So does a
+            // variable from outside of a lambda, whose place is there.
+            _ if self.vars[id].param == Some(Mode::Mut) || (self.captured.contains_key(&id) && self.vars[id].mutable) => {
                 // `out = &local;` for a `mut *mut T out` parameter: the caller would get the
                 // address of a variable that is gone when the function returns.
                 if let (Type::Ptr(_), Expr::AddrOf { inner, .. }) = (base.base, &value.0) {
@@ -7360,6 +7462,15 @@ impl Checker {
     /// value the function only borrowed (a parameter, `this`, a borrow) cannot
     /// keep something borrowed here: it would outlive it.
     fn store_borrowed(&mut self, root: usize, origins: Vec<Origin>, place: &str, value: &Spanned<Expr>) {
+        if self.captured.contains_key(&root) {
+            if !origins.is_empty() {
+                let name = self.vars[root].name.clone();
+                self.err(&value.1, format!("a lambda cannot store something borrowed in `{place}`: `{name}` comes from outside, and the borrow may end before it"))
+                    .label("borrowed")
+                    .help("store text that lives for the whole program (a literal or `const`), or a new value such as a `String`");
+            }
+            return;
+        }
         let own_bits = self.vars[root].param_bits;
         // What the value already holds may be stored back into it.
         let own_bits = own_bits | (own_bits << 32);
@@ -7589,6 +7700,13 @@ impl Checker {
                 (Type::Func(a), Type::Func(b)) if !crate::types::fn_is_c(a) && crate::types::fn_is_c(b) => {
                     "this is a C function (`extern \"C\"`); the place needs a Flint function: change its type to `extern \"C\" ...`, or wrap the call in a Flint function".to_string()
                 }
+                (Type::Func(_), Type::Closure(id)) => {
+                    let names: Vec<String> = crate::types::closure(id).captures.iter().map(|c| format!("`{}`", c.name)).collect();
+                    format!("this lambda uses {} from outside, so it is not a plain function; a function that takes any function is declared with `<F>` and `where F : {}`", names.join(", "), expected.base.to_string().replacen(" fn(", " Fn(", 1))
+                }
+                (Type::Closure(_), Type::Closure(_) | Type::Func(_)) => {
+                    "every lambda that uses variables from outside has a type of its own, also when the parameters and the result are the same".to_string()
+                }
                 (Type::Array(_), Type::Array(_)) => {
                     "lengths are written in index order: `i32[2][3]` is 2 rows of 3 values, made by `[0; 2, 3]` or `[[0; 3]; 2]`".to_string()
                 }
@@ -7778,7 +7896,7 @@ impl Checker {
                     (t, Vec::new())
                 }
             },
-            Expr::Lambda(f) => self.lambda(f),
+            Expr::Lambda(f) => self.lambda(f, span),
             Expr::Array(items) => self.array_lit(items, expected, ctx, span),
             Expr::ArrayRepeat { value, counts } => self.array_repeat(value, counts, expected),
             Expr::Index { base, index } => {
@@ -8340,6 +8458,8 @@ impl Checker {
     /// `try value` – the value of an `Ok`; an `Err` is returned to the caller at once.
     fn try_expr(&mut self, inner: &Spanned<Expr>) -> (Ty, Vec<Origin>) {
         let t = self.consume(inner, "`try`");
+        // `try` may return from the function here.
+        self.check_clean_up(&|_| true);
         if let Some(value) = self.option_inner(t.base) {
             // `try` on an `Option`: the value of `Some`; `None` is returned from the function.
             let ret = self.ret_ty;
@@ -9274,55 +9394,6 @@ impl Checker {
         (t, origins)
     }
 
-    fn lambda(&mut self, f: &Func) -> (Ty, Vec<Origin>) {
-        let (params, ret) = self.resolve_signature(f);
-        if ret.is_unknown() || params.iter().any(|p| p.is_unknown()) {
-            return unknown();
-        }
-        if ret.is_ref() && !params.iter().any(|p| p.is_ref()) {
-            self.err(&f.ret.1, "without `own` a lambda returns a borrow, so it needs a borrowed parameter")
-                .help(format!("write `own {} fn(...)` to return a new value", ret.base));
-            return unknown();
-        }
-        let t = Ty::value(intern_fn(params.clone(), ret));
-
-        // Check the body as a separate function. Variables of the surrounding
-        // function are not visible (no closures yet).
-        let saved_outer = self.outer_names.clone();
-        for scope in &self.scopes {
-            // Globals stay visible inside the lambda.
-            let locals = scope.keys().filter(|n| !self.global_ids.contains_key(*n));
-            self.outer_names.extend(locals.cloned());
-        }
-        let saved_scopes = std::mem::take(&mut self.scopes);
-        let saved_vars = std::mem::take(&mut self.vars);
-        let saved_states = std::mem::take(&mut self.states);
-        let saved_loans = std::mem::take(&mut self.loans);
-        let saved_live = std::mem::take(&mut self.live);
-        let saved_ret = self.ret_ty;
-        let saved_source = (self.ret_source, std::mem::take(&mut self.lenders));
-        let saved_named = self.ret_named.take();
-        let saved_loops = std::mem::take(&mut self.loops);
-        let saved_dollar = std::mem::take(&mut self.dollar);
-
-        self.lambda_depth += 1;
-        self.run_body(f, None, params, ret);
-        self.lambda_depth -= 1;
-
-        self.dollar = saved_dollar;
-        self.loops = saved_loops;
-        self.scopes = saved_scopes;
-        self.vars = saved_vars;
-        self.states = saved_states;
-        self.loans = saved_loans;
-        self.live = saved_live;
-        self.ret_ty = saved_ret;
-        (self.ret_source, self.lenders) = saved_source;
-        self.ret_named = saved_named;
-        self.outer_names = saved_outer;
-        (t, Vec::new())
-    }
-
     fn field_access(
         &mut self,
         whole: &Spanned<Expr>,
@@ -9754,6 +9825,8 @@ impl Checker {
         let mut b = recv_ty.base;
         // A method of the program's own (`impl`) wins over a built-in one.
         // (also a method of a generic trait, named after the impl's arguments: `asRef[u8[]]`)
+        // An array is lent as a slice without a call, unlike a wrapper through `derefMut`.
+        let as_slice = matches!(b, Type::Array(_));
         let mut own_method = self.method_at(b, &method.0).is_some() || !self.method_variants(b, &method.0).is_empty();
         // A method of the value inside a wrapper (`b.heal(5)` on a `Box<Player>`).
         // or of the slice of an array (`arr.first()`).
@@ -9928,7 +10001,7 @@ impl Checker {
             };
             // A field holding a function: `button.on_click()`.
             if let Some(ft) = self.field_ty(sid, &method.0) {
-                if matches!(ft.base, Type::Func(_)) {
+                if matches!(ft.base, Type::Func(_)) || self.callable(ft.base).is_some() {
                     if crate::defs::enabled() {
                         crate::defs::record(&method.1, crate::defs::Target::Field(self.base_struct_name(sid), method.0.clone()));
                     }
@@ -9936,6 +10009,12 @@ impl Checker {
                     self.take_origins();
                     self.const_call(None, span, "");
                     let what = format!("`{}`", method.0);
+                    if let (Type::Closure(_) | Type::Param(_), Some((kind, sig))) = (ft.base, self.callable(ft.base)) {
+                        let field = (Expr::Field { base: Box::new(recv.clone()), field: method.clone() }, recv.1.start..method.1.end);
+                        let lent = self.call_closure(&field, ft.base, kind);
+                        self.set_call_effects(None);
+                        return self.call_with(Ty::value(sig), args, span, what, lent);
+                    }
                     return self.call_with(ft, args, span, what, Vec::new());
                 }
             }
@@ -9982,6 +10061,10 @@ impl Checker {
         let own_gp = if packed.is_some() { None } else { own_gp };
         if let Some(gp) = own_gp {
             let what = format!("method `{}`", method.0);
+            if let Some((key, targs)) = sid.and_then(|t| self.method_at(t, &method.0)) {
+                let info = self.method_impl.get(&(key, method.0.clone())).and_then(|&i| self.impl_infos.get(i).cloned().flatten());
+                self.outer_env = info.map(|i| Self::env_of(&i.params, &targs));
+            }
             let Some(mut env) = self.infer_generic_env(&gp, &sig.params, sig.ret, args, span, None, &what, &method.0) else {
                 self.check_args_read(args);
                 return unknown();
@@ -10037,6 +10120,9 @@ impl Checker {
         let m = method.0.clone();
 
         let mut recv_origins = Vec::new();
+        // The arguments may still read a receiver that is lent for changing (two_phase.rs).
+        let direct = as_slice || !self.derefs.contains_key(&(method.1.start, method.1.end));
+        let mut two_phase = false;
         if matches!(receiver, Some(Mode::Read | Mode::Mut)) {
             // For the result: it may borrow from `this` (Rust's lifetime elision).
             self.call_recv.insert((span.start, span.end), (recv.clone(), b, span.clone(), receiver == Some(Mode::Mut)));
@@ -10109,6 +10195,7 @@ impl Checker {
                             return unknown();
                         }
                         recv_origins = self.ref_borrow(recv, t, true, &recv.1).1;
+                        self.two_phase = direct && self.plain_receiver(recv);
                         return self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, ret, recv_origins);
                     }
                     return self.call_with(fn_ty, args, span, what, Vec::new());
@@ -10153,6 +10240,7 @@ impl Checker {
                 }
                 self.unaligned(info.packed, info.ty.base, &recv.1, &format!("lend `{text}` to `{m}` for changing"));
                 self.access(info.root, Access::BorrowMut, &recv.1);
+                two_phase = direct && self.plain_receiver(recv);
                 if self.vars[info.root].ty.reference == RefKind::Mut {
                     recv_origins = Self::with_mutability(self.origins_of(info.root), true);
                     recv_origins.push(Origin::Local {
@@ -10236,6 +10324,7 @@ impl Checker {
                 }
             }
         }
+        self.two_phase = two_phase;
         self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, ret, recv_origins)
     }
 
@@ -10342,7 +10431,7 @@ impl Checker {
         } else if !printable(t.base) && matches!(t.base, Type::Enum(_)) {
             self.err(span, format!("cannot {verb} `{t}`: a variant holds a struct or a function (yet)"))
                 .help("read the data with `match` and use its parts");
-        } else if matches!(t.base, Type::Func(_)) {
+        } else if matches!(t.base, Type::Func(_) | Type::Closure(_)) {
             self.err(span, format!("cannot {verb} a function"));
         } else if matches!(t.base, Type::Struct(_)) && !printable(t.base) {
             let header = match t.base {
@@ -10960,6 +11049,11 @@ impl Checker {
         if !ft.is_unknown() {
             self.const_call(key.as_deref(), span, &what);
         }
+        if let (Type::Closure(_) | Type::Param(_), Some((kind, sig))) = (ft.base, self.callable(ft.base)) {
+            let lent = self.call_closure(callee, ft.base, kind);
+            self.set_call_effects(None);
+            return self.call_with(Ty::value(sig), args, span, what, lent);
+        }
         self.set_call_effects(key);
         self.variadic_call = matches!(&callee.0, Expr::Var(n) if self.c_variadic.contains(n) && self.lookup(n).is_none());
         self.call_with(ft, args, span, what, Vec::new())
@@ -11012,6 +11106,12 @@ impl Checker {
         let t = text.clone().unwrap_or_default();
         match p.reference {
             RefKind::Mut => {
+                if self.callable(p.base).is_some() && self.is_new_fn(a) {
+                    // `each(items, void fn(i32 x) => { sum += x; })`: a new function has no
+                    // name to be marked; it lives for the call.
+                    self.check_expr_expect(a, base, Ctx::Own);
+                    return self.take_origins();
+                }
                 if !matches!(a.0, Expr::MutRef(_) | Expr::MutOf(_) | Expr::Legacy { .. } | Expr::Slice { mutable: true, .. }) {
                     match &text {
                         Some(t) if !matches!(a.0, Expr::Own(_)) => {
@@ -11149,6 +11249,7 @@ impl Checker {
         recv_origins: Vec<Origin>,
     ) -> (Ty, Vec<Origin>) {
         let effects = self.call_effects.take();
+        let callee_carried = self.callee_carried.take().unwrap_or_default();
         let tie = self.call_key.take().and_then(|k| self.ties.get(&k).cloned());
         let call_recv = self.call_recv.remove(&(span.start, span.end));
         let deref_recv = self.deref_recv.remove(&(span.start, span.end));
@@ -11169,8 +11270,11 @@ impl Checker {
             Type::Func(id) => id,
             _ => {
                 if !ft.is_unknown() {
-                    self.err(span, format!("this is not a function, it has type `{ft}`"))
-                        .label("cannot be called");
+                    let e = self.err(span, format!("this is not a function, it has type `{ft}`"));
+                    e.label("cannot be called");
+                    if matches!(ft.base, Type::Param(_)) {
+                        e.help(format!("say how it can be called: `where {ft} : bool Fn(i32)` (also `FnMut`, `FnOnce`)"));
+                    }
                 }
                 self.check_args_read(args);
                 return unknown();
@@ -11194,7 +11298,13 @@ impl Checker {
 
         // Borrows made for `this` and the arguments last only for the call.
         let first_temp = self.next_loan;
-        self.lend_temporarily(&recv_origins);
+        let two_phase = std::mem::take(&mut self.two_phase).then(|| recv_origins.clone());
+        match &two_phase {
+            // Only reserved until the arguments are evaluated: they may still read it.
+            Some(o) => self.lend_temporarily(&Self::with_mutability(o.clone(), false)),
+            None => self.lend_temporarily(&recv_origins),
+        }
+        let reserved = first_temp..self.next_loan;
         // What the result borrows, like Rust's lifetime elision: what `this`
         // borrows when the method borrows `this`, else what the only argument
         // that lends something borrows, else nothing (the function may then
@@ -11214,7 +11324,7 @@ impl Checker {
         let mut stored: Vec<Origin> = Vec::new();
         for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
             let origins = self.check_arg(a, *p, &what);
-            if p.reference == RefKind::Mut && carries_borrow(p.base) {
+            if p.reference == RefKind::Mut && carries_borrow(p.base) && self.callable(p.base).is_none() {
                 changed.push((p.base, self.changed_roots(a, &origins), Some(i)));
                 if self.behind_ref(&strip_marker(a).0) {
                     behind.insert(Some(i));
@@ -11253,6 +11363,9 @@ impl Checker {
                 arg_lent.push(Vec::new());
             }
         }
+        if let Some(o) = two_phase {
+            self.activate(reserved, &o);
+        }
         // `list.push(own tok)`: `list` now also borrows what `tok` borrows
         // (like a Rust `Vec<Token<'a>>`, whose lifetime is shared by its values).
         for (t, roots, arg) in &changed {
@@ -11279,6 +11392,8 @@ impl Checker {
                 }
             }
         }
+        let mut arg_lent = arg_lent;
+        arg_lent.push(callee_carried);
         let contents_only = self.content_results.remove(&(span.start, span.end));
         let own_kept = self.own_recv_kept.remove(&(span.start, span.end));
         let result_origins = if let Some(tie) = tie {
@@ -11291,7 +11406,7 @@ impl Checker {
                     out.extend(self.carried(r));
                 }
             }
-            for (i, lent) in arg_lent.into_iter().enumerate() {
+            for (i, lent) in arg_lent.into_iter().take(args.len()).enumerate() {
                 if tie.mask & (1u64 << (i + 1).min(31)) != 0 {
                     out.extend(lent);
                 }

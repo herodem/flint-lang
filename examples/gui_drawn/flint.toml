@@ -1,0 +1,12 @@
+[project]
+name = "gui-demo"
+main = "main.fl"
+
+[c]
+# Windows: lib/SDL3.lib and lib/SDL3_ttf.lib (the .dll files lie next to this file).
+# Linux and macOS: SDL3 and SDL3_ttf installed in the system.
+libs = ["SDL3", "SDL3_ttf"]
+libDirs = ["lib"]
+
+[windows]
+console = false

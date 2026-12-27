@@ -344,7 +344,8 @@ fn main() -> ExitCode {
     if let Some((output, release, target)) = build_out {
         let script = config.as_ref().and_then(|c| c.linker_script.clone());
         let flags = config.as_ref().map(|c| c.target_flags.clone()).unwrap_or_default();
-        return native_build(&project, &program, &info, &real, output, release, target, link, script, flags);
+        let no_console = config.as_ref().is_some_and(|c| c.no_console);
+        return native_build(&project, &program, &info, &real, output, release, target, link, script, flags, no_console);
     }
     if modules::NO_STD.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("error: a `#![noStd]` program runs on its chip, not here: build it with `flint build` and put it on the chip (e.g. `espflash flash`)");
@@ -410,7 +411,7 @@ fn run_native(project: &modules::Project, program: &ast::Program, info: &checker
     let build_dir = build_dir(file, release, None);
     let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
     let output = build_dir.join(if cfg!(windows) { format!("{stem}.exe") } else { stem });
-    let opts = native::Options { output: output.clone(), build_dir, clang, release, target: None, link, no_std: false, linker_script: None, target_flags: Vec::new() };
+    let opts = native::Options { output: output.clone(), build_dir, clang, release, target: None, link, no_std: false, linker_script: None, target_flags: Vec::new(), no_console: false };
     match native::build(program, project, info, &opts) {
         Ok(_) => {}
         Err(native::Failure::Program(diags)) => {
@@ -453,8 +454,7 @@ fn run_native(project: &modules::Project, program: &ast::Program, info: &checker
 
 /// `flint build`: compiles the checked program with clang.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn native_build(project: &modules::Project, program: &ast::Program, info: &checker::Info, file: &Path, output: Option<PathBuf>, release: bool, target: Option<String>, link: Vec<String>, linker_script: Option<PathBuf>, target_flags: Vec<String>) -> ExitCode {
+fn native_build(project: &modules::Project, program: &ast::Program, info: &checker::Info, file: &Path, output: Option<PathBuf>, release: bool, target: Option<String>, link: Vec<String>, linker_script: Option<PathBuf>, target_flags: Vec<String>, no_console: bool) -> ExitCode {
     let no_std = modules::NO_STD.load(std::sync::atomic::Ordering::Relaxed);
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
     let windows = match &target {
@@ -479,6 +479,7 @@ fn native_build(project: &modules::Project, program: &ast::Program, info: &check
         no_std,
         linker_script,
         target_flags,
+        no_console,
     };
     match native::build(program, project, info, &opts) {
         Ok(r) => {

@@ -1,0 +1,185 @@
+// SDL3 and SDL3_ttf: the part of the C libraries that `gui.fl` uses.
+//
+// Copied from what `use c "SDL3_ttf/SDL_ttf.h"` makes of the whole headers, so
+// programs need no C headers and are checked quickly.
+
+pub extern "C" struct SDL_Window { }
+pub extern "C" struct SDL_Renderer { }
+pub extern "C" struct SDL_Texture { }
+pub extern "C" struct SDL_Cursor { }
+pub extern "C" struct TTF_Font { }
+pub extern "C" struct TTF_TextEngine { }
+pub extern "C" struct TTF_Text { }
+
+pub extern "C" copy struct SDL_FRect {
+    pub f32 x;
+    pub f32 y;
+    pub f32 w;
+    pub f32 h;
+}
+
+pub extern "C" copy struct SDL_Rect {
+    pub i32 x;
+    pub i32 y;
+    pub i32 w;
+    pub i32 h;
+}
+
+pub extern "C" copy struct SDL_KeyboardEvent {
+    pub i32 type_;
+    pub u32 reserved;
+    pub u64 timestamp;
+    pub u32 windowID;
+    pub u32 which;
+    pub i32 scancode;
+    pub u32 key;
+    pub u16 mod;
+    pub u16 raw;
+    pub bool down;
+    pub bool repeat;
+}
+
+pub extern "C" copy struct SDL_TextInputEvent {
+    pub i32 type_;
+    pub u32 reserved;
+    pub u64 timestamp;
+    pub u32 windowID;
+    pub *const u8 text;
+}
+
+pub extern "C" copy struct SDL_MouseMotionEvent {
+    pub i32 type_;
+    pub u32 reserved;
+    pub u64 timestamp;
+    pub u32 windowID;
+    pub u32 which;
+    pub u32 state;
+    pub f32 x;
+    pub f32 y;
+    pub f32 xrel;
+    pub f32 yrel;
+}
+
+pub extern "C" copy struct SDL_MouseButtonEvent {
+    pub i32 type_;
+    pub u32 reserved;
+    pub u64 timestamp;
+    pub u32 windowID;
+    pub u32 which;
+    pub u8 button;
+    pub bool down;
+    pub u8 clicks;
+    pub u8 padding;
+    pub f32 x;
+    pub f32 y;
+}
+
+pub extern "C" copy union SDL_Event {
+    pub u32 type_;
+    pub SDL_KeyboardEvent key;
+    pub SDL_TextInputEvent text;
+    pub SDL_MouseMotionEvent motion;
+    pub SDL_MouseButtonEvent button;
+    pub u8[128] padding;
+}
+
+pub extern "C" bool fn SDL_Init(u32 flags);
+pub extern "C" void fn SDL_Quit();
+pub extern "C" *const u8 fn SDL_GetError();
+pub extern "C" void fn SDL_free(*mut void mem);
+pub extern "C" u64 fn SDL_GetTicks();
+pub extern "C" i32 fn SDL_GetSystemTheme();
+
+pub extern "C" *mut SDL_Window fn SDL_CreateWindow(*const u8 title, i32 w, i32 h, u64 flags);
+pub extern "C" void fn SDL_DestroyWindow(*mut SDL_Window window);
+pub extern "C" bool fn SDL_ShowWindow(*mut SDL_Window window);
+pub extern "C" bool fn SDL_SetWindowSize(*mut SDL_Window window, i32 w, i32 h);
+pub extern "C" bool fn SDL_SetWindowMinimumSize(*mut SDL_Window window, i32 min_w, i32 min_h);
+pub extern "C" f32 fn SDL_GetWindowDisplayScale(*mut SDL_Window window);
+pub extern "C" f32 fn SDL_GetWindowPixelDensity(*mut SDL_Window window);
+
+pub extern "C" bool fn SDL_PollEvent(*mut SDL_Event event);
+pub extern "C" bool fn SDL_WaitEvent(*mut SDL_Event event);
+pub extern "C" bool fn SDL_WaitEventTimeout(*mut SDL_Event event, i32 timeoutMS);
+pub extern "C" bool fn SDL_CaptureMouse(bool enabled);
+pub extern "C" bool fn SDL_StartTextInput(*mut SDL_Window window);
+pub extern "C" bool fn SDL_StopTextInput(*mut SDL_Window window);
+pub extern "C" bool fn SDL_SetTextInputArea(*mut SDL_Window window, *const SDL_Rect rect, i32 cursor);
+pub extern "C" *mut u8 fn SDL_GetClipboardText();
+pub extern "C" bool fn SDL_SetClipboardText(*const u8 text);
+pub extern "C" *mut SDL_Cursor fn SDL_CreateSystemCursor(i32 id);
+pub extern "C" bool fn SDL_SetCursor(*mut SDL_Cursor cursor);
+pub extern "C" void fn SDL_DestroyCursor(*mut SDL_Cursor cursor);
+
+pub extern "C" *mut SDL_Renderer fn SDL_CreateRenderer(*mut SDL_Window window, *const u8 name);
+pub extern "C" void fn SDL_DestroyRenderer(*mut SDL_Renderer renderer);
+pub extern "C" bool fn SDL_SetRenderVSync(*mut SDL_Renderer renderer, i32 vsync);
+pub extern "C" bool fn SDL_GetRenderOutputSize(*mut SDL_Renderer renderer, *mut i32 w, *mut i32 h);
+pub extern "C" bool fn SDL_SetRenderDrawColor(*mut SDL_Renderer renderer, u8 r, u8 g, u8 b, u8 a);
+pub extern "C" bool fn SDL_RenderClear(*mut SDL_Renderer renderer);
+pub extern "C" bool fn SDL_RenderPresent(*mut SDL_Renderer renderer);
+pub extern "C" bool fn SDL_RenderFillRect(*mut SDL_Renderer renderer, *const SDL_FRect rect);
+pub extern "C" bool fn SDL_SetRenderClipRect(*mut SDL_Renderer renderer, *const SDL_Rect rect);
+
+pub extern "C" *mut SDL_Texture fn SDL_CreateTexture(*mut SDL_Renderer renderer, i32 format, i32 access, i32 w, i32 h);
+pub extern "C" bool fn SDL_UpdateTexture(*mut SDL_Texture texture, *const SDL_Rect rect, *const void pixels, i32 pitch);
+pub extern "C" void fn SDL_DestroyTexture(*mut SDL_Texture texture);
+pub extern "C" bool fn SDL_SetTextureColorMod(*mut SDL_Texture texture, u8 r, u8 g, u8 b);
+pub extern "C" bool fn SDL_SetTextureBlendMode(*mut SDL_Texture texture, u32 blendMode);
+pub extern "C" bool fn SDL_RenderTexture9Grid(*mut SDL_Renderer renderer, *mut SDL_Texture texture, *const SDL_FRect srcrect, f32 left_width, f32 right_width, f32 top_height, f32 bottom_height, f32 scale, *const SDL_FRect dstrect);
+
+pub extern "C" bool fn TTF_Init();
+pub extern "C" void fn TTF_Quit();
+pub extern "C" *mut TTF_Font fn TTF_OpenFont(*const u8 file, f32 ptsize);
+pub extern "C" void fn TTF_CloseFont(*mut TTF_Font font);
+pub extern "C" bool fn TTF_SetFontSize(*mut TTF_Font font, f32 ptsize);
+pub extern "C" i32 fn TTF_GetFontHeight(*const TTF_Font font);
+pub extern "C" *mut TTF_TextEngine fn TTF_CreateRendererTextEngine(*mut SDL_Renderer renderer);
+pub extern "C" void fn TTF_DestroyRendererTextEngine(*mut TTF_TextEngine engine);
+pub extern "C" *mut TTF_Text fn TTF_CreateText(*mut TTF_TextEngine engine, *mut TTF_Font font, *const u8 text, u64 length);
+pub extern "C" void fn TTF_DestroyText(*mut TTF_Text text);
+pub extern "C" bool fn TTF_SetTextColor(*mut TTF_Text text, u8 r, u8 g, u8 b, u8 a);
+pub extern "C" bool fn TTF_DrawRendererText(*mut TTF_Text text, f32 x, f32 y);
+pub extern "C" bool fn TTF_GetStringSize(*mut TTF_Font font, *const u8 text, u64 length, *mut i32 w, *mut i32 h);
+pub extern "C" bool fn TTF_MeasureString(*mut TTF_Font font, *const u8 text, u64 length, i32 max_width, *mut i32 measured_width, *mut u64 measured_length);
+
+pub const u32 SDL_INIT_VIDEO = 32;
+pub const u32 SDL_EVENT_QUIT = 256;
+pub const u32 SDL_EVENT_SYSTEM_THEME_CHANGED = 264;
+pub const u32 SDL_EVENT_WINDOW_FOCUS_LOST = 527;
+pub const u32 SDL_EVENT_WINDOW_MOUSE_LEAVE = 525;
+pub const u32 SDL_EVENT_KEY_DOWN = 768;
+pub const u32 SDL_EVENT_TEXT_INPUT = 771;
+pub const u32 SDL_EVENT_MOUSE_MOTION = 1024;
+pub const u32 SDL_EVENT_MOUSE_BUTTON_DOWN = 1025;
+pub const u32 SDL_EVENT_MOUSE_BUTTON_UP = 1026;
+pub const i32 SDL_SYSTEM_THEME_DARK = 2;
+pub const i32 SDL_SYSTEM_CURSOR_DEFAULT = 0;
+pub const i32 SDL_SYSTEM_CURSOR_TEXT = 1;
+pub const i32 SDL_SYSTEM_CURSOR_POINTER = 11;
+pub const i32 SDL_PIXELFORMAT_RGBA32 = 376840196;
+pub const i32 SDL_TEXTUREACCESS_STATIC = 0;
+pub const u32 SDL_BLENDMODE_BLEND = 1;
+pub const u32 SDLK_BACKSPACE = 8;
+pub const u32 SDLK_TAB = 9;
+pub const u32 SDLK_RETURN = 13;
+pub const u32 SDLK_KP_ENTER = 1073741912;
+pub const u32 SDLK_ESCAPE = 27;
+pub const u32 SDLK_SPACE = 32;
+pub const u32 SDLK_DELETE = 127;
+pub const u32 SDLK_LEFT = 1073741904;
+pub const u32 SDLK_RIGHT = 1073741903;
+pub const u32 SDLK_HOME = 1073741898;
+pub const u32 SDLK_END = 1073741901;
+pub const u32 SDLK_A = 97;
+pub const u32 SDLK_C = 99;
+pub const u32 SDLK_V = 118;
+pub const u32 SDLK_X = 120;
+// Written by hand: in the headers these are casts, which `use c` does not read.
+pub const u64 SDL_WINDOW_HIDDEN = 0x8;
+pub const u64 SDL_WINDOW_RESIZABLE = 0x20;
+pub const u64 SDL_WINDOW_HIGH_PIXEL_DENSITY = 0x2000;
+pub const u16 SDL_KMOD_SHIFT = 0x3;
+pub const u16 SDL_KMOD_CTRL = 0xC0;
+pub const u16 SDL_KMOD_GUI = 0xC00;
+pub const u16 SDL_KMOD_ALT = 0x300;

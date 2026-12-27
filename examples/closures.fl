@@ -1,0 +1,81 @@
+// Closures: lambdas that use variables of the function around them.
+use std::heap::{List, String};
+
+// `F` is anything that can be called with an `i32` and gives a `bool`.
+i32 fn count<F>(i32[] items, F test) where F : bool Fn(i32) {
+    mut n := 0;
+    foreach (x in items) {
+        if (test(x)) { n += 1; }
+    }
+    return n;
+}
+
+// `FnMut`: the closure may change the variables it uses.
+void fn each<F>(i32[] items, mut F action) where F : void FnMut(i32) {
+    foreach (x in items) { action(x); }
+}
+
+// The result type `U` comes from the closure.
+own List<U> fn map<T, U, F>(T[] items, F f) where F : own U Fn(T) {
+    mut out := own List<U>::new();
+    foreach (x in items) { out.push(own f(x)); }
+    return out;
+}
+
+// `FnOnce`: called once, so it may give away what it keeps.
+own String fn once<F>(own F make) where F : own String FnOnce() {
+    return make();
+}
+
+// A closure in a field.
+struct Button<F> where F : void Fn() {
+    string label;
+    F onClick;
+}
+
+impl<F> Button<F> {
+    void fn press(this) {
+        println("[{0}]", this.label);
+        this.onClick();
+    }
+}
+
+bool fn isOdd(i32 x) { return x % 2 != 0; }
+
+void fn main() {
+    items := [5, 11, 20, 3];
+
+    // `limit` is only read, so it is borrowed for reading.
+    limit := 10;
+    isBig := bool fn(i32 x) => x > limit;
+    println("{0} {1}", isBig(5), isBig(12));                          // false true
+    println("{0}", count(items, isBig));                              // 2
+    println("{0}", count(items, bool fn(i32 x) => x <= limit));       // 2
+    println("{0}", count(items, isOdd));                              // 3 (a plain function)
+
+    // `sum` is changed, so it is borrowed for changing.
+    mut sum := 0;
+    each(items, void fn(i32 x) => { sum += x; });
+    println("{0}", sum);                                              // 39
+    mut add := void fn(i32 x) => { sum += x; };
+    add(1);
+    each(items, mut add);
+    println("{0}", sum);                                              // 79
+
+    // `move` takes the variables: `name` belongs to the closure now.
+    name := own String::from("Jan");
+    hello := move void fn() => { println("Hello {0}", name); };
+    hello();                                                          // Hello Jan
+
+    // `text` is given away in the body, so the closure can be called only once.
+    text := own String::from("text");
+    println("{0}", once(own String fn() => text));                    // text
+
+    unit := "kg";
+    foreach (s in own map(items, own String fn(i32 x) => string::format("{0} {1}", x, unit))) {
+        println("{0}", s);                                            // 5 kg, 11 kg, 20 kg, 3 kg
+    }
+
+    save := own Button { label = "Save", onClick = void fn() => { println("saved {0}", sum); } };
+    save.press();                                                     // [Save] saved 79
+}

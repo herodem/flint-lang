@@ -430,6 +430,8 @@ increment(counter);      // CHYBA: `increment` changes this argument, so it must
 show(mut name);          // CHYBA: `show` only reads this argument; `mut` is not needed
 ```
 
+Lambda nebo jméno funkce napsané přímo jako argument je nová hodnota a klíčové slovo nepotřebuje (§8.4).
+
 ### 7.2 Používání vypůjčených hodnot
 
 Vypůjčená hodnota se používá úplně stejně jako vlastněná: `println("{0}", s)`, `s + "!"`, `p.x`, `p.sum()`. Neexistuje operátor dereference ani `->`.
@@ -574,7 +576,16 @@ Lifetimy jsou skryté a odvozují se, jako lifetime elision v Rustu. Platí to p
    println("{0}", view);      // poslední použití view
    text += "!";      // OK
    ```
+   Použití je i úklid hodnoty s `Drop`: co si půjčuje, zůstává vypůjčené, dokud neskončí (§16.7).
 5. Výpůjčka předaná funkci je půjčená jen na dobu volání. Předat stejnou proměnnou dvakrát s `mut` v jednom volání je chyba.
+   Objekt, na kterém se volá metoda s `mut this`, se půjčí ke změně až ve chvíli, kdy metoda začne, tedy po vyhodnocení argumentů (v Rustu „two-phase borrows“). Argumenty ho proto smějí číst:
+   ```
+   list.push(list.len());            // OK
+   player.heal(player.missing());    // OK, i u vlastních typů
+   text.append(text);                // chyba: argument si `text` půjčuje dál
+   add(mut list, list.len());        // chyba: `mut list` se půjčí hned
+   ```
+   Platí to pro objekt dosažitelný bez volání: proměnná, její pole, prvek pole nebo výřezu. `derefMut` obalu (`box.heal(box.hp)`, `list.swap(0, list.len() - 1)`) a `indexMut` nebo prvek typu `List` (`list[0].heal(list.len())`) proběhnou před argumenty, takže tam zůstává chyba jako v Rustu; ulož hodnotu nejdřív do proměnné.
 6. Výpůjčka pole (`v := p.name`, `mut p.pos`) se počítá jako výpůjčka celé struktury.
 7. Výpůjčka z výpůjčky ukazuje na stejná data (`w := v` si půjčí to, co si půjčuje `v`); dokud se `w` používá, `v` je nemůže měnit.
 
@@ -591,11 +602,11 @@ t := own token(src);              // t si půjčuje src
 mut list := own List<Token>::new();
 list.push(own t);                 // teď si src půjčuje i list
 drop(own src);                    // chyba: `src` je vypůjčený
-println("{0}", list.len());                // ... protože list se tu ještě používá
+println("{0}", list.len());                // ... protože ho list pořád drží
 ```
 
 - Hodnota si pamatuje svůj zdroj, ať se do ní text dostal jakkoli: pole v literálu struktury (`own Token { text = src, line = 1 }`), argument uložený přes `mut` (`list.push(...)`, `map.getMut(k).unwrap().push(src)`), `*b = ...` na `Box` nebo `mem::swap(mut a, mut b)`, po kterém si každá z obou půjčuje to, co držela ta druhá. Výsledek metody s `own this` si půjčuje to, co drželo `this`.
-- Dokud se taková hodnota používá, její zdroj nejde měnit ani předat; výpůjčka trvá do posledního použití jako v §7.7.
+- Dokud se taková hodnota používá, její zdroj nejde měnit ani předat; výpůjčka trvá do posledního použití jako v §7.7. `List`, `Box` a jiná hodnota s `Drop` se používá až do svého konce, kdy se uklízí (§16.7), takže její zdroj musí být i deklarovaný před ní.
 - Hodnota nesmí přežít svůj zdroj: ponechat ji po konci bloku, kde zdroj končí, je chyba (`` `t` borrows `s`, which no longer exists ``).
 - Literál, `const` či `static` text žije po celý běh programu, takže hodnota, která drží jen takový text, si nic nepůjčuje.
 - Uložit vypůjčený text do něčeho, co žije déle (pole parametru, globální proměnná), je chyba.
@@ -688,9 +699,63 @@ check := bool fn(i32 x) => { return x > 0; };      // zápis s blokem
 hello := void fn() => { println("ahoj"); };
 ```
 
-Lambda nemůže používat lokální proměnné okolní funkce (zatím bez closure). Volat pojmenované funkce může.
+Lambda může používat i proměnné okolní funkce (§8.4).
 
 V zápisu s blokem je tělo obyčejný blok: každý příkaz končí `;`, i poslední `return` před `}`, a celá deklarace končí `;` za `}`. Chybějící `;` těsně před `}` se hlásí jako `missing ;` (kdekoli v programu, nejen v lambdách).
+
+### 8.4 Closures
+
+Lambda smí používat proměnné okolní funkce. Jako v Rustu si je sama půjčí jen tak silně, jak její tělo potřebuje: ke čtení, k měnění (pak musí být proměnná `mut`), nebo si proměnnou vezme, když ji tělo dává pryč. S **`move`** na začátku si vezme všechny proměnné, které používá (jednoduché hodnoty zkopíruje, výpůjčka zůstane stejnou výpůjčkou):
+
+```
+limit := 10;
+isBig := bool fn(i32 x) => x > limit;          // `limit` je půjčený ke čtení
+mut count := 0;
+mut add := void fn() => { count += 1; };       // `count` je půjčený k měnění
+add();
+name := own String::from("Jan");
+hello := move void fn() => { println("Hello {0}", name); };   // `name` teď patří closure
+```
+
+- Platí běžná pravidla výpůjček (§7): dokud se closure ještě použije, `limit` nejde měnit a `count` nejde použít vůbec; closure nesmí přežít to, co si půjčuje.
+- Closure, která něco mění, musí být při volání v proměnné `mut` (nebo se půjčuje přes `mut add`), jako v Rustu. Volání closure, která něco dává pryč, si vezme i ji samotnou: jde zavolat jen jednou.
+- Co si closure vzala, končí s ní. Kopíruje se jako číslo, když se tak kopíruje všechno, co drží (výpůjčka ke čtení ano, k měnění ne).
+- Každá closure má svůj vlastní typ, který nejde napsat. Nic se nealokuje na haldě a volá se přímo. Lambda, která zvenku nic nepoužívá, zůstává obyčejnou funkcí a hodí se do `bool fn(i32)`; closure ne.
+- `move` není vyhrazené slovo: proměnná nebo funkce se tak dál může jmenovat.
+
+Funkce přijme libovolnou funkci nebo closure přes typový parametr a jeden ze tří traitů, zapsaný jako typ funkce s výsledkem vpředu:
+
+```
+i32 fn count<F>(i32[] items, F test) where F : bool Fn(i32) {
+    mut n := 0;
+    foreach (x in items) { if (test(x)) { n += 1; } }
+    return n;
+}
+void fn each<F>(i32[] items, mut F action) where F : void FnMut(i32) {
+    foreach (x in items) { action(x); }
+}
+own String fn once<F>(own F make) where F : own String FnOnce() { return make(); }
+
+count(items, bool fn(i32 x) => x > limit);
+count(items, isOdd);                              // hodí se i obyčejná funkce
+mut sum := 0;
+each(items, void fn(i32 x) => { sum += x; });     // napsaná na místě: bez značky
+mut addTo := void fn(i32 x) => { sum += x; };
+each(items, mut addTo);                           // closure v proměnné: `mut`, jako každá jiná hodnota
+```
+
+| Trait | Co ho má | Volá se přes |
+|-------|----------|--------------|
+| `Fn` | closures, které jen čtou, a všechny funkce | `F f`, `mut F f`, `own F f` |
+| `FnMut` | i closures, které mění, co používají | `mut F f`, `own F f` (na místě, které je `mut`) |
+| `FnOnce` | každá closure | `own F f`, jednou |
+
+- Které traity closure má, plyne z jejího těla; `Fn` zahrnuje `FnMut` a `FnMut` zahrnuje `FnOnce`. Přes `impl` je implementovat nejde (jako ve stabilním Rustu). Výsledek se označuje jako v typu funkce: `own String Fn(i32)`, `mut T FnMut()`.
+- Z closure se zjistí i typové parametry: `own List<U> fn map<T, U, F>(T[] items, F f) where F : own U Fn(T)`.
+- Lambda nebo jméno funkce napsané přímo jako argument parametru `mut F` / `own F` nemá značku, protože je to nová hodnota; closure v proměnné se značí `mut add` / `own add` jako obvykle.
+- Closure může být v poli struktury: `struct Button<F> where F : void Fn() { F onClick; }`, volá se `button.onClick()`.
+
+Omezení: closure si půjčuje celou proměnnou, ne jen pole, které používá; funkce nemůže vrátit closure, kterou vytvořila, a closures různých typů nemůžou být v jednom seznamu (jejich typ nemá jméno; typ pro „libovolnou closure" je v plánu); balík `args...` v lambdě použít nejde; lambda nemůže uložit něco půjčeného uvnitř do proměnné zvenku.
 
 ---
 
@@ -1702,6 +1767,7 @@ Známé výjimky (k revizi): `Copy` a `Enum` přiděluje kompilátor (`copy stru
 | `Default` | `own Self fn default()` | jazyk nic: generický kód volá `T::default()`, `entry(k).orDefault()` | čísla (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), pole `T[N]` z nich; v std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (prázdné). Vlastní typy ho píšou ručně (zatím bez `derive`). Rozdíly od Rustu: `Option` ho nemá (je vestavěný a zatím nemůže dostat `impl`) a `i32::default()` zatím nejde volat přímo na vestavěném typu (`T::default()` s `T = i32` funguje) |
 | `Enum` | `usize fn index(this)` (`E::count()` je taky `usize`) a `E::count()`, `E::fromIndex(i)` | pořadí varianty (§9.4) | každý enum bez dat; nikdy přes `impl`. Zahrnuje `Copy`, `Equatable`, `Printable` |
 | `Clone` | `own Self fn copy(this)` | `own x.copy()` | každý typ bez `Drop`, jehož části ho mají všechny (čísla, `bool`, ukazatele, n-tice, pole, enumy, struktury); ve std i `Box`, `List`, `String`, `heapless::List` |
+| `Fn`, `FnMut`, `FnOnce` | ve `where` se píše `bool Fn(i32)` | volání: `f(x)` s `where F : bool Fn(i32)` (§8.4) | funkce a lambdy; nikdy přes `impl` |
 | `Drop` | `void fn drop(mut this)` | spustí se samo, když vlastník hodnoty skončí | `Box` a `List` z `std::heap`, `MutexGuard` |
 | `Deref` | `T fn deref(this)` (výpůjčka hodnoty uvnitř) | `.pole` / `.metoda()` dosáhnou na hodnotu uvnitř (automatická dereference), `*b` je ta hodnota | `Box`, `MutexGuard` |
 | `DerefMut` | `mut T fn derefMut(mut this)` (stejné `T`) | změny přes `.pole` / metody s `mut this` / `*b = v`; potřebuje i `Deref` | `Box`, `MutexGuard` |
@@ -1783,6 +1849,21 @@ impl Drop for File {
     void fn drop(mut this) { println("zavírám {0}", this.name); }
 }
 ```
+
+`drop` smí použít to, co si hodnota půjčuje, takže to musí žít déle než ona (v Rustu „drop check“). Platí to pro typ s `Drop`, který drží výpůjčku, a pro všechno, co takovou hodnotu vlastní (struktura, enum, n-tice, pole, closure, `List<Show>`):
+
+```
+struct Show { 'a string text; }
+impl Drop for Show { void fn drop(mut this) { println("{0}", this.text); } }
+
+mut a := own Show { text = "x" };
+s := own String::from("hello");
+a.text = s;                 // chyba: `a` borrows `s`, which ends before `a` is cleaned up
+```
+
+Deklaruj `s` před `a`. Ze stejného důvodu nejde `s` měnit ani předat, dokud `a` žije, i když se `a` už nepoužívá; nejdřív ho ukonči pomocí `drop(own a)` nebo samostatným blokem.
+
+U generického typu se stejně počítá i typový argument, který si něco půjčuje, tedy i u `Box`, `List`, `HashMap` a dalších kolekcí: co drží `List<string>` nebo `List<&i32>`, musí být deklarované před seznamem a zůstává vypůjčené, dokud seznam neskončí. (Vlastní kolekce Rustu jsou tu díky nestabilnímu `#[may_dangle]` mírnější; kolekce napsaná v programu v Rustu se chová jako tady.)
 
 **`Deref` a `DerefMut`: automatická dereference** (jako v Rustu). Typ, který obaluje jednu hodnotu (`Box<T>`, strážce `Mutex`, struktura programu), dovolí používat hodnotu uvnitř přímo přes sebe:
 
@@ -2494,7 +2575,7 @@ foreach (item in l.incoming()) {
 
 - Kompilátor je napsaný v Rustu a používá knihovny `logos` (lexer), `chumsky` (parser), `ariadne` (chybové hlášky) a `clap` (příkazová řádka).
 - Fáze: lexer → načtení modulů (přečte soubory z `use`, dá jménům jejich modul) → parser → checker (jména, typy, měnitelnost, přesuny, výpůjčky) → interpret.
-- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
+- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
 - `flint run` přeloží program do nativního spustitelného souboru (jako `cargo run`, viz 18.1) a spustí ho; `flint run --interp` ho spustí v **interpretu procházejícím strom**. Když chybí clang nebo linker, překlad selže, nebo program používá něco, co nativní překladač ještě neumí, `flint run` vypíše poznámku na stderr a spustí program v interpretu. Přepínače haldy `--heap-stats`/`--heap-limit` vždy používají interpret.
 
 ```
@@ -2633,11 +2714,15 @@ triple = "riscv32-unknown-none-elf"  # cíl pro clang (jako --target)
 flags = ["-march=rv32imc", "-mabi=ilp32"]  # další volby clangu pro procesor
 linkerScript = "esp32c3.ld"   # kam na čipu jde kód a data (-T)
 
+[windows]
+console = false               # `flint build`: program bez okna konzole (jinak true)
+
 [modules]                     # jména modulů, která znamenají soubory
 board = "boards/esp32.fl"     # `use board;` znamená tento soubor
 ```
 
 - `[modules]`: `use board;` / `use board::Led;` načte soubor uvedený u `board` (jako přejmenování závislosti v Cargo.toml), takže stejný program se pro jinou desku sestaví změnou jednoho řádku. Jméno je jménem modulu v programu (`board::Led`). Znamená jeden soubor (bez modulů uvnitř); `std` přejmenovat nejde.
+- `[windows] console = false` je pro programy s vlastními okny (v Rustu `#![windows_subsystem = "windows"]`): Windows jim neotevře konzoli. Co takový program vypíše, pak není vidět, ani hláška při panice. Mění jen `flint build` pro Windows; `flint run` konzoli nechává, takže při vývoji je všechno vidět, a na jiných systémech nedělá nic.
 - Cesty jsou relativní ke složce s `flint.toml`. Přepínače na příkazové řádce se k hodnotám ze souboru přidají.
 - Čte se jen tato část TOML: `[sekce]`, `klíč = "text"`, seznamy `["a", "b"]` (i přes více řádků), komentáře `#`. Neznámá sekce nebo klíč je chyba s číslem řádku, aby se překlep tiše neignoroval.
 - Bez `flint.toml` vše funguje jako dřív (složka projektu je nejbližší složka s `main.fl`).
@@ -2689,7 +2774,7 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 - Ukazatele: `p - q`
 - Interpolace řetězců `$"Skóre: {x}"` (navrženo, nepotvrzeno)
 - Další části standardní knihovny v `std/` (funkce pro text; fronta / kruhový buffer a mapa s pevnou kapacitou); `Set<E>` pro enumy s víc než 64 variantami; líné `iter()` místo dočasného seznamu
-- Closure (lambdy, které zachycují proměnné)
+- Jeden typ pro libovolnou closure (`dyn Fn` z Rustu), např. pro seznam různých closures
 - Generika: generické funkce jako hodnoty, číselné parametry enumů
 - Halda: `Rc` (sdílené vlastnictví), mapa a množina na haldě, `drop(x)` a samostatné bloky `{ }` pro dřívější úklid, volání `mut` metod na prvcích (`list[0].push(1)`)
 - Více vzorů v jedné větvi `match`, `match` jako výraz; později možné zkratky pro `Option` (`T?`, `?.`, `??`)

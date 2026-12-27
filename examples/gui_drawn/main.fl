@@ -1,0 +1,32 @@
+// Zkouška samo malovaného GUI: okno, text, tlačítko a textové pole.
+use gui;
+use std::heap::List;
+
+void fn main() {
+    mut ui := own gui::Ui::new("Flint – malované GUI", 460, 380);
+    mut name := own String::new();
+    mut greeting := own String::from("Napiš jméno a stiskni tlačítko.");
+    mut loud := false;
+    mut saved := own List<String>::new();
+
+    while (ui.frame()) {
+        ui.label("Jméno:");
+        ui.textInput(&mut name);
+        enter := ui.enterPressed();
+        ui.checkbox("Pozdravit nahlas", &mut loud);
+
+        ui.row(void fn(mut gui::Ui ui) => {
+            if (ui.button("Uložit") || enter) {
+                greeting = own string::format("Ahoj, {0}{1}", name, loud ? "!!!" : ".");
+                saved.push(own name.copy());
+                name.clear();
+            }
+            if (ui.button("Smazat vše")) { saved.clear(); }
+            if (ui.button("Konec")) { ui.close(); }
+        });
+
+        ui.space(8.0);
+        ui.label(greeting);
+        foreach (s in saved) { ui.label(s); }
+    }
+}

@@ -785,6 +785,38 @@ fn project_file_gives_main_and_libraries() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("name the main file"));
 }
 
+/// `[windows] console = false`: a Windows program without a console window (the
+/// subsystem in the header of the `.exe`); other systems ignore it.
+#[test]
+fn windows_program_without_a_console() {
+    let main = ("main.fl", "void fn main() { println(\"hi\"); }\n");
+    let dir = project(&[main, ("flint.toml", "[windows]\nconsole = \"no\"\n")]);
+    let flint = |arg: &str| Command::new(env!("CARGO_BIN_EXE_flint")).arg(arg).current_dir(&dir).output().unwrap();
+    let error = |toml: &str| {
+        std::fs::write(dir.join("flint.toml"), toml).unwrap();
+        let out = flint("run");
+        assert_eq!(out.status.code(), Some(2));
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    assert!(error("[windows]\nconsole = \"no\"\n").contains("line 2: `console` must be `true` or `false`"));
+    assert!(error("[windows]\nkonsole = false\n").contains("line 2: unknown key `konsole` in [windows] (known: console)"));
+    if !have_clang() {
+        return;
+    }
+    for (toml, subsystem) in [("", 3), ("[windows]\nconsole = true\n", 3), ("[windows]\nconsole = false\n", 2)] {
+        std::fs::write(dir.join("flint.toml"), format!("[project]\nname = \"app\"\n{toml}")).unwrap();
+        let out = flint("build");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if cfg!(windows) {
+            let exe = std::fs::read(dir.join("app.exe")).unwrap();
+            let pe = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+            assert_eq!(exe[pe + 24 + 68], subsystem);
+        }
+        // `flint run` keeps the console, so what the program prints is seen.
+        assert_eq!(String::from_utf8_lossy(&flint("run").stdout).trim(), "hi");
+    }
+}
+
 #[test]
 fn pointer_casts_read_memory_as_another_type() {
     if !have_clang() {

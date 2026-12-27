@@ -21,9 +21,9 @@ use std::process::Command;
 
 use crate::ast::*;
 use crate::error::{Diag, Span};
-use crate::checker::Info;
+use crate::checker::{Info, Kept};
 use crate::modules::Project;
-use crate::types::{parse_float_literal, parse_int_literal, Type};
+use crate::types::{fn_trait, parse_float_literal, parse_int_literal, Type};
 
 /// Changes whenever the generated code changes, so old caches are not reused.
 #[path = "sync_native.rs"]
@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-70";
+const CODEGEN_VERSION: &str = "flint-native-71";
 
 pub struct Options {
     /// Where the executable goes.
@@ -53,6 +53,8 @@ pub struct Options {
     pub linker_script: Option<PathBuf>,
     /// `flags` of `[target]` in flint.toml: clang options for the CPU (`-march=rv32imc`).
     pub target_flags: Vec<String>,
+    /// `[windows] console = false` in flint.toml: a Windows program without a console window.
+    pub no_console: bool,
 }
 
 impl Options {
@@ -232,6 +234,18 @@ struct GenFn {
     receiver: Option<Mode>,
 }
 
+/// A lambda that uses variables of the function around it. Its value is a struct
+/// with what it keeps, one field for every variable.
+#[derive(Clone)]
+struct ClosureDef {
+    /// The function with its body; the address of the closure is its first argument.
+    symbol: String,
+    sig: Sig,
+    captures: Vec<(String, Ty, Kept)>,
+    /// It is called only once: the call takes what it keeps.
+    once: bool,
+}
+
 const I32: Ty = Ty::Int(32, true);
 const I64: Ty = Ty::Int(64, true);
 const USIZE: Ty = Ty::Int(64, false);
@@ -272,6 +286,8 @@ impl Ty {
 struct Ctx {
     /// Struct name (or instance name `Pair<i32,f64>`) → (`copy struct`, fields in order).
     structs: RefCell<HashMap<String, (bool, Vec<(String, Ty)>)>>,
+    /// The closures by the name of their struct type.
+    closures: RefCell<HashMap<String, ClosureDef>>,
     /// Fields that keep a borrow (`'a Player p;`): stored as the address.
     borrow_fields: HashSet<(String, String)>,
     /// Unions (without type arguments).
@@ -631,6 +647,15 @@ impl Ctx {
     }
 
     /// The fields of a struct (or struct instance).
+    /// How a function value or a closure is called.
+    fn sig_of(&self, t: &Ty) -> Option<Sig> {
+        match t {
+            Ty::Func(ps, r, how, c) => Some(Sig { ret: (**r).clone(), how: *how, params: ps.clone(), c: *c, track: None }),
+            Ty::Struct(n) => self.closures.borrow().get(n).map(|c| c.sig.clone()),
+            _ => None,
+        }
+    }
+
     fn sfields(&self, n: &str) -> Vec<(String, Ty)> {
         self.structs.borrow().get(n).map(|s| s.1.clone()).unwrap_or_default()
     }
@@ -835,8 +860,9 @@ struct ModState {
     instances: BTreeMap<String, (String, Vec<(String, Ty)>)>,
     /// Functions made for types (`#drop.T`, `#copy.T`, `#write.T`): name → (kind, type).
     helpers: BTreeMap<String, (String, Ty)>,
-    /// Lambdas of this module: name → (the function, type arguments of the code around).
-    lambdas: BTreeMap<String, (Func, Vec<(String, Ty)>)>,
+    /// Lambdas of this module: name → (the function, type arguments of the code
+    /// around, the struct type of a closure).
+    lambdas: BTreeMap<String, (Func, Vec<(String, Ty)>, Option<String>)>,
     /// `#[trackCaller]` functions used as values: name → the function in between.
     values: BTreeMap<String, String>,
 }
@@ -1433,6 +1459,36 @@ impl<'a> Gen<'a> {
             self.owned.last_mut().unwrap().push(v.clone());
         }
         v
+    }
+
+    /// The variables a closure uses, in the scope of its body: `%closure` is its address.
+    fn enter_closure(&mut self, name: &str) {
+        let def = self.ctx.closures.borrow()[name].clone();
+        let tl = self.ll(&Ty::Struct(name.to_string()));
+        for (i, (n, t, kept)) in def.captures.iter().enumerate() {
+            let mut at = format!("%c.{i}");
+            let _ = writeln!(self.allocas, "  {at} = getelementptr {tl}, ptr %closure, i32 0, i32 {i}");
+            if kept_by_address(t, *kept) {
+                let _ = writeln!(self.allocas, "  %k.{i} = load ptr, ptr {at}");
+                at = format!("%k.{i}");
+            }
+            let var = if t.is_mem() {
+                let slot = self.alloca_ptr(&format!("v.{}", ll_name(n)));
+                let _ = writeln!(self.allocas, "  store ptr {at}, ptr {slot}");
+                // Called only once: the body cleans up what the closure took.
+                let flag = (def.once && *kept == Kept::Moved && self.ctx.needs_drop(t)).then(|| self.flag_alloca());
+                if let Some(f) = &flag {
+                    let _ = writeln!(self.allocas, "  store i1 true, ptr {f}");
+                }
+                Var { slot, t: t.clone(), by_ref: true, backing: None, flag }
+            } else {
+                Var { slot: at, t: t.clone(), by_ref: false, backing: None, flag: None }
+            };
+            if var.flag.is_some() {
+                self.owned[0].push(var.clone());
+            }
+            self.scopes[0].insert(n.clone(), var);
+        }
     }
 
     /// The address of a variable's value.
@@ -4464,6 +4520,7 @@ impl<'a> Gen<'a> {
                                 unify(self.ctx, &fd.ty.0, vt, &params, &mut env);
                             }
                         }
+                        bind_fn_bounds(self.ctx, &g.wheres, &params, &mut env);
                         let args: Option<Vec<Ty>> = params.iter().map(|p| env.iter().find(|(n, _)| n == p).map(|(_, t)| t.clone())).collect();
                         match args.and_then(|a| self.ctx.instance(&name.0, a)) {
                             Some(t) => t,
@@ -4543,8 +4600,9 @@ impl<'a> Gen<'a> {
             }
             Expr::Call(callee, args) => self.call(callee, args, span, hint),
             Expr::Str(text) => Ok((self.str_const(text), Ty::Str)),
+            Expr::Lambda(f) if self.info.closures.contains_key(&(span.start, span.end)) => self.closure_lit(f, span),
             Expr::Lambda(f) => {
-                let name = format!("#lambda.{}.{}", file_stem(&self.project.files[self.module].module), span.start);
+                let name = self.lambda_name("lambda", span);
                 let sig = match signature(self.ctx, f, None, &self.env) {
                     Ok(s) => s,
                     Err(d) => {
@@ -4552,12 +4610,87 @@ impl<'a> Gen<'a> {
                         return Err(());
                     }
                 };
-                self.st.lambdas.entry(name.clone()).or_insert(((**f).clone(), self.env.clone()));
+                self.st.lambdas.entry(name.clone()).or_insert(((**f).clone(), self.env.clone(), None));
                 Ok((symbol(&name), Self::fn_ty(&sig)))
             }
             Expr::MethodCall { recv, method, args, path } => self.method_call(recv, method, args, *path, span),
             _ => self.fail(span, "this expression"),
         }
+    }
+
+    /// The name of the lambda at `span`: in generic code every instance has its own.
+    fn lambda_name(&self, kind: &str, span: &Span) -> String {
+        let name = format!("#{kind}.{}.{}", file_stem(&self.project.files[self.module].module), span.start);
+        if self.env.is_empty() { name } else { format!("{name}<{}>", self.env.iter().map(|(_, t)| mangle(t)).collect::<Vec<_>>().join(",")) }
+    }
+
+    /// The struct type of the closure written at `span`.
+    fn closure_ty(&self, f: &Func, span: &Span) -> Option<Ty> {
+        let info = self.info.closures.get(&(span.start, span.end))?;
+        let name = self.lambda_name("closure", span);
+        if !self.ctx.has_struct(&name) {
+            let sig = signature(self.ctx, f, None, &self.env).ok()?;
+            let captures: Vec<(String, Ty, Kept)> = info.captures.iter().map(|(n, k)| Some((n.clone(), self.var(n)?.t, *k))).collect::<Option<_>>()?;
+            let fields = captures.iter().map(|(n, t, k)| (n.clone(), if kept_by_address(t, *k) { Ty::Ptr(Box::new(Ty::Int(8, false))) } else { t.clone() })).collect();
+            self.ctx.structs.borrow_mut().insert(name.clone(), (info.copy, fields));
+            let symbol = symbol(&self.lambda_name("lambda", span));
+            self.ctx.closures.borrow_mut().insert(name.clone(), ClosureDef { symbol, sig, captures, once: info.once });
+        }
+        Some(Ty::Struct(name))
+    }
+
+    /// A closure: the addresses of the variables it borrows and the values it takes.
+    fn closure_lit(&mut self, f: &Func, span: &Span) -> R<(String, Ty)> {
+        if let Err(d) = signature(self.ctx, f, None, &self.env) {
+            self.errs.push(d);
+            return Err(());
+        }
+        let Some(t @ Ty::Struct(_)) = self.closure_ty(f, span) else { return self.fail(span, "this lambda") };
+        let Ty::Struct(name) = &t else { unreachable!() };
+        let def = self.ctx.closures.borrow()[name].clone();
+        self.st.lambdas.entry(self.lambda_name("lambda", span)).or_insert((f.clone(), self.env.clone(), Some(name.clone())));
+        let (a, tl) = (self.alloca(&t, "closure"), self.ll(&t));
+        for (i, (n, vt, kept)) in def.captures.iter().enumerate() {
+            let Some(var) = self.var(n) else { return self.fail(span, "this lambda") };
+            let from = self.var_addr(&var);
+            let to = self.tmp();
+            self.emit(&format!("{to} = getelementptr {tl}, ptr {a}, i32 0, i32 {i}"));
+            if kept_by_address(vt, *kept) {
+                self.emit(&format!("store ptr {from}, ptr {to}"));
+                continue;
+            }
+            let v = self.load(&from, vt);
+            self.store(&to, &v, vt);
+            if let (Kept::Moved, Some(flag)) = (kept, &var.flag) {
+                self.emit(&format!("store i1 false, ptr {flag}"));
+            }
+        }
+        self.temp(&a, &t);
+        Ok((a, t))
+    }
+
+    /// Calls a function value (`f`) or a closure (at the address `f`).
+    fn call_value(&mut self, callee: &Span, f: &str, ft: &Ty, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
+        let closure = match ft {
+            Ty::Struct(n) => self.ctx.closures.borrow().get(n).cloned(),
+            _ => None,
+        };
+        let Some(sig) = self.ctx.sig_of(ft) else { return self.fail(span, "this call") };
+        let mut vals = Vec::new();
+        for (a, (m, t)) in args.iter().zip(&sig.params) {
+            vals.push(self.arg(a, *m, t)?);
+        }
+        let Some(c) = closure else { return self.emit_call_to(f, &sig, vals) };
+        vals.insert(0, format!("ptr {f}"));
+        if c.once {
+            self.claim(f, ft);
+        }
+        let r = self.emit_call_to(&c.symbol, &sig, vals)?;
+        // The call took the closure (`FnOnce`), which could be called more often.
+        if !c.once && self.info.moves.contains(&(callee.start, callee.end)) {
+            self.drop_at(f, ft);
+        }
+        Ok(r)
     }
 
     /// The type named in `Type::f()` (a struct or enum that is not generic).
@@ -4599,6 +4732,7 @@ impl<'a> Gen<'a> {
                 unify(self.ctx, &p.ty.0, &t, &g.params, &mut env);
             }
         }
+        bind_fn_bounds(self.ctx, &g.func.wheres, &g.params, &mut env);
         if let Some((pi, pname)) = &pack {
             // `log(1, "a")`: the pack's types are those of the values after the fixed parameters.
             for (i, a) in args.iter().skip(*pi).enumerate() {
@@ -4624,6 +4758,7 @@ impl<'a> Gen<'a> {
                         unify(self.ctx, &p.ty.0, &t, &g.params, &mut env);
                     }
                 }
+                bind_fn_bounds(self.ctx, &g.func.wheres, &g.params, &mut env);
             }
             // A variadic method (`out.format("{0}", x)`): the types of the values of its pack.
             if let Some(p) = g.func.params.last().filter(|p| p.pack) {
@@ -4738,7 +4873,7 @@ impl<'a> Gen<'a> {
     /// The signature of the function a call expression calls.
     fn call_sig(&self, e: &Spanned<Expr>) -> Option<Sig> {
         let (key, env) = match &e.0 {
-            Expr::Call(callee, args) if self.call_target(callee, args).is_none() => return self.static_ty(callee).and_then(|t| Self::sig_of(&t)),
+            Expr::Call(callee, args) if self.call_target(callee, args).is_none() => return self.static_ty(callee).and_then(|t| self.ctx.sig_of(&t)),
             Expr::Call(callee, args) => self.call_target(callee, args)?,
             Expr::MethodCall { recv, method, args, .. } if self.info.builtin_statics.contains_key(&(e.1.start, e.1.end)) => {
                 // `string::format(...)`: a function from an `impl` for a built-in type.
@@ -4751,7 +4886,15 @@ impl<'a> Gen<'a> {
                 let param = &self.info.trait_statics[&(e.1.start, e.1.end)];
                 self.method_target(&self.env.iter().find(|(n, _)| n == param)?.1, &method.0)?
             }
-            Expr::MethodCall { recv, method, path, args } => self.method_target_of(recv, method, *path, args)?,
+            Expr::MethodCall { recv, method, path, args } => match self.method_target_of(recv, method, *path, args) {
+                Some(t) => t,
+                None if !path => {
+                    // A field holding a function.
+                    let Ty::Struct(n) = self.static_ty(recv)? else { return None };
+                    return self.ctx.sig_of(&self.ctx.sfields(&n).into_iter().find(|(f, _)| *f == method.0)?.1);
+                }
+                None => return None,
+            },
             _ => return None,
         };
         self.peek_sig(&key, &env).map(|s| self.lent_sig(s, &e.1))
@@ -4771,6 +4914,7 @@ impl<'a> Gen<'a> {
     fn static_ty(&self, e: &Spanned<Expr>) -> Option<Ty> {
         match &e.0 {
             Expr::Var(n) => self.var(n).map(|v| v.t).or_else(|| self.ctx.fns.get(n).map(Self::fn_ty)),
+            Expr::Lambda(f) if self.info.closures.contains_key(&(e.1.start, e.1.end)) => self.closure_ty(f, &e.1),
             Expr::Lambda(f) => signature(self.ctx, f, None, &self.env).ok().map(|s| Self::fn_ty(&s)),
             Expr::Int(_) | Expr::Float(_) => self.lit_ty(&e.1),
             Expr::Bool(_) => Some(Ty::Bool),
@@ -4838,6 +4982,7 @@ impl<'a> Gen<'a> {
                         unify(self.ctx, &fd.ty.0, &vt, &params, &mut env);
                     }
                 }
+                bind_fn_bounds(self.ctx, &g.wheres, &params, &mut env);
                 let args: Option<Vec<Ty>> = params.iter().map(|p| env.iter().find(|(n, _)| n == p).map(|(_, t)| t.clone())).collect();
                 self.ctx.instance(&name.0, args?)
             }
@@ -4945,6 +5090,7 @@ impl<'a> Gen<'a> {
                 }
             }
             unify(self.ctx, &g.func.ret.0, h, &g.params, &mut env);
+            bind_fn_bounds(self.ctx, &g.func.wheres, &g.params, &mut env);
             g.params.iter().all(|p| env.iter().any(|(n, _)| n == p)).then(|| (n.clone(), env))
         });
         if let Some((key, _)) = &target {
@@ -4957,12 +5103,7 @@ impl<'a> Gen<'a> {
         let Some((key, env)) = target else {
             // A function value: a variable, a field, the result of a call.
             let (f, ft) = self.expr(callee)?;
-            let Some(sig) = Self::sig_of(&ft) else { return self.fail(span, "this call") };
-            let mut vals = Vec::new();
-            for (a, (m, t)) in args.iter().zip(&sig.params) {
-                vals.push(self.arg(a, *m, t)?);
-            }
-            return self.emit_call_to(&f, &sig, vals);
+            return self.call_value(&callee.1, &f, &ft, args, span);
         };
         let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this call") };
         let mut vals = Vec::new();
@@ -5130,17 +5271,11 @@ impl<'a> Gen<'a> {
         }
         if !path && self.deref_steps(&method.1).is_none() {
             if let Some(Ty::Struct(n)) = self.static_ty(recv) {
-                if let Some((_, ft @ Ty::Func(..))) = self.ctx.sfields(&n).into_iter().find(|(f, _)| *f == method.0) {
-                    // `button.onClick()`: a field holding a function.
-                    let (a, t) = self.addr_of(recv)?;
-                    let (fa, _) = self.field_addr(&a, &t, method)?;
-                    let f = self.load(&fa, &ft);
-                    let sig = Self::sig_of(&ft).unwrap();
-                    let mut vals = Vec::new();
-                    for (a, (m, t)) in args.iter().zip(&sig.params) {
-                        vals.push(self.arg(a, *m, t)?);
-                    }
-                    return self.emit_call_to(&f, &sig, vals);
+                if self.ctx.sfields(&n).iter().any(|(f, t)| *f == method.0 && self.ctx.sig_of(t).is_some()) {
+                    // `button.onClick()`: a field holding a function or a closure.
+                    let field = (Expr::Field { base: Box::new(recv.clone()), field: method.clone() }, recv.1.start..method.1.end);
+                    let (f, ft) = self.expr(&field)?;
+                    return self.call_value(&field.1, &f, &ft, args, span);
                 }
             }
         }
@@ -5221,7 +5356,8 @@ impl<'a> Gen<'a> {
             let (addr, _) = match &a.0 {
                 Expr::MutRef(p) => self.place_addr(p)?,
                 Expr::MutOf(_) => self.ret_addr(a)?,
-                _ => return self.fail(&a.1, "this argument"),
+                // A function written in place for `mut F action`.
+                _ => self.addr_of(a)?,
             };
             return Ok(format!("ptr {addr}"));
         }
@@ -5342,13 +5478,6 @@ impl<'a> Gen<'a> {
     /// The type of a function as a value.
     fn fn_ty(sig: &Sig) -> Ty {
         Ty::Func(sig.params.clone(), Box::new(sig.ret.clone()), sig.how, sig.c)
-    }
-
-    fn sig_of(t: &Ty) -> Option<Sig> {
-        match t {
-            Ty::Func(ps, r, how, c) => Some(Sig { ret: (**r).clone(), how: *how, params: ps.clone(), c: *c, track: None }),
-            _ => None,
-        }
     }
 
     /// Calls `target` (`@"fl.f"` or a function value).
@@ -5740,6 +5869,12 @@ fn unify(ctx: &Ctx, te: &TypeExpr, t: &Ty, params: &[String], env: &mut Vec<(Str
                 unify(ctx, &a.0, b, params, env);
             }
         }
+        (TypeExpr::Func { params: ps, ret, .. }, Ty::Func(ts, r, ..)) => {
+            for (p, (_, t)) in ps.iter().zip(ts) {
+                unify(ctx, &p.1.0, t, params, env);
+            }
+            unify(ctx, &ret.0, r, params, env);
+        }
         (TypeExpr::Generic { name, args, .. }, _) => {
             let targs: Vec<Ty> = match t {
                 Ty::Struct(n) => match ctx.insts.borrow().get(n) {
@@ -5755,6 +5890,30 @@ fn unify(ctx: &Ctx, te: &TypeExpr, t: &Ty, params: &[String], env: &mut Vec<(Str
             }
         }
         _ => {}
+    }
+}
+
+/// `where F : own U Fn(T)`: the type parameters `F` does not have itself, from the
+/// function or closure given for it.
+fn bind_fn_bounds(ctx: &Ctx, wheres: &[WhereClause], params: &[String], env: &mut Vec<(String, Ty)>) {
+    for w in wheres {
+        for (tr, args) in w.traits.iter().zip(&w.trait_args) {
+            let ([(sig @ TypeExpr::Func { .. }, _)], true) = (&args[..], fn_trait(&tr.0).is_some()) else { continue };
+            let Some(t) = env.iter().find(|(n, _)| *n == w.param.0).map(|(_, t)| t.clone()) else { continue };
+            if let Some(s) = ctx.sig_of(&t) {
+                unify(ctx, sig, &Gen::fn_ty(&s), params, env);
+            }
+        }
+    }
+}
+
+/// Whether a closure keeps the address of the variable, and not its value.
+fn kept_by_address(t: &Ty, kept: Kept) -> bool {
+    match kept {
+        Kept::Borrow => true,
+        // (a slice is a borrow itself)
+        Kept::Lent(changes) => t.is_mem() || changes && !matches!(t, Ty::Slice(_) | Ty::Str),
+        Kept::Copy | Kept::Moved => false,
     }
 }
 
@@ -5877,12 +6036,17 @@ fn emit_fn(
     has_this: bool,
     sig: &Sig,
     env: Vec<(String, Ty)>,
+    closure: Option<&str>,
     linkage: &str,
 ) -> (String, Vec<Diag>) {
     let mut g = new_gen(project, info, ctx, file, st, externs, sig, env);
     let mut params = Vec::new();
     if sig.how == Ret::Sret {
         params.push("ptr %ret".to_string());
+    }
+    if let Some(c) = closure {
+        params.push("ptr %closure".to_string());
+        g.enter_closure(c);
     }
     let mut names: Vec<String> = Vec::new();
     if has_this {
@@ -6066,7 +6230,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         }
         let Some(sig) = ctx.fns.get(&name).cloned() else { continue };
         let has_this = receiver.is_some() && owner.is_some();
-        let (mut text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, &sig, self_env(ctx, owner.as_ref()), "");
+        let (mut text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, &sig, self_env(ctx, owner.as_ref()), None, "");
         if let Some(sec) = &f.section {
             text = text.replacen(" {\nentry:\n", &format!(" section \"{sec}\" {{\nentry:\n"), 1);
         }
@@ -6105,11 +6269,11 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
             continue;
         }
         let lambda = st.lambdas.iter().find(|(k, _)| !done.contains(*k)).map(|(k, v)| (k.clone(), v.clone()));
-        if let Some((name, (f, env))) = lambda {
+        if let Some((name, (f, env, closure))) = lambda {
             done.insert(name.clone());
             match signature(ctx, &f, None, &env) {
                 Ok(sig) => {
-                    let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, &f, false, &sig, env, "internal ");
+                    let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, &f, false, &sig, env, closure.as_deref(), "internal ");
                     body.push_str(&text);
                     body.push('\n');
                     errs.append(&mut e);
@@ -6126,7 +6290,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
             let (f, receiver, owner) = &inline[&name];
             if let (true, Some(sig)) = (done.insert(name.clone()), ctx.fns.get(&name)) {
                 let has_this = receiver.is_some() && owner.is_some();
-                let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, sig, self_env(ctx, owner.as_ref()), "available_externally ");
+                let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &name, f, has_this, sig, self_env(ctx, owner.as_ref()), None, "available_externally ");
                 body.push_str(&text);
                 body.push('\n');
                 errs.append(&mut e);
@@ -6141,7 +6305,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         };
         match signature(ctx, &g.func, receiver.clone(), &env) {
             Ok(sig) => {
-                let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &inst, &g.func, receiver.is_some(), &sig, env, "linkonce_odr ");
+                let (text, mut e) = emit_fn(project, info, ctx, file, &mut st, &mut externs, &inst, &g.func, receiver.is_some(), &sig, env, None, "linkonce_odr ");
                 body.push_str(&text);
                 body.push('\n');
                 errs.append(&mut e);
@@ -6361,6 +6525,7 @@ fn impl_target(imp: &ImplBlock) -> TypeExpr {
 /// The structs and function signatures of the compiled modules.
 fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet<usize>, errs: &mut Vec<Diag>) -> Ctx {
     let mut ctx = Ctx {
+        closures: RefCell::default(),
         structs: RefCell::new(HashMap::new()),
         aligned: {
             let structs = program.structs.iter().map(|s| (&s.name.0, &s.align));
@@ -8278,6 +8443,14 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
     let msvc = if opts.target.is_some() { target.contains("windows") && !target.contains("gnu") } else { cfg!(windows) && !cfg!(target_env = "gnu") };
     let apple = if opts.target.is_some() { target.contains("apple") || target.contains("darwin") } else { cfg!(target_vendor = "apple") };
     args.push(if msvc { "-Wl,/OPT:REF" } else if apple { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" });
+    if opts.no_console && !opts.no_std {
+        // Like Rust's `#![windows_subsystem = "windows"]`; the program still starts in `main`.
+        if msvc {
+            args.extend(["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/ENTRY:mainCRTStartup"]);
+        } else if opts.target.as_deref().map_or(cfg!(windows), |t| t.contains("windows")) {
+            args.push("-Wl,--subsystem,windows");
+        }
+    }
     let out = opts.output.to_string_lossy().to_string();
     args.push("-o");
     args.push(&out);

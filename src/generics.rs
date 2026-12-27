@@ -124,6 +124,12 @@ pub(super) fn has_param(t: Type) -> bool {
         Type::Struct(_) | Type::Enum(_) => Checker::type_args_of(t).into_iter().any(has_param),
         Type::Borrow(id) => has_param(crate::types::borrow_info(id).0),
         Type::Ref(id) => has_param(crate::types::ref_info(id).0),
+        Type::Closure(id) => {
+            let c = crate::types::closure(id);
+            let Type::Func(sig) = c.sig else { return false };
+            let (params, ret) = fn_sig(sig);
+            has_param(ret.base) || params.iter().map(|t| t.base).chain(c.captures.iter().map(|x| x.ty.base)).any(has_param)
+        }
         _ => false,
     }
 }
@@ -478,6 +484,12 @@ impl Checker {
                     continue;
                 }
                 let want = self.traits.get(tr).map(|t| t.params.len()).unwrap_or(0);
+                let short = tr.rsplit("::").next().unwrap_or(tr).to_string();
+                if crate::types::fn_trait(tr).is_some() && !matches!(targs.as_slice(), [(TypeExpr::Func { .. }, _)]) {
+                    self.err(tspan, format!("`{short}` needs the parameters and the result of what is called"))
+                        .help(format!("write them like in a function type: `where {pname} : bool {short}(i32)`; without a result `void {short}()`"));
+                    continue;
+                }
                 if targs.len() != want {
                     let at = targs.first().map(|a| a.1.clone()).unwrap_or(tspan.clone());
                     if want == 0 {
@@ -501,7 +513,7 @@ impl Checker {
                     }
                     for (_, gp) in &params {
                         if let GP::Type(q) = gp {
-                            if resolved.iter().any(|a| crate::types::mentions_param(*a, *q)) {
+                            if crate::types::fn_trait(tr).is_none() && resolved.iter().any(|a| crate::types::mentions_param(*a, *q)) {
                                 self.hint_params.insert(*q);
                             }
                         }
@@ -831,15 +843,112 @@ impl Checker {
         }
     }
 
+    /// `struct Button<F> where F : void Fn()`: `F` can be called in its `impl<F>` too.
+    fn inherit_fn_bounds(&mut self, from: &[(String, GP)], to: &[(String, GP)]) {
+        let args: Vec<GArg> = to.iter().map(|p| garg_of(p.1)).collect();
+        let env = Self::env_of(from, &args);
+        for ((_, a), (_, b)) in from.iter().zip(to) {
+            let (GP::Type(a), GP::Type(b)) = (a, b) else { continue };
+            for tr in crate::types::FN_TRAITS {
+                if let Some(sig) = self.bound_args.get(&(*a, tr.to_string())).and_then(|x| x.first().copied()) {
+                    let sig = self.subst_type(sig, &env);
+                    self.bound_args.entry((*b, tr.to_string())).or_insert(vec![sig]);
+                }
+            }
+        }
+    }
+
+    /// What can be called with `(...)`: a function, a closure, or a value of a type
+    /// parameter with `Fn`, `FnMut` or `FnOnce`. Gives the place of the trait in
+    /// `FN_TRAITS` and the function type.
+    pub(super) fn callable(&self, t: Type) -> Option<(usize, Type)> {
+        let Type::Param(p) = t else { return crate::types::callable(t) };
+        crate::types::FN_TRAITS.iter().enumerate().find_map(|(i, tr)| Some((i, *self.bound_args.get(&(p, tr.to_string()))?.first()?)))
+    }
+
+    /// `own List<U> fn map<T, U, F>(T[] items, F f) where F : own U Fn(T)`: the
+    /// function given as `f` says what `U` is.
+    pub(super) fn bind_fn_bounds(&mut self, params: &[(String, GP)], env: &mut Env, vars: &[GP], outer: &Env) {
+        for _ in 0..2 {
+            for (_, gp) in params {
+                let GP::Type(p) = gp else { continue };
+                let (Some((_, want)), Some(t)) = (self.callable(Type::Param(*p)), env.types.get(p).copied()) else { continue };
+                if let Some((_, have)) = self.callable(t) {
+                    let want = self.subst_type(want, outer);
+                    self.unify(want, have, env, vars);
+                }
+            }
+        }
+    }
+
+    /// `where F : bool Fn(i32)`: whether `t` can be called so.
+    #[allow(clippy::too_many_arguments)]
+    fn check_fn_bound(&mut self, pname: &str, p: usize, t: Type, tr: &str, env: &Env, outer: &Env, span: &Span, owner: &str) -> bool {
+        // (`Fn` also puts `FnMut` and `FnOnce` among the bounds: one error is enough.)
+        let Some(want) = self.bound_args.get(&(p, tr.to_string())).and_then(|a| a.first().copied()) else { return true };
+        let level = crate::types::fn_trait(tr).unwrap_or(0);
+        let short = tr.rsplit("::").next().unwrap_or(tr);
+        let written = want;
+        let want = self.subst_type(want, outer);
+        let want = self.subst_type(want, env);
+        // `bool fn(i32)` is written `bool Fn(i32)` in a bound.
+        let shown = want.to_string().replacen(" fn(", &format!(" {short}("), 1);
+        let Some((kind, have)) = self.callable(t) else {
+            let help = match t {
+                Type::Func(_) => "a C function (`extern \"C\"`) has no function trait: calling it needs `unsafe`; wrap the call in a lambda".to_string(),
+                Type::Param(_) => format!("add `where {t} : {shown}` to the code that uses it"),
+                _ => "give a function (its name) or a lambda: `i32 fn(i32 x) => x + 1`".to_string(),
+            };
+            self.err(span, format!("`{t}` cannot be called, but `{pname}` of {owner} needs `{shown}`")).help(help);
+            return false;
+        };
+        if have != want && !have.fits_into(want) && !want.to_string().contains("{unknown}") {
+            self.err(span, format!("`{pname}` of {owner} needs `{shown}`, but this function has another type"))
+                .label(format!("expected `{want}`, found `{have}`"))
+                .help("the parameters and the result must be the same, also what is `own` or `mut`");
+            return false;
+        }
+        if kind > level {
+            let has = crate::types::FN_TRAITS[kind].rsplit("::").next().unwrap_or("");
+            let e = self.err(span, format!("`{pname}` of {owner} needs `{short}`, but this closure has only `{has}`"));
+            if kind == 2 {
+                e.label("it gives away a variable it uses, so it can be called only once")
+                    .help("give away a copy inside the lambda (`own x.copy()`), so that it can be called again");
+            } else {
+                e.label("it changes a variable it uses")
+                    .help(format!("where the closure may change what it uses, the function must be declared with `where {pname} : ... FnMut(...)` and a `mut {pname}` parameter"));
+            }
+            return false;
+        }
+        // The caller of a `string Fn(i32)` counts on a result that borrows only from
+        // the arguments. (`T Fn(i32)` with `T` = `string` is followed as any `T`.)
+        if let (Type::Closure(id), Type::Func(w)) = (t, written) {
+            let ret = fn_sig(w).1;
+            let known = ret.is_ref() && !fn_sig(match want { Type::Func(x) => x, _ => w }).1.is_copy() || carries_borrow(ret.base);
+            if known && crate::types::closure(id).lends {
+                self.err(span, format!("the result of this closure borrows a variable it uses, but `{pname}` of {owner} is `{shown}`"))
+                    .label("such a result may borrow only from the arguments")
+                    .help("return a new value from the lambda instead (`own ... fn(...)`)");
+                return false;
+            }
+        }
+        true
+    }
+
     /// Reports arguments that lack a trait their parameter needs.
     pub(super) fn check_bounds(&mut self, params: &[(String, GP)], env: &Env, span: &Span, owner: &str) -> bool {
         let mut ok = true;
+        let outer = self.outer_env.take().unwrap_or_default();
         for (pname, gp) in params {
             let GP::Type(p) = gp else { continue };
             let Some(&t) = env.types.get(p) else { continue };
             let bounds = param_bounds(*p);
             let needs_enum = bounds.iter().any(|b| b == "std::core::Enum") && !implements(t, "std::core::Enum");
             for b in bounds {
+                if crate::types::fn_trait(&b).is_some() {
+                    ok &= self.check_fn_bound(pname, *p, t, &b, env, &outer, span, owner);
+                    continue;
+                }
                 if implements(t, &b) {
                     // `where T : Convert<f64>`: the impl must be for the same arguments.
                     if let Some(want) = self.bound_args.get(&(*p, b.clone())).cloned() {
@@ -1327,6 +1436,7 @@ impl Checker {
                 if params.len() != gparams.len() {
                     return None;
                 }
+                self.inherit_fn_bounds(&gparams, &params);
                 if !extra_generics.is_empty() {
                     // Made like type parameters of a method; `K : Borrow<Q>` becomes a bound of the methods.
                     self.generic_scope.push(scope.clone());
@@ -1381,6 +1491,11 @@ impl Checker {
             if tr == "std::core::Enum" {
                 self.err(trspan, "`Enum` cannot be implemented with `impl`")
                     .help("every enum whose variants carry no data has it automatically");
+                return None;
+            }
+            if crate::types::fn_trait(tr).is_some() {
+                self.err(trspan, format!("`{}` cannot be implemented with `impl`", tr.rsplit("::").next().unwrap_or(tr)))
+                    .help("functions and lambdas have it from the compiler; for a type of your own write a method, and give a lambda that calls it");
                 return None;
             }
             if tr == "std::core::Copy" {
@@ -2165,7 +2280,13 @@ impl Checker {
     /// (`impl Mul<f64>` and `impl Mul<Vec2>` give `[[f64], [Vec2]]`).
     pub(super) fn trait_args_of(&mut self, t: Type, tr: &str) -> Vec<Vec<Type>> {
         if let Type::Param(p) = t {
+            if let Some(level) = crate::types::fn_trait(tr) {
+                return self.callable(t).filter(|(k, _)| *k <= level).map(|(_, sig)| vec![sig]).into_iter().collect();
+            }
             return self.bound_args.get(&(p, tr.to_string())).cloned().into_iter().collect();
+        }
+        if crate::types::fn_trait(tr).is_some() {
+            return crate::types::callable(t).map(|(_, sig)| vec![sig]).into_iter().collect();
         }
         let mut out = crate::types::builtin_op_trait_args(t, tr);
         // `impl<T> Borrow<T> for T`: the arguments with `T` = this type.
@@ -2804,6 +2925,12 @@ impl Checker {
     /// The arguments of the type parameters of a call, found from the values
     /// (and the expected result) and checked against their traits; `None` after an error.
     #[allow(clippy::too_many_arguments)]
+    /// A lambda with an error in it: it has no type.
+    fn broken_lambda(&mut self, e: &Spanned<Expr>) -> bool {
+        let e = strip_marker(e);
+        matches!(e.0, Expr::Lambda(_)) && self.peek_type(&e).is_unknown()
+    }
+
     pub(super) fn infer_generic_env(
         &mut self,
         gparams: &[(String, GP)],
@@ -2818,6 +2945,8 @@ impl Checker {
         let g = GenericFn { params: gparams.to_vec(), scope: HashMap::new(), sig: sig.to_vec(), ret: gret };
         let what = what.to_string();
         let vars: Vec<GP> = g.params.iter().map(|p| p.1).collect();
+        // The type parameters of the `impl` in a call of a method.
+        let outer = self.outer_env.take().unwrap_or_default();
                 let mut env = Env::default();
                 let complete = |env: &Env| vars.iter().all(|v| match v {
                     GP::Type(p) => env.types.contains_key(p),
@@ -2842,6 +2971,7 @@ impl Checker {
                             self.unify(p.base, t.base, &mut env, &vars);
                         }
                     }
+                    self.bind_fn_bounds(&g.params, &mut env, &vars, &outer);
                     if !literal_pass {
                         if let Some(e) = expected {
                             self.unify(g.ret.base, e.base, &mut env, &vars);
@@ -2858,12 +2988,17 @@ impl Checker {
                     .map(|p| p.0.as_str())
                     .collect();
                 if !missing.is_empty() {
+                    if args.iter().any(|a| self.broken_lambda(a)) {
+                        // The errors in it are reported when the arguments are checked.
+                        return None;
+                    }
                     let names: Vec<String> = g.params.iter().map(|(n, _)| n.clone()).collect();
                     self.err(span, format!("cannot tell what `{}` is in this call of {what}", missing.join("`, `")))
                         .help(format!("write the types after the name, e.g. `{}<{}>(...)`", key.split("::").last().unwrap_or(&key), names.join(", ")));
                     return None;
                 }
                 self.literals_in_tuples(args, &g.sig, &mut env);
+                self.outer_env = Some(outer);
                 if !self.check_bounds(&g.params, &env, span, &what) {
                     return None;
                 }
@@ -3008,6 +3143,7 @@ impl Checker {
                     self.unify(fb, t.base, &mut env, &vars);
                 }
             }
+            self.bind_fn_bounds(&g.params, &mut env, &vars, &Env::default());
         }
         let missing: Vec<&str> = g
             .params
@@ -3019,6 +3155,9 @@ impl Checker {
             .map(|p| p.0.as_str())
             .collect();
         if !missing.is_empty() {
+            if fields.iter().any(|(_, v)| self.broken_lambda(v)) {
+                return None;
+            }
             let names: Vec<&str> = g.params.iter().map(|p| p.0.as_str()).collect();
             self.err(&name.1, format!("cannot tell what `{}` is in this `{}`", missing.join("`, `"), name.0))
                 .help(format!("write the types: `{}<{}> {{ ... }}`", name.0, names.join(", ")));

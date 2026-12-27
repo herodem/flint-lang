@@ -1,0 +1,11 @@
+[project]
+name = "native-gui"
+main = "main.fl"
+
+[c]
+# ui.lib + ui.dll (Windows), libui.so (Linux); the linker takes the one that fits.
+libs = ["ui"]
+libDirs = ["libui/windows-x64", "libui/linux-x64"]
+
+[windows]
+console = false

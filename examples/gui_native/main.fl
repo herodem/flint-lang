@@ -1,0 +1,52 @@
+// A small program with the native look of the system: a window, a text, a text
+// field, a check box and two buttons.
+//
+//     flint run            (in this folder)
+
+use ui;
+use ui::{App, Window, Column, Row, Label, TextField, Checkbox, Button};
+use std::heap::String;
+
+void fn main() {
+    mut app := own App::new().unwrap();
+
+    label := Label::new("Jak se jmenuješ?");
+    name := TextField::new();
+    loud := Checkbox::new("Nahlas");
+    hello := Button::new("Pozdravit");
+    quit := Button::new("Konec");
+    window := Window::new("Flint – nativní vzhled", 360, 170);
+
+    // The button can be pressed only when a name is written.
+    hello.disable();
+    app.onChange(name, move void fn() => {
+        if (name.text().trim().isEmpty()) { hello.disable(); } else { hello.enable(); }
+    });
+
+    // `count` belongs to the closure, it counts between the clicks.
+    mut count := 0;
+    app.onClick(hello, move void fn() => {
+        count += 1;
+        mark := loud.isChecked() ? "!!!" : ".";
+        text := own string::format("Ahoj, {0}{1} ({2}. kliknutí)", name.text().trim(), mark, count);
+        label.setText(text);
+        println("{0}", text);
+    });
+
+    app.onClick(quit, void fn() => { ui::quit(); });
+
+    buttons := Row::new();
+    buttons.addStretchy(hello);
+    buttons.add(quit);
+
+    column := Column::new();
+    column.add(label);
+    column.add(name);
+    column.add(loud);
+    column.add(buttons);
+
+    window.setContent(column);
+    window.show();
+    app.run();
+    println("okno zavřeno");
+}

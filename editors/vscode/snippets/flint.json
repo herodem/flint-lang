@@ -396,6 +396,16 @@
     ],
     "description": "Generic function with a constraint"
   },
+  "closure move": {
+    "prefix": "move",
+    "body": ["move ${1:void} fn(${2}) => {", "\t$0", "};"],
+    "description": "Closure that takes the variables it uses"
+  },
+  "generic fn with closure": {
+    "prefix": "fnclosure",
+    "body": ["${1:void} fn ${2:each}<F>(${3:i32}[] items, mut F ${4:action}) where F : ${5:void} FnMut(${3:i32}) {", "\tforeach (x in items) { ${4:action}(x); }$0", "}"],
+    "description": "Function that takes a function or a closure"
+  },
   "generic struct": {
     "prefix": "structg",
     "body": [

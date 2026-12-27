@@ -179,7 +179,8 @@ pub struct GenericParam {
 pub struct WhereClause {
     pub param: Spanned<String>,
     pub traits: Vec<Spanned<String>>,
-    /// The type arguments of each trait (`Convert<f64>`), empty when none.
+    /// The type arguments of each trait (`Convert<f64>`), empty when none. The
+    /// function traits have one, the function type: `bool Fn(i32)` is `Fn<bool fn(i32)>`.
     pub trait_args: Vec<Vec<Spanned<TypeExpr>>>,
 }
 
@@ -492,6 +493,9 @@ impl std::fmt::Display for TypeExpr {
 pub struct Func {
     /// `const i32 fn f(...)` – may be called where a value must be known when compiling.
     pub is_const: bool,
+    /// `move i32 fn(...) => ...`: a lambda that takes the variables it uses
+    /// instead of borrowing them (Rust's `move`).
+    pub by_move: bool,
     /// `unsafe T fn f(...)` – called only inside `unsafe { }`: the caller must keep
     /// rules the compiler cannot check. The body is not `unsafe` by itself.
     pub is_unsafe: bool,

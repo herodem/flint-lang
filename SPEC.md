@@ -430,6 +430,8 @@ increment(counter);      // ERROR: `increment` changes this argument, so it must
 show(mut name);          // ERROR: `show` only reads this argument; `mut` is not needed
 ```
 
+A lambda or the name of a function written directly as an argument is a new value and needs no keyword (§8.4).
+
 ### 7.2 Using borrowed values
 
 A borrowed value is used exactly like an owned one: `println("{0}", s)`, `s + "!"`, `p.x`, `p.sum()`. There is no dereference operator and no `->`.
@@ -574,7 +576,16 @@ Lifetimes are hidden and inferred, like Rust's lifetime elision. This holds for 
    println("{0}", view);      // last use of view
    text += "!";      // OK
    ```
+   The clean-up of a value with `Drop` is a use too: what it borrows stays borrowed until it ends (§16.7).
 5. A borrow passed to a function is lent only for the call. Passing the same variable twice with `mut` in one call is an error.
+   The receiver of a `mut this` method is lent for changing only when the method starts, after its arguments were evaluated (Rust's two-phase borrows), so they may read it:
+   ```
+   list.push(list.len());            // OK
+   player.heal(player.missing());    // OK, also for your own types
+   text.append(text);                // error: the argument keeps a borrow of `text`
+   add(mut list, list.len());        // error: `mut list` is lent at once
+   ```
+   This holds for a receiver reached without a call: a variable, its field, an element of an array or a slice. `derefMut` of a wrapper (`box.heal(box.hp)`, `list.swap(0, list.len() - 1)`) and `indexMut` or an element of a `List` (`list[0].heal(list.len())`) run before the arguments, so there it stays an error, as in Rust; store the value in a variable first.
 6. Borrowing a field (`v := p.name`, `mut p.pos`) counts as borrowing the whole struct.
 7. Borrowing from a borrow points to the same data (`w := v` borrows what `v` borrows); while `w` is used, `v` cannot change it.
 
@@ -591,11 +602,11 @@ t := own token(src);              // t borrows src
 mut list := own List<Token>::new();
 list.push(own t);                 // now list borrows src too
 drop(own src);                    // error: `src` is borrowed
-println("{0}", list.len());                // ... because list is still used here
+println("{0}", list.len());                // ... because list still holds it
 ```
 
 - A value remembers its source whatever way the text got into it: a field of a struct literal (`own Token { text = src, line = 1 }`), an argument stored through `mut` (`list.push(...)`, `map.getMut(k).unwrap().push(src)`), `*b = ...` on a `Box`, or `mem::swap(mut a, mut b)`, after which each of them borrows what the other one held. The result of a method with `own this` borrows what `this` held.
-- While such a value is used, its source cannot be changed or given away; the borrow lasts until the last use, as in §7.7.
+- While such a value is used, its source cannot be changed or given away; the borrow lasts until the last use, as in §7.7. A `List`, `Box` or another value with `Drop` is used until its end, when it is cleaned up (§16.7), so its source must also be declared before it.
 - A value cannot outlive its source: keeping it after the block where the source ends is an error (`` `t` borrows `s`, which no longer exists ``).
 - A literal, `const` or `static` text lives for the whole program, so a value holding only such text borrows nothing.
 - Storing borrowed text into something that lives longer (a field of a parameter, a global) is an error.
@@ -688,9 +699,63 @@ check := bool fn(i32 x) => { return x > 0; };      // block form
 hello := void fn() => { println("ahoj"); };
 ```
 
-A lambda cannot use local variables of the surrounding function (no closures yet). It can call named functions.
+A lambda can also use the variables of the function around it (§8.4).
 
 In the block form the body is an ordinary block: every statement ends with `;`, also the last `return` before `}`, and the whole declaration ends with `;` after the `}`. A missing `;` right before `}` is reported as `missing ;` (anywhere in the program, not only in lambdas).
+
+### 8.4 Closures
+
+A lambda may use the variables of the function around it. Like in Rust, it borrows each of them by itself, only as strongly as its body needs: for reading, for changing (then the variable must be `mut`), or it takes the variable when the body gives it away. With **`move`** in front it takes all the variables it uses (a copy of simple values, a borrow stays the same borrow):
+
+```
+limit := 10;
+isBig := bool fn(i32 x) => x > limit;          // `limit` is borrowed for reading
+mut count := 0;
+mut add := void fn() => { count += 1; };       // `count` is borrowed for changing
+add();
+name := own String::from("Jan");
+hello := move void fn() => { println("Hello {0}", name); };   // `name` belongs to the closure now
+```
+
+- The usual rules of borrowing hold (§7): while the closure is used later, `limit` cannot be changed and `count` cannot be used at all; the closure cannot outlive what it borrows.
+- A closure that changes something must be in a `mut` variable to be called (or to be lent with `mut add`), like in Rust. Calling a closure that gives something away takes the closure itself: it can be called only once.
+- What the closure took ends with it. It is copied like a number when everything it keeps is (a borrow for reading is, a borrow for changing is not).
+- Every closure has a type of its own, which cannot be written. Nothing is allocated on the heap and calls are direct. A lambda that uses nothing from outside stays a plain function and fits `bool fn(i32)`; a closure does not.
+- `move` is not a reserved word: a variable or a function may still be called `move`.
+
+A function takes any function or closure through a type parameter and one of three traits, written like a function type with the result in front:
+
+```
+i32 fn count<F>(i32[] items, F test) where F : bool Fn(i32) {
+    mut n := 0;
+    foreach (x in items) { if (test(x)) { n += 1; } }
+    return n;
+}
+void fn each<F>(i32[] items, mut F action) where F : void FnMut(i32) {
+    foreach (x in items) { action(x); }
+}
+own String fn once<F>(own F make) where F : own String FnOnce() { return make(); }
+
+count(items, bool fn(i32 x) => x > limit);
+count(items, isOdd);                              // a plain function fits too
+mut sum := 0;
+each(items, void fn(i32 x) => { sum += x; });     // written in place: no mark
+mut addTo := void fn(i32 x) => { sum += x; };
+each(items, mut addTo);                           // a closure in a variable: `mut`, like any other value
+```
+
+| Trait | Given by | Called through |
+|-------|----------|----------------|
+| `Fn` | closures that only read, all functions | `F f`, `mut F f`, `own F f` |
+| `FnMut` | also closures that change what they use | `mut F f`, `own F f` (in a `mut` place) |
+| `FnOnce` | every closure | `own F f`, once |
+
+- Which traits a closure has follows from its body; `Fn` includes `FnMut`, and `FnMut` includes `FnOnce`. They cannot be implemented with `impl` (as in stable Rust). The result is marked as in a function type: `own String Fn(i32)`, `mut T FnMut()`.
+- Type parameters are found from the closure too: `own List<U> fn map<T, U, F>(T[] items, F f) where F : own U Fn(T)`.
+- A lambda or the name of a function written directly as the argument of a `mut F` / `own F` parameter has no mark, as it is a new value; a closure in a variable is marked `mut add` / `own add` as usual.
+- A struct can keep a closure: `struct Button<F> where F : void Fn() { F onClick; }`, called `button.onClick()`.
+
+Limits: a closure borrows a whole variable, not only the field it uses; a function cannot return a closure it made, and closures of different types cannot be in one list (the types have no name; a type for "any closure" is planned); a pack `args...` cannot be used in a lambda; a lambda cannot store something borrowed inside it in a variable from outside.
 
 ---
 
@@ -1702,6 +1767,7 @@ Known exceptions (to be revised): `Copy` and `Enum` are given by the compiler (`
 | `Default` | `own Self fn default()` | nothing in the language: generic code calls `T::default()`, `entry(k).orDefault()` | numbers (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), arrays `T[N]` of them; in std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (empty). Own types write it by hand (no `derive` yet). Differences from Rust: `Option` has none (it is built in and cannot get an `impl` yet), and `i32::default()` cannot be called directly on a built-in type yet (`T::default()` with `T = i32` works) |
 | `Enum` | `usize fn index(this)` (`E::count()` is `usize` too), and `E::count()`, `E::fromIndex(i)` | position of a variant (§9.4) | every enum without data; never with `impl`. Includes `Copy`, `Equatable`, `Printable` |
 | `Clone` | `own Self fn copy(this)` | `own x.copy()` | every type without `Drop` whose parts all have it (numbers, `bool`, pointers, tuples, arrays, enums, structs); in std also `Box`, `List`, `String`, `heapless::List` |
+| `Fn`, `FnMut`, `FnOnce` | written `bool Fn(i32)` in `where` | calling: `f(x)` with `where F : bool Fn(i32)` (§8.4) | functions and lambdas; never with `impl` |
 | `Drop` | `void fn drop(mut this)` | runs automatically when the owner of the value ends | `Box` and `List` of `std::heap`, `MutexGuard` |
 | `Deref` | `T fn deref(this)` (a borrow of the value inside) | `.field` / `.method()` reach the value inside (automatic dereference), `*b` is the value | `Box`, `MutexGuard` |
 | `DerefMut` | `mut T fn derefMut(mut this)` (the same `T`) | changes through `.field` / `mut this` methods / `*b = v`; needs `Deref` too | `Box`, `MutexGuard` |
@@ -1783,6 +1849,21 @@ impl Drop for File {
     void fn drop(mut this) { println("closing {0}", this.name); }
 }
 ```
+
+`drop` may use what the value borrows, so that must live longer than the value (Rust's drop check). This holds for a type with `Drop` that keeps a borrow and for everything that owns such a value (a struct, enum, tuple, array, closure, `List<Show>`):
+
+```
+struct Show { 'a string text; }
+impl Drop for Show { void fn drop(mut this) { println("{0}", this.text); } }
+
+mut a := own Show { text = "x" };
+s := own String::from("hello");
+a.text = s;                 // error: `a` borrows `s`, which ends before `a` is cleaned up
+```
+
+Declare `s` before `a`. For the same reason `s` cannot be changed or given away while `a` lives, even when `a` is not used any more; end it first with `drop(own a)` or a block of its own.
+
+In a generic type a type argument that borrows counts the same way, so also for `Box`, `List`, `HashMap` and other collections: what a `List<string>` or `List<&i32>` holds must be declared before the list, and stays borrowed until the list ends. (Rust's own collections are more lenient there through the unstable `#[may_dangle]`; a collection written in a Rust program behaves like here.)
 
 **`Deref` and `DerefMut`: automatic dereference** (like Rust). A type that wraps one value (`Box<T>`, the guard of a `Mutex`, a struct of the program) lets the value inside be used directly through it:
 
@@ -2494,7 +2575,7 @@ foreach (item in l.incoming()) {
 
 - The compiler is written in Rust and uses the libraries `logos` (lexer), `chumsky` (parser), `ariadne` (error messages) and `clap` (command line).
 - Phases: lexer → module loader (reads the files named by `use`, gives names their module) → parser → checker (names, types, mutability, moves, borrows) → interpreter.
-- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
+- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
 - `flint run` compiles the program to a native executable (like `cargo run`, see 18.1) and runs it; `flint run --interp` runs it in the **tree-walking interpreter**. When clang or the linker is missing, the build fails, or the program uses something the native compiler cannot do yet, `flint run` prints a note on stderr and runs the program in the interpreter. The heap options `--heap-stats`/`--heap-limit` always use the interpreter.
 
 ```
@@ -2633,11 +2714,15 @@ triple = "riscv32-unknown-none-elf"  # clang's target (like --target)
 flags = ["-march=rv32imc", "-mabi=ilp32"]  # more clang options for the CPU
 linkerScript = "esp32c3.ld"   # where code and data go on the chip (-T)
 
+[windows]
+console = false               # `flint build`: a program without a console window (default: true)
+
 [modules]                     # module names that stand for files
 board = "boards/esp32.fl"     # `use board;` means this file
 ```
 
 - `[modules]`: `use board;` / `use board::Led;` load the file given for `board` (like renaming a dependency in Cargo.toml), so the same program is built for another board by changing one line. The name is the module's name in the program (`board::Led`). It names one file (no modules inside); `std` cannot be renamed.
+- `[windows] console = false` is for programs with windows of their own (Rust's `#![windows_subsystem = "windows"]`): Windows opens no console for them. What such a program prints is then not seen, neither is the message of a panic. It changes only `flint build` for Windows; `flint run` keeps the console, so while developing everything is seen, and on other systems it does nothing.
 - Paths are relative to the folder of `flint.toml`. Flags on the command line are added to the values of the file.
 - Only this part of TOML is read: `[section]`, `key = "text"`, lists `["a", "b"]` (also over several lines), `#` comments. An unknown section or key is an error with its line, so a typo is not silently ignored.
 - Without `flint.toml` everything works as before (the project folder is the nearest folder with `main.fl`).
@@ -2689,7 +2774,7 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 - Pointers: `p - q`
 - String interpolation `$"Score: {x}"` (proposed, not confirmed)
 - More of the standard library in `std/` (text functions; a queue / ring buffer and a map with a fixed capacity); `Set<E>` for enums with more than 64 variants; a lazy `iter()` instead of a temporary list
-- Closures (lambdas that capture variables)
+- One type for any closure (Rust's `dyn Fn`), e.g. for a list of different closures
 - Generics: generic functions as values, number parameters of enums
 - Heap: `Rc` (shared ownership), a map and a set on the heap, `drop(x)` and plain blocks `{ }` to end a value earlier, calling `mut` methods on elements (`list[0].push(1)`)
 - Several patterns in one `match` arm, `match` as an expression; short forms for `Option` (`T?`, `?.`, `??`) are possible later

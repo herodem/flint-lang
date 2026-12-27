@@ -565,15 +565,21 @@ void fn main() {
     mut s := own String::from("a bc d");
     ws := own words(s);
     foreach (w in ws) { println("{0}", w.t); }
-    mut v := own List<Tok>::new();
-    v.push(own Tok { t = s });
-    println("{0}", v[0].t);
+    // A list is cleaned up at the end of its block, so it borrows until then.
+    drop(own ws);
+    {
+        mut v := own List<Tok>::new();
+        v.push(own Tok { t = s });
+        println("{0}", v[0].t);
+    }
+    k := own Tok { t = s };
+    println("{0}", k.t);
     s.append("!");
     println("{0}", s);
 }
 "#,
     );
-    assert_eq!(out, "a\nbc\nd\na bc d\na bc d!\n");
+    assert_eq!(out, "a\nbc\nd\na bc d\na bc d\na bc d!\n");
 }
 
 /// `t.trim()` on a `String` is a method of the `string` it lends: the result borrows `t`.

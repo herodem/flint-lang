@@ -7,7 +7,7 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 use crate::ast::*;
-use crate::checker::{ConstArg, EmptyShape, ConstCall, EnumRt, Info};
+use crate::checker::{ConstArg, EmptyShape, ConstCall, EnumRt, Info, Kept};
 use crate::error::Diag;
 use crate::types::{parse_float_literal, parse_int_literal, Shape, Type};
 
@@ -39,6 +39,7 @@ pub enum Value {
     /// (`mut p.pos.x` = slot of `p`, path `[index of pos, index of x]`).
     /// Reading a variable that holds a borrow gives the borrowed value.
     Ref(Slot, Vec<usize>),
+    /// A closure is a `Struct` too, see `closure_value`.
     Func(FnRef),
     /// Struct name and field values in declaration order.
     Struct(Rc<str>, Vec<Value>),
@@ -280,6 +281,8 @@ struct Interpreter<'a> {
     pack_type: Vec<Option<String>>,
     /// The constant parameters for the next `call_func` (taken from `this`).
     next_env: Option<HashMap<String, i128>>,
+    /// What the closure called next keeps: names and values for the scope of its body.
+    next_captures: Vec<(String, Value)>,
 }
 
 /// Elements `start .. start + len` of the array at `path` in a slot.
@@ -389,6 +392,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         packs: vec![None],
         pack_type: vec![None],
         next_env: None,
+        next_captures: Vec::new(),
     };
     // The globals get their values (known when compiling) before `main`, each
     // after the ones it uses.
@@ -947,6 +951,7 @@ impl<'a> Interpreter<'a> {
         // The constant parameters of a generic function: from the call (`fill<5>`,
         // found by the checker), or from the lengths of `this` (methods).
         let mut env = self.next_env.take().unwrap_or_default();
+        let captures = std::mem::take(&mut self.next_captures);
         if let Some(list) = self.info.generic_args.get(&(call_span.start, call_span.end)) {
             for (n, a) in list {
                 if !self.knows_arg(a) {
@@ -1044,6 +1049,9 @@ impl<'a> Interpreter<'a> {
         self.packs.push(pack);
         self.pack_type.push(f.params.last().filter(|p| p.pack).map(|p| pack_type_name(&p.ty.0)));
         let mut frame = Scope::default();
+        for (n, v) in captures {
+            frame.insert(n, slot(v));
+        }
         if let Some(t) = this {
             frame.insert("this".to_string(), slot(t));
         }
@@ -2558,6 +2566,7 @@ impl<'a> Interpreter<'a> {
                     self.eval(b)
                 }
             }
+            Expr::Lambda(_) if self.info.closures.contains_key(&(span.start, span.end)) => Ok(self.closure_value(span)),
             Expr::Lambda(_) => Ok(Value::Func(FnRef::Lambda(span.start, span.end))),
             Expr::Path { ty, name, .. } => Ok(Value::Func(FnRef::Named(format!("{}::{}", ty.0, name.0)))),
             Expr::GenericFn { name, .. } => Ok(Value::Func(FnRef::Named(name.0.clone()))),
@@ -2894,12 +2903,22 @@ impl<'a> Interpreter<'a> {
                     Expr::Path { .. } | Expr::GenericFn { .. } => true,
                     _ => false,
                 };
-                let target = self.eval(callee)?;
+                let key = (callee.1.start, callee.1.end);
+                let place = !direct && (matches!(callee.0, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. }) || is_deref_place(&callee.0));
+                let target = if place && !self.info.moves.contains(&key) {
+                    let (s, path) = self.expr_ref(callee)?;
+                    let v = at(&s.borrow(), &path).clone();
+                    if closure_key(&v).is_some() { Value::Ref(s, path) } else { v }
+                } else {
+                    self.eval(callee)?
+                };
                 let named = match &target {
                     Value::Func(FnRef::Named(n)) if !direct => self.funcs.get(n.as_str()).copied().filter(|f| f.track_caller),
                     _ => None,
                 };
-                let v = self.call_value(target, None, args, span).map_err(|mut d| {
+                let taken = closure_key(&target).is_some() && self.info.moves.contains(&key);
+                let v = if taken { self.call_taken(target, args, span) } else { self.call_value(target, None, args, span) };
+                let v = v.map_err(|mut d| {
                     // A `#[trackCaller]` function called as a value reports itself (as in Rust).
                     if let Some(f) = named.filter(|_| d.span == *span) {
                         d.span = f.name.1.clone();
@@ -2918,8 +2937,9 @@ impl<'a> Interpreter<'a> {
         args: &[Spanned<Expr>],
         span: &Span,
     ) -> RResult<Value> {
-        let Value::Func(target) = target else {
-            unreachable!("checker guarantees a function")
+        let target = match target {
+            Value::Func(target) => target,
+            closure => return self.call_closure(closure, args, span),
         };
         let f = match &target {
             FnRef::Named(name) => *self
@@ -2933,6 +2953,92 @@ impl<'a> Interpreter<'a> {
         };
         let values = self.eval_args(f, args)?;
         self.call_func(f, this, values, span)
+    }
+
+    /// A closure: a struct named after its place in the source, with one field for
+    /// every variable it uses (a borrow, or the value it took), and as the last one
+    /// the constant parameters of the generic function around it.
+    fn closure_value(&mut self, span: &Span) -> Value {
+        let mut fields = Vec::new();
+        for (name, kept) in &self.info.closures[&(span.start, span.end)].captures {
+            let s = self.slot_of(name);
+            fields.push(match kept {
+                Kept::Borrow => {
+                    let (s, path) = follow(s);
+                    Value::Ref(s, path)
+                }
+                Kept::Copy => self.lookup(name),
+                Kept::Lent(_) => {
+                    let v = s.borrow().clone();
+                    v
+                }
+                // Given away: the variable is left empty (a captured one is the closure's field).
+                Kept::Moved => {
+                    let (s, path) = follow(s);
+                    let v = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), Value::Void);
+                    v
+                }
+            });
+        }
+        let env = self.genv.last().cloned().unwrap_or_default();
+        fields.push(Value::Tuple(env.into_iter().map(|(n, v)| Value::Tuple(vec![Value::Str(n), Value::Int(v, Type::I128)])).collect()));
+        Value::Struct(format!("#closure:{}:{}", span.start, span.end).into(), fields)
+    }
+
+    /// Calls a closure that the call takes (`FnOnce`): what is left of it ends with the call.
+    fn call_taken(&mut self, target: Value, args: &[Spanned<Expr>], span: &Span) -> RResult<Value> {
+        let s = slot(target);
+        let v = self.call_closure(Value::Ref(s.clone(), Vec::new()), args, span)?;
+        let rest = std::mem::replace(&mut *s.borrow_mut(), Value::Void);
+        self.drop_value(rest, span)?;
+        Ok(v)
+    }
+
+    /// Calls a closure: a borrow of the place it is in, or a new one.
+    fn call_closure(&mut self, target: Value, args: &[Spanned<Expr>], span: &Span) -> RResult<Value> {
+        let (s, path) = match target {
+            Value::Ref(s, path) => (s, path),
+            v => {
+                let s = slot(v);
+                self.temps.push(s.clone());
+                (s, Vec::new())
+            }
+        };
+        let key = closure_key(at(&s.borrow(), &path));
+        let Some(key) = key else {
+            let v = at(&s.borrow(), &path).clone();
+            return self.call_value(v, None, args, span);
+        };
+        let f = *self.lambdas.get(&key).expect("lambda was collected");
+        let closure = &self.info.closures[&key];
+        let values = self.eval_args(f, args)?;
+        let mut captures = Vec::new();
+        for (i, (name, kept)) in closure.captures.iter().enumerate() {
+            let mut p = path.clone();
+            p.push(i);
+            let field = if closure.once {
+                // It is called only once: the body owns what the closure kept.
+                std::mem::replace(at_mut(&mut s.borrow_mut(), &p), Value::Void)
+            } else {
+                at(&s.borrow(), &p).clone()
+            };
+            let inside = matches!(kept, Kept::Copy | Kept::Moved) && !closure.once;
+            captures.push((name.clone(), if inside { Value::Ref(s.clone(), p) } else { field }));
+        }
+        let mut p = path;
+        p.push(closure.captures.len());
+        if let Value::Tuple(env) = at(&s.borrow(), &p) {
+            let env = env.iter().filter_map(|x| match x {
+                Value::Tuple(x) => match &x[..] {
+                    [Value::Str(n), Value::Int(v, _)] => Some((n.clone(), *v)),
+                    _ => None,
+                },
+                _ => None,
+            });
+            self.next_env = Some(env.collect());
+        }
+        self.next_captures = captures;
+        self.call_func(f, None, values, span)
     }
 
     /// The values of the arguments of a call of `f`; `inner(args...)` gives on the
@@ -3175,7 +3281,14 @@ impl<'a> Interpreter<'a> {
                     let index = self.field_index(at(&s.borrow(), &path), &method.0);
                     path.push(index);
                     let target = at(&s.borrow(), &path).clone();
-                    target
+                    if closure_key(&target).is_none() {
+                        target
+                    } else if self.info.moves.contains(&(recv.1.start, method.1.end)) {
+                        let v = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), Value::Void);
+                        return self.call_taken(v, args, span);
+                    } else {
+                        Value::Ref(s, path)
+                    }
                 }
                 (None, Some(v)) => {
                     let index = self.field_index(&v, &method.0);
@@ -3814,6 +3927,13 @@ fn is_fresh(e: &Expr) -> bool {
         Expr::Own(inner) => matches!(inner.0, Expr::Call(..) | Expr::MethodCall { .. }),
         _ => false,
     }
+}
+
+/// The place in the source of a closure value (see `closure_value`).
+fn closure_key(v: &Value) -> Option<(usize, usize)> {
+    let Value::Struct(name, _) = v else { return None };
+    let (a, b) = name.strip_prefix("#closure:")?.split_once(':')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
 }
 
 /// Where a borrow really points (a borrow of a borrow leads to the data).

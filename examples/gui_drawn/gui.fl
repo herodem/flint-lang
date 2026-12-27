@@ -1,0 +1,918 @@
+// gui – a window with buttons, text fields and check boxes, drawn by Flint.
+//
+//     mut ui := own gui::Ui::new("Title", 420, 300);
+//     while (ui.frame()) {
+//         ui.label("Name:");
+//         ui.textInput(&mut name);
+//         if (ui.button("Save")) { save(name); }
+//     }
+//
+// Immediate mode: the program describes the whole window again in every round
+// of the loop, so nothing has to be kept in step with the data. `frame()`
+// shows the finished picture and then sleeps until something happens (a key,
+// the mouse), so a window nobody touches costs nothing.
+//
+// SDL3 gives the window, the keyboard, the mouse and coloured rectangles,
+// SDL3_ttf the letters. Everything else is in this file.
+use sdl;
+use sdl::*;
+use std::heap::List;
+use std::math;
+use std::ptr;
+
+/// Fonts that are tried one after another (Windows, macOS, Linux).
+const string[11] FONTS = [
+    "font.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/tahoma.ttf",
+    "/System/Library/Fonts/SFNS.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+];
+
+/// Half of the time the text cursor takes to blink, in milliseconds.
+const u64 BLINK = 530;
+
+// ----- Colours -----------------------------------------------------------------
+
+pub copy struct Color {
+    pub u8 r;
+    pub u8 g;
+    pub u8 b;
+}
+
+const Color fn rgb(u32 v) {
+    return Color { r = (u8)(v >> 16), g = (u8)(v >> 8), b = (u8)v };
+}
+
+/// The colours of all widgets. `ui.setTheme(...)` changes them.
+pub copy struct Theme {
+    pub Color background;
+    pub Color text;
+    pub Color button;
+    pub Color buttonHover;
+    pub Color buttonDown;
+    pub Color field;
+    pub Color border;
+    pub Color accent;
+    pub Color onAccent;
+    pub Color selection;
+}
+
+impl Theme {
+    pub Theme fn light() {
+        return Theme {
+            background = rgb(0xF6F7F9), text = rgb(0x1D2026),
+            button = rgb(0xFFFFFF), buttonHover = rgb(0xEDF1F7), buttonDown = rgb(0xDDE4EE),
+            field = rgb(0xFFFFFF), border = rgb(0xC3C9D3),
+            accent = rgb(0x2563EB), onAccent = rgb(0xFFFFFF), selection = rgb(0xB9D2FB),
+        };
+    }
+
+    pub Theme fn dark() {
+        return Theme {
+            background = rgb(0x1E2025), text = rgb(0xE8EAEE),
+            button = rgb(0x32363E), buttonHover = rgb(0x3D424C), buttonDown = rgb(0x292C33),
+            field = rgb(0x16181C), border = rgb(0x4C525E),
+            accent = rgb(0x5B93FF), onAccent = rgb(0x10131A), selection = rgb(0x2F4F8F),
+        };
+    }
+}
+
+// ----- Small helpers -------------------------------------------------------------
+
+copy struct Rect {
+    f32 x;
+    f32 y;
+    f32 w;
+    f32 h;
+}
+
+impl Rect {
+    bool fn contains(this, f32 x, f32 y) {
+        return x >= this.x && x < this.x + this.w && y >= this.y && y < this.y + this.h;
+    }
+
+    /// The rectangle without a frame `d` wide.
+    Rect fn inset(this, f32 d) {
+        return Rect { x = this.x + d, y = this.y + d, w = this.w - 2.0 * d, h = this.h - 2.0 * d };
+    }
+}
+
+/// The bytes of a text that is not empty, for C.
+*const u8 fn textData(string text) {
+    bytes := text.bytes();
+    return &bytes[0];
+}
+
+f32 fn round(f32 x) {
+    return (f32)(i32)(x + 0.5);
+}
+
+/// Where the character before the byte `i` starts.
+usize fn charBefore(string text, usize i) {
+    if (i == 0) { return 0; }
+    mut at := i - 1;
+    while (!text.isCharBoundary(at)) { at -= 1; }
+    return at;
+}
+
+/// Where the character after the one at the byte `i` starts.
+usize fn charAfter(string text, usize i) {
+    if (i >= text.len()) { return text.len(); }
+    mut at := i + 1;
+    while (!text.isCharBoundary(at)) { at += 1; }
+    return at;
+}
+
+usize fn wordBefore(string text, usize i) {
+    mut at := i;
+    while (at > 0 && text[at - 1] == b' ') { at -= 1; }
+    while (at > 0 && text[at - 1] != b' ') { at -= 1; }
+    return at;
+}
+
+usize fn wordAfter(string text, usize i) {
+    mut at := i;
+    while (at < text.len() && text[at] != b' ') { at += 1; }
+    while (at < text.len() && text[at] == b' ') { at += 1; }
+    return at;
+}
+
+own String fn sdlError(string what) {
+    unsafe {
+        why := own String::fromC(SDL_GetError());
+        return string::format("{0}: {1}", what, why);
+    }
+}
+
+// ----- What the user did -----------------------------------------------------------
+
+enum Input {
+    Key { u32 key, bool shift, bool ctrl },
+    Text(String),
+}
+
+/// The text cursor of the field that is being edited. The selected part lies
+/// between `caret` and `anchor`.
+copy struct Edit {
+    usize caret;
+    usize anchor;
+    f32 scroll;
+}
+
+impl Edit {
+    usize fn from(this) { return math::min(this.caret, this.anchor); }
+    usize fn to(this) { return math::max(this.caret, this.anchor); }
+
+    void fn moveTo(mut this, usize at, bool select) {
+        this.caret = at;
+        if (!select) { this.anchor = at; }
+    }
+
+    /// Puts `new` in the place of the selected part.
+    void fn replace(mut this, &mut String text, string new) {
+        mut out := own String::withCapacity(text.len() + new.len());
+        out.append(text.asStr()[0..<this.from()]);
+        out.append(new);
+        end := out.len();
+        out.append(text.asStr()[this.to()..<text.len()]);
+        *text = own out;
+        this.moveTo(end, false);
+    }
+
+    /// The program may have changed the text since the last round.
+    void fn keepInside(mut this, string text) {
+        this.caret = math::min(this.caret, text.len());
+        this.anchor = math::min(this.anchor, text.len());
+        while (!text.isCharBoundary(this.caret)) { this.caret -= 1; }
+        while (!text.isCharBoundary(this.anchor)) { this.anchor -= 1; }
+    }
+}
+
+// ----- The window ------------------------------------------------------------------
+
+pub struct Ui {
+    *mut SDL_Window window;
+    *mut SDL_Renderer renderer;
+    *mut SDL_Texture corner;       // a white disc; its quarters are the round corners
+    *mut TTF_TextEngine engine;
+    *mut TTF_Font font;
+    (*mut SDL_Cursor)[3] cursors;
+    Theme theme;
+    bool systemTheme;
+
+    f32 scale;                     // 1.5 on a display set to 150 %
+    f32 density;                   // pixels in one unit of the mouse position
+    f32 radius;
+    f32 lineHeight;
+    f32 width;
+
+    f32 mouseX;
+    f32 mouseY;
+    bool pressed;                  // the button went down in this round
+    bool released;
+    u8 clicks;
+    List<Input> input;
+    bool started;
+    bool closed;
+    bool again;                    // draw once more without waiting
+
+    u64 focus;                     // the widget that gets the keys, 0 = none
+    bool showFocus;                // the focus came from the Tab key
+    u64 active;                    // the widget the mouse holds
+    Edit edit;
+    bool entered;
+    bool editing;                  // the focus is in a text field
+    bool typing;                   // SDL sends typed text
+    u64 blinkFrom;
+    usize cursor;
+    List<u64> order;               // the widgets of this round
+
+    f32 x;
+    f32 y;
+    f32 rowHeight;
+    bool inRow;
+    f32 nextWidth;
+}
+
+impl Ui {
+    /// Opens a window. The size is in units that are as big on every display
+    /// (pixels on a display set to 100 %).
+    pub own Result<Ui, String> fn open(string title, i32 width, i32 height) {
+        mut ui := own Ui {
+            window = ptr::nullMut(), renderer = ptr::nullMut(), corner = ptr::nullMut(),
+            engine = ptr::nullMut(), font = ptr::nullMut(),
+            cursors = [ptr::nullMut<SDL_Cursor>(); 3],
+            theme = Theme::light(), systemTheme = true,
+            scale = 1.0, density = 1.0, radius = 6.0, lineHeight = 0.0, width = 0.0,
+            mouseX = -1.0, mouseY = -1.0, pressed = false, released = false, clicks = 0,
+            input = own List<Input>::new(), started = false, closed = false, again = false,
+            focus = 0, showFocus = false, active = 0,
+            edit = Edit { caret = 0, anchor = 0, scroll = 0.0 }, entered = false,
+            editing = false, typing = false, blinkFrom = 0, cursor = 0, order = own List<u64>::new(),
+            x = 0.0, y = 0.0, rowHeight = 0.0, inRow = false, nextWidth = 0.0,
+        };
+        mut name := own String::from(title);
+        unsafe {
+            if (!SDL_Init(SDL_INIT_VIDEO)) { return Err(own sdlError("SDL_Init")); }
+            if (!TTF_Init()) { return Err(own sdlError("TTF_Init")); }
+            // Hidden until its size fits the display it is on.
+            ui.window = SDL_CreateWindow(name.cText(), width, height,
+                SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+            if (ui.window.isNull()) { return Err(own sdlError("SDL_CreateWindow")); }
+            ui.renderer = SDL_CreateRenderer(ui.window, ptr::null());
+            if (ui.renderer.isNull()) { return Err(own sdlError("SDL_CreateRenderer")); }
+            SDL_SetRenderVSync(ui.renderer, 1);
+            foreach (path in FONTS) {
+                mut file := own String::from(path);
+                ui.font = TTF_OpenFont(file.cText(), 15.0);
+                if (!ui.font.isNull()) { break; }
+            }
+            if (ui.font.isNull()) { return Err(own sdlError("no font was found")); }
+            ui.engine = TTF_CreateRendererTextEngine(ui.renderer);
+            if (ui.engine.isNull()) { return Err(own sdlError("TTF_CreateRendererTextEngine")); }
+            ui.cursors[0] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+            ui.cursors[1] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
+            ui.cursors[2] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+            ui.measureDisplay();
+            u := ui.scale / ui.density;
+            SDL_SetWindowSize(ui.window, (i32)((f32)width * u), (i32)((f32)height * u));
+            SDL_SetWindowMinimumSize(ui.window, (i32)(200.0 * u), (i32)(100.0 * u));
+            SDL_ShowWindow(ui.window);
+        }
+        return Ok(ui);
+    }
+
+    /// Like `open`, but stops the program with a message when there is no
+    /// window to be had.
+    #[trackCaller]
+    pub own Ui fn new(string title, i32 width, i32 height) {
+        match (own Ui::open(title, width, height)) {
+            Ok(ui) => { return ui; }
+            Err(e) => { panic("{0}", e); }
+        }
+    }
+
+    /// Uses these colours instead of the ones that follow the system.
+    pub void fn setTheme(mut this, Theme theme) {
+        this.theme = theme;
+        this.systemTheme = false;
+    }
+
+    /// Ends the loop: the next `frame()` gives `false`.
+    pub void fn close(mut this) {
+        this.closed = true;
+    }
+
+    /// Shows what was drawn, waits for the user and starts the next picture.
+    /// Gives `false` when the window was closed.
+    pub bool fn frame(mut this) {
+        if (this.started) { this.finish(); }
+        if (this.closed) { return false; }
+        this.pressed = false;
+        this.released = false;
+        this.clicks = 0;
+        this.entered = false;
+        this.input.clear();
+        if (this.started) { this.readEvents(); }
+        this.started = true;
+        if (this.closed) { return false; }
+        this.begin();
+        return true;
+    }
+
+    // ----- Widgets -----
+
+    /// A line of text.
+    pub void fn label(mut this, string text) {
+        w := this.textWidth(text);
+        h := this.lineHeight;
+        r := this.place(w, h);
+        this.drawText(text, r.x, r.y + (r.h - this.lineHeight) / 2.0, this.theme.text);
+    }
+
+    /// A button; `true` when it was clicked (or Space / Enter was pressed on it).
+    pub bool fn button(mut this, string text) {
+        textWidth := this.textWidth(text);
+        w := textWidth + 28.0 * this.scale;
+        h := this.controlHeight();
+        r := this.place(w, h);
+        id := this.register(1, text);
+        hover := r.contains(this.mouseX, this.mouseY);
+        clicked := this.press(id, r);
+        t := this.theme;
+        down := this.active == id && hover;
+        this.frameBox(r, down ? t.buttonDown : (hover ? t.buttonHover : t.button), this.borderOf(id));
+        this.drawText(text, round(r.x + (r.w - textWidth) / 2.0),
+            round(r.y + (r.h - this.lineHeight) / 2.0), t.text);
+        return clicked;
+    }
+
+    /// A check box; `true` when it was switched.
+    pub bool fn checkbox(mut this, string text, &mut bool value) {
+        box := round(18.0 * this.scale);
+        gap := round(8.0 * this.scale);
+        w := box + gap + this.textWidth(text);
+        h := this.controlHeight();
+        r := this.place(w, h);
+        id := this.register(2, text);
+        clicked := this.press(id, r);
+        if (clicked) { *value = !*value; }
+        t := this.theme;
+        b := Rect { x = r.x, y = round(r.y + (r.h - box) / 2.0), w = box, h = box };
+        if (*value) {
+            this.frameBox(b, t.accent, t.accent);
+            this.drawCheck(b);
+        } else {
+            this.frameBox(b, t.field, this.borderOf(id));
+        }
+        this.drawText(text, r.x + box + gap, round(r.y + (r.h - this.lineHeight) / 2.0), t.text);
+        return clicked;
+    }
+
+    /// A field to write a line of text in; `true` when the text changed.
+    pub bool fn textInput(mut this, &mut String text) {
+        h := this.controlHeight();
+        r := this.place(0.0, h);
+        // The place of the variable tells the fields apart, so a field keeps
+        // the focus when other widgets appear above it.
+        *const String at = &raw const *text;
+        id := this.registerId((u64)(usize)at);
+        inner := r.inset(8.0 * this.scale);
+        hover := r.contains(this.mouseX, this.mouseY);
+        if (hover) { this.cursor = 1; }
+        if (hover && this.pressed) {
+            this.setFocus(id, false);
+            this.active = id;
+        }
+        focused := this.focus == id;
+        mut changed := false;
+        if (focused) {
+            this.editing = true;
+            changed = this.editText(text, inner, id);
+        }
+
+        this.frameBox(r, this.theme.field, focused ? this.theme.accent : this.theme.border);
+        this.clip(r.inset(2.0 * this.scale));
+        textY := round(r.y + (r.h - this.lineHeight) / 2.0);
+        if (!focused) {
+            this.drawText(*text, inner.x, textY, this.theme.text);
+        } else {
+            left := inner.x - this.edit.scroll;
+            from := left + this.textWidth(text.asStr()[0..<this.edit.from()]);
+            to := left + this.textWidth(text.asStr()[0..<this.edit.to()]);
+            this.fill(Rect { x = from, y = textY, w = to - from, h = this.lineHeight }, this.theme.selection);
+            this.drawText(*text, left, textY, this.theme.text);
+            if (this.caretShown()) {
+                x := this.edit.caret == this.edit.from() ? from : to;
+                this.fill(Rect { x = round(x), y = textY, w = math::max(1.0, round(this.scale)), h = this.lineHeight }, this.theme.text);
+            }
+            this.placeInputMethod(r);
+        }
+        this.noClip();
+        return changed;
+    }
+
+    /// `true` when Enter was pressed in the last text field.
+    pub bool fn enterPressed(this) {
+        return this.entered;
+    }
+
+    /// The width of the next text field (otherwise it takes the rest of the line).
+    pub void fn fieldWidth(mut this, f32 width) {
+        this.nextWidth = width * this.scale;
+    }
+
+    /// An empty place `height` high.
+    pub void fn space(mut this, f32 height) {
+        this.y += height * this.scale;
+    }
+
+    /// Puts the widgets made in `content` next to each other.
+    pub void fn row<F>(mut this, mut F content) where F : void FnMut(mut Ui) {
+        outside := this.inRow;
+        this.inRow = true;
+        content(mut this);
+        this.inRow = outside;
+        if (!outside) { this.newLine(); }
+    }
+
+    // ----- Layout -----
+
+    f32 fn margin(this) { return round(16.0 * this.scale); }
+    f32 fn gap(this) { return round(8.0 * this.scale); }
+    f32 fn controlHeight(this) { return round(this.lineHeight + 14.0 * this.scale); }
+
+    void fn newLine(mut this) {
+        this.x = this.margin();
+        if (this.rowHeight > 0.0) { this.y += this.rowHeight + this.gap(); }
+        this.rowHeight = 0.0;
+    }
+
+    /// The place of the next widget; the width 0 means the rest of the line.
+    Rect fn place(mut this, f32 wanted, f32 height) {
+        mut w := wanted;
+        if (w == 0.0) {
+            rest := math::max(this.width - this.margin() - this.x, 40.0 * this.scale);
+            w = this.nextWidth > 0.0 ? math::min(this.nextWidth, rest) : rest;
+            this.nextWidth = 0.0;
+        }
+        // In a row everything is as high as a button, so the texts are in line.
+        h := this.inRow ? math::max(height, this.controlHeight()) : height;
+        r := Rect { x = this.x, y = this.y, w = round(w), h = h };
+        this.rowHeight = math::max(this.rowHeight, h);
+        this.x += r.w + this.gap();
+        if (!this.inRow) { this.newLine(); }
+        return r;
+    }
+
+    // ----- Which widget is which -----
+
+    /// A number for a widget made from its kind and text.
+    u64 fn register(mut this, u64 kind, string text) {
+        mut u64 h = 1469598103 + kind;
+        foreach (b in text.bytes()) { h = ((h ^ (u64)b) * 1099511) & 0xFFFFFFFFFFF; }
+        return this.registerId(h);
+    }
+
+    /// The same widget twice (two buttons "OK") gets another number each time.
+    u64 fn registerId(mut this, u64 wanted) {
+        mut id := wanted == 0 ? 1 : wanted;
+        while (this.order.contains(id)) { id += 1; }
+        this.order.push(id);
+        return id;
+    }
+
+    void fn setFocus(mut this, u64 id, bool byKeyboard) {
+        if (this.focus != id) {
+            this.edit = Edit { caret = 0xFFFFFFFF, anchor = byKeyboard ? 0 : 0xFFFFFFFF, scroll = 0.0 };
+        }
+        this.focus = id;
+        this.showFocus = byKeyboard;
+        unsafe { this.blinkFrom = SDL_GetTicks(); }
+    }
+
+    Color fn borderOf(this, u64 id) {
+        return this.focus == id && this.showFocus ? this.theme.accent : this.theme.border;
+    }
+
+    /// The mouse and the keys on something that can be clicked.
+    bool fn press(mut this, u64 id, Rect r) {
+        hover := r.contains(this.mouseX, this.mouseY);
+        if (hover) { this.cursor = 2; }
+        if (hover && this.pressed) {
+            this.setFocus(id, false);
+            this.active = id;
+        }
+        mut clicked := this.released && hover && this.active == id;
+        if (this.focus == id) {
+            foreach (i in this.input) {
+                match (i) {
+                    Key { key, ctrl } => {
+                        if (!ctrl && (key == SDLK_SPACE || key == SDLK_RETURN || key == SDLK_KP_ENTER)) { clicked = true; }
+                    }
+                    Text(t) => { }
+                }
+            }
+        }
+        if (clicked) { this.again = true; }
+        return clicked;
+    }
+
+    // ----- Editing text -----
+
+    /// Does what the user did in the field; `true` when the text changed.
+    bool fn editText(mut this, &mut String text, Rect inner, u64 id) {
+        mut e := this.edit;
+        e.keepInside(*text);
+        before := e;
+        mut changed := false;
+
+        if (this.active == id) {
+            at := this.indexAt(*text, this.mouseX - inner.x + e.scroll);
+            if (this.pressed && this.clicks == 2) {
+                // From the space before the word to the space after it.
+                e.anchor = at;
+                while (e.anchor > 0 && (*text)[e.anchor - 1] != b' ') { e.anchor -= 1; }
+                e.caret = at;
+                while (e.caret < text.len() && (*text)[e.caret] != b' ') { e.caret += 1; }
+                this.active = 0;
+            } else if (this.pressed && this.clicks > 2) {
+                e.anchor = 0;
+                e.caret = text.len();
+                this.active = 0;
+            } else {
+                e.moveTo(at, !this.pressed);
+            }
+        }
+
+        foreach (i in this.input) {
+            match (i) {
+                Text(t) => {
+                    e.replace(text, t);
+                    changed = true;
+                }
+                Key { key, shift, ctrl } => {
+                    selected := e.from() != e.to();
+                    if (key == SDLK_LEFT) {
+                        at := selected && !shift ? e.from() : (ctrl ? wordBefore(*text, e.caret) : charBefore(*text, e.caret));
+                        e.moveTo(at, shift);
+                    } else if (key == SDLK_RIGHT) {
+                        at := selected && !shift ? e.to() : (ctrl ? wordAfter(*text, e.caret) : charAfter(*text, e.caret));
+                        e.moveTo(at, shift);
+                    } else if (key == SDLK_HOME) {
+                        e.moveTo(0, shift);
+                    } else if (key == SDLK_END) {
+                        e.moveTo(text.len(), shift);
+                    } else if (key == SDLK_BACKSPACE || key == SDLK_DELETE) {
+                        if (!selected) {
+                            if (key == SDLK_BACKSPACE) {
+                                e.anchor = ctrl ? wordBefore(*text, e.caret) : charBefore(*text, e.caret);
+                            } else {
+                                e.anchor = ctrl ? wordAfter(*text, e.caret) : charAfter(*text, e.caret);
+                            }
+                        }
+                        if (e.from() != e.to()) {
+                            e.replace(text, "");
+                            changed = true;
+                        }
+                    } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                        this.entered = true;
+                    } else if (ctrl && key == SDLK_A) {
+                        e.anchor = 0;
+                        e.caret = text.len();
+                    } else if (ctrl && (key == SDLK_C || key == SDLK_X) && selected) {
+                        mut part := own String::from(text.asStr()[e.from()..<e.to()]);
+                        unsafe { SDL_SetClipboardText(part.cText()); }
+                        if (key == SDLK_X) {
+                            e.replace(text, "");
+                            changed = true;
+                        }
+                    } else if (ctrl && key == SDLK_V) {
+                        part := own clipboardLine();
+                        if (part.len() > 0) {
+                            e.replace(text, part);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // The cursor must stay in sight.
+        caretX := this.textWidth(text.asStr()[0..<e.caret]);
+        whole := this.textWidth(*text);
+        e.scroll = math::min(e.scroll, caretX);
+        e.scroll = math::max(e.scroll, caretX - inner.w);
+        e.scroll = math::max(0.0, math::min(e.scroll, whole - inner.w + this.scale));
+
+        if (changed || this.entered) { this.again = true; }
+        if (changed || e.caret != before.caret) {
+            unsafe { this.blinkFrom = SDL_GetTicks(); }
+        }
+        this.edit = e;
+        return changed;
+    }
+
+    bool fn caretShown(this) {
+        unsafe { return (SDL_GetTicks() - this.blinkFrom) / BLINK % 2 == 0; }
+    }
+
+    /// The byte of `text` nearest to `x` pixels from its start.
+    usize fn indexAt(this, string text, f32 x) {
+        if (x <= 0.0 || text.isEmpty()) { return 0; }
+        mut i32 w = 0;
+        mut u64 n = 0;
+        unsafe { TTF_MeasureString(this.font, textData(text), (u64)text.len(), (i32)x + 1, &mut w, &mut n); }
+        mut at := (usize)n;
+        while (!text.isCharBoundary(at)) { at -= 1; }
+        next := charAfter(text, at);
+        middle := (this.textWidth(text[0..<at]) + this.textWidth(text[0..<next])) / 2.0;
+        return x > middle ? next : at;
+    }
+
+    /// Tells the system where the text is written (the window of an input
+    /// method, the keyboard on a touch screen).
+    void fn placeInputMethod(this, Rect r) {
+        d := this.density;
+        area := SDL_Rect { x = (i32)(r.x / d), y = (i32)(r.y / d), w = (i32)(r.w / d), h = (i32)(r.h / d) };
+        unsafe { SDL_SetTextInputArea(this.window, &area, 0); }
+    }
+
+    // ----- Events -----
+
+    void fn readEvents(mut this) {
+        mut e := SDL_Event { type_ = 0 };
+        unsafe {
+            if (this.again) {
+                this.again = false;
+                if (!SDL_PollEvent(&mut e)) { return; }
+            } else if (this.editing) {
+                left := BLINK - (SDL_GetTicks() - this.blinkFrom) % BLINK;
+                if (!SDL_WaitEventTimeout(&mut e, (i32)left + 1)) { return; }
+            } else if (!SDL_WaitEvent(&mut e)) {
+                return;
+            }
+        }
+        // Something happened, so what is drawn first may depend on what is
+        // drawn later in this round: draw once more.
+        this.again = true;
+        mut more := true;
+        while (more) {
+            more = this.event(e);
+            if (more) { unsafe { more = SDL_PollEvent(&mut e); } }
+        }
+    }
+
+    /// `false` when the round must be drawn before the next event is read
+    /// (so that two quick clicks are not seen as one).
+    bool fn event(mut this, SDL_Event e) {
+        unsafe {
+            kind := e.type_;
+            if (kind == SDL_EVENT_QUIT) {
+                this.closed = true;
+                return false;
+            } else if (kind == SDL_EVENT_MOUSE_MOTION) {
+                this.mouseX = e.motion.x * this.density;
+                this.mouseY = e.motion.y * this.density;
+            } else if (kind == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+                if (this.active == 0) {
+                    this.mouseX = -1.0;
+                    this.mouseY = -1.0;
+                }
+            } else if (kind == SDL_EVENT_MOUSE_BUTTON_DOWN || kind == SDL_EVENT_MOUSE_BUTTON_UP) {
+                if (e.button.button != 1) { return true; }
+                this.mouseX = e.button.x * this.density;
+                this.mouseY = e.button.y * this.density;
+                if (kind == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                    this.pressed = true;
+                    this.clicks = e.button.clicks;
+                    SDL_CaptureMouse(true);
+                } else {
+                    this.released = true;
+                    SDL_CaptureMouse(false);
+                }
+                return false;
+            } else if (kind == SDL_EVENT_KEY_DOWN) {
+                // AltGr is Ctrl + Alt on Windows and writes characters.
+                ctrl := (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0 && (e.key.mod & SDL_KMOD_ALT) == 0;
+                this.input.push(own Input::Key { key = e.key.key, shift = (e.key.mod & SDL_KMOD_SHIFT) != 0, ctrl = ctrl });
+                return e.key.key != SDLK_TAB;
+            } else if (kind == SDL_EVENT_TEXT_INPUT) {
+                this.input.push(own Input::Text(own String::fromC(e.text.text)));
+            }
+        }
+        return true;
+    }
+
+    /// Prepares an empty picture.
+    void fn begin(mut this) {
+        this.measureDisplay();
+        if (this.systemTheme) {
+            mut dark := false;
+            unsafe { dark = SDL_GetSystemTheme() == SDL_SYSTEM_THEME_DARK; }
+            this.theme = dark ? Theme::dark() : Theme::light();
+        }
+        this.order.clear();
+        this.cursor = 0;
+        this.editing = false;
+        this.x = this.margin();
+        this.y = this.margin();
+        this.rowHeight = 0.0;
+        c := this.theme.background;
+        unsafe {
+            SDL_SetRenderDrawColor(this.renderer, c.r, c.g, c.b, 255);
+            SDL_RenderClear(this.renderer);
+        }
+    }
+
+    /// The widgets are all there: moves the focus and shows the picture.
+    void fn finish(mut this) {
+        foreach (i in 0..<this.input.len()) {
+            mut step := 0;
+            match (this.input[i]) {
+                Key { key, shift, ctrl } => {
+                    if (key == SDLK_TAB && !ctrl) { step = shift ? -1 : 1; }
+                }
+                Text(t) => { }
+            }
+            if (step != 0) { this.moveFocus(step > 0); }
+        }
+        if (this.pressed && this.active == 0 && this.clicks == 1) { this.focus = 0; }
+        if (this.released) { this.active = 0; }
+        unsafe {
+            if (this.editing != this.typing) {
+                if (this.editing) { SDL_StartTextInput(this.window); } else { SDL_StopTextInput(this.window); }
+                this.typing = this.editing;
+            }
+            SDL_SetCursor(this.cursors[this.cursor]);
+            SDL_RenderPresent(this.renderer);
+        }
+    }
+
+    /// The Tab key: the next or the previous widget.
+    void fn moveFocus(mut this, bool forward) {
+        n := this.order.len();
+        if (n == 0) { return; }
+        mut at := forward ? n - 1 : 0;
+        foreach (i in 0..<n) {
+            if (this.order[i] == this.focus) { at = i; }
+        }
+        next := this.order[(at + (forward ? 1 : n - 1)) % n];
+        this.setFocus(next, true);
+        this.again = true;
+    }
+
+    /// The size of the window and of the letters; the window may have been
+    /// moved to a display with another scale.
+    void fn measureDisplay(mut this) {
+        mut i32 w = 0;
+        mut i32 h = 0;
+        unsafe {
+            SDL_GetRenderOutputSize(this.renderer, &mut w, &mut h);
+            this.density = math::max(SDL_GetWindowPixelDensity(this.window), 0.1);
+            this.width = (f32)w;
+            scale := math::max(SDL_GetWindowDisplayScale(this.window), 0.5);
+            if (scale != this.scale || this.corner.isNull()) {
+                this.scale = scale;
+                this.radius = round(6.0 * scale);
+                TTF_SetFontSize(this.font, 15.0 * scale);
+                this.lineHeight = (f32)TTF_GetFontHeight(this.font);
+                this.makeCorner();
+            }
+        }
+    }
+
+    // ----- Drawing -----
+
+    /// A white disc with a smooth edge.
+    void fn makeCorner(mut this) {
+        size := (usize)this.radius * 2;
+        mut pixels := own List<u8>::withCapacity(size * size * 4);
+        foreach (y in 0..<size) {
+            foreach (x in 0..<size) {
+                dx := (f64)x + 0.5 - (f64)this.radius;
+                dy := (f64)y + 0.5 - (f64)this.radius;
+                cover := math::clamp((f64)this.radius - math::sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0);
+                pixels.push(255);
+                pixels.push(255);
+                pixels.push(255);
+                pixels.push((u8)(cover * 255.0));
+            }
+        }
+        unsafe {
+            if (!this.corner.isNull()) { SDL_DestroyTexture(this.corner); }
+            this.corner = SDL_CreateTexture(this.renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, (i32)size, (i32)size);
+            SDL_UpdateTexture(this.corner, ptr::null(), (*const void)&raw const pixels[0], (i32)size * 4);
+            SDL_SetTextureBlendMode(this.corner, SDL_BLENDMODE_BLEND);
+        }
+    }
+
+    void fn fill(this, Rect r, Color c) {
+        if (r.w <= 0.0) { return; }
+        f := SDL_FRect { x = r.x, y = r.y, w = r.w, h = r.h };
+        unsafe {
+            SDL_SetRenderDrawColor(this.renderer, c.r, c.g, c.b, 255);
+            SDL_RenderFillRect(this.renderer, &f);
+        }
+    }
+
+    /// A box with round corners.
+    void fn roundBox(this, Rect r, Color c) {
+        f := SDL_FRect { x = r.x, y = r.y, w = r.w, h = r.h };
+        k := this.radius;
+        unsafe {
+            SDL_SetTextureColorMod(this.corner, c.r, c.g, c.b);
+            SDL_RenderTexture9Grid(this.renderer, this.corner, ptr::null(), k, k, k, k, 1.0, &f);
+        }
+    }
+
+    void fn frameBox(this, Rect r, Color inside, Color border) {
+        this.roundBox(r, border);
+        this.roundBox(r.inset(math::max(1.0, round(this.scale))), inside);
+    }
+
+    /// The tick of a check box, made of small squares along two lines.
+    void fn drawCheck(this, Rect b) {
+        pen := math::max(2.0, round(2.0 * this.scale));
+        steps := 24;
+        foreach (i in 0..steps) {
+            t := (f32)i / (f32)steps;
+            mut x := 0.24 + t * 0.52;
+            mut y := x < 0.42 ? 0.52 + (x - 0.24) : 0.70 - (x - 0.42) * 1.15;
+            this.fill(Rect { x = b.x + x * b.w - pen / 2.0, y = b.y + y * b.h - pen / 2.0, w = pen, h = pen }, this.theme.onAccent);
+        }
+    }
+
+    f32 fn textWidth(this, string text) {
+        if (text.isEmpty()) { return 0.0; }
+        mut i32 w = 0;
+        mut i32 h = 0;
+        unsafe { TTF_GetStringSize(this.font, textData(text), (u64)text.len(), &mut w, &mut h); }
+        return (f32)w;
+    }
+
+    void fn drawText(this, string text, f32 x, f32 y, Color c) {
+        if (text.isEmpty()) { return; }
+        unsafe {
+            t := TTF_CreateText(this.engine, this.font, textData(text), (u64)text.len());
+            if (t.isNull()) { return; }
+            TTF_SetTextColor(t, c.r, c.g, c.b, 255);
+            TTF_DrawRendererText(t, x, y);
+            TTF_DestroyText(t);
+        }
+    }
+
+    void fn clip(this, Rect r) {
+        area := SDL_Rect { x = (i32)r.x, y = (i32)r.y, w = (i32)r.w, h = (i32)r.h };
+        unsafe { SDL_SetRenderClipRect(this.renderer, &area); }
+    }
+
+    void fn noClip(this) {
+        unsafe { SDL_SetRenderClipRect(this.renderer, ptr::null()); }
+    }
+}
+
+/// The text in the clipboard on one line (a field has only one).
+own String fn clipboardLine() {
+    mut out := own String::new();
+    unsafe {
+        p := SDL_GetClipboardText();
+        if (p.isNull()) { return out; }
+        all := own String::fromC(p);
+        SDL_free((*mut void)p);
+        mut usize from = 0;
+        foreach (i in 0..<all.len()) {
+            if (all[i] < 32) {
+                out.append(all.asStr()[from..<i]);
+                if (all[i] != b'\r') { out.append(" "); }
+                from = i + 1;
+            }
+        }
+        out.append(all.asStr()[from..<all.len()]);
+    }
+    return out;
+}
+
+impl Drop for Ui {
+    void fn drop(mut this) {
+        unsafe {
+            foreach (c in this.cursors) {
+                if (!c.isNull()) { SDL_DestroyCursor(c); }
+            }
+            if (!this.engine.isNull()) { TTF_DestroyRendererTextEngine(this.engine); }
+            if (!this.font.isNull()) { TTF_CloseFont(this.font); }
+            if (!this.corner.isNull()) { SDL_DestroyTexture(this.corner); }
+            if (!this.renderer.isNull()) { SDL_DestroyRenderer(this.renderer); }
+            if (!this.window.isNull()) { SDL_DestroyWindow(this.window); }
+            TTF_Quit();
+            SDL_Quit();
+        }
+    }
+}

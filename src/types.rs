@@ -26,6 +26,9 @@ pub enum Type {
     Void,
     /// A function type, e.g. `i32 fn(i32, i32)`; the number refers to [`fn_sig`].
     Func(usize),
+    /// A lambda that uses variables of the function around it: every one has a type
+    /// of its own; the number refers to [`closure`].
+    Closure(usize),
     /// A struct; the number refers to [`register_struct`].
     Struct(usize),
     /// An enum; the number refers to [`register_enum`].
@@ -109,6 +112,7 @@ impl Type {
             Type::Writer => "Writer",
             Type::Void => "void",
             Type::Func(_) => "function",
+            Type::Closure(_) => "closure",
             Type::Struct(_) => "struct",
             Type::Enum(_) => "enum",
             Type::Tuple(_) => "tuple",
@@ -168,6 +172,12 @@ impl Type {
             Type::Ref(id) => !ref_info(id).1,
             // A type parameter is copied only when it must be `Copy`.
             Type::Param(id) => param_bounds(id).iter().any(|b| b == "std::core::Copy"),
+            // Copied when everything it keeps is (like in Rust); a borrow for changing is not.
+            Type::Closure(id) => closure(id).captures.iter().all(|c| match c.mode {
+                Capture::Ref => true,
+                Capture::Mut => false,
+                Capture::Value => c.ty.is_copy() || c.ty.reference == RefKind::Shared,
+            }),
             _ => true,
         }
     }
@@ -211,6 +221,7 @@ impl fmt::Display for Type {
                 let abi = if fn_is_c(*id) { "extern \"C\" " } else { "" };
                 write!(f, "{abi}{ret} fn({})", params.join(", "))
             }
+            Type::Closure(id) => write!(f, "closure {}", closure(*id).sig),
             Type::Struct(id) => f.write_str(&struct_name(*id)),
             Type::Enum(id) => f.write_str(&enum_name(*id)),
             Type::Tuple(id) => {
@@ -295,6 +306,87 @@ pub fn intern_fn_abi(params: Vec<Ty>, ret: Ty, c: bool) -> Type {
         table.push((params, ret, c));
         Type::Func(table.len() - 1)
     })
+}
+
+/// The traits of what can be called, from the one that asks for most: `Fn` (called
+/// any number of times, changes nothing), `FnMut` (may change what it uses),
+/// `FnOnce` (called once: it gives something away).
+pub const FN_TRAITS: [&str; 3] = ["std::core::Fn", "std::core::FnMut", "std::core::FnOnce"];
+
+/// The place in [`FN_TRAITS`] of a function trait.
+pub fn fn_trait(tr: &str) -> Option<usize> {
+    FN_TRAITS.iter().position(|t| *t == tr)
+}
+
+/// How a closure keeps a variable it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    /// Borrowed for reading.
+    Ref,
+    /// Borrowed for changing.
+    Mut,
+    /// Given away to the closure (or copied into it).
+    Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct Captured {
+    pub name: String,
+    pub ty: Ty,
+    pub mode: Capture,
+}
+
+/// What the checker found out about a closure.
+#[derive(Debug, Clone)]
+pub struct Closure {
+    /// Its function type, without the variables it uses.
+    pub sig: Type,
+    pub captures: Vec<Captured>,
+    /// The first of [`FN_TRAITS`] it has (it has the ones after it too).
+    pub kind: usize,
+    /// The result may borrow what the closure keeps.
+    pub lends: bool,
+}
+
+/// A place in the source, and the closure written there.
+type ClosureEntry = ((usize, usize), Closure);
+
+thread_local! {
+    static CLOSURES: RefCell<Vec<ClosureEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The type of the closure written at `at`.
+pub fn intern_closure(at: (usize, usize), c: Closure) -> Type {
+    CLOSURES.with(|table| {
+        let mut table = table.borrow_mut();
+        match table.iter().position(|(k, _)| *k == at) {
+            Some(i) => {
+                table[i].1 = c;
+                Type::Closure(i)
+            }
+            None => {
+                table.push((at, c));
+                Type::Closure(table.len() - 1)
+            }
+        }
+    })
+}
+
+pub fn closure(id: usize) -> Closure {
+    CLOSURES.with(|table| table.borrow()[id].1.clone())
+}
+
+/// A function or a closure: its place in [`FN_TRAITS`] and its function type.
+/// (A C function is no such value: it can be called only inside `unsafe`.)
+pub fn callable(t: Type) -> Option<(usize, Type)> {
+    match t {
+        Type::Func(id) if !fn_is_c(id) => Some((0, t)),
+        Type::Closure(id) => {
+            let c = closure(id);
+            Some((c.kind, c.sig))
+        }
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -710,6 +802,10 @@ pub fn size_and_align(t: Type) -> Option<(u64, u64)> {
             (size, align)
         }
         Type::Struct(id) => row(&mut struct_fields(id).into_iter(), 0, is_packed(id))?,
+        Type::Closure(id) => {
+            let part = |c: Captured| if c.mode != Capture::Value || c.ty.is_ref() { Type::Func(0) } else { c.ty.base };
+            row(&mut closure(id).captures.into_iter().map(part), 0, false)?
+        }
         Type::Enum(id) => row(&mut enum_payloads(id).into_iter(), 4, false)?,
         Type::Result(id) => {
             let (a, b) = result_types(id);
@@ -1226,6 +1322,10 @@ pub fn mentions_param(t: Type, p: usize) -> bool {
         Type::Tuple(id) => tuple_elems(id).into_iter().any(|e| mentions_param(e, p)),
         Type::Borrow(id) => mentions_param(borrow_info(id).0, p),
         Type::Ref(id) => mentions_param(ref_info(id).0, p),
+        Type::Func(id) => {
+            let (params, ret) = fn_sig(id);
+            mentions_param(ret.base, p) || params.into_iter().any(|x| mentions_param(x.base, p))
+        }
         Type::Struct(_) | Type::Enum(_) => key_and_args(t).is_some_and(|(_, args)| args.iter().any(|a| matches!(a, GArg::Type(x) if mentions_param(*x, p)))),
         _ => false,
     }
@@ -1344,7 +1444,7 @@ pub fn printable(t: Type) -> bool {
         Type::Enum(id) => has_impl(t, "std::core::Printable") || enum_payloads(id).into_iter().all(printable),
         Type::Array(_) | Type::Slice(_) => printable(t.elem().unwrap()),
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Printable"),
-        Type::Func(_) | Type::Result(_) | Type::Void | Type::Ptr(_) | Type::Writer => false,
+        Type::Func(_) | Type::Closure(_) | Type::Result(_) | Type::Void | Type::Ptr(_) | Type::Writer => false,
         Type::Borrow(id) => printable(borrow_info(id).0),
         // `&T` prints the value it borrows (like Rust).
         Type::Ref(id) => printable(ref_info(id).0),
@@ -1383,6 +1483,7 @@ pub fn not_cloneable(t: Type) -> Option<Type> {
         Type::Borrow(id) => borrow_info(id).1.then_some(t),
         Type::Ref(id) => ref_info(id).1.then_some(t),
         Type::Slice(_) | Type::Writer => Some(t),
+        Type::Closure(_) => (!t.is_copy()).then_some(t),
         _ => None,
     };
     CLONING.with(|c| c.borrow_mut().pop());
@@ -1405,6 +1506,7 @@ pub fn needs_own_place(t: Type) -> bool {
             Type::Tuple(id) => tuple_elems(id).into_iter().any(|f| walk(f, seen)),
             Type::Array(id) => len_param(array_info(id).1).is_some() || walk(array_info(id).0, seen),
             Type::Result(id) => walk(result_types(id).0, seen) || walk(result_types(id).1, seen),
+            Type::Closure(id) => closure(id).captures.iter().any(|c| c.mode == Capture::Value && !c.ty.is_ref() && walk(c.ty.base, seen)),
             _ => false,
         }
     }
@@ -1454,7 +1556,7 @@ pub fn equatable(t: Type) -> bool {
         Type::Tuple(id) => tuple_elems(id).into_iter().all(equatable),
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Equatable"),
         Type::Borrow(id) => equatable(borrow_info(id).0),
-        Type::Func(_) | Type::Result(_) | Type::Void | Type::Writer | Type::Ref(_) => false,
+        Type::Func(_) | Type::Closure(_) | Type::Result(_) | Type::Void | Type::Writer | Type::Ref(_) => false,
         _ => true,
     }
 }
@@ -1506,6 +1608,8 @@ pub fn implements(t: Type, tr: &str) -> bool {
         _ if tr == "std::core::Clone" => not_cloneable(t).is_none(),
         Type::Struct(_) => has_impl(t, tr),
         Type::Enum(_) if has_impl(t, tr) => true,
+        // `Fn` brings `FnMut`, which brings `FnOnce`.
+        _ if fn_trait(tr).is_some() => callable(t).is_some_and(|(kind, _)| Some(kind) <= fn_trait(tr)),
         Type::Enum(id) if tr == "std::core::Enum" => enum_payloads(id).is_empty(),
         _ if builtin_op_trait(t, tr) => true,
         _ if (type_key(t).is_some() || matches!(t, Type::Tuple(_))) && has_impl(t, tr) => true,

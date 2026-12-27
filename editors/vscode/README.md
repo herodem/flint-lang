@@ -14,8 +14,8 @@ Rozšíření pro jazyk Flint (soubory `.fl`):
 ## Instalace (bez zveřejňování)
 
 1. Sestavte kompilátor: v kořeni projektu `cargo build --release`.
-2. Ve VS Code: `Ctrl+Shift+P` → **Extensions: Install from VSIX…** → vyberte `editors/vscode/flint-lang-0.36.0.vsix`.
-   (Nebo z příkazové řádky: `code --install-extension editors\vscode\flint-lang-0.36.0.vsix`.)
+2. Ve VS Code: `Ctrl+Shift+P` → **Extensions: Install from VSIX…** → vyberte `editors/vscode/flint-lang-0.37.0.vsix`.
+   (Nebo z příkazové řádky: `code --install-extension editors\vscode\flint-lang-0.37.0.vsix`.)
 3. Otevřete složku projektu a libovolný `.fl` soubor.
 
 Kompilátor se hledá takto: nastavení `flint.path` → `target/release/flint(.exe)` a `target/debug/flint(.exe)` v otevřené složce → `flint` na PATH.

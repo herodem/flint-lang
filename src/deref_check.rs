@@ -48,7 +48,7 @@ impl Checker {
 
     /// Whether `t.name(...)` calls a function kept in a field of `t` itself.
     pub(super) fn function_field(&self, t: Type, name: &Spanned<String>) -> bool {
-        self.usable_member(t, name) && matches!(t, Type::Struct(sid) if self.field_ty(sid, &name.0).is_some_and(|f| matches!(f.base, Type::Func(_))))
+        self.usable_member(t, name) && matches!(t, Type::Struct(sid) if self.field_ty(sid, &name.0).is_some_and(|f| matches!(f.base, Type::Func(_)) || self.callable(f.base).is_some()))
     }
 
     /// Opens `t` with `deref()` until `found` says yes; records the calls for
