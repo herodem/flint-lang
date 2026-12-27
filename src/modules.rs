@@ -48,6 +48,16 @@ impl Project {
             .unwrap_or(0)
     }
 
+    /// `file:line:column` of an offset.
+    pub fn place(&self, offset: usize) -> String {
+        let f = &self.files[self.file_at(offset)];
+        let off = offset.saturating_sub(f.base).min(f.src.len());
+        let before = &f.src[..off];
+        let line = before.matches('\n').count() + 1;
+        let col = before.rfind('\n').map(|p| before[p + 1..].chars().count()).unwrap_or(before.chars().count()) + 1;
+        format!("{}:{line}:{col}", f.name)
+    }
+
     /// Files reached from `file` through `use` (also `file` itself).
     pub fn reachable(&self, file: usize) -> HashSet<usize> {
         let mut seen = HashSet::from([file]);
@@ -929,6 +939,7 @@ impl Loader<'_> {
             };
             let mut p = self.mods[i].program.take().unwrap();
             r.program(&mut p);
+            contract_texts(&mut p, &self.files[self.mods[i].file]);
             self.errors.extend(r.errors);
             p.lifetimes.extend(r.lifetimes);
             self.mods[i].program = Some(p);
@@ -1317,6 +1328,19 @@ const PARAM_MARK: char = '\u{2B9}';
 
 /// Gives every use of a top-level name its full name (`std.math.max`) and
 /// checks that names from other modules are `pub`.
+/// Keeps the conditions of contracts as they are written, for messages.
+fn contract_texts(p: &mut Program, file: &SourceFile) {
+    let text = |c: &Spanned<Expr>| {
+        let at = c.1.start.saturating_sub(file.base)..c.1.end.saturating_sub(file.base);
+        file.src.get(at).unwrap_or("...").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let methods = p.impls.iter_mut().flat_map(|i| i.methods.iter_mut().map(|m| &mut m.func));
+    for f in p.funcs.iter_mut().chain(methods) {
+        f.contracts.req_text = f.contracts.req.iter().map(text).collect();
+        f.contracts.ens_text = f.contracts.ens.iter().map(text).collect();
+    }
+}
+
 struct Renamer<'a> {
     reexports: &'a HashMap<String, String>,
     module: String,

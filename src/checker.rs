@@ -35,6 +35,7 @@ mod drop_check;
 mod two_phase;
 #[path = "contracts.rs"]
 mod contracts;
+pub use contracts::{Conditions, ContractInfo, REQ_FN};
 pub use generics::{ConstArg, EmptyShape};
 use generics::{GScope, GenericEnum, GenericFn, GenericStruct, ImplInfo, TraitInfo, GP};
 use crate::types::{
@@ -224,6 +225,51 @@ pub struct Info {
     pub moves: HashSet<(usize, usize)>,
     /// Lambdas that use variables from outside, by their span.
     pub closures: HashMap<(usize, usize), ClosureInfo>,
+    /// Types and called methods, for `prove.rs`.
+    pub types: ExprTypes,
+    /// The conditions of all contracts, checked (`None`: the program has none).
+    pub contracts: Option<Box<ContractInfo>>,
+    /// Calls of functions with `req` where it was proven (by the span of the call):
+    /// the function need not check it. Every other call is checked at run time.
+    pub proven_calls: HashMap<(usize, usize), String>,
+    /// `a[i]` (by the span of `i`) and `a[x..y]` (by its own span) proven to be
+    /// in range: no check at run time.
+    pub proven_indexes: HashSet<(usize, usize)>,
+}
+
+impl Info {
+    /// Whether `req` of the function `name` (`max<i32>`) was proven for its call at `at`.
+    /// (The compiler can call another function at the same place, e.g. `deref`.)
+    pub fn is_proven(&self, name: &str, at: &Span) -> bool {
+        let name = name.split('<').next().unwrap_or(name);
+        self.proven_calls.get(&(at.start, at.end)).is_some_and(|n| name.rsplit("::").next() == Some(n))
+    }
+}
+
+/// What the checker found out about expressions.
+#[derive(Debug, Clone, Default)]
+pub struct ExprTypes {
+    /// By place and form of the expression (`(x)` and `*x` put in by the compiler can
+    /// have the place of `x`). `None`: checked with different types.
+    exprs: HashMap<(usize, usize, std::mem::Discriminant<Expr>), Option<Ty>>,
+    /// Variables and parameters, by the span of the name where they are declared.
+    pub vars: HashMap<(usize, usize), Ty>,
+    /// The method a call means (`Counter::add`), by the span of its name.
+    pub methods: HashMap<(usize, usize), Option<String>>,
+}
+
+impl ExprTypes {
+    fn note(&mut self, e: &Spanned<Expr>, t: Ty) {
+        let known = self.exprs.entry((e.1.start, e.1.end, std::mem::discriminant(&e.0))).or_insert(Some(t));
+        if *known != Some(t) {
+            // A borrow and a value of the same type are the same for proofs.
+            *known = known.filter(|k| k.base == t.base).map(|k| if k.is_ref() { k } else { t });
+        }
+    }
+
+    pub fn of(&self, e: &Spanned<Expr>) -> Option<Ty> {
+        self.exprs.get(&(e.1.start, e.1.end, std::mem::discriminant(&e.0))).copied().flatten().filter(|t| !t.is_unknown())
+    }
 }
 
 /// An enum as the interpreter sees it.
@@ -798,6 +844,7 @@ struct Checker {
     /// Effects of every function (`name`, methods as `Type::name`), with those of called functions.
     effects: HashMap<String, Effects>,
     /// Keys of all methods with a given name, in all `impl` blocks.
+    expr_types: ExprTypes,
     method_keys: HashMap<String, Vec<String>>,
     /// Names of methods that take `mut this` or `own this` somewhere.
     mut_methods: HashSet<String>,
@@ -1005,10 +1052,17 @@ enum EachVar<'a> {
 /// program is rewritten to its method calls and checked again: the program to
 /// run comes back too.
 pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
+    let mut program = program;
     let found = contracts::check(&program);
+    if found.is_ok() {
+        contracts::add_checks(&mut program);
+    }
     let (program, info) = match (check_program(program), found) {
-        (Ok((p, mut info)), Ok(warnings)) => {
-            info.warnings.extend(warnings);
+        (Ok((p, mut info)), Ok((warnings, contracts))) => {
+            // (The conditions of `req` were checked once more, as the checks at run time.)
+            let more: Vec<Diag> = warnings.into_iter().filter(|w| !info.warnings.iter().any(|i| i.span == w.span && i.msg == w.msg)).collect();
+            info.warnings.extend(more);
+            info.contracts = contracts;
             (p, info)
         }
         (Ok(_), Err(errors)) => return Err(errors),
@@ -1159,6 +1213,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         const_ints: HashMap::new(),
         const_stack: Vec::new(),
         effects: HashMap::new(),
+        expr_types: ExprTypes::default(),
         method_keys: HashMap::new(),
         mut_methods: HashSet::new(),
         call_effects: None,
@@ -1360,6 +1415,10 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             variant_hints: c.variant_hints,
             struct_targs: c.struct_targs,
             moves: c.moves,
+            types: c.expr_types,
+            contracts: None,
+            proven_calls: HashMap::new(),
+            proven_indexes: HashSet::new(),
             closures: c.closures.into_iter().map(|(k, t)| (k, ClosureInfo::new(t))).collect(),
             global_order,
             counts: c.counts,
@@ -1865,6 +1924,20 @@ fn keeps_mut_borrow(t: Type) -> bool {
         Type::Borrow(b) => crate::types::borrow_info(b).1,
         Type::Closure(id) => crate::types::closure(id).captures.iter().any(|c| c.mode == crate::types::Capture::Mut || c.ty.reference == RefKind::Mut),
         t => matches!(t.amp(), Some((_, true))),
+    })
+}
+
+/// Whether something can be changed through a value of `t`: a borrow for changing or a pointer.
+pub(crate) fn changes_through(t: Type) -> bool {
+    keeps_mut_borrow(t) || holds_in(t, &mut Vec::new(), &|t| matches!(t, Type::Ptr(_) | Type::Unknown))
+}
+
+/// Whether the type depends on a type parameter (`T[N]`).
+pub(crate) fn is_generic(t: Type) -> bool {
+    holds_in(t, &mut Vec::new(), &|t| match t {
+        Type::Param(_) => true,
+        Type::Array(id) => crate::types::len_param(crate::types::array_info(id).1).is_some(),
+        _ => false,
     })
 }
 
@@ -3289,6 +3362,9 @@ impl Checker {
                 } else if ret != "void" && ret != "i32" {
                     self.err(&main.ret.1, "`main` must return `void` or `i32`")
                         .help("use `void fn main()`, or `i32 fn main()` to return an exit code (0 = success)");
+                } else if main.contracts.req.iter().any(|c| !matches!(c.0, Expr::Bool(true))) {
+                    self.err(&main.contracts.req[0].1, "`main` cannot ask for anything in `req`: nothing in the program calls it")
+                        .help("only `req true` is possible: it says that the body is proven");
                 } else if main.is_unsafe {
                     self.err(&main.name.1, "`main` cannot be `unsafe`")
                         .help("write `unsafe { ... }` around the code inside it that needs it");
@@ -3662,7 +3738,8 @@ impl Checker {
             return self.run_contracts(f, this, params, ret);
         }
         self.live.clear();
-        live_block(&f.body, Live::new(), &mut self.live, None);
+        let live = live_block(&f.body, Live::new(), &mut self.live, None);
+        live_block(&f.checks, live, &mut self.live, None);
         self.enter_globals();
         self.enter_captures();
         self.ret_ty = ret;
@@ -3744,6 +3821,7 @@ impl Checker {
             self.ret_source |= CLOSURE_BIT | CLOSURE_BIT << 32;
         }
         self.lenders = lenders;
+        self.check_block(&f.checks);
         let returns = self.check_block(&f.body);
         if f.panic_handler && (!returns || block_has_return(&f.body)) {
             self.err(&f.name.1, "a panic handler must never return: the program cannot go on after a panic")
@@ -3820,6 +3898,10 @@ impl Checker {
             crate::defs::record_type(span, ty.to_string());
         }
         let id = self.vars.len();
+        if self.expr_types.vars.insert((span.start, span.end), ty).is_some_and(|t| t.base != ty.base) {
+            // The body of a loop over a pack: another type every time.
+            self.expr_types.vars.insert((span.start, span.end), Ty::unknown());
+        }
         self.vars.push(Var {
             name: name.clone(),
             ty,
@@ -4576,6 +4658,7 @@ impl Checker {
             self.const_global_use(root, span);
         }
         let mut ty = Ty::value(self.vars[root].ty.base);
+        self.expr_types.note(&(Expr::Var(name.clone()), span.clone()), self.vars[root].ty);
         let mut packed = None;
         // The first field of a union on the way, and whether only its place is
         // used from there on (nothing is read or cleaned up).
@@ -7750,6 +7833,11 @@ impl Checker {
             return t;
         }
         let (mut t, mut origins) = self.check_expr_inner(e, expected, ctx);
+        self.expr_types.note(e, t);
+        if let Expr::Own(x) | Expr::MutOf(x) = &e.0 {
+            // (`own f()` does not come here for `f()` itself.)
+            self.expr_types.note(x, t);
+        }
         if self.own_lit_site == Some((e.1.start, e.1.end)) {
             self.own_lit_ty = Some(t);
         }
@@ -10132,6 +10220,10 @@ impl Checker {
         let fn_ty = Self::fn_value_type(&params, ret);
         let sname = b.to_string();
         let effects_key = sid.map(|t| format!("{}::{}", self.method_owner(t, &method.0), method.0));
+        let known = self.expr_types.methods.entry((method.1.start, method.1.end)).or_insert(effects_key.clone());
+        if *known != effects_key {
+            *known = None;
+        }
         let unsafe_key = match (&effects_key, b) {
             (Some(k), _) => Some(k.clone()),
             (None, Type::Param(p)) => self.param_trait(p, &method.0).map(|t| format!("{t}::{}", method.0)),
@@ -11860,12 +11952,14 @@ impl Checker {
         let mut direct: HashMap<String, Effects> = HashMap::new();
         for f in &program.funcs {
             let mut eff = Effects::default();
+            names.block(&f.checks, &mut eff);
             names.block(&f.body, &mut eff);
             direct.insert(f.name.0.clone(), eff);
         }
         for imp in &program.impls {
             for m in &imp.methods {
                 let mut eff = Effects::default();
+                names.block(&m.func.checks, &mut eff);
                 names.block(&m.func.body, &mut eff);
                 direct.insert(format!("{}::{}", imp.target.0, m.func.name.0), eff);
             }

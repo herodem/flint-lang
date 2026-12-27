@@ -528,6 +528,11 @@ pub struct Func {
     pub params: Vec<Param>,
     pub wheres: Vec<WhereClause>,
     pub contracts: Contracts,
+    /// `#[proof(trusted)]`: its contract is believed, not proven (the place of the mark).
+    pub trusted: Option<Span>,
+    /// `if (!(i < a.len)) { panic("..."); }` for every condition of `req` (made by
+    /// `contracts::add_checks`). They run before the body when the call was not proven.
+    pub checks: Block,
     pub body: Block,
 }
 
@@ -536,14 +541,16 @@ pub const RESULT: &str = "result";
 
 /// `req i < a.len, a.len > 0 ens result >= 0` between the header and the body:
 /// what must hold when the function is called, and what holds when it returns.
-/// For now only names and types are checked (`contracts.rs`); nothing is proven,
-/// and the interpreter and the native compiler do not look at them.
+/// `contracts.rs` checks names and types, `prove.rs` proves them.
 #[derive(Debug, Clone, Default)]
 pub struct Contracts {
     pub req: Vec<Spanned<Expr>>,
     pub ens: Vec<Spanned<Expr>>,
     /// All of it, from the first `req` / `ens` to the last condition.
     pub span: Option<Span>,
+    /// The conditions of `req` and `ens` as they are written, for messages.
+    pub req_text: Vec<String>,
+    pub ens_text: Vec<String>,
     /// Set in the copy of the program whose bodies are the conditions
     /// (see `contracts::check`), never by the parser.
     pub checking: bool,

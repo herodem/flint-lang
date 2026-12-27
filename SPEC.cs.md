@@ -768,19 +768,44 @@ i32 fn get(i32[] a, usize i)
     return a[i];
 }
 
-const i32 fn square(i32 x) req x < 1000 ens result >= x { return x * x; }
+const i32 fn square(i32 x) req x < 1000 ens result >= 0 { return x * x; }
 
 i32 fn answer() req true { return 42; }
 ```
 
-**Zatím je to jen syntaxe**: kontrolují se jména a typy podmínek a nic dalšího. Nic se nedokazuje, volání, které `req` poruší, se nehlásí a program běží přesně tak, jako by tam kontrakt nebyl; index se za běhu kontroluje dál, i ve funkci s `req`. Důkazy přijdou později (§20).
+Funkce s kontraktem je **dokázaná funkce**: překladač ji dokáže už při překladu. Dokazuje se právě tohle a nic víc:
+
+- **indexy**: každé `a[i]` a `a[x..y]` v těle je v mezích, takže ho program už nekontroluje;
+- `req` každé funkce, kterou volá;
+- její vlastní `ens`, u každého návratu.
+
+Co dokázat nejde, je chyba překladu, která řekne proč, pokud možno s příkladem (`it can be 7 when the length is 3`). Přetečení, dělení nulou, `unwrap` a `panic` se **dál kontrolují za běhu**, i v dokázané funkci; cyklus nebo rekurze, které nikdy neskončí, se nehlásí.
+
+- Překladač sleduje hodnoty tělem funkce: podmínka `if` nebo cyklu platí uvnitř, `ens` volané funkce platí po volání. Co v cyklu zůstává pravda (`i <= a.len`), si v běžných cyklech najde sám; napsat to zatím nejde.
+- **Dokázaná funkce smí volat jen dokázané funkce.** Funkce stejného programu bez kontraktu se dokazuje, když ji dokázaná funkce volá, jako by měla `req true`; chyba se ukáže v ní s poznámkou, kdo ji volá. Funkci standardní knihovny (`println`, `l.push(x)`), funkci v C, funkci v proměnné ani metodu známou jen z traitu tam volat nejde. Délku `List` důkaz nezná: půjčte si jeho prvky v obyčejné funkci (`i32[] s = list;`) a dokázané funkci dejte tenhle výřez.
+- **Obyčejná funkce smí funkci s `req` volat volně.** Kde překladač `req` dokáže, nic se nekontroluje; jinde se kontroluje při volání za běhu a program se zastaví s hláškou `` `get` needs `i < a.len` `` na místě volání. Stejně tak volání přes hodnotu funkce; interpret kontroluje každé volání.
+- V podmínce nemají čísla velikost: `i + 1` tam přetéct nemůže. U parametru `mut` mluví `ens` o hodnotě po volání, u ostatních o hodnotě, kterou dostaly.
+- Překladač nedokazuje, co kód v C nebo holé ukazatele v `unsafe` udělají s proměnnými, které nedostaly, ani co udělá `drop` volaný na konci bloku.
+
+**`#[proof(trusted)]`** před funkcí nebo metodou říká: *ber ji jako dokázanou, ručím za to*. Tělo se nedokazuje, indexy v něm se kontrolují za běhu a jejím `req` a `ens` (pokud je má) se věří. Může být i před funkcí v C (§18.2), kterou nikdo dokázat nemůže: bez značky ji dokázaná funkce volat nesmí a kontrakt na ní je chyba. `req` se u jejích volání dokazuje nebo kontroluje jako všude jinde. `flint check --trusted` vypíše všechny funkce se značkou.
+
+```
+extern "C" {
+    #[proof(trusted)] i32 fn getTime();
+    #[proof(trusted)] i32 fn adc_read(i32 pin) req pin >= 0, pin < 40 ens result >= 0;
+}
+```
+
+Důkazy dělá **solver**, samostatný program, který překladač spouští (jako `clang`): [cvc5](https://github.com/cvc5/cvc5/releases) nebo [Z3](https://github.com/Z3Prover/z3/releases). Je to jeden soubor (`cvc5.exe`): dejte ho vedle `flint` nebo do složky, která je v `PATH`. Překladač vezme cvc5, a když není, tak Z3; `FLINT_SOLVER` vybere jiný (`z3`, `cvc5` nebo cesta). Program bez kontraktů žádný nepotřebuje.
+
+Když solver nenajde odpověď včas, věc dokázaná není. Každý solver je dobrý v něčem jiném, takže složitou funkci může jeden dokázat a druhý ne; chybnou funkci nepřijme žádný.
 
 - Každé z obou slov se píše nejvýš jednou, `req` před `ens`; podmínky se oddělují čárkou a každá je `bool`. `req true` nic nepožaduje; `req` bez podmínky je chyba.
 - Podmínky vidí parametry, `this`, typové parametry, globální proměnné a funkce, ne proměnné z těla. V `ens` je `result` vrácená hodnota (ne ve funkci `void`); když ho `ens` používá, nesmí se tak jmenovat parametr.
 - Podmínka jen čte: nemůže nic změnit (`x++`, `mut x`), předat hodnotu pryč (`own x`) ani použít `try`.
 - Hodnota struktury se v podmínce píše do závorek, `req p == (Point { x = 1, y = 2 })`, protože `{` začíná tělo (jako za `if` v Rustu).
 - `req`, `ens` a `result` nejsou klíčová slova: jinde jsou to obyčejná jména.
-- Kontrakty mají funkce a metody obyčejného `impl`; metody traitů a funkce `extern` je zatím mít nemohou.
+- Kontrakty mají funkce a metody obyčejného `impl`; metody traitů je zatím mít nemohou. Může je mít i funkce `extern "C"` s tělem; když ji volá C, její `req` se kontroluje vždy.
 
 ---
 
@@ -2650,6 +2675,7 @@ void fn main() {
 }
 ```
 
+- Víc deklarací může být pohromadě v bloku: `extern "C" { i32 fn getTime(); pub i32 fn adc_read(i32 pin); }`. `#[proof(trusted)]` před deklarací dovolí volat ji z dokázaných funkcí (§8.5).
 - Parametry a výsledky: celočíselné typy do 64 bitů, `f32`, `f64`, `bool`, ukazatele (na tyto typy, na `void` nebo na struktury `extern "C"`); výsledek i `void`. Argumenty se předávají hodnotou: žádné parametry `mut`/`own`, struktury a pole se předávají ukazatelem (`*const Pt p`, `*mut Pt p`, `&p`, `&mut p`). Jméno v C je jméno deklarace (i v modulu: `extern "C"` v `game/audio.fl` volá funkci `play`, ne `game::audio::play`).
 - Funkci v C nejde použít jako hodnotu (obal ji funkcí ve Flintu).
 - **Funkce Flintu, které volá C** (zpětná volání, jako `extern "C" fn` s tělem v Rustu): `extern "C" i32 fn byValue(*const void a, *const void b) { ... }` je obyčejná funkce Flintu (kontroluje se jako každá jiná, funguje i v interpretu), která používá volací konvenci C, takže ji C může volat. Parametry a výsledek mají stejná pravidla jako výše. Jako hodnota má **typ funkce C** `extern "C" i32 fn(*const void, *const void)`, což je typ, který C zná (parametr funkce v C, pole struktury `extern "C"`); `extern "C"` před typem funkce patří k jeho vnějšímu `fn`, stejně jako v deklaraci. Typ funkce Flintu a typ funkce C jsou různé typy: lambdu ani obyčejnou funkci Flintu nejde předat do C. Volání hodnoty typu funkce C z Flintu nepotřebuje `unsafe` (jako v Rustu). Jméno se do C neexportuje (C dostane funkci jen jako hodnotu), pokud není exportovaná:
@@ -2796,7 +2822,7 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 ## 20. Naplánováno, zatím neimplementováno
 
 - Kontrolované převody čísel, které ohlásí hodnotu, která se nevejde, např. `i32.from(x)` → `Result<i32, string>` (přetypování `(i32)x` vždy uspěje)
-- Důkazy kontraktů (§8.5): volání musí dodržet `req`, tělo musí dodržet `ens` a dokázaný kód nepotřebuje kontroly za běhu
+- Další důkazy (§8.5): přetečení, dělení nulou, `unwrap`; ručně psané podmínky cyklů; konec cyklů a rekurze; kontrakty ve standardní knihovně a v traitech
 - Ukazatele: `p - q`
 - Interpolace řetězců `$"Skóre: {x}"` (navrženo, nepotvrzeno)
 - Další části standardní knihovny v `std/` (funkce pro text; fronta / kruhový buffer a mapa s pevnou kapacitou); `Set<E>` pro enumy s víc než 64 variantami; líné `iter()` místo dočasného seznamu

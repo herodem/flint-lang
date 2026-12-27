@@ -703,10 +703,12 @@ fn call(recv: Spanned<Expr>, method: &str, name_span: Span, args: Vec<Spanned<Ex
 pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>, coerce: &HashMap<(usize, usize), (usize, bool)>, kept: &KeptConsts) -> Program {
     let mut l = Lower { ops, coerce, opened_iters: HashSet::new(), promoted: Vec::new(), kept, names: Vec::new() };
     for f in &mut program.funcs {
+        l.block(&mut f.checks);
         l.block(&mut f.body);
     }
     for im in &mut program.impls {
         for m in &mut im.methods {
+            l.block(&mut m.func.checks);
             l.block(&mut m.func.body);
         }
     }

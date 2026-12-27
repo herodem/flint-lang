@@ -735,6 +735,8 @@ where
                 params,
                 wheres: Vec::new(),
                 contracts: Contracts::default(),
+                checks: Vec::new(),
+                trusted: None,
                 body,
             }))
         });
@@ -1999,6 +2001,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             params,
             wheres,
             contracts,
+            checks: Vec::new(),
+            trusted: None,
             body,
         });
 
@@ -2025,24 +2029,24 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(type_expr())
         .then_ignore(just(Token::Fn))
         .then(ident())
-        .then(c_params)
-        .then_ignore(no_contracts("an `extern \"C\"` function"))
+        .then(c_params.clone())
+        .then(contracts.clone())
         .then(
             just(Token::Semi)
                 .to(None)
                 .or(block.clone().labelled("function body").map(Some))
                 .labelled("`;` (a C function) or a body `{ ... }` (a Flint function C can call)"),
         )
-        .validate(|((((u, ret), name), (params, variadic)), body), span, emit| {
+        .validate(|(((((u, ret), name), (params, variadic)), contracts), body), span, emit| {
             if variadic && body.is_some() {
                 emit(Simple::custom(span, "a Flint function cannot take `...`; only C functions declared without a body can"));
             }
             if let (Some(u), None) = (&u, &body) {
                 emit(Simple::custom(u.clone(), "`unsafe` is not needed: a C function without a body is always called inside `unsafe`"));
             }
-            ((((u, ret), name), (params, variadic)), body)
+            (((((u, ret), name), (params, variadic)), contracts), body)
         })
-        .map(|((((u, ret), name), (params, variadic)), body)| Func {
+        .map(|(((((u, ret), name), (params, variadic)), contracts), body)| Func {
             is_const: false,
             by_move: false,
             is_unsafe: u.is_some(),
@@ -2059,8 +2063,40 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             generics: Vec::new(),
             params,
             wheres: Vec::new(),
-            contracts: Contracts::default(),
+            contracts,
+            checks: Vec::new(),
+            trusted: None,
             body: body.unwrap_or_default(),
+        });
+
+    // `extern "C" { i32 fn getTime(); ... }` – more functions of a C library.
+    let c_block_fn = type_expr()
+        .then_ignore(just(Token::Fn))
+        .then(ident())
+        .then(c_params)
+        .then(contracts.clone())
+        .then_ignore(just(Token::Semi).labelled("`;` (functions in `extern \"C\" { }` have no body)"))
+        .map(|(((ret, name), (params, variadic)), contracts)| Func {
+            is_const: false,
+            by_move: false,
+            is_unsafe: false,
+            track_caller: false,
+            c_abi: true,
+            intrinsic: false,
+            variadic,
+            c_export: false,
+            export: false,
+            section: None,
+            panic_handler: false,
+            ret,
+            name,
+            generics: Vec::new(),
+            params,
+            wheres: Vec::new(),
+            contracts,
+            checks: Vec::new(),
+            trusted: None,
+            body: Vec::new(),
         });
 
     // `extern T fn atomicLoad<T>(...) where T : Copy;` – a function the
@@ -2096,6 +2132,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             params,
             wheres,
             contracts: Contracts::default(),
+            checks: Vec::new(),
+            trusted: None,
             body: Vec::new(),
         });
 
@@ -2205,7 +2243,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
     // `#[trackCaller]`, `#[unsafe(export)]`, `#[unsafe(section(".iram1"))]`,
     // `#[align(16)]` before an item (or a method).
     let attr_body = ident().then(
-        select! { Token::Str(s) => AttrValue::Text(s), Token::Int(n) => AttrValue::Number(n) }
+        select! { Token::Str(s) => AttrValue::Text(s), Token::Int(n) => AttrValue::Number(n), Token::Ident(w) => AttrValue::Word(w) }
             .delimited_by(just(Token::LParen), just(Token::RParen))
             .or_not(),
     );
@@ -2251,6 +2289,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 params,
                 wheres,
                 contracts,
+                checks: Vec::new(),
+                trusted: None,
                 body: body.unwrap_or_default(),
             },
         }))
@@ -2374,6 +2414,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                     params,
                     wheres,
                     contracts,
+                    checks: Vec::new(),
+                    trusted: None,
                     body: body.unwrap_or_default(),
                 },
             })
@@ -2527,7 +2569,19 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         });
 
     let pub_kw = just(Token::Pub).map_with_span(|_, span: Span| span).or_not();
-    attr.repeated()
+    let c_block = extern_c().ignore_then(
+        attr.clone()
+            .repeated()
+            .then(pub_kw.clone())
+            .then(c_block_fn)
+            .validate(|((attrs, p), f), _span, emit| {
+                let item = apply_attrs(attrs, Item::Func(f), &mut |span, msg| emit(Simple::custom(span, msg)));
+                (p.is_some(), item)
+            })
+            .repeated()
+            .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+    );
+    let item = attr.repeated()
         .then(pub_kw)
         .then(choice((
             type_alias.map(Item::Alias),
@@ -2554,7 +2608,9 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 ));
             }
             (p.is_some(), item)
-        })
+        });
+    c_block
+        .or(item.map(|i| vec![i]))
     .repeated()
     .then_ignore(end())
     .map(|items| {
@@ -2570,7 +2626,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             vis: Visibility::default(),
             lifetimes: std::collections::HashMap::new(),
         };
-        for (is_pub, item) in items {
+        for (is_pub, item) in items.into_iter().flatten() {
             if is_pub {
                 let name = match &item {
                     Item::Alias(a) => Some(&a.name.0),
@@ -2727,15 +2783,18 @@ struct Attr {
 enum AttrValue {
     Text(String),
     Number(String),
+    Word(String),
 }
 
-/// The attributes before a method: only `#[trackCaller]`.
+/// The attributes before a method: `#[trackCaller]` and `#[proof(trusted)]`.
 fn method_attrs(attrs: Vec<Attr>, f: &mut Func, emit: &mut dyn FnMut(Span, String)) {
     for a in attrs {
         if a.name.0 == "trackCaller" {
             track_caller(&a, f, emit);
+        } else if a.name.0 == "proof" {
+            trusted(&a, f, emit);
         } else {
-            emit(a.name.1.clone(), format!("`{}` cannot be written before a method; only `#[trackCaller]` can", a.name.0));
+            emit(a.name.1.clone(), format!("`{}` cannot be written before a method; only `#[trackCaller]` and `#[proof(trusted)]` can", a.name.0));
         }
     }
 }
@@ -2757,20 +2816,43 @@ fn track_caller(a: &Attr, f: &mut Func, emit: &mut dyn FnMut(Span, String)) {
     }
 }
 
+/// `#[proof(trusted)]`: the contract is believed, the body (if any) is not proven.
+fn trusted(a: &Attr, f: &mut Func, emit: &mut dyn FnMut(Span, String)) {
+    if a.is_unsafe {
+        emit(a.span.clone(), "`proof` is not written in `unsafe`: `#[proof(trusted)]`".to_string());
+    }
+    if !matches!(&a.value, Some(AttrValue::Word(w)) if w == "trusted") {
+        emit(a.span.clone(), "`proof` knows only `trusted`: `#[proof(trusted)]` says that the function keeps its `req` and `ens` without a proof".to_string());
+    } else if f.trusted.is_some() {
+        emit(a.span.clone(), "`proof` is written twice".to_string());
+    } else if f.intrinsic {
+        emit(a.span.clone(), "`#[proof(trusted)]` needs a function with a body or an `extern \"C\"` function".to_string());
+    } else {
+        f.trusted = Some(a.span.clone());
+    }
+}
+
 /// Puts the attributes on the function or static they stand before, and reports
 /// the ones that do not fit.
 fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, String)) -> Item {
     let mut seen: Vec<String> = Vec::new();
     for a in attrs {
         let name = a.name.0.as_str();
-        if !matches!(name, "export" | "section" | "panicHandler" | "packed" | "align" | "trackCaller") {
-            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]`, `#[trackCaller]`, `#[packed]` and `#[align(16)]`"));
+        if !matches!(name, "export" | "section" | "panicHandler" | "packed" | "align" | "trackCaller" | "proof") {
+            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]`, `#[trackCaller]`, `#[proof(trusted)]`, `#[packed]` and `#[align(16)]`"));
             continue;
         }
         if name == "trackCaller" {
             match &mut item {
                 Item::Func(f) => track_caller(&a, f, emit),
                 _ => emit(a.span.clone(), "`#[trackCaller]` is written before a function or a method: `#[trackCaller] pub i32 fn first(i32[] a) { ... }`".to_string()),
+            }
+            continue;
+        }
+        if name == "proof" {
+            match &mut item {
+                Item::Func(f) => trusted(&a, f, emit),
+                _ => emit(a.span.clone(), "`#[proof(trusted)]` is written before a function or a method: `#[proof(trusted)] extern \"C\" i32 fn getTime();`".to_string()),
             }
             continue;
         }
@@ -2796,7 +2878,7 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
         }
         let text = match &a.value {
             Some(AttrValue::Text(s)) => Some(s.clone()),
-            Some(AttrValue::Number(n)) => Some(n.clone()),
+            Some(AttrValue::Number(n) | AttrValue::Word(n)) => Some(n.clone()),
             None => None,
         };
         let written = if name == "section" { format!("section(\"{}\")", text.clone().unwrap_or_else(|| ".name".into())) } else { name.to_string() };

@@ -31,7 +31,7 @@ mod sync_native;
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-71";
+const CODEGEN_VERSION: &str = "flint-native-72";
 
 pub struct Options {
     /// Where the executable goes.
@@ -650,7 +650,7 @@ impl Ctx {
     /// How a function value or a closure is called.
     fn sig_of(&self, t: &Ty) -> Option<Sig> {
         match t {
-            Ty::Func(ps, r, how, c) => Some(Sig { ret: (**r).clone(), how: *how, params: ps.clone(), c: *c, track: None }),
+            Ty::Func(ps, r, how, c) => Some(Sig { ret: (**r).clone(), how: *how, params: ps.clone(), c: *c, track: None, req_only: false }),
             Ty::Struct(n) => self.closures.borrow().get(n).map(|c| c.sig.clone()),
             _ => None,
         }
@@ -908,6 +908,9 @@ struct Sig {
     /// `#[trackCaller]`: the last argument is the place of the call (`file:line:col`),
     /// reported when the program stops inside. The span is the function's name.
     track: Option<Span>,
+    /// The function has `req` to check and no `#[trackCaller]`: a call where `req` was
+    /// proven gives `null` as the place of the call.
+    req_only: bool,
 }
 
 /// How C passes a small integer or `bool` (LLVM attribute, with a leading space).
@@ -997,7 +1000,9 @@ fn signature(ctx: &Ctx, f: &Func, receiver: Option<(Mode, Ty)>, env: &[(String, 
             None => return Err(unsupported(p.ty.1.clone(), "a parameter of this type")),
         }
     }
-    Ok(Sig { ret, how, params, c: f.c_export, track: f.track_caller.then(|| f.name.1.clone()) })
+    // (C does not say where it calls from: there `req` is always checked, see `emit_fn`.)
+    let asks = !f.checks.is_empty() && !f.c_export;
+    Ok(Sig { ret, how, params, c: f.c_export, track: (f.track_caller || asks).then(|| f.name.1.clone()), req_only: !f.track_caller && asks })
 }
 
 /// The name of a pack of types (`Args` of `Args... args`).
@@ -1036,6 +1041,8 @@ struct Var {
 struct Gen<'a> {
     /// The widened arguments of `...` for the C call being made.
     c_extra: Option<Vec<String>>,
+    /// Inside the checks of `req`: a panic shows the place of the call.
+    in_req: bool,
     project: &'a Project,
     info: &'a Info,
     ctx: &'a Ctx,
@@ -1383,19 +1390,19 @@ impl<'a> Gen<'a> {
 
     /// `file:line:col` of a span.
     fn loc(&self, span: &Span) -> String {
-        let i = self.project.file_at(span.start);
-        let f = &self.project.files[i];
-        let off = span.start.saturating_sub(f.base).min(f.src.len());
-        let before = &f.src[..off];
-        let line = before.matches('\n').count() + 1;
-        let col = before.rfind('\n').map(|p| before[p + 1..].chars().count()).unwrap_or(before.chars().count()) + 1;
-        format!("{}:{line}:{col}", f.name)
+        self.project.place(span.start)
+    }
+
+    /// Whether a panic here shows the place of the call: in a `#[trackCaller]`
+    /// function, and in the checks of `req`.
+    fn reports_caller(&self) -> bool {
+        self.sig.track.is_some() && (!self.sig.req_only || self.in_req)
     }
 
     /// The address of the text `file:line:col` for an error at `span`: inside a
     /// `#[trackCaller]` function it is the place of the call.
     fn at(&mut self, span: &Span) -> String {
-        if self.sig.track.is_some() {
+        if self.reports_caller() {
             return "%caller".to_string();
         }
         let loc = self.loc(span);
@@ -1404,7 +1411,7 @@ impl<'a> Gen<'a> {
 
     /// Stops the program with `msg` when `cond` (an `i1`) is true.
     fn panic_if(&mut self, cond: &str, msg: &str, span: &Span) {
-        if self.sig.track.is_some() {
+        if self.reports_caller() {
             let s = self.st.string(msg);
             self.rt("declare void @flint_runtime_error(ptr, i64, ptr)");
             return self.panic_call_if(cond, &format!("call void @flint_runtime_error(ptr {s}, i64 {}, ptr %caller)", msg.len()));
@@ -3358,14 +3365,22 @@ impl<'a> Gen<'a> {
 
     /// `panic(text)`, `panic(format, args...)`: stops the program.
     fn panic_call(&mut self, args: &[Spanned<Expr>], span: &Span) -> R<(String, Ty)> {
-        let buf = self.new_text();
-        if args.len() == 1 {
+        let (p, l) = if args.len() == 1 {
             let (v, t) = self.expr(&args[0])?;
-            self.write_value(&buf, &v, &t, &args[0].1)?;
+            // A text is given as it is: a `#![noStd]` program has nothing to build one with.
+            match self.text_parts(&v, &t) {
+                Some(parts) => parts,
+                None => {
+                    let buf = self.new_text();
+                    self.write_value(&buf, &v, &t, &args[0].1)?;
+                    (self.load_field(&buf, 0), self.load_field(&buf, 1))
+                }
+            }
         } else {
+            let buf = self.new_text();
             self.format_into(&buf, args, span)?;
-        }
-        let (p, l) = (self.load_field(&buf, 0), self.load_field(&buf, 1));
+            (self.load_field(&buf, 0), self.load_field(&buf, 1))
+        };
         let at = self.at(span);
         self.rt("declare void @flint_panic_text(ptr, i64, ptr)");
         self.emit(&format!("call void @flint_panic_text(ptr {p}, i64 {l}, ptr {at})"));
@@ -3911,12 +3926,14 @@ impl<'a> Gen<'a> {
         self.dollars.pop();
         let (iv, it) = r?;
         let i = self.to_i64(&iv, &it);
-        let bad = self.tmp();
-        // Negative indexes are huge when compared without sign.
-        self.emit(&format!("{bad} = icmp uge i64 {i}, {len}"));
-        let s = self.at(&index.1);
-        self.st.decls.insert("declare void @flint_panic_index(i64, i64, ptr)".into());
-        self.panic_call_if(&bad, &format!("call void @flint_panic_index(i64 {i}, i64 {len}, ptr {s})"));
+        if !self.info.proven_indexes.contains(&(index.1.start, index.1.end)) {
+            let bad = self.tmp();
+            // Negative indexes are huge when compared without sign.
+            self.emit(&format!("{bad} = icmp uge i64 {i}, {len}"));
+            let s = self.at(&index.1);
+            self.st.decls.insert("declare void @flint_panic_index(i64, i64, ptr)".into());
+            self.panic_call_if(&bad, &format!("call void @flint_panic_index(i64 {i}, i64 {len}, ptr {s})"));
+        }
         let a = self.tmp();
         let ell = self.ll(&el);
         self.emit(&format!("{a} = getelementptr {ell}, ptr {p}, i64 {i}"));
@@ -4445,20 +4462,22 @@ impl<'a> Gen<'a> {
                 } else {
                     h.clone()
                 };
-                // Without a sign, so an index below 0 is a very big one.
-                let b1 = self.tmp();
-                self.emit(&format!("{b1} = icmp ugt i64 {l}, {end}"));
-                let bad = if from_ptr {
-                    b1
-                } else {
-                    let (b2, b3) = (self.tmp(), self.tmp());
-                    self.emit(&format!("{b2} = icmp ugt i64 {end}, {len}"));
-                    self.emit(&format!("{b3} = or i1 {b1}, {b2}"));
-                    b3
-                };
-                let s = self.at(span);
-                self.st.decls.insert("declare void @flint_panic_slice(i64, i64, i1, i64, ptr)".into());
-                self.panic_call_if(&bad, &format!("call void @flint_panic_slice(i64 {l}, i64 {h}, i1 {inclusive}, i64 {len}, ptr {s})"));
+                if !self.info.proven_indexes.contains(&(span.start, span.end)) {
+                    // Without a sign, so an index below 0 is a very big one.
+                    let b1 = self.tmp();
+                    self.emit(&format!("{b1} = icmp ugt i64 {l}, {end}"));
+                    let bad = if from_ptr {
+                        b1
+                    } else {
+                        let (b2, b3) = (self.tmp(), self.tmp());
+                        self.emit(&format!("{b2} = icmp ugt i64 {end}, {len}"));
+                        self.emit(&format!("{b3} = or i1 {b1}, {b2}"));
+                        b3
+                    };
+                    let s = self.at(span);
+                    self.st.decls.insert("declare void @flint_panic_slice(i64, i64, i1, i64, ptr)".into());
+                    self.panic_call_if(&bad, &format!("call void @flint_panic_slice(i64 {l}, i64 {h}, i1 {inclusive}, i64 {len}, ptr {s})"));
+                }
                 let (q, n) = (self.tmp(), self.tmp());
                 let ell = self.ll(&el);
                 self.emit(&format!("{q} = getelementptr {ell}, ptr {p}, i64 {l}"));
@@ -5377,6 +5396,10 @@ impl<'a> Gen<'a> {
     /// Calls the function `name`; `span` is the place of the call (for `#[trackCaller]`).
     fn emit_call(&mut self, name: &str, sig: &Sig, mut vals: Vec<String>, span: &Span) -> R<(String, Ty)> {
         if let Some(c) = self.ctx.c_fns.get(name).cloned() {
+            let req = format!("{name}{}", crate::checker::REQ_FN);
+            if let Some(check) = self.ctx.fns.get(&req).cloned().filter(|_| !self.info.is_proven(name, span)) {
+                self.emit_call(&req, &check, vals.clone(), span)?;
+            }
             // A C function: its own name, and small integers / `bool` widened as C does.
             let attr = |t: &Ty| match t {
                 Ty::Bool | Ty::Int(8 | 16, false) => " zeroext",
@@ -5438,8 +5461,12 @@ impl<'a> Gen<'a> {
         self.declare_fn(name, sig);
         if let Some(own) = &sig.track {
             // (Code made by the compiler has no place in the program.)
-            let at = self.at(if span.end == 0 { own } else { span });
-            vals.push(format!("ptr {at}"));
+            if sig.req_only && self.info.is_proven(name, span) {
+                vals.push("ptr null".to_string());
+            } else {
+                let at = self.at(if span.end == 0 { own } else { span });
+                vals.push(format!("ptr {at}"));
+            }
         }
         let (v, _) = self.emit_call_to(&symbol(name), sig, vals)?;
         Ok((v, self.lent_sig(sig.clone(), span).ret))
@@ -5952,6 +5979,7 @@ fn new_gen<'a>(
 ) -> Gen<'a> {
     Gen {
         c_extra: None,
+        in_req: false,
         project,
         info,
         ctx,
@@ -5992,7 +6020,7 @@ fn emit_helper(
     kind: &str,
     t: &Ty,
 ) -> (String, Vec<Diag>) {
-    let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None };
+    let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None, req_only: false };
     let mut g = new_gen(project, info, ctx, file, st, externs, &sig, Vec::new());
     let span: Span = 0..0;
     let params = match kind {
@@ -6098,6 +6126,23 @@ fn emit_fn(
     } else if f.intrinsic && name.starts_with("std::ptr::") {
         g.ptr_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), sig);
     } else {
+        if !f.checks.is_empty() {
+            // The caller did not prove `req`: it says where it is, and it is checked here.
+            let (check, body) = (g.new_label("req"), g.new_label("proven"));
+            if sig.track.is_some() {
+                let c = g.tmp();
+                g.emit(&format!("{c} = icmp eq ptr %caller, null"));
+                g.term(&format!("br i1 {c}, label %{body}, label %{check}"));
+            } else {
+                g.br(&check);
+            }
+            g.start(&check);
+            g.in_req = true;
+            let _ = g.block(&f.checks);
+            g.in_req = false;
+            g.br(&body);
+            g.start(&body);
+        }
         let _ = g.block(&f.body);
     }
     g.drop_scopes_from(0);
@@ -6154,7 +6199,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     let decls: HashMap<&str, &GlobalDecl> = program.globals.iter().map(|d| (d.name.0.as_str(), d)).collect();
     let mut data: HashMap<String, (String, String)> = HashMap::new();
     {
-        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None };
+        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None, req_only: false };
         let mut g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
         for &i in &mine {
             let decl = &program.globals[i];
@@ -6191,7 +6236,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         }
     }
     if !mine.is_empty() {
-        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None };
+        let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None, req_only: false };
         let mut g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
         for &i in &mine {
             let decl = &program.globals[i];

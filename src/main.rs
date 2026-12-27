@@ -12,7 +12,9 @@ mod modules;
 mod native;
 mod parser;
 mod project;
+mod prove;
 mod report;
+mod solver;
 mod types;
 
 use std::path::{Path, PathBuf};
@@ -110,6 +112,10 @@ enum Command {
         /// declarations are found from there
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Also list the functions whose `req` / `ens` are believed without a proof
+        /// (`#[proof(trusted)]`)
+        #[arg(long, conflicts_with = "json")]
+        trusted: bool,
     },
     /// Where the name at a position is declared, as JSON (for editors: Go to
     /// Definition, hover); `-` reads the program from stdin
@@ -160,6 +166,7 @@ fn main() -> ExitCode {
     let mut native_run: Option<bool> = None;
     // `flint def` / `flint refs`: (line, column, whether references are wanted).
     let mut query: Option<(usize, usize, bool)> = None;
+    let mut list_trusted = false;
     let (file, run, json, as_path, no_heap) = match cli.command {
         Command::Def { at } => {
             set_includes(at.include);
@@ -188,8 +195,9 @@ fn main() -> ExitCode {
             heap.limit = heap_limit;
             (file, true, false, None, no_heap)
         }
-        Command::Check { file, json, include, path, no_heap } => {
+        Command::Check { file, json, include, path, no_heap, trusted } => {
             set_includes(include);
+            list_trusted = trusted;
             (Some(file), false, json, path, no_heap)
         }
     };
@@ -321,13 +329,17 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let (program, info) = match checker::check(program) {
+    let (program, mut info) = match checker::check(program) {
         Ok(l) => l,
         Err(diags) => {
             report_all(&diags);
             return ExitCode::from(1);
         }
     };
+    if let Err(diags) = prove::run(&program, &mut info) {
+        report_all(&diags);
+        return ExitCode::from(1);
+    }
 
     if !run && json {
         println!("{}", json_for(&project, focus, &info.warnings, "warning"));
@@ -338,6 +350,9 @@ fn main() -> ExitCode {
     }
     if !run {
         println!("OK: no errors found in `{shown}`");
+        if list_trusted {
+            print_trusted(&project, &program);
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -374,6 +389,19 @@ fn main() -> ExitCode {
             eprintln!("internal error: the interpreter crashed");
             ExitCode::from(101)
         }
+    }
+}
+
+/// `flint check --trusted`: the functions marked `#[proof(trusted)]`, with their contracts.
+fn print_trusted(project: &modules::Project, program: &ast::Program) {
+    let methods = program.impls.iter().flat_map(|i| i.methods.iter().map(move |m| (format!("{}::", i.target.0), &m.func)));
+    let mut all: Vec<(String, &ast::Func)> = program.funcs.iter().map(|f| (String::new(), f)).chain(methods).filter(|(_, f)| f.trusted.is_some()).collect();
+    all.sort_by_key(|(_, f)| f.name.1.start);
+    println!("{} function(s) trusted without a proof", all.len());
+    for (owner, f) in all {
+        let list = |word: &str, texts: &[String]| if texts.is_empty() { String::new() } else { format!(" {word} {}", texts.join(", ")) };
+        let kind = if f.c_abi { " (C)" } else { "" };
+        println!("  {} {owner}{}{kind}{}{}", project.place(f.name.1.start), f.name.0, list("req", &f.contracts.req_text), list("ens", &f.contracts.ens_text));
     }
 }
 

@@ -366,6 +366,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
 
     let mut lambdas = HashMap::new();
     for f in funcs.values() {
+        collect_lambdas_block(&f.checks, &mut lambdas);
         collect_lambdas_block(&f.body, &mut lambdas);
     }
     let mut it = Interpreter {
@@ -1060,7 +1061,16 @@ impl<'a> Interpreter<'a> {
         }
         self.scopes.push(frame);
 
-        let mut result = self.exec_block(&f.body);
+        // `req` is checked at every call here, proven or not; what does not hold is
+        // the caller's mistake.
+        let checked = self.exec_block(&f.checks).map_err(|mut d| {
+            d.span = call_span.clone();
+            d
+        });
+        let mut result = match checked {
+            Ok(_) => self.exec_block(&f.body),
+            e => e,
+        };
         // The parameters the function owns are cleaned up when it ends.
         if result.is_ok() || self.propagating.is_some() {
             let frame = self.scopes.pop().expect("the frame");

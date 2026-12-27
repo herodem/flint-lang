@@ -768,19 +768,44 @@ i32 fn get(i32[] a, usize i)
     return a[i];
 }
 
-const i32 fn square(i32 x) req x < 1000 ens result >= x { return x * x; }
+const i32 fn square(i32 x) req x < 1000 ens result >= 0 { return x * x; }
 
 i32 fn answer() req true { return 42; }
 ```
 
-**So far this is only syntax**: the names and types of the conditions are checked, nothing else. Nothing is proven, a call that breaks a `req` is not reported, and the program runs exactly as if the contract were not there; an index is still checked at run time, also in a function with `req`. Proofs come later (§20).
+A function with a contract is a **proven function**: the compiler proves it when the program is compiled. What is proven, and nothing more:
+
+- **indexes**: every `a[i]` and `a[x..y]` in its body is in range, so the program does not check it any more;
+- `req` of every function it calls;
+- its own `ens`, at every return.
+
+What cannot be proven is a compile error that says why, if possible with an example (`it can be 7 when the length is 3`). Overflow, division by zero, `unwrap` and `panic` **stay checked at run time**, also in a proven function; a loop or a recursion that never ends is not reported.
+
+- The compiler follows the values through the body: a condition of an `if` or a loop holds inside it, `ens` of a called function holds after the call. What stays true in a loop (`i <= a.len`) it finds by itself in ordinary loops; there is no way to write it yet.
+- **A proven function may call only proven functions.** A function of the same program without a contract is proven when a proven one calls it, as if it had `req true`; the error is shown in it, with a note about who calls it. A function from the standard library (`println`, `l.push(x)`), a C function, a function in a variable or a method known only by its trait cannot be called there. The length of a `List` is not known to the proof: borrow its elements in an ordinary function (`i32[] s = list;`) and give the proven one the slice.
+- **An ordinary function may call a function with `req` freely.** Where the compiler proves `req`, nothing is checked; elsewhere it is checked at the call when the program runs, and the program stops with `` `get` needs `i < a.len` `` at the place of the call. So does a call through a function value, and the interpreter checks every call.
+- In a condition numbers have no size: `i + 1` cannot overflow there. For a `mut` parameter `ens` speaks about its value after the call, for the others about the value they were given.
+- The compiler does not prove what C code or raw pointers in `unsafe` do to the variables they were not given, nor what a `drop` called at the end of a block does.
+
+**`#[proof(trusted)]`** before a function or a method says: *take it as proven, I vouch for it*. The body is not proven, its indexes are checked at run time, and `req` and `ens` (when it has them) are believed. It can also be before a C function (§18.2), which nobody can prove: without the mark a proven function cannot call it, and a contract on it is an error. `req` is proven or checked at its calls like everywhere else. `flint check --trusted` lists all functions with the mark.
+
+```
+extern "C" {
+    #[proof(trusted)] i32 fn getTime();
+    #[proof(trusted)] i32 fn adc_read(i32 pin) req pin >= 0, pin < 40 ens result >= 0;
+}
+```
+
+The proofs are made by a **solver**, a separate program that the compiler runs (like `clang`): [cvc5](https://github.com/cvc5/cvc5/releases) or [Z3](https://github.com/Z3Prover/z3/releases). It is one file (`cvc5.exe`): put it next to `flint` or into a folder on `PATH`. The compiler takes cvc5, and Z3 when there is no cvc5; `FLINT_SOLVER` chooses another one (`z3`, `cvc5` or a path). A program without contracts does not need any.
+
+When the solver finds no answer in time, the thing is not proven. Each solver is good at something else, so one can prove a complicated function that the other cannot; neither accepts a function that is wrong.
 
 - Each of the two words is written at most once, `req` before `ens`; conditions are separated by commas and each of them is a `bool`. `req true` asks for nothing; `req` without a condition is an error.
 - The conditions see the parameters, `this`, type parameters, globals and functions, not the variables of the body. In `ens`, `result` is the returned value (not in a `void` function); a parameter must not have that name when `ens` uses it.
 - A condition only reads: it cannot change anything (`x++`, `mut x`), give a value away (`own x`) or use `try`.
 - A struct value in a condition is written in parentheses, `req p == (Point { x = 1, y = 2 })`, because `{` starts the body (like after `if` in Rust).
 - `req`, `ens` and `result` are not keywords: elsewhere they are ordinary names.
-- Contracts belong to functions and to methods of a plain `impl`; methods of traits and `extern` functions cannot have them yet.
+- Contracts belong to functions and to methods of a plain `impl`; methods of traits cannot have them yet. An `extern "C"` function with a body can have them too; when C calls it, its `req` is always checked.
 
 ---
 
@@ -2650,6 +2675,7 @@ void fn main() {
 }
 ```
 
+- More declarations can be together in a block: `extern "C" { i32 fn getTime(); pub i32 fn adc_read(i32 pin); }`. `#[proof(trusted)]` before a declaration lets proven functions call it (§8.5).
 - Parameters and results: integer types up to 64 bits, `f32`, `f64`, `bool`, pointers (to these types, to `void` or to `extern "C"` structs); result also `void`. Arguments are passed by value: no `mut`/`own` parameters, structs and arrays are passed as pointers (`*const Pt p`, `*mut Pt p`, `&p`, `&mut p`). The C name is the name of the declaration (also inside a module: `extern "C"` in `game/audio.fl` calls the C function `play`, not `game::audio::play`).
 - A C function cannot be used as a value (wrap it in a Flint function).
 - **Flint functions that C calls** (callbacks, like Rust's `extern "C" fn` with a body): `extern "C" i32 fn byValue(*const void a, *const void b) { ... }` is an ordinary Flint function (checked like any other, works in the interpreter too) that uses C's calling convention, so C can call it. Its parameters and result follow the rules above. As a value its type is a **C function type** `extern "C" i32 fn(*const void, *const void)`, which is a type C knows (a parameter of a C function, a field of an `extern "C"` struct); `extern "C"` in front of a function type belongs to its outermost `fn`, as in a declaration. A Flint function type and a C function type are different types: a lambda or a plain Flint function cannot be given to C. Calling a value of a C function type from Flint needs no `unsafe` (like Rust). The name is not exported to C (C gets the function only as a value), unless it is exported:
@@ -2796,7 +2822,7 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 ## 20. Planned, not implemented yet
 
 - Checked number conversions that report a value that does not fit, e.g. `i32.from(x)` → `Result<i32, string>` (a cast `(i32)x` always succeeds)
-- Proofs of contracts (§8.5): calls must keep `req`, bodies must keep `ens`, and proven code needs no run-time checks
+- More proofs (§8.5): overflow, division by zero, `unwrap`; conditions of loops written by hand; loops and recursion that end; contracts in the standard library and in traits
 - Pointers: `p - q`
 - String interpolation `$"Score: {x}"` (proposed, not confirmed)
 - More of the standard library in `std/` (text functions; a queue / ring buffer and a map with a fixed capacity); `Set<E>` for enums with more than 64 variants; a lazy `iter()` instead of a temporary list

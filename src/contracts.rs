@@ -1,19 +1,44 @@
 //! Contracts of functions: `req` (what must hold at the call) and `ens` (what holds
-//! at the return). For now their names and types are checked and nothing else: the
-//! conditions are checked in a copy of the program, so whatever the checker notes
-//! about them can never reach the interpreter or the native compiler.
+//! at the return). Their names and types are checked here, in a copy of the program
+//! whose bodies are the conditions; `prove.rs` proves them. A call where `req` was
+//! not proven checks it at run time (`add_checks`).
 
 use super::*;
 use crate::ast::{expr_to_place, Contracts, RESULT};
 
-/// Checks the conditions of all contracts: the warnings, or the errors, found in them.
-pub(super) fn check(program: &Program) -> Result<Vec<Diag>, Vec<Diag>> {
+/// The conditions of all contracts as the checker left them (operators of the
+/// program's own types are calls by now).
+#[derive(Debug, Clone)]
+pub struct ContractInfo {
+    /// By the function's name (`Counter::add`).
+    pub conditions: HashMap<String, Conditions>,
+    pub types: ExprTypes,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Conditions {
+    pub req: Vec<Spanned<Expr>>,
+    pub ens: Vec<Spanned<Expr>>,
+}
+
+type Checked = (Vec<Diag>, Option<Box<ContractInfo>>);
+
+/// Checks the conditions of all contracts: the warnings found in them and the checked
+/// conditions, or the errors.
+pub(super) fn check(program: &Program) -> Result<Checked, Vec<Diag>> {
     let methods = program.impls.iter().flat_map(|i| i.methods.iter().map(|m| &m.func));
     let clauses: Vec<&Contracts> = program.funcs.iter().chain(methods).map(|f| &f.contracts).filter(|c| c.span.is_some()).collect();
     if clauses.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let mut errors = Vec::new();
+    for f in program.funcs.iter().filter(|f| f.c_abi && f.trusted.is_none()) {
+        if let Some(at) = &f.contracts.span {
+            let mut d = Diag::new(at.clone(), format!("nobody can prove the contract of the C function `{}`", f.name.0.rsplit("::").next().unwrap_or("")));
+            d.help("write `#[proof(trusted)]` before it when you are sure that it holds");
+            errors.push(d);
+        }
+    }
     for c in clauses.iter().flat_map(|c| c.req.iter().chain(&c.ens)) {
         only_reads(c, &mut errors);
     }
@@ -30,17 +55,69 @@ pub(super) fn check(program: &Program) -> Result<Vec<Diag>, Vec<Diag>> {
         f.contracts.checking = true;
     }
     match check_program(copy) {
-        Ok((_, info)) if errors.is_empty() => Ok(info.warnings.into_iter().filter(inside).collect()),
+        Ok((p, info)) if errors.is_empty() => {
+            let mut all = HashMap::new();
+            let methods = p.impls.into_iter().flat_map(|i| {
+                let owner = i.target.0;
+                i.methods.into_iter().map(move |m| (format!("{owner}::{}", m.func.name.0), m.func.body))
+            });
+            for (name, body) in p.funcs.into_iter().map(|f| (f.name.0, f.body)).chain(methods) {
+                let mut parts = body.into_iter().map(|b| match b.0 {
+                    Stmt::Block(ifs) => ifs.into_iter().filter_map(|(s, _)| match s {
+                        Stmt::If { cond, .. } => Some(cond),
+                        _ => None,
+                    }).collect(),
+                    _ => Vec::new(),
+                });
+                let c = Conditions { req: parts.next().unwrap_or_default(), ens: parts.next().unwrap_or_default() };
+                if !c.req.is_empty() || !c.ens.is_empty() {
+                    all.insert(name, c);
+                }
+            }
+            let contracts = ContractInfo { conditions: all, types: info.types };
+            Ok((info.warnings.into_iter().filter(inside).collect(), Some(Box::new(contracts))))
+        }
         Ok(_) => Err(errors),
         Err(found) => {
             // (what `only_reads` found is said once)
             let seen: Vec<Span> = errors.iter().map(|d| d.span.clone()).collect();
             errors.extend(found.into_iter().filter(inside).filter(|d| !seen.iter().any(|s| s.start <= d.span.start && d.span.end <= s.end)));
             errors.sort_by_key(|d| d.span.start);
-            if errors.is_empty() { Ok(Vec::new()) } else { Err(errors) }
+            if errors.is_empty() { Ok((Vec::new(), None)) } else { Err(errors) }
         }
     }
 }
+
+/// Gives every function with `req` the statements that check it at run time.
+/// `req true` asks for nothing.
+pub(super) fn add_checks(program: &mut Program) {
+    let methods = program.impls.iter_mut().flat_map(|i| i.methods.iter_mut().map(|m| &mut m.func));
+    for f in program.funcs.iter_mut().chain(methods) {
+        let shown = f.name.0.rsplit("::").next().unwrap_or(&f.name.0);
+        f.checks = f.contracts.req.iter().zip(&f.contracts.req_text).filter(|(c, _)| !matches!(c.0, Expr::Bool(true))).map(|(cond, text)| {
+            let at = cond.1.clone();
+            let msg = format!("`{shown}` needs `{text}`");
+            let call = (Expr::Call(Box::new((Expr::Var("panic".into()), at.clone())), vec![(Expr::Str(msg), at.clone())]), at.clone());
+            let not = (Expr::Unary(UnOp::Not, Box::new(cond.clone())), at.clone());
+            (Stmt::If { cond: not, then_block: vec![(Stmt::Expr(call), at.clone())], else_block: None }, at)
+        }).collect();
+    }
+    // A C function has no body to put them in: they get a function of their own.
+    let of_c: Vec<Func> = program.funcs.iter_mut().filter(|f| f.c_abi && !f.checks.is_empty()).map(|f| Func {
+        checks: std::mem::take(&mut f.checks),
+        name: (format!("{}{REQ_FN}", f.name.0), f.name.1.clone()),
+        ret: (TypeExpr::Named { name: "void".into(), mark: Mode::Read, legacy: None }, f.ret.1.clone()),
+        contracts: Contracts::default(),
+        trusted: None,
+        c_abi: false,
+        variadic: false,
+        ..f.clone()
+    }).collect();
+    program.funcs.extend(of_c);
+}
+
+/// `adc_read#req(pin)`: checks `req` of the C function `adc_read`.
+pub const REQ_FN: &str = "#req";
 
 /// The conditions as statements the checker knows: `if (a) { } if (b) { }`.
 fn conditions(conds: Vec<Spanned<Expr>>) -> Spanned<Stmt> {
