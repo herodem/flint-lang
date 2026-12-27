@@ -348,6 +348,11 @@ impl Walker<'_> {
             self.ty(&p.ty);
             self.decl(&p.name);
         }
+        f.contracts.req.iter().for_each(|c| self.expr(c));
+        // `result` leads to the type of the result.
+        self.scopes.push(HashMap::from([(RESULT.to_string(), f.ret.1.clone())]));
+        f.contracts.ens.iter().for_each(|c| self.expr(c));
+        self.scopes.pop();
         self.block(&f.body);
         self.scopes.pop();
         self.this = outer_this;

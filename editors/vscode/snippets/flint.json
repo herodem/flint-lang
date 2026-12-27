@@ -396,6 +396,11 @@
     ],
     "description": "Generic function with a constraint"
   },
+  "fn with contract": {
+    "prefix": "fnreq",
+    "body": ["${1:i32} fn ${2:get}(${3:i32[] a, usize i})", "\treq ${4:i < a.len}", "{", "\t$0", "}"],
+    "description": "Function with a contract: what must hold when it is called (`req`); `ens` says what holds when it returns"
+  },
   "closure move": {
     "prefix": "move",
     "body": ["move ${1:void} fn(${2}) => {", "\t$0", "};"],

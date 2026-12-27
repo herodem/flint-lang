@@ -527,7 +527,26 @@ pub struct Func {
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub wheres: Vec<WhereClause>,
+    pub contracts: Contracts,
     pub body: Block,
+}
+
+/// The name of the returned value in `ens`.
+pub const RESULT: &str = "result";
+
+/// `req i < a.len, a.len > 0 ens result >= 0` between the header and the body:
+/// what must hold when the function is called, and what holds when it returns.
+/// For now only names and types are checked (`contracts.rs`); nothing is proven,
+/// and the interpreter and the native compiler do not look at them.
+#[derive(Debug, Clone, Default)]
+pub struct Contracts {
+    pub req: Vec<Spanned<Expr>>,
+    pub ens: Vec<Spanned<Expr>>,
+    /// All of it, from the first `req` / `ens` to the last condition.
+    pub span: Option<Span>,
+    /// Set in the copy of the program whose bodies are the conditions
+    /// (see `contracts::check`), never by the parser.
+    pub checking: bool,
 }
 
 /// `[mut | own] type name`

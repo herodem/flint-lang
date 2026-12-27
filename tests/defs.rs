@@ -105,6 +105,15 @@ fn fields_types_variants_globals() {
 }
 
 #[test]
+fn names_in_contracts() {
+    let src = "struct S { i32 n; }\ni32 fn f(\n    S s,\n    i32 k)\n    req k > 0, s.n > k ens result > k\n{ return s.n; }\nvoid fn main() { }\n";
+    assert_eq!(def_line(src, "k > 0", 0), Some(3));
+    assert_eq!(def_line(src, "s.n > k", 0), Some(2));
+    assert_eq!(def_line(src, "n > k", 0), Some(0));
+    assert_eq!(def_line(src, "result", 0), Some(1));
+}
+
+#[test]
 fn nothing_on_keywords_and_literals() {
     assert_eq!(def_line(PROG, "2.0;", 0), None);
     assert_eq!(def_line(PROG, "return s", 0), None);

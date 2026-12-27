@@ -1,0 +1,43 @@
+// Contracts: `req` says what must hold when a function is called, `ens` what
+// holds when it returns. For now they are only checked for names and types:
+// nothing is proven yet and the program runs as if they were not there.
+
+struct Account {
+    i32 balance;
+}
+
+impl Account {
+    own Account fn open(i32 amount)
+        req amount >= 0
+        ens result.balance == amount
+    {
+        return Account { balance = amount };
+    }
+
+    void fn withdraw(mut this, i32 amount)
+        req amount > 0, amount <= this.balance
+        ens this.balance >= 0
+    {
+        this.balance -= amount;
+    }
+}
+
+i32 fn get(i32[] a, usize i)
+    req a.len > 0, i < a.len
+{
+    return a[i];
+}
+
+T fn larger<T>(T a, T b)
+    where T : Comparable, Copy
+    ens result >= a, result >= b
+{
+    return a > b ? a : b;
+}
+
+void fn main() {
+    mut account := own Account::open(100);
+    account.withdraw(30);
+    println("balance {0}", account.balance);
+    println("{0} {1}", get([10, 20, 30], 1), larger(3, 7));
+}

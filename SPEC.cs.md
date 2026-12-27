@@ -71,7 +71,7 @@ Jména vestavěných typů (`i32`, `f64`, `bool`, `string`, ...) jsou rezervovan
 if else while do for break continue return mut own true false type fn struct copy impl this match try foreach in enum const static unsafe undefined trait where use pub as extern
 ```
 
-`union` je klíčové slovo jen v deklaraci (`union Jméno`, §9.6). `undefined` je vyhrazené a nic neznamená (§15.7).
+`union` je klíčové slovo jen v deklaraci (`union Jméno`, §9.6), `req` a `ens` jen za hlavičkou funkce (§8.5). `undefined` je vyhrazené a nic neznamená (§15.7).
 
 ### 3.4 Literály
 
@@ -756,6 +756,31 @@ each(items, mut addTo);                           // closure v proměnné: `mut`
 - Closure může být v poli struktury: `struct Button<F> where F : void Fn() { F onClick; }`, volá se `button.onClick()`.
 
 Omezení: closure si půjčuje celou proměnnou, ne jen pole, které používá; funkce nemůže vrátit closure, kterou vytvořila, a closures různých typů nemůžou být v jednom seznamu (jejich typ nemá jméno; typ pro „libovolnou closure" je v plánu); balík `args...` v lambdě použít nejde; lambda nemůže uložit něco půjčeného uvnitř do proměnné zvenku.
+
+### 8.5 Kontrakty: `req` a `ens`
+
+Za hlavičkou (a za `where`) může funkce říct, co musí platit při volání, `req`, a co platí při návratu, `ens`:
+
+```
+i32 fn get(i32[] a, usize i)
+    req a.len > 0, i < a.len
+{
+    return a[i];
+}
+
+const i32 fn square(i32 x) req x < 1000 ens result >= x { return x * x; }
+
+i32 fn answer() req true { return 42; }
+```
+
+**Zatím je to jen syntaxe**: kontrolují se jména a typy podmínek a nic dalšího. Nic se nedokazuje, volání, které `req` poruší, se nehlásí a program běží přesně tak, jako by tam kontrakt nebyl; index se za běhu kontroluje dál, i ve funkci s `req`. Důkazy přijdou později (§20).
+
+- Každé z obou slov se píše nejvýš jednou, `req` před `ens`; podmínky se oddělují čárkou a každá je `bool`. `req true` nic nepožaduje; `req` bez podmínky je chyba.
+- Podmínky vidí parametry, `this`, typové parametry, globální proměnné a funkce, ne proměnné z těla. V `ens` je `result` vrácená hodnota (ne ve funkci `void`); když ho `ens` používá, nesmí se tak jmenovat parametr.
+- Podmínka jen čte: nemůže nic změnit (`x++`, `mut x`), předat hodnotu pryč (`own x`) ani použít `try`.
+- Hodnota struktury se v podmínce píše do závorek, `req p == (Point { x = 1, y = 2 })`, protože `{` začíná tělo (jako za `if` v Rustu).
+- `req`, `ens` a `result` nejsou klíčová slova: jinde jsou to obyčejná jména.
+- Kontrakty mají funkce a metody obyčejného `impl`; metody traitů a funkce `extern` je zatím mít nemohou.
 
 ---
 
@@ -2771,6 +2796,7 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 ## 20. Naplánováno, zatím neimplementováno
 
 - Kontrolované převody čísel, které ohlásí hodnotu, která se nevejde, např. `i32.from(x)` → `Result<i32, string>` (přetypování `(i32)x` vždy uspěje)
+- Důkazy kontraktů (§8.5): volání musí dodržet `req`, tělo musí dodržet `ens` a dokázaný kód nepotřebuje kontroly za běhu
 - Ukazatele: `p - q`
 - Interpolace řetězců `$"Skóre: {x}"` (navrženo, nepotvrzeno)
 - Další části standardní knihovny v `std/` (funkce pro text; fronta / kruhový buffer a mapa s pevnou kapacitou); `Set<E>` pro enumy s víc než 64 variantami; líné `iter()` místo dočasného seznamu

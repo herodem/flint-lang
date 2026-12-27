@@ -194,6 +194,7 @@
         { "name": "storage.modifier.flint", "match": "\\bmove\\b(?=[^;,=(){}]*\\bfn\\s*\\()" },
         { "name": "storage.type.flint", "match": "\\b(fn|struct|enum|impl|type|trait)\\b" },
         { "name": "keyword.other.where.flint", "match": "\\bwhere\\b" },
+        { "name": "keyword.other.contract.flint", "match": "\\b(req|ens)\\b(?=\\s+[\\w(!\"'\\[])" },
         { "name": "keyword.other.import.flint", "match": "\\b(use|as)\\b" },
         { "name": "storage.modifier.pub.flint", "match": "\\bpub\\b" },
         { "name": "variable.language.this.flint", "match": "\\bthis\\b" },

@@ -71,7 +71,7 @@ Names of built-in types (`i32`, `f64`, `bool`, `string`, ...) are reserved: they
 if else while do for break continue return mut own true false type fn struct copy impl this match try foreach in enum const static unsafe undefined trait where use pub as extern
 ```
 
-`union` is a keyword only at a declaration (`union Name`, §9.6). `undefined` is reserved and has no meaning (§15.7).
+`union` is a keyword only at a declaration (`union Name`, §9.6), `req` and `ens` only after the header of a function (§8.5). `undefined` is reserved and has no meaning (§15.7).
 
 ### 3.4 Literals
 
@@ -756,6 +756,31 @@ each(items, mut addTo);                           // a closure in a variable: `m
 - A struct can keep a closure: `struct Button<F> where F : void Fn() { F onClick; }`, called `button.onClick()`.
 
 Limits: a closure borrows a whole variable, not only the field it uses; a function cannot return a closure it made, and closures of different types cannot be in one list (the types have no name; a type for "any closure" is planned); a pack `args...` cannot be used in a lambda; a lambda cannot store something borrowed inside it in a variable from outside.
+
+### 8.5 Contracts: `req` and `ens`
+
+After the header (and after `where`) a function can say what must hold when it is called, `req`, and what holds when it returns, `ens`:
+
+```
+i32 fn get(i32[] a, usize i)
+    req a.len > 0, i < a.len
+{
+    return a[i];
+}
+
+const i32 fn square(i32 x) req x < 1000 ens result >= x { return x * x; }
+
+i32 fn answer() req true { return 42; }
+```
+
+**So far this is only syntax**: the names and types of the conditions are checked, nothing else. Nothing is proven, a call that breaks a `req` is not reported, and the program runs exactly as if the contract were not there; an index is still checked at run time, also in a function with `req`. Proofs come later (§20).
+
+- Each of the two words is written at most once, `req` before `ens`; conditions are separated by commas and each of them is a `bool`. `req true` asks for nothing; `req` without a condition is an error.
+- The conditions see the parameters, `this`, type parameters, globals and functions, not the variables of the body. In `ens`, `result` is the returned value (not in a `void` function); a parameter must not have that name when `ens` uses it.
+- A condition only reads: it cannot change anything (`x++`, `mut x`), give a value away (`own x`) or use `try`.
+- A struct value in a condition is written in parentheses, `req p == (Point { x = 1, y = 2 })`, because `{` starts the body (like after `if` in Rust).
+- `req`, `ens` and `result` are not keywords: elsewhere they are ordinary names.
+- Contracts belong to functions and to methods of a plain `impl`; methods of traits and `extern` functions cannot have them yet.
 
 ---
 
@@ -2771,6 +2796,7 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 ## 20. Planned, not implemented yet
 
 - Checked number conversions that report a value that does not fit, e.g. `i32.from(x)` → `Result<i32, string>` (a cast `(i32)x` always succeeds)
+- Proofs of contracts (§8.5): calls must keep `req`, bodies must keep `ens`, and proven code needs no run-time checks
 - Pointers: `p - q`
 - String interpolation `$"Score: {x}"` (proposed, not confirmed)
 - More of the standard library in `std/` (text functions; a queue / ring buffer and a map with a fixed capacity); `Set<E>` for enums with more than 64 variants; a lazy `iter()` instead of a temporary list

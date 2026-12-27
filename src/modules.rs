@@ -1566,6 +1566,13 @@ impl Renamer<'_> {
             _ => Mode::Read,
         };
         self.ret_mut.push(mark == Mode::Mut);
+        f.contracts.req.iter_mut().for_each(|c| self.expr(c));
+        self.push();
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(RESULT.to_string(), RESULT.to_string());
+        }
+        f.contracts.ens.iter_mut().for_each(|c| self.expr(c));
+        self.pop();
         self.block(&mut f.body);
         self.ret_mut.pop();
         self.pop();

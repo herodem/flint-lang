@@ -529,6 +529,46 @@ fn where_clauses() -> impl Parser<Token, Vec<WhereClause>, Error = PErr> + Clone
         .repeated()
 }
 
+/// `req i < a.len, a.len > 0 ens result >= 0` – the contract of a function, after
+/// `where`. `req` and `ens` are words only here, so anything can have these names.
+fn contracts<E>(cond: E) -> impl Parser<Token, Contracts, Error = PErr> + Clone
+where
+    E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone,
+{
+    let word = select! {
+        Token::Ident(n) if n == "req" => false,
+        Token::Ident(n) if n == "ens" => true,
+    };
+    let none = just(Token::LBrace).or(just(Token::Semi)).rewind().to(Vec::new());
+    word.map_with_span(|ens, at: Span| (ens, at))
+        .then(none.or(cond.separated_by(just(Token::Comma)).at_least(1)))
+        .repeated()
+        .validate(|parts, _span, emit| {
+            let mut c = Contracts::default();
+            for ((ens, at), conds) in parts {
+                let word = if ens { "ens" } else { "req" };
+                let end = conds.last().map_or(at.end, |e: &Spanned<Expr>| e.1.end);
+                if conds.is_empty() {
+                    emit(Simple::custom(at.clone(), format!("`{word}` needs a condition; `{word} true` asks for nothing")));
+                } else if !(if ens { &c.ens } else { &c.req }).is_empty() {
+                    emit(Simple::custom(at.clone(), format!("`{word}` is written only once; separate its conditions with `,`")));
+                } else if !ens && !c.ens.is_empty() {
+                    emit(Simple::custom(at.clone(), "`req` is written before `ens`"));
+                }
+                c.span = Some(c.span.map_or(at.start, |s| s.start)..end);
+                if ens { &mut c.ens } else { &mut c.req }.extend(conds);
+            }
+            c
+        })
+}
+
+/// Contracts where their meaning is not decided yet.
+fn refuse_contracts(c: &mut Contracts, what: &str, emit: &mut dyn FnMut(PErr)) {
+    if let Some(at) = std::mem::take(c).span {
+        emit(Simple::custom(at, format!("{what} cannot have `req` or `ens` yet; only functions and methods of a plain `impl` can")));
+    }
+}
+
 /// `bool Fn(i32)`, `own U FnMut(T)`: what can be called, with the result in front
 /// like in the type `bool fn(i32)`, which is kept as the argument of the trait.
 fn fn_bound() -> impl Parser<Token, (Spanned<String>, Vec<Spanned<TypeExpr>>), Error = PErr> + Clone {
@@ -628,11 +668,16 @@ fn bin(lhs: Spanned<Expr>, (op, rhs): (BinOp, Spanned<Expr>)) -> Spanned<Expr> {
     (Expr::Binary(Box::new(lhs), op, Box::new(rhs)), span)
 }
 
-fn expr_parser<E, B>(expr: E, block: B, enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Parser<Token, Spanned<Expr>, Error = PErr> + Clone
+/// `tail` is the expression at the open end of another one (`c ? a : tail`, `=> tail`).
+/// With `braces` false, `Name { x = 1 }` is not a value outside of `( )` and `[ ]`: a
+/// condition of a contract stands right before the `{` of the body (like `if` in Rust).
+fn expr_parser<E, T, B>(expr: E, tail: T, braces: bool, block: B, enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Parser<Token, Spanned<Expr>, Error = PErr> + Clone
 where
     E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
+    T: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
     B: Parser<Token, Block, Error = PErr> + Clone + 'static,
 {
+    let brace = just(Token::LBrace).try_map(move |t, span: Span| if braces { Ok(t) } else { Err(Simple::expected_input_found(span, None, None)) });
     let literal = select! {
         Token::Int(v) => Expr::Int(v.clone()),
         Token::Float(v) => Expr::Float(v.clone()),
@@ -647,7 +692,7 @@ where
     .labelled("value");
 
     // `ret fn(params) => { ... }` or `ret fn(params) => expr`
-    let lambda_body = block.or(expr.clone().map(|e: Spanned<Expr>| {
+    let lambda_body = block.or(tail.clone().map(|e: Spanned<Expr>| {
         let span = e.1.clone();
         vec![(Stmt::Return(Some(e)), span)]
     }));
@@ -689,6 +734,7 @@ where
                 generics: Vec::new(),
                 params,
                 wheres: Vec::new(),
+                contracts: Contracts::default(),
                 body,
             }))
         });
@@ -702,7 +748,7 @@ where
             field_init
                 .separated_by(just(Token::Comma))
                 .allow_trailing()
-                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+                .delimited_by(brace.clone(), just(Token::RBrace)),
         )
         .map(|(name, fields)| Expr::StructLit { name, targs: Vec::new(), fields });
 
@@ -721,7 +767,7 @@ where
         .then(expr.clone())
         .separated_by(just(Token::Comma))
         .allow_trailing()
-        .delimited_by(just(Token::LBrace), just(Token::RBrace));
+        .delimited_by(brace.clone(), just(Token::RBrace));
     let enums_ref = enums.clone();
     let generic_ref = generic_name
         .then(type_args())
@@ -784,7 +830,7 @@ where
                 .then(expr.clone())
                 .separated_by(just(Token::Comma))
                 .allow_trailing()
-                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+                .delimited_by(brace.clone(), just(Token::RBrace)),
         )
         .map_with_span(|(((ty, old), variant), fields), span: Span| {
             let help = format!("write `{}::{} {{ ... }}`", ty.0, variant.0);
@@ -1425,7 +1471,7 @@ where
         just(Token::Question)
             .ignore_then(expr.clone())
             .then_ignore(just(Token::Colon))
-            .then(expr)
+            .then(tail)
             .or_not(),
     )
     .map(|(cond, rest)| match rest {
@@ -1913,7 +1959,13 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .delimited_by(just(Token::LBrace), just(Token::RBrace))
         .labelled("block `{ ... }`");
 
-    expr.define(expr_parser(expr.clone(), block.clone(), enums, generics, structs));
+    let mut cond: Recursive<'_, Token, Spanned<Expr>, PErr> = Recursive::declare();
+    cond.define(expr_parser(expr.clone(), cond.clone(), false, block.clone(), enums.clone(), generics.clone(), structs.clone()));
+    let contracts = contracts(cond);
+    let no_contracts = |what: &'static str| {
+        contracts.clone().validate(move |mut c, _span, emit| refuse_contracts(&mut c, what, emit))
+    };
+    expr.define(expr_parser(expr.clone(), expr.clone(), true, block.clone(), enums, generics, structs));
     stmt.define(stmt_parser(stmt.clone(), expr.clone(), block.clone()));
 
     // `ret fn name<T>(params) where T : Trait { body }`
@@ -1927,8 +1979,9 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(generic_params().or_not())
         .then(params())
         .then(where_clauses())
+        .then(contracts.clone())
         .then(block.clone().labelled("function body"))
-        .map(|(((((((c, u), ret), name), generics), params), wheres), body)| Func {
+        .map(|((((((((c, u), ret), name), generics), params), wheres), contracts), body)| Func {
             is_const: c.is_some(),
             by_move: false,
             is_unsafe: u.is_some(),
@@ -1945,6 +1998,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             generics: generics.unwrap_or_default(),
             params,
             wheres,
+            contracts,
             body,
         });
 
@@ -1972,6 +2026,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then_ignore(just(Token::Fn))
         .then(ident())
         .then(c_params)
+        .then_ignore(no_contracts("an `extern \"C\"` function"))
         .then(
             just(Token::Semi)
                 .to(None)
@@ -2004,6 +2059,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             generics: Vec::new(),
             params,
             wheres: Vec::new(),
+            contracts: Contracts::default(),
             body: body.unwrap_or_default(),
         });
 
@@ -2020,6 +2076,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(generic_params().or_not())
         .then(params())
         .then(where_clauses())
+        .then_ignore(no_contracts("an `extern` function"))
         .then_ignore(just(Token::Semi).labelled("`;` (an `extern` function has no body)"))
         .map(|((((((c, u), ret), name), generics), params), wheres)| Func {
             is_const: c.is_some(),
@@ -2038,6 +2095,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             generics: generics.unwrap_or_default(),
             params,
             wheres,
+            contracts: Contracts::default(),
             body: Vec::new(),
         });
 
@@ -2142,7 +2200,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(ident().or(just(Token::Copy).map_with_span(|_, span| ("copy".to_string(), span))))
         .then(generic_params().or_not())
         .then(method_params)
-        .then(where_clauses());
+        .then(where_clauses())
+        .then(contracts.clone());
     // `#[trackCaller]`, `#[unsafe(export)]`, `#[unsafe(section(".iram1"))]`,
     // `#[align(16)]` before an item (or a method).
     let attr_body = ident().then(
@@ -2169,7 +2228,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(just(Token::Extern).or_not())
         .then(method_head.clone())
         .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
-        .map(|((((((attrs, pub_span), c), u), ext), ((((ret, name), generics), (receiver, params)), wheres)), body)| (attrs, Method {
+        .map(|((((((attrs, pub_span), c), u), ext), (((((ret, name), generics), (receiver, params)), wheres), contracts)), body)| (attrs, Method {
             receiver,
             has_body: body.is_some(),
             is_extern: ext.is_some(),
@@ -2191,10 +2250,14 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 generics: generics.unwrap_or_default(),
                 params,
                 wheres,
+                contracts,
                 body: body.unwrap_or_default(),
             },
         }))
         .validate(|(attrs, mut m), _span, emit| {
+            if !m.has_body {
+                refuse_contracts(&mut m.func.contracts, "a method without a body", emit);
+            }
             method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
             m
         });
@@ -2241,7 +2304,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 .repeated()
                 .delimited_by(just(Token::LBrace), just(Token::RBrace)),
         )
-        .map(|(((generics, (trait_name, ((target, target_tuple), args))), wheres), items)| {
+        .validate(|(((generics, (trait_name, ((target, target_tuple), args))), wheres), items), _span, emit| {
             let mut methods = Vec::new();
             let mut assoc = Vec::new();
             for it in items {
@@ -2258,6 +2321,9 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             // a type may have it once for each list of arguments, so the names
             // of its methods include them (`mul[f64]`).
             if trait_name.is_some() {
+                for m in &mut methods {
+                    refuse_contracts(&mut m.func.contracts, "a method of a trait", emit);
+                }
                 if !trait_args.is_empty() {
                     for m in &mut methods {
                         m.func.name.0 = variant_name(&m.func.name.0, &trait_args);
@@ -2284,7 +2350,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(just(Token::Unsafe).or_not())
         .then(method_head)
         .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
-        .map(|(((attrs, u), ((((ret, name), generics), (receiver, params)), wheres)), body)| {
+        .map(|(((attrs, u), (((((ret, name), generics), (receiver, params)), wheres), contracts)), body)| {
             (attrs, Method {
                 receiver,
                 has_body: body.is_some(),
@@ -2307,11 +2373,13 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                     generics: generics.unwrap_or_default(),
                     params,
                     wheres,
+                    contracts,
                     body: body.unwrap_or_default(),
                 },
             })
         })
         .validate(|(attrs, mut m), _span, emit| {
+            refuse_contracts(&mut m.func.contracts, "a method of a trait", emit);
             method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
             m
         });

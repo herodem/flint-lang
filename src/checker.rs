@@ -33,6 +33,8 @@ mod closures;
 mod drop_check;
 #[path = "two_phase.rs"]
 mod two_phase;
+#[path = "contracts.rs"]
+mod contracts;
 pub use generics::{ConstArg, EmptyShape};
 use generics::{GScope, GenericEnum, GenericFn, GenericStruct, ImplInfo, TraitInfo, GP};
 use crate::types::{
@@ -965,6 +967,8 @@ struct Checker {
     str_arg: bool,
     /// How many lambdas enclose the code being checked.
     lambda_depth: usize,
+    /// Checking the conditions of a contract (`req`, `ens`).
+    in_contract: bool,
     /// The type expected from the call being checked (to find type arguments).
     call_expected: Option<Ty>,
     generic_enums: HashMap<String, GenericEnum>,
@@ -1001,7 +1005,20 @@ enum EachVar<'a> {
 /// program is rewritten to its method calls and checked again: the program to
 /// run comes back too.
 pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
-    let (program, info) = check_program(program)?;
+    let found = contracts::check(&program);
+    let (program, info) = match (check_program(program), found) {
+        (Ok((p, mut info)), Ok(warnings)) => {
+            info.warnings.extend(warnings);
+            (p, info)
+        }
+        (Ok(_), Err(errors)) => return Err(errors),
+        (Err(errors), Ok(_)) => return Err(errors),
+        (Err(mut errors), Err(more)) => {
+            errors.extend(more);
+            errors.sort_by_key(|d| d.span.start);
+            return Err(errors);
+        }
+    };
     // `const { }` blocks run now, for every call (with its `const` arguments).
     if !info.const_calls.is_empty() || program.funcs.iter().any(|f| f.body.iter().any(|(s, _)| matches!(s, Stmt::ConstBlock(_)))) {
         let errs = crate::interp::const_checks(&program, &info);
@@ -1237,6 +1254,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         moves: HashSet::new(),
         str_arg: false,
         lambda_depth: 0,
+        in_contract: false,
         call_expected: None,
         generic_enums: HashMap::new(),
         enum_instances: HashMap::new(),
@@ -3640,6 +3658,9 @@ impl Checker {
 
     /// Checks the body of a function, method or lambda in a fresh scope.
     fn run_body(&mut self, f: &Func, this: Option<(Mode, Type, Span)>, params: Vec<Ty>, ret: Ty) {
+        if f.contracts.checking {
+            return self.run_contracts(f, this, params, ret);
+        }
         self.live.clear();
         live_block(&f.body, Live::new(), &mut self.live, None);
         self.enter_globals();
@@ -4113,6 +4134,9 @@ impl Checker {
             self.err(span, "a member written with a leading `.` needs a `using` block")
                 .label("there is no `using` value here")
                 .help("write `using (p := ...) { .x = 1; }`, or name the value: `p.x`");
+        } else if name == crate::ast::RESULT && self.in_contract {
+            self.err(span, "`result` can only be used in `ens`")
+                .help("it is the value the function returns, so `req` cannot know it yet");
         } else {
             self.err(span, format!("cannot find variable `{name}`"));
         }
