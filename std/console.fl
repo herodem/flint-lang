@@ -29,9 +29,45 @@ pub void fn println<Args...>(const string fmt, Args... args) where Args : Printa
     }
 }
 
+/// `eprint("{0}", a)`: like `print`, but to the standard error (like Rust's `eprint!`).
+pub void fn eprint<Args...>(const string fmt, Args... args) where Args : Printable {
+    const { checkFormat(fmt, args.len); }
+    unsafe {
+        mut w := own writerOut();
+        writeFormat(mut w, fmt, args...);
+        writerPrintErr(own w, false);
+    }
+}
+
+/// `eprintln("{0}", a)`: like `println`, but to the standard error (like Rust's `eprintln!`).
+pub void fn eprintln<Args...>(const string fmt, Args... args) where Args : Printable {
+    const { checkFormat(fmt, args.len); }
+    unsafe {
+        mut w := own writerOut();
+        writeFormat(mut w, fmt, args...);
+        writerPrintErr(own w, true);
+    }
+}
+
+/// `main` that returns a `Result` (like in Rust): an `Ok` ends the program as its value
+/// says (`void`: exit code 0), an `Err` is written to the standard error and the exit code is 1.
+impl<T, E> Termination for Result<T, E> where T : Termination where E : Printable {
+    i32 fn report(own this) {
+        match (own this) {
+            Ok(v) => { return v.report(); }
+            Err(e) => {
+                eprintln("Error: {0}", e);
+                return 1;
+            }
+        }
+    }
+}
+
 /// A `Writer` for the standard output: the buffer of this thread, kept from
 /// line to line (provided by the compiler; only inside `unsafe { }`).
 pub unsafe extern own Writer fn writerOut();
 /// Writes the text of the `Writer` to the standard output (with a line end) and frees it
 /// (provided by the compiler; only inside `unsafe { }`).
 pub unsafe extern void fn writerPrint(own Writer w, bool newline);
+/// Like `writerPrint`, to the standard error.
+pub unsafe extern void fn writerPrintErr(own Writer w, bool newline);

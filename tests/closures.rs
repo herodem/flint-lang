@@ -469,6 +469,7 @@ struct D { i32 id; }
 impl Drop for D { void fn drop(mut this) { println("drop {0}", this.id); } }
 struct Two { D a; D b; }
 own D fn mk(i32 i) { return D { id = i }; }
+i32 fn idOf(D d) { return d.id; }
 void fn on<F>(own F f) where F : void FnOnce() { }
 const i32 LIM = 5;
 static i32 total = 0;
@@ -482,9 +483,9 @@ void fn main() {
     println("{0}", viaFn(i32 fn(i32 x) => x + LIM));
     // never called but dropped
     a := own mk(1);
-    on(move void fn() => { println("{0}", a.id); });
+    on(move void fn() => { println("{0}", idOf(a)); });
     println("x");
-    // partial use of a struct, whole is taken
+    // only the used part of a struct is taken (like Rust 2021)
     t := own Two { a = own mk(2), b = own mk(3) };
     f := void fn() => { q := own t.a; println("took {0}", q.id); };
     f();
@@ -510,7 +511,7 @@ void fn main() {
     foreach (x in fs) { println("{0}", x(2)); }
     // conditional move
     v := own mk(40);
-    w := move void fn() => { println("w {0}", v.id); };
+    w := move void fn() => { println("w {0}", idOf(v)); };
     if (K > 3) { on(own w); }
     println("end");
 }
@@ -521,7 +522,6 @@ drop 1
 x
 took 2
 drop 2
-drop 3
 y
 2
 drop 20
@@ -539,6 +539,7 @@ end
 drop 30
 drop 10
 drop 11
+drop 3
 "#,
     );
 }

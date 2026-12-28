@@ -37,7 +37,7 @@ own Config fn loadConfig() {
 
 void fn log(i32 code) {
     EVENTS.fetchAdd(1, Ordering::Relaxed);   // or just `EVENTS++;` (SeqCst)
-    mut g := own LOG.lock();          // locked until `g` ends
+    mut g := own LOG.lock().unwrap();          // locked until `g` ends
     g.push(code);                     // the List inside the Mutex
 }
 
@@ -54,7 +54,7 @@ void fn main() {
     println("{0}: {1} columns", c.title, c.width);
     println("{0}", CONFIG.getOrInit(loadConfig).width);
 
-    g := own LOG.lock();
+    g := own LOG.lock().unwrap();
     println("{0} events, {1} in the log", EVENTS, g.len());
     foreach (line in g.slice()) {
         println("  {0}", line);

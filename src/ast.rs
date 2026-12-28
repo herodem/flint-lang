@@ -172,6 +172,8 @@ pub struct GenericParam {
     pub const_ty: Option<Spanned<String>>,
     /// `<Args...>` – any number of types (a variadic function).
     pub pack: bool,
+    /// `<T = Self>` of a trait: the type when none is written. A name of a type.
+    pub default: Option<Spanned<TypeExpr>>,
 }
 
 /// `where T : Comparable, Printable` – what a type parameter must be able to do.
@@ -182,6 +184,8 @@ pub struct WhereClause {
     /// The type arguments of each trait (`Convert<f64>`), empty when none. The
     /// function traits have one, the function type: `bool Fn(i32)` is `Fn<bool fn(i32)>`.
     pub trait_args: Vec<Vec<Spanned<TypeExpr>>>,
+    /// The associated types asked for with each trait: `Iterator<Item = u8>`.
+    pub assoc: Vec<Vec<(Spanned<String>, Spanned<TypeExpr>)>>,
 }
 
 /// `trait Name { ret fn name(this, Self other); ret fn other(this) { ... } }` –
@@ -193,10 +197,15 @@ pub struct TraitDecl {
     pub generics: Vec<GenericParam>,
     /// `type Output;`: types each impl names (associated types).
     pub assoc: Vec<Spanned<String>>,
+    /// `type IntoIter : Iterator<Item = Item>;`: the traits of the associated
+    /// types (`param` is the name of the type).
+    pub assoc_bounds: Vec<WhereClause>,
     /// `trait DerefMut : Deref`: traits a type must have too (supertraits).
     pub supers: Vec<Spanned<String>>,
     /// The methods; a method without a default body has `has_body == false`.
     pub methods: Vec<Method>,
+    /// `unsafe trait`: who writes an `impl` of it guarantees what the compiler cannot check.
+    pub is_unsafe: bool,
 }
 
 /// `[copy] enum Name [: type] { Variant, Variant = 2, Variant(T, U), Variant { T a, U b }, } [= Variant;]`
@@ -275,6 +284,8 @@ pub struct ImplBlock {
     pub methods: Vec<Method>,
     /// `type Output = Vec2;`: the associated types of the trait.
     pub assoc: Vec<(Spanned<String>, Spanned<TypeExpr>)>,
+    /// `unsafe` in `unsafe impl Send for Handle { }`.
+    pub unsafe_at: Option<Span>,
 }
 
 /// A function inside `impl`. `receiver` says how it takes `this`:
@@ -1074,6 +1085,27 @@ pub fn variant_name(method: &str, args: &[Spanned<TypeExpr>]) -> String {
         return method.to_string();
     }
     format!("{method}[{}]", args.iter().map(|a| type_expr_text(&a.0)).collect::<Vec<_>>().join(", "))
+}
+
+impl ImplBlock {
+    /// The type after `for`.
+    pub fn target_type(&self) -> TypeExpr {
+        if let Some(t) = &self.target_tuple {
+            return t.0.clone();
+        }
+        if let Some((elem, len)) = self.target.0.strip_suffix(']').and_then(|t| t.split_once('[')) {
+            return TypeExpr::Array {
+                elem: Box::new((TypeExpr::Named { name: elem.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
+                len: (!len.is_empty()).then(|| (len.to_string(), 0..0)),
+                mark: Mode::Read,
+            };
+        }
+        if self.target_args.is_empty() {
+            TypeExpr::Named { name: self.target.0.clone(), mark: Mode::Read, legacy: None }
+        } else {
+            TypeExpr::Generic { name: self.target.0.clone(), args: self.target_args.clone(), mark: Mode::Read }
+        }
+    }
 }
 
 /// The type and the method of a full name: `(std::net::IpAddr, u16)` and

@@ -179,7 +179,7 @@ impl Checker {
         if imp.trait_args.len() > 1 {
             self.err(&imp.trait_args[1].1, format!("`{tr}` takes one type: the type of the key"));
         }
-        if !matches!(info.self_ty, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) && !crate::types::IMPL_BUILTINS.contains(&info.self_ty) {
+        if !matches!(info.self_ty, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) | Type::Result(_)) && !crate::types::IMPL_BUILTINS.contains(&info.self_ty) {
             self.err(trspan, format!("only a struct, an enum, a tuple or a built-in type can have `{tr}`"));
             return;
         }

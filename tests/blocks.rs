@@ -152,16 +152,16 @@ use std::sync::Mutex;
 static Mutex<i32> COUNT = own Mutex::new(0);
 void fn main() {
     {
-        mut g := own COUNT.lock();
+        mut g := own COUNT.lock().unwrap();
         *g += 5;
         println("{0}", COUNT.isLocked());
     }
     println("{0}", COUNT.isLocked());
-    mut g := own COUNT.lock();
+    mut g := own COUNT.lock().unwrap();
     *g += 1;
     drop(own g);
     println("{0}", COUNT.isLocked());
-    h := own COUNT.lock();
+    h := own COUNT.lock().unwrap();
     println("{0}", *h);
 }
 "#);
@@ -174,10 +174,10 @@ fn dropped_variable_cannot_be_used() {
 use std::sync::Mutex;
 static Mutex<i32> COUNT = own Mutex::new(0);
 void fn main() {
-    mut g := own COUNT.lock();
+    mut g := own COUNT.lock().unwrap();
     drop(own g);
     *g = 1;
-    h := own COUNT.lock();
+    h := own COUNT.lock().unwrap();
     drop(h);
 }
 "#);

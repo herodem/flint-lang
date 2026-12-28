@@ -353,7 +353,7 @@ void fn main() {
     s := TABLE[1..2];
     println("{0}", s[1]);
     println("{0}", TABLE.len);
-    mut g := own LOG.lock();
+    mut g := own LOG.lock().unwrap();
     g.push(5);
     g.push(6);
     g[0] = 50;

@@ -21,7 +21,10 @@ use crate::types::{has_impl, instance_of};
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpUse {
     /// `a + b`: `a.add(b)` (`own a.add(b)` when it gives a new value of a move type).
-    Binary(String, bool),
+    /// The last: the type of a number literal `a` (`(f32)2.0` of `2.0 * v`).
+    Binary(String, bool, Option<Type>),
+    /// `a == b` of different types: `a.equals(b)`; `true`: `!=`, so `!a.equals(b)`.
+    Equals(String, bool),
     /// `-a`, `!a`: `a.neg()`, `a.not()`.
     Unary(String, bool),
     /// Read as a value: `c.get()`.
@@ -41,7 +44,7 @@ pub enum OpUse {
     /// recorded under `iter_key` of the expression after `in`; see `iter_loop`.
     IterLoop(bool, bool),
     /// `*next() += 1` (recorded under the target): see `assign_once`.
-    Once,
+    Once(Held),
     /// `r := &count();` (recorded under `&count()`): see `keep_temp`.
     /// `true`: the value is given to it with `own`.
     KeepTemp(bool),
@@ -240,11 +243,14 @@ fn binary_trait(op: BinOp) -> Option<(&'static str, &'static str, &'static str)>
     BINARY_TRAITS.iter().find(|t| t.0 == name).copied()
 }
 
+/// Parameters only the trait's arguments of an `impl` use, and their values in one call.
+type OwnArgs = (Vec<(String, super::generics::GP)>, super::generics::Env);
+
 impl Checker {
     /// The signature of method `name` of type `t` (with its type arguments), without checking anything.
     fn op_sig(&mut self, t: Type, name: &str) -> Option<MethodSig> {
         let (template, args) = match t {
-            Type::Tuple(_) => self.method_at(t, name)?,
+            Type::Tuple(_) | Type::Result(_) => self.method_at(t, name)?,
             Type::Struct(sid) => (type_key(t)?, instance_of(sid).map(|i| i.1).unwrap_or_default()),
             _ => (type_key(t)?, Vec::new()),
         };
@@ -262,6 +268,34 @@ impl Checker {
         })
     }
 
+    /// The signature of the method an operator calls, with the parameters only the trait's
+    /// arguments use (`impl<T> Add<G<T>> for A`) found from the right side; also their values.
+    fn own_args_sig(&mut self, t: Type, name: &str, sig: MethodSig, arg: &Spanned<Expr>, span: &Span) -> Option<(MethodSig, Option<OwnArgs>)> {
+        let Some(gp) = self.method_key(t, name).and_then(|k| self.method_generics.get(&(k, name.to_string())).map(|g| g.0.clone())) else {
+            return Some((sig, None));
+        };
+        let args = std::slice::from_ref(arg);
+        let what = format!("`{}`", crate::ast::base_method_name(name));
+        let mut env = self.infer_generic_env(&gp, &sig.params, sig.ret, args, span, None, &what, name)?;
+        self.refine_literal_args(t, name, args, &sig.params, &mut env);
+        self.check_outer_bounds(t, name, &env, span);
+        let sig = MethodSig {
+            receiver: sig.receiver,
+            params: sig.params.iter().map(|p| self.subst_ty(*p, &env)).collect(),
+            ret: self.subst_ty(sig.ret, &env),
+        };
+        Some((sig, Some((gp, env))))
+    }
+
+    /// `a == b` through `impl Equatable<B> for A` (see `equals_of`): the parameters
+    /// only the trait's arguments use get their values for the call at `at`.
+    pub(super) fn note_equals(&mut self, a: Type, name: &str, r: &Spanned<Expr>, span: &Span, at: &Span) {
+        let Some(sig) = self.op_sig(a, name) else { return };
+        if let Some((_, Some((gp, env)))) = self.own_args_sig(a, name, sig, r, span) {
+            self.note_generic_call(&gp, &env, at);
+        }
+    }
+
     /// The method an operator calls: a type may have its trait once for each
     /// trait argument (`add[Vec2]`, `add[f64]`); the one that takes `arg` is chosen.
     fn op_name(&mut self, t: Type, method: &str, arg: Option<&Spanned<Expr>>, span: &Span) -> String {
@@ -277,7 +311,10 @@ impl Checker {
         }
         let method = VALUE_TRAITS.iter().find(|(n, _)| *n == tr)?.1;
         let name = self.op_name(t, method, arg, span);
-        let sig = self.op_sig(t, &name)?;
+        let mut sig = self.op_sig(t, &name)?;
+        if let Some(arg) = arg {
+            sig = self.own_args_sig(t, &name, sig, arg, span)?.0;
+        }
         let v = if tr == "std::core::Get" { sig.ret.base } else { sig.params.first()?.base };
         (v != Type::Unknown).then_some((v, name))
     }
@@ -304,7 +341,7 @@ impl Checker {
         self.lookup(root)?;
         let t = self.raw_place_type(e).base;
         let any = OP_TRAITS.iter().any(|tr| has_impl(t, tr)) || BINARY_TRAITS.iter().any(|tr| has_impl(t, tr.0));
-        (matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) && any).then_some(t)
+        (matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) | Type::Result(_)) && any).then_some(t)
     }
 
     /// Checks the place itself (as the receiver of the method it becomes).
@@ -405,13 +442,13 @@ impl Checker {
     }
 
     /// `a + b` where `a` is a struct or an enum: its `Add<T>` (`a.add(b)`). `None`: not such a use.
-    pub(super) fn op_binary(&mut self, lt: Ty, op: BinOp, r: &Spanned<Expr>, span: &Span) -> Option<Type> {
+    pub(super) fn op_binary(&mut self, lt: Ty, op: BinOp, l: &Spanned<Expr>, r: &Spanned<Expr>, span: &Span) -> Option<Type> {
         let t = lt.base;
-        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) {
+        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) | Type::Result(_)) {
             return None;
         }
         let (tr, method, sym) = binary_trait(op)?;
-        if matches!(t, Type::Tuple(_)) && !has_impl(t, tr) {
+        if matches!(t, Type::Tuple(_) | Type::Result(_)) && !has_impl(t, tr) {
             return None;
         }
         // Joining texts with `+` is still built in (to be moved to an `impl Add` in std).
@@ -426,21 +463,68 @@ impl Checker {
                 .help(format!("add `impl {tr}<T> for {tn} {{ R fn {method}(this, T other) {{ ... }} }}`"));
             return Some(Type::Unknown);
         }
+        self.op_call(t, method, l, r, span, true)
+    }
+
+    /// `l + r` as the call `l.add(r)` of the type `t` of `l`: what it gives.
+    fn op_call(&mut self, t: Type, method: &str, l: &Spanned<Expr>, r: &Spanned<Expr>, span: &Span, check: bool) -> Option<Type> {
         let name = self.op_name(t, method, Some(r), span);
         let sig = self.op_sig(t, &name)?;
+        let Some((sig, own)) = self.own_args_sig(t, &name, sig, r, span) else {
+            if check {
+                self.check_expr(r, None, Ctx::Read);
+            }
+            return Some(Type::Unknown);
+        };
         let want = sig.params.first()?.base;
-        self.check_expr_expect(r, Ty::value(want), Ctx::Read);
+        if check {
+            self.check_expr_expect(r, Ty::value(want), Ctx::Read);
+        }
         let ret = sig.ret.base;
-        self.op_uses.insert((span.start, span.end), OpUse::Binary(name, !Ty::value(ret).is_copy()));
+        let moves = !Ty::value(ret).is_copy();
+        if let Some((gp, env)) = own {
+            // (the span of the call, see `lower`)
+            let at = if moves { l.1.end..r.1.start } else { span.clone() };
+            self.note_generic_call(&gp, &env, &at);
+        }
+        self.op_uses.insert((span.start, span.end), OpUse::Binary(name, moves, (!check && super::is_untyped_literal(&l.0)).then_some(t)));
         Some(ret)
+    }
+
+    /// `2.0 * v` with `impl Mul<Vec2> for f32`: a built-in type on the left, whose
+    /// own operator does not take the type on the right. A number literal on the left
+    /// takes the type that has such an impl, like in Rust.
+    pub(super) fn op_builtin(&mut self, lt: Type, rt: Type, op: BinOp, l: &Spanned<Expr>, r: &Spanned<Expr>, span: &Span) -> Option<Type> {
+        if !self.op_sugar || lt == rt || !crate::types::IMPL_BUILTINS.contains(&lt) || rt == Type::Unknown {
+            return None;
+        }
+        let (tr, method, _) = binary_trait(op)?;
+        let takes = |c: &mut Self, t: Type| {
+            let have = c.trait_args_of(t, tr);
+            !crate::types::builtin_op_trait_args(t, tr).iter().any(|h| h.as_slice() == [rt]) && have.iter().any(|h| c.fit_args(h, &[rt]).is_some())
+        };
+        let mut t = lt;
+        if !takes(self, t) {
+            if !super::is_untyped_literal(&l.0) {
+                return None;
+            }
+            let fits: Vec<Type> = crate::types::IMPL_BUILTINS.into_iter().filter(|x| x.is_float() && lt.is_float() || x.is_int() && lt.is_int()).filter(|x| takes(self, *x)).collect();
+            let [only] = fits.as_slice() else { return None };
+            t = *only;
+            self.check_expr(l, Some(Ty::value(t)), Ctx::Read);
+        }
+        self.op_call(t, method, l, r, span, false)
     }
 
     /// `-a` / `!a` where `a` is a struct or an enum: its `Neg` / `Not` (`a.neg()`).
     pub(super) fn op_unary(&mut self, t: Type, not: bool, span: &Span) -> Option<Type> {
-        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) {
+        if !self.op_sugar || !matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) | Type::Result(_)) {
             return None;
         }
         let (tr, method, sym) = UNARY_TRAITS[not as usize];
+        if matches!(t, Type::Result(_)) && !has_impl(t, tr) {
+            return None;
+        }
         let tn = self.base_type_name(t);
         if !has_impl(t, tr) {
             self.err(span, format!("`{sym}` needs `{tr}` on `{t}`"))
@@ -620,8 +704,20 @@ fn method_of(tr: &str) -> &'static str {
     VALUE_TRAITS.iter().find(|(n, _)| *n == tr).map(|(_, m)| *m).unwrap_or("addAssign")
 }
 
+/// What the call in `*next() += 1` gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// A pointer or a borrow `&mut T`: `__d := next();`.
+    Pointer,
+    /// A new value that is opened with `Deref` (a guard, a `Box`), cleaned up after
+    /// the change: `mut __d := own next();` (`true`: a `copy` type, without `own`).
+    Value(bool),
+    /// A place with such a value (`mut Box<T> fn`): `__d := &mut *next();`.
+    Place,
+}
+
 /// `*next() += 1;`: `{ __d := next(); *__d = *__d + 1; }`, so that the call runs once.
-pub fn assign_once(target: &Spanned<Expr>, value: &Spanned<Expr>) -> Stmt {
+pub fn assign_once(target: &Spanned<Expr>, value: &Spanned<Expr>, held: Held) -> Stmt {
     fn root(e: &mut Expr) -> Option<&mut Spanned<Expr>> {
         match e {
             Expr::Deref(p) => Some(p),
@@ -644,7 +740,17 @@ pub fn assign_once(target: &Spanned<Expr>, value: &Spanned<Expr>) -> Stmt {
             *p = (Expr::Var(name.clone()), at(21));
         }
     }
-    let decl = Stmt::Let { mutable: false, ty: None, name: (name, at(22)), value: place, colon_eq_with_type: None };
+    let around = place.1.clone();
+    match held {
+        Held::Pointer | Held::Value(true) => {}
+        Held::Value(false) => place = (Expr::Own(Box::new(place)), at(26)),
+        Held::Place => {
+            let open = (Expr::Deref(Box::new(place)), around);
+            place = (Expr::AddrOf { mutable: true, inner: Box::new(open), raw: false }, at(26));
+        }
+    }
+    let mutable = matches!(held, Held::Value(_));
+    let decl = Stmt::Let { mutable, ty: None, name: (name, at(22)), value: place, colon_eq_with_type: None };
     Stmt::Block(vec![(decl, at(23)), (Stmt::DerefAssign { target, value }, at(24))])
 }
 
@@ -798,8 +904,8 @@ impl Lower<'_> {
 
     fn stmt(&mut self, s: &mut Spanned<Stmt>) {
         if let Stmt::DerefAssign { target, value } = &s.0 {
-            if self.op(&target.1) == Some(OpUse::Once) {
-                s.0 = assign_once(target, value);
+            if let Some(OpUse::Once(held)) = self.op(&target.1) {
+                s.0 = assign_once(target, value, held);
             }
         }
         if let Stmt::Assign { target, value } = &s.0 {
@@ -969,17 +1075,36 @@ impl Lower<'_> {
                 *e = call(inner, &m, span.clone(), Vec::new(), span);
                 return;
             }
-            Some(OpUse::Binary(m, own)) => {
+            Some(OpUse::Binary(m, own, lit)) => {
                 if let Expr::Binary(..) = &e.0 {
                     let span = e.1.clone();
                     let Expr::Binary(mut l, _, mut r) = std::mem::replace(&mut e.0, Expr::Undefined) else { unreachable!() };
                     self.expr(&mut l);
                     self.expr(&mut r);
                     let name = l.1.end..r.1.start;
+                    if let Some(t) = lit {
+                        let at = l.1.clone();
+                        // (a span of its own, for what is known about the number itself)
+                        *l = (Expr::Cast { ty: (t.to_string(), at.start..at.start), inner: Box::new(std::mem::replace(&mut *l, (Expr::Undefined, 0..0))) }, at.start..at.end + 1);
+                    }
                     // `own` needs a span of its own: the call gets the operator's.
                     let at = if own { name.clone() } else { span.clone() };
                     let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], path: false }, at);
                     *e = if own { (Expr::Own(Box::new(c)), span) } else { c };
+                    return;
+                }
+            }
+            Some(OpUse::Equals(m, differ)) => {
+                if let Expr::Binary(..) = &e.0 {
+                    let span = e.1.clone();
+                    let Expr::Binary(mut l, _, mut r) = std::mem::replace(&mut e.0, Expr::Undefined) else { unreachable!() };
+                    self.expr(&mut l);
+                    self.expr(&mut r);
+                    let name = l.1.end..r.1.start;
+                    // (`!` needs a span of its own, see `Binary`)
+                    let at = if differ { name.clone() } else { span.clone() };
+                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], path: false }, at);
+                    *e = if differ { (Expr::Unary(UnOp::Not, Box::new(c)), span) } else { c };
                     return;
                 }
             }

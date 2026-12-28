@@ -366,3 +366,46 @@ void fn main() {
     let err = error("trait D { void fn d(this); }\nimpl D for (string, u16) { void fn d(this) { } }\nvoid fn show<T>(T x) where T : D { x.d(); }\nvoid fn main() { show((\"a\", 70000)); }\n");
     assert!(err.contains("70000"), "{err}");
 }
+
+/// `Result<T, E>` gets traits like a tuple, and `void` like the other built-in types.
+#[test]
+fn traits_for_result_and_void() {
+    let src = r#"
+trait Say { void fn say(this); i32 fn eat(own this); void fn twice(this) { this.say(); this.say(); } }
+impl Say for void { void fn say(this) { println("nothing"); } i32 fn eat(own this) { return 2; } }
+impl Say for i32 { void fn say(this) { println("i32 {0}", this); } i32 fn eat(own this) { return this; } }
+impl<T, E> Say for Result<T, E> where T : Say {
+    void fn say(this) { println("ok {0}", this.isOk()); }
+    i32 fn eat(own this) { match (own this) { Ok(v) => { v.say(); return v.eat(); } Err(e) => { return 9; } } }
+}
+trait Kind { i32 fn kind(this); own String fn name(); }
+impl Kind for Result<i32, string> { i32 fn kind(this) { return 1; } own String fn name() { return String::from("number"); } }
+impl<E> Kind for Result<void, E> { i32 fn kind(this) { return 2; } own String fn name() { return String::from("void"); } }
+
+void fn both<T>(T x) where T : Say { x.say(); }
+i32 fn eat<T>(own T x) where T : Say { return x.eat(); }
+own String fn name<T>() where T : Kind { return T::name(); }
+
+void fn main() {
+    Result<void, i32> r = Ok();
+    r.twice();
+    both(r);
+    println("{0} {1}", eat(r), r.eat());
+    Result<i32, string> n = Ok(5);
+    println("{0} {1}", eat(n), n.unwrap());
+    Result<i32, string> bad = Err("x");
+    println("{0}", bad.eat());
+    println("{0} {1}", n.kind(), r.kind());
+    println("{0} {1}", own name<Result<i32, string>>(), own name<Result<void, bool>>());
+}
+"#;
+    assert_eq!(run_both(src), "ok true\nok true\nok true\nnothing\nnothing\n2 2\ni32 5\n5 5\n9\n1 2\nnumber void\n");
+}
+
+#[test]
+fn errors_of_impls_for_result() {
+    let e = error("trait A { i32 fn a(this); } impl A for Result<i32, string> { i32 fn a(this) { return 1; } } impl<E> A for Result<i32, E> { i32 fn a(this) { return 2; } } void fn main() { }");
+    assert!(e.contains("fit the same type"), "{e}");
+    let e = error("impl Result<i32, i32> { void fn x(this) { } } void fn main() { }");
+    assert!(e.contains("`Result` cannot get methods of its own"), "{e}");
+}

@@ -22,6 +22,8 @@
 
 /// The memory order of atomic operations (defined in std::core).
 pub use std::core::Ordering;
+pub use std::heap::arc::Arc;
+use std::time::Duration;
 
 /// One value that is always read and changed as a whole, without a lock
 /// (like C++ `std::atomic<T>`). `T` is a copy type: a number, `bool`, a
@@ -141,6 +143,108 @@ impl<T> OneAccessPerStatement for Atomic<T> where T : Copy { }
 // The value changes through a read-only `this` (see `InnerMut` in std::core).
 impl<T> InnerMut for Atomic<T> where T : Copy { }
 
+// Every operation is one step for all threads.
+unsafe impl<T> Sync for Atomic<T> where T : Copy, Send { }
+
+// ----- waiting ---------------------------------------------------------------
+//
+// What the locks below are made of; also for locks of your own (like the
+// `wait` and `notify_one` of C++ atomics, or the futex of Linux).
+
+extern "C" bool fn flint_thread_wait(*const u32 p, u32 expected, i64 ms);
+extern "C" void fn flint_thread_wake(*const u32 p, bool all);
+extern "C" u64 fn flint_thread_id();
+extern "C" bool fn flint_thread_panicking();
+
+/// Sleeps while the value is `expected`, until another thread calls `wakeOne` or
+/// `wakeAll` with it. It may also wake up for nothing, so check the value again.
+pub void fn waitWhile(Atomic<u32> value, u32 expected) {
+    unsafe { flint_thread_wait(&value.value, expected, -1); }
+}
+
+/// Like `waitWhile`, but at most for `time`; `false` when the time ran out.
+pub bool fn waitWhileFor(Atomic<u32> value, u32 expected, Duration time) {
+    ms := time.asMillis();
+    unsafe { return flint_thread_wait(&value.value, expected, ms > 1000000000000 ? (i64)-1 : (i64)ms); }
+}
+
+/// Wakes one thread that waits for the value.
+pub void fn wakeOne(Atomic<u32> value) {
+    unsafe { flint_thread_wake(&value.value, false); }
+}
+
+/// Wakes all threads that wait for the value.
+pub void fn wakeAll(Atomic<u32> value) {
+    unsafe { flint_thread_wake(&value.value, true); }
+}
+
+u64 fn threadId() {
+    unsafe { return flint_thread_id(); }
+}
+
+bool fn panicking() {
+    unsafe { return flint_thread_panicking(); }
+}
+
+// ----- OnceLock and LazyLock -------------------------------------------------
+
+const u32 EMPTY = 0;    // no value yet
+const u32 BUSY = 1;     // a thread is making the value
+const u32 READY = 2;    // the value is there
+const u32 FAILED = 3;   // the function that makes the value panicked (`LazyLock`)
+
+/// Who is making the value of a `OnceLock` or a `LazyLock`.
+struct Once {
+    Atomic<u32> state;
+    Atomic<u64> maker;
+}
+
+impl Once {
+    const own Once fn new() {
+        return Once { state = own Atomic::new(EMPTY), maker = own Atomic::new(0) };
+    }
+
+    bool fn isReady(this) {
+        return this.state.load(Ordering::Acquire) == READY;
+    }
+
+    /// `true`: this thread makes the value now. `false`: it is ready, or it never will be.
+    bool fn begin(this) {
+        while (true) {
+            match (this.state.compareExchange(EMPTY, BUSY, Ordering::Acquire)) {
+                Ok(_) => {
+                    this.maker.store(threadId(), Ordering::Relaxed);
+                    return true;
+                }
+                Err(now) => {
+                    if (now != BUSY) {
+                        return false;
+                    }
+                    if (this.maker.load(Ordering::Relaxed) == threadId()) {
+                        panic("the function that makes the value uses the same LazyLock (or OnceLock)");
+                    }
+                    waitWhile(this.state, BUSY);
+                }
+            }
+        }
+        return false;
+    }
+}
+
+/// Ends the making: with `READY`, or after a panic with what it was made with.
+struct Making {
+    'a Once once;
+    u32 end;
+}
+
+impl Drop for Making {
+    void fn drop(mut this) {
+        this.once.maker.store(0, Ordering::Relaxed);
+        this.once.state.store(this.end, Ordering::Release);
+        wakeAll(this.once.state);
+    }
+}
+
 /// A value that is set once while the program runs and after that only read,
 /// without a lock (like Rust's `OnceLock`). For configuration loaded at start,
 /// tables computed on first use...
@@ -148,27 +252,29 @@ impl<T> InnerMut for Atomic<T> where T : Copy { }
 ///     static OnceLock<Config> CONFIG = own OnceLock::new();
 ///     c := CONFIG.getOrInit(loadConfig);    // `loadConfig` runs only the first time
 pub struct OnceLock<T> {
-    Atomic<u8> state;   // 0 = empty, 1 = being set, 2 = set
+    Once once;
     Option<T> value;
 }
 
 impl<T> InnerMut for OnceLock<T> { }
+// One thread sets the value, others may read it and the last one ends it.
+unsafe impl<T> Sync for OnceLock<T> where T : Send, Sync { }
 
 impl<T> OnceLock<T> {
     /// An empty `OnceLock`.
     pub const own OnceLock<T> fn new() {
-        return OnceLock<T> { state = own Atomic::new(0), value = None };
+        return OnceLock<T> { once = own Once::new(), value = None };
     }
 
     /// Whether the value was already set.
     pub bool fn isSet(this) {
-        return this.state.load(Ordering::Acquire) == 2;
+        return this.once.isReady();
     }
 
     /// The value. Stops the program when it was not set yet (check with
     /// `isSet()`, or use `getOrInit`).
     pub T fn get(this) {
-        if (this.state.load(Ordering::Acquire) != 2) {
+        if (!this.once.isReady()) {
             panic("OnceLock::get: the value was not set yet");
         }
         match (this.value) {
@@ -179,34 +285,28 @@ impl<T> OnceLock<T> {
 
     /// Sets the value. When it was already set, the new value comes back in `Err`.
     pub own Result<void, T> fn set(this, own T value) {
-        match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
-            Ok(_) => {}
-            Err(_) => { return Err(own value); }
+        if (!this.once.begin()) {
+            return Err(own value);
         }
+        making := own Making { once = this.once, end = READY };
         unsafe {
             p := (*mut Option<T>)&this.value;
             *p = Some(own value);
         }
-        this.state.store(2, Ordering::Release);
         return Ok();
     }
 
-    /// The value; the first call sets it to what `init` returns.
-    pub T fn getOrInit(this, own T fn() init) {
-        if (this.state.load(Ordering::Acquire) != 2) {
-            match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
-                Ok(_) => {
-                    unsafe {
-                        p := (*mut Option<T>)&this.value;
-                        *p = Some(own init());
-                    }
-                    this.state.store(2, Ordering::Release);
-                }
-                Err(_) => {
-                    // Another thread is setting it: wait until it is done.
-                    while (this.state.load(Ordering::Acquire) != 2) {}
-                }
+    /// The value; the first call sets it to what `init` returns. Other threads wait
+    /// for it. When `init` panics, there is no value and the next call tries again.
+    pub T fn getOrInit<F>(this, own F init) where F : own T FnOnce() {
+        if (!this.once.isReady() && this.once.begin()) {
+            mut making := own Making { once = this.once, end = EMPTY };
+            made := own init();
+            unsafe {
+                p := (*mut Option<T>)&this.value;
+                *p = Some(own made);
             }
+            making.end = READY;
         }
         return this.get();
     }
@@ -217,43 +317,41 @@ impl<T> OnceLock<T> {
 /// value (the first use calls the function, later uses only read).
 ///
 ///     static LazyLock<i32[256]> TABLE = own LazyLock::new(makeTable);
-///     println(TABLE[65]);                 // `makeTable` runs here, only once
+///     println("{0}", TABLE[65]);          // `makeTable` runs here, only once
 pub struct LazyLock<T> {
-    Atomic<u8> state;   // 0 = not made yet, 1 = being made, 2 = made
+    Once once;
     own T fn() init;
     Option<T> value;
 }
 
 impl<T> InnerMut for LazyLock<T> { }
+unsafe impl<T> Sync for LazyLock<T> where T : Send, Sync { }
 
 impl<T> LazyLock<T> {
     /// A `LazyLock` that makes its value with `init` on first use.
     pub const own LazyLock<T> fn new(own T fn() init) {
-        return LazyLock<T> { state = own Atomic::new(0), init = init, value = None };
+        return LazyLock<T> { once = own Once::new(), init = init, value = None };
     }
 
     /// Whether the value was already made.
     pub bool fn isInit(this) {
-        return this.state.load(Ordering::Acquire) == 2;
+        return this.once.isReady();
     }
 
-    /// The value; the first call makes it (what `*x` and `x.field` do too).
+    /// The value; the first call makes it (what `*x` and `x.field` do too), other
+    /// threads wait for it. When `init` panics, every later use panics too.
     pub T fn force(this) {
-        if (this.state.load(Ordering::Acquire) != 2) {
-            match (this.state.compareExchange(0, 1, Ordering::Acquire)) {
-                Ok(_) => {
-                    unsafe {
-                        p := (*mut Option<T>)&this.value;
-                        *p = Some(own this.init());
-                    }
-                    this.state.store(2, Ordering::Release);
-                }
-                Err(_) => {
-                    // Flint has no threads yet: the value is being made by
-                    // this very call chain, so it would wait forever.
-                    panic("LazyLock: the function that makes the value uses the same LazyLock");
-                }
+        if (!this.once.isReady() && this.once.begin()) {
+            mut making := own Making { once = this.once, end = FAILED };
+            made := own this.init();
+            unsafe {
+                p := (*mut Option<T>)&this.value;
+                *p = Some(own made);
             }
+            making.end = READY;
+        }
+        if (!this.once.isReady()) {
+            panic("LazyLock: the function that makes the value panicked before");
         }
         match (this.value) {
             Some(v) => { return v; }
@@ -270,71 +368,266 @@ impl<T> Deref for LazyLock<T> {
     }
 }
 
+// ----- Mutex -----------------------------------------------------------------
+
+const u32 OPEN = 0;
+const u32 LOCKED = 1;
+const u32 AWAITED = 2;   // locked, and another thread waits for it
+
 /// A value that only one part of the program can use at a time (like Rust's
-/// `Mutex`). `lock()` gives a guard; the value is used through it (`.field`,
-/// `.method()` reach the value inside) and the lock opens again when the
-/// guard ends.
+/// `Mutex`). `lock()` waits until no other thread has it and gives a guard; the
+/// value is used through it (`.field`, `.method()` reach the value inside) and the
+/// lock opens again when the guard ends.
 ///
 ///     static Mutex<List<i32, 16>> DATA = own Mutex::new(own List::new());
-///     mut g := own DATA.lock();
+///     mut g := own DATA.lock().unwrap();
 ///     g.push(5);                  // the lock opens at the end of the block
+///
+/// A thread that panics while it has the guard may leave the value half changed:
+/// the `Mutex` is then *poisoned* and `lock()` gives an `Err`. `unwrap()` passes the
+/// panic on; `match` and `e.intoInner()` give the guard anyway.
 pub struct Mutex<T> {
-    Atomic<bool> locked;
+    Atomic<u32> state;
+    Atomic<u64> owner;       // the thread that has the guard
+    Atomic<bool> poisoned;
     T value;
 }
 
 impl<T> InnerMut for Mutex<T> { }
+// Only the thread that holds the lock reaches the value.
+unsafe impl<T> Sync for Mutex<T> where T : Send { }
 
 impl<T> Mutex<T> {
     /// A new, unlocked `Mutex`.
     pub const own Mutex<T> fn new(own T value) {
-        return Mutex<T> { locked = own Atomic::new(false), value = own value };
+        return Mutex<T> { state = own Atomic::new(OPEN), owner = own Atomic::new(0), poisoned = own Atomic::new(false), value = own value };
     }
 
-    /// Locks it and gives the guard through which the value is used.
-    /// Flint has no threads yet, so a `Mutex` that is already locked means
-    /// the program would wait forever (a deadlock): it stops instead.
-    pub own MutexGuard<T> fn lock(this) {
-        match (this.locked.compareExchange(false, true, Ordering::Acquire)) {
+    /// Locks it and gives the guard through which the value is used; waits while
+    /// another thread has it. `Err` when a thread panicked with the guard.
+    /// Locking it again in the thread that already has it would wait forever
+    /// (a deadlock), so that panics.
+    pub own Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> fn lock(this) {
+        match (this.state.compareExchange(OPEN, LOCKED, Ordering::Acquire)) {
             Ok(_) => {}
-            Err(_) => { panic("Mutex::lock: the Mutex is already locked (a deadlock: the guard that holds it is still alive)"); }
+            Err(_) => { this.waitForLock(); }
         }
-        return MutexGuard<T> { mutex = &this };
+        return this.guard();
+    }
+
+    /// Like `lock()`, but it does not wait: `Err(WouldBlock)` when it is locked.
+    pub own Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> fn tryLock(this) {
+        match (this.state.compareExchange(OPEN, LOCKED, Ordering::Acquire)) {
+            Ok(_) => {}
+            Err(_) => { return Err(TryLockError::WouldBlock); }
+        }
+        match (own this.guard()) {
+            Ok(g) => { return Ok(own g); }
+            Err(e) => { return Err(TryLockError::Poisoned(own e)); }
+        }
+    }
+
+    void fn waitForLock(this) {
+        if (this.owner.load(Ordering::Relaxed) == threadId()) {
+            panic("Mutex::lock: the Mutex is already locked (a deadlock: the guard that holds it is still alive)");
+        }
+        // It often opens in a moment.
+        for (mut i := 0; i < 100; i++) {
+            if (this.state.load(Ordering::Relaxed) == OPEN) {
+                match (this.state.compareExchange(OPEN, LOCKED, Ordering::Acquire)) {
+                    Ok(_) => { return; }
+                    Err(_) => {}
+                }
+            }
+        }
+        while (this.state.swap(AWAITED, Ordering::Acquire) != OPEN) {
+            waitWhile(this.state, AWAITED);
+        }
+    }
+
+    /// The guard of the `Mutex` this thread has just locked.
+    own Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> fn guard(this) {
+        this.owner.store(threadId(), Ordering::Relaxed);
+        (*const u8)[0] none = [];
+        g := own MutexGuard<T> { mutex = this, panicking = panicking(), oneThread = none };
+        if (this.poisoned.load(Ordering::Relaxed)) {
+            return Err(PoisonError<MutexGuard<T>> { value = own g });
+        }
+        return Ok(own g);
     }
 
     /// Whether it is locked right now.
     pub bool fn isLocked(this) {
-        return this.locked.load(Ordering::Relaxed);
+        return this.state.load(Ordering::Relaxed) != OPEN;
+    }
+
+    /// Whether a thread panicked while it had the guard.
+    pub bool fn isPoisoned(this) {
+        return this.poisoned.load(Ordering::Relaxed);
+    }
+
+    /// Says that the value is in order again: `lock()` gives `Ok` from now on.
+    pub void fn clearPoison(this) {
+        this.poisoned.store(false, Ordering::Relaxed);
+    }
+
+    /// Ends the `Mutex` and gives its value.
+    pub own Result<T, PoisonError<T>> fn intoInner(own this) {
+        bad := this.poisoned.load(Ordering::Relaxed);
+        value := own this.value;
+        if (bad) {
+            return Err(PoisonError<T> { value = own value });
+        }
+        return Ok(own value);
     }
 }
 
 /// The guard of a locked `Mutex`: `.field` and `.method()` reach the value
-/// inside; changes need a `mut` guard (`mut g := own m.lock();`). The lock
-/// opens when the guard ends.
+/// inside; changes need a `mut` guard (`mut g := own m.lock().unwrap();`). The
+/// lock opens when the guard ends. It stays in the thread that locked the `Mutex`.
 pub struct MutexGuard<T> {
-    *const Mutex<T> mutex;
+    'a Mutex<T> mutex;
+    /// The thread was already cleaning up after a panic when it locked.
+    bool panicking;
+    /// Takes no room; a pointer is not `Send`, so neither is the guard.
+    (*const u8)[0] oneThread;
 }
+
+// Others may read the value through a borrow of the guard.
+unsafe impl<T> Sync for MutexGuard<T> where T : Sync { }
 
 impl<T> Deref for MutexGuard<T> {
     type Target = T;
 
     T fn deref(this) {
-        unsafe { return (*this.mutex).value; }
+        return this.mutex.value;
     }
 }
 
 impl<T> DerefMut for MutexGuard<T> {
-    // The value changes through the read-only `this` of the `Mutex`, which is
+    // The value changes through a read-only borrow of the `Mutex`, which is
     // allowed because `Mutex` has `InnerMut` (and the guard owns the lock).
     mut T fn derefMut(mut this) {
-        unsafe { return (*(*mut Mutex<T>)this.mutex).value; }
+        unsafe { return *(*mut T)&this.mutex.value; }
     }
 }
 
 impl<T> Drop for MutexGuard<T> {
     void fn drop(mut this) {
-        unsafe {
-            (*this.mutex).locked.store(false, Ordering::Release);
+        if (!this.panicking && panicking()) {
+            this.mutex.poisoned.store(true, Ordering::Relaxed);
         }
+        this.mutex.owner.store(0, Ordering::Relaxed);
+        if (this.mutex.state.swap(OPEN, Ordering::Release) == AWAITED) {
+            wakeOne(this.mutex.state);
+        }
+    }
+}
+
+/// A thread panicked while it had the lock. What `lock()` would have given is
+/// still inside: `g := own e.intoInner();`.
+pub struct PoisonError<G> {
+    G value;
+}
+
+impl<G> PoisonError<G> {
+    /// The guard (or the value), although the value may be half changed.
+    pub own G fn intoInner(own this) {
+        return this.value;
+    }
+}
+
+impl<G> Printable for PoisonError<G> {
+    void fn write(this, mut Writer out) { out.write("poisoned lock: another thread panicked while it had it"); }
+}
+
+/// Why `tryLock()` gave no guard.
+pub enum TryLockError<G> {
+    /// A thread panicked while it had the lock (this thread has it now).
+    Poisoned(PoisonError<G>),
+    /// It is locked right now.
+    WouldBlock,
+}
+
+impl<G> Printable for TryLockError<G> {
+    void fn write(this, mut Writer out) {
+        match (this) {
+            Poisoned(e) => { e.write(mut out); }
+            WouldBlock => { out.write("the lock is taken"); }
+        }
+    }
+}
+
+// ----- Condvar ---------------------------------------------------------------
+
+/// Lets a thread sleep until another one says that something changed (like Rust's
+/// `Condvar`). It goes with a `Mutex` that holds what the thread waits for:
+///
+///     static Mutex<bool> READY = own Mutex::new(false);
+///     static Condvar CHANGED = own Condvar::new();
+///
+///     // the one that waits
+///     mut g := own READY.lock().unwrap();
+///     while (!*g) { g = own CHANGED.wait(own g).unwrap(); }   // the lock is open meanwhile
+///
+///     // the one that changes it
+///     { mut g := own READY.lock().unwrap(); *g = true; }
+///     CHANGED.notifyOne();
+pub struct Condvar {
+    /// Counts the notifications: `wait` sleeps until it is another number.
+    Atomic<u32> count;
+}
+
+impl Condvar {
+    pub const own Condvar fn new() {
+        return Condvar { count = own Atomic::new(0) };
+    }
+
+    /// Opens the lock, sleeps until `notifyOne` or `notifyAll`, and locks again.
+    /// It may also wake up for nothing: check in a loop, or use `waitWhile`.
+    pub own Result<'a MutexGuard<T>, PoisonError<MutexGuard<T>>> fn wait<T>(this, own 'a MutexGuard<T> guard) {
+        mutex := guard.mutex;
+        // (Read before the lock opens, so that no notification is missed.)
+        seen := this.count.load(Ordering::Relaxed);
+        drop(own guard);
+        waitWhile(this.count, seen);
+        return mutex.lock();
+    }
+
+    /// Waits as long as `condition` holds for the value:
+    /// `g := own CHANGED.waitWhile(own g, bool fn(mut bool ready) => !ready).unwrap();`
+    pub own Result<'a MutexGuard<T>, PoisonError<MutexGuard<T>>> fn waitWhile<T, F>(this, own 'a MutexGuard<T> guard, mut F condition) where F : bool FnMut(mut T) {
+        mut g := own guard;
+        while (condition(mut *g)) {
+            match (own this.wait(own g)) {
+                Ok(next) => { g = own next; }
+                Err(e) => { return Err(own e); }
+            }
+        }
+        return Ok(own g);
+    }
+
+    /// Like `wait`, but at most for `time`. The second value says whether it ran out.
+    pub own Result<('a MutexGuard<T>, bool), PoisonError<(MutexGuard<T>, bool)>> fn waitTimeout<T>(this, own 'a MutexGuard<T> guard, Duration time) {
+        mutex := guard.mutex;
+        seen := this.count.load(Ordering::Relaxed);
+        drop(own guard);
+        late := !waitWhileFor(this.count, seen, time);
+        match (own mutex.lock()) {
+            Ok(g) => { return Ok((own g, late)); }
+            Err(e) => { return Err(PoisonError<(MutexGuard<T>, bool)> { value = (own e.intoInner(), late) }); }
+        }
+    }
+
+    /// Wakes one of the threads that wait.
+    pub void fn notifyOne(this) {
+        this.count.fetchAdd(1, Ordering::Relaxed);
+        wakeOne(this.count);
+    }
+
+    /// Wakes all the threads that wait.
+    pub void fn notifyAll(this) {
+        this.count.fetchAdd(1, Ordering::Relaxed);
+        wakeAll(this.count);
     }
 }

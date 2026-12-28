@@ -295,7 +295,7 @@
   "using block": {
     "prefix": "using",
     "body": [
-      "using (${1:mut} ${2:g} := ${3:own DATA.lock()}) {",
+      "using (${1:mut} ${2:g} := ${3:own DATA.lock().unwrap()}) {",
       "\t.$0",
       "}"
     ],
@@ -707,7 +707,7 @@
   "lock mutex": {
     "prefix": "lock",
     "body": [
-      "mut ${1:g} := own ${2:DATA}.lock();",
+      "mut ${1:g} := own ${2:DATA}.lock().unwrap();",
       "$0"
     ],
     "description": "Lock a Mutex; it unlocks when the guard ends"

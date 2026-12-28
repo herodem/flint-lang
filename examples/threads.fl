@@ -1,6 +1,7 @@
-// std::thread: `flint run examples/threads.fl` prints 200000.
+// std::thread and std::sync: `flint run examples/threads.fl`.
+use std::sync::{Arc, Atomic, Mutex};
+use std::sync::mpsc;
 use std::thread;
-use std::sync::Atomic;
 
 static Atomic<i32> HITS = own Atomic::new(0);
 
@@ -11,9 +12,41 @@ void fn worker() {
 }
 
 void fn main() {
+    // A function in two threads, with a shared counter.
     a := own thread::spawn(worker);
     b := own thread::spawn(worker);
-    a.join();
-    b.join();
+    a.join().unwrap();
+    b.join().unwrap();
     println("{0}", HITS.load(Ordering::SeqCst));
+
+    // A closure takes over what it uses; `join()` gives its result.
+    text := own String::from("hello");
+    h := own thread::spawn(move usize fn() => { return text.len(); });
+    println("{0} letters", h.join().unwrap());
+
+    // A panic ends only its own thread.
+    bad := own thread::spawn(void fn() => { panic("something went wrong"); });
+    match (own bad.join()) {
+        Ok(_) => { println("fine"); }
+        Err(e) => { println("the thread failed: {0}", e.message()); }
+    }
+
+    // One value with several owners.
+    total := own Arc::new(own Mutex::new(0));
+    mine := own total.copy();
+    t := own thread::spawn(move void fn() => { *mine.lock().unwrap() += 5; });
+    t.join().unwrap();
+    println("total {0}", *total.lock().unwrap());
+
+    // Messages from threads; the loop ends when all senders are gone.
+    tx, rx := own mpsc::channel<i32>();
+    s := own thread::spawn(move void fn() => {
+        for (mut i := 1; i <= 3; i++) {
+            tx.send(i * i).unwrap();
+        }
+    });
+    foreach (n in rx) {
+        println("got {0}", n);
+    }
+    s.join().unwrap();
 }

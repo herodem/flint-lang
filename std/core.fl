@@ -24,9 +24,11 @@ pub trait Clone {
     own Self fn copy(this);
 }
 
-/// `==` and `!=`.
-pub trait Equatable {
-    bool fn equals(this, Self other);
+/// `==` and `!=`. `T` is the type of the right side, the type itself when it is not
+/// written (like Rust's `PartialEq<Rhs = Self>`): `impl Equatable for Point` gives
+/// `point == point`, `impl Equatable<string> for Name` gives `name == "text"`.
+pub trait Equatable<T = Self> {
+    bool fn equals(this, T other);
 }
 
 /// `<`, `>`, `<=`, `>=`: negative when `this` comes first, 0 when equal.
@@ -105,6 +107,60 @@ pub trait Iterable {
 pub trait Iterator {
     type Item;
     own Option<Item> fn next(mut this);
+
+    /// How many values are left: at least the first number, at most the second
+    /// (`None`: not known), like Rust's `size_hint`. It only helps to make room
+    /// at once; a wrong answer may make things slower, never unsafe.
+    (usize, Option<usize>) fn sizeHint(this) { return (0, None); }
+
+    /// The iterator without its first `n` values: `env::args().skip(1)`.
+    own Skip<Self> fn skip(own this, usize n) { return Skip<Self> { inner = own this, n = n }; }
+}
+
+/// An iterator that leaves out the first values of another (from `skip`).
+pub struct Skip<I> { I inner; usize n; }
+
+impl<I> Iterator for Skip<I> where I : Iterator {
+    type Item = I::Item;
+    own Option<I::Item> fn next(mut this) {
+        while (this.n > 0) {
+            this.n -= 1;
+            if (this.inner.next().isNone()) {
+                this.n = 0;
+                return None;
+            }
+        }
+        return this.inner.next();
+    }
+    (usize, Option<usize>) fn sizeHint(this) {
+        lo, hi := this.inner.sizeHint();
+        left := lo > this.n ? lo - this.n : 0;
+        match (hi) {
+            Some(h) => { return (left, Some(h > this.n ? h - this.n : 0)); }
+            None => { return (left, None); }
+        }
+    }
+}
+
+/// What can be turned into an iterator that takes the values out (like Rust's
+/// `IntoIterator`): a `List`, a range, and every `Iterator` itself. A function
+/// with `where I : IntoIterator<Item = T>` takes all of them.
+pub trait IntoIterator {
+    type Item;
+    type IntoIter : Iterator<Item = Item>;
+    own IntoIter fn intoIter(own this);
+}
+
+impl<I> IntoIterator for I where I : Iterator {
+    type Item = I::Item;
+    type IntoIter = I;
+    own I fn intoIter(own this) { return this; }
+}
+
+/// A collection that can take in all values of something at once (like Rust's
+/// `Extend`): `list.extend(reader.lines())`.
+pub trait Extend<T> {
+    void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = T>;
 }
 
 /// A cheap borrow of the value as another type (like Rust's `AsRef`):
@@ -130,11 +186,13 @@ impl Default for i8 { i8 fn default() { return 0; } }
 impl Default for i16 { i16 fn default() { return 0; } }
 impl Default for i32 { i32 fn default() { return 0; } }
 impl Default for i64 { i64 fn default() { return 0; } }
+impl Default for i128 { i128 fn default() { return 0; } }
 impl Default for isize { isize fn default() { return 0; } }
 impl Default for u8 { u8 fn default() { return 0; } }
 impl Default for u16 { u16 fn default() { return 0; } }
 impl Default for u32 { u32 fn default() { return 0; } }
 impl Default for u64 { u64 fn default() { return 0; } }
+impl Default for u128 { u128 fn default() { return 0; } }
 impl Default for usize { usize fn default() { return 0; } }
 impl Default for f32 { f32 fn default() { return 0.0; } }
 impl Default for f64 { f64 fn default() { return 0.0; } }
@@ -205,6 +263,26 @@ pub trait OneAccessPerStatement { }
 /// The value may change through a read-only borrow (`this`): inside `unsafe`
 /// its methods may make a writable pointer into it.
 pub trait InnerMut { }
+
+/// A value of the type may be given to another thread (like Rust's `Send`). Nobody
+/// writes it: a type has it when all its fields have it. Only a raw pointer does not,
+/// because the compiler does not know who else uses what it points to. A type that
+/// makes sure of it itself says so: `unsafe impl Send for Handle { }`.
+pub unsafe trait Send { }
+
+/// Several threads may use the same value through read-only borrows (like Rust's
+/// `Sync`); every `static` needs it. A type has it when all its fields have it and it
+/// does not have `InnerMut`; otherwise its author says it: `unsafe impl Sync for Table { }`.
+pub unsafe trait Sync { }
+
+/// What `main` may return (like Rust's `Termination`): `report` makes the exit code of
+/// the program from it, 0 = success. `void`, `i32` and `Result<T, E>` have it; a type of
+/// your own gets it with `impl Termination for Status { i32 fn report(own this) { ... } }`.
+pub trait Termination {
+    i32 fn report(own this);
+}
+impl Termination for void { i32 fn report(own this) { return 0; } }
+impl Termination for i32 { i32 fn report(own this) { return this; } }
 
 /// The fields of the struct are not cleaned up when the value ends: whoever has
 /// it does that itself (`std::mem::ManuallyDrop`). Such a struct may be a field
@@ -429,6 +507,71 @@ impl<T> Iterator for RangeFromIter<T> where T : Copy, Step {
         }
         return Some(v);
     }
+}
+
+impl<T> IntoIterator for Range<T> where T : Copy, Comparable, Step {
+    type Item = T;
+    type IntoIter = RangeIter<T>;
+    own RangeIter<T> fn intoIter(own this) { return this.iter(); }
+}
+
+impl<T> IntoIterator for RangeInclusive<T> where T : Copy, Comparable, Step {
+    type Item = T;
+    type IntoIter = RangeInclusiveIter<T>;
+    own RangeInclusiveIter<T> fn intoIter(own this) { return this.iter(); }
+}
+
+impl<T> IntoIterator for RangeFrom<T> where T : Copy, Step {
+    type Item = T;
+    type IntoIter = RangeFromIter<T>;
+    own RangeFromIter<T> fn intoIter(own this) { return this.iter(); }
+}
+
+/// One end of a range (like Rust's `Bound`).
+pub enum Bound<T> {
+    /// The end belongs to the range.
+    Included(T),
+    /// The range stops just before it (or starts just after it).
+    Excluded(T),
+    /// The range has no end on this side.
+    Unbounded,
+}
+
+/// Any range: `where R : RangeBounds<usize>` takes `1..3`, `1..<3`, `1..`,
+/// `..3`, `..<3` and `..` (like Rust's `RangeBounds`).
+pub trait RangeBounds<T> {
+    own Bound<T> fn startBound(this);
+    own Bound<T> fn endBound(this);
+}
+
+impl<T> RangeBounds<T> for Range<T> where T : Copy {
+    own Bound<T> fn startBound(this) { return Bound::Included(this.start); }
+    own Bound<T> fn endBound(this) { return Bound::Excluded(this.end); }
+}
+
+impl<T> RangeBounds<T> for RangeInclusive<T> where T : Copy {
+    own Bound<T> fn startBound(this) { return Bound::Included(this.start); }
+    own Bound<T> fn endBound(this) { return Bound::Included(this.end); }
+}
+
+impl<T> RangeBounds<T> for RangeFrom<T> where T : Copy {
+    own Bound<T> fn startBound(this) { return Bound::Included(this.start); }
+    own Bound<T> fn endBound(this) { return Bound::Unbounded; }
+}
+
+impl<T> RangeBounds<T> for RangeTo<T> where T : Copy {
+    own Bound<T> fn startBound(this) { return Bound::Unbounded; }
+    own Bound<T> fn endBound(this) { return Bound::Excluded(this.end); }
+}
+
+impl<T> RangeBounds<T> for RangeToInclusive<T> where T : Copy {
+    own Bound<T> fn startBound(this) { return Bound::Unbounded; }
+    own Bound<T> fn endBound(this) { return Bound::Included(this.end); }
+}
+
+impl RangeBounds<usize> for RangeFull {
+    own Bound<usize> fn startBound(this) { return Bound::Unbounded; }
+    own Bound<usize> fn endBound(this) { return Bound::Unbounded; }
 }
 
 impl<T> Iterable for Range<T> where T : Copy, Comparable, Step {
@@ -925,95 +1068,436 @@ pub trait SaturatingSub {
 }
 
 impl CheckedSub for i8 {
-    Option<i8> fn checkedSub(this, i8 other) {
+    const Option<i8> fn checkedSub(this, i8 other) {
         if (other < 0 ? this > 127 + other : this < -128 + other) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for i8 {
-    i8 fn saturatingSub(this, i8 other) { return this.checkedSub(other).or(other < 0 ? 127 : -128); }
+    const i8 fn saturatingSub(this, i8 other) { return this.checkedSub(other).or(other < 0 ? 127 : -128); }
 }
 impl CheckedSub for i16 {
-    Option<i16> fn checkedSub(this, i16 other) {
+    const Option<i16> fn checkedSub(this, i16 other) {
         if (other < 0 ? this > 32767 + other : this < -32768 + other) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for i16 {
-    i16 fn saturatingSub(this, i16 other) { return this.checkedSub(other).or(other < 0 ? 32767 : -32768); }
+    const i16 fn saturatingSub(this, i16 other) { return this.checkedSub(other).or(other < 0 ? 32767 : -32768); }
 }
 impl CheckedSub for i32 {
-    Option<i32> fn checkedSub(this, i32 other) {
+    const Option<i32> fn checkedSub(this, i32 other) {
         if (other < 0 ? this > 2147483647 + other : this < -2147483648 + other) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for i32 {
-    i32 fn saturatingSub(this, i32 other) { return this.checkedSub(other).or(other < 0 ? 2147483647 : -2147483648); }
+    const i32 fn saturatingSub(this, i32 other) { return this.checkedSub(other).or(other < 0 ? 2147483647 : -2147483648); }
 }
 impl CheckedSub for i64 {
-    Option<i64> fn checkedSub(this, i64 other) {
+    const Option<i64> fn checkedSub(this, i64 other) {
         if (other < 0 ? this > 9223372036854775807 + other : this < -9223372036854775808 + other) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for i64 {
-    i64 fn saturatingSub(this, i64 other) { return this.checkedSub(other).or(other < 0 ? 9223372036854775807 : -9223372036854775808); }
+    const i64 fn saturatingSub(this, i64 other) { return this.checkedSub(other).or(other < 0 ? 9223372036854775807 : -9223372036854775808); }
+}
+impl CheckedSub for i128 {
+    const Option<i128> fn checkedSub(this, i128 other) {
+        if (other < 0 ? this > 170141183460469231731687303715884105727 + other : this < -170141183460469231731687303715884105728 + other) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for i128 {
+    const i128 fn saturatingSub(this, i128 other) { return this.checkedSub(other).or(other < 0 ? 170141183460469231731687303715884105727 : -170141183460469231731687303715884105728); }
 }
 impl CheckedSub for isize {
-    Option<isize> fn checkedSub(this, isize other) {
+    const Option<isize> fn checkedSub(this, isize other) {
         if (other < 0 ? this > 9223372036854775807 + other : this < -9223372036854775808 + other) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for isize {
-    isize fn saturatingSub(this, isize other) { return this.checkedSub(other).or(other < 0 ? 9223372036854775807 : -9223372036854775808); }
+    const isize fn saturatingSub(this, isize other) { return this.checkedSub(other).or(other < 0 ? 9223372036854775807 : -9223372036854775808); }
 }
 impl CheckedSub for u8 {
-    Option<u8> fn checkedSub(this, u8 other) {
+    const Option<u8> fn checkedSub(this, u8 other) {
         if (other > this) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for u8 {
-    u8 fn saturatingSub(this, u8 other) { return other > this ? 0 : this - other; }
+    const u8 fn saturatingSub(this, u8 other) { return other > this ? 0 : this - other; }
 }
 impl CheckedSub for u16 {
-    Option<u16> fn checkedSub(this, u16 other) {
+    const Option<u16> fn checkedSub(this, u16 other) {
         if (other > this) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for u16 {
-    u16 fn saturatingSub(this, u16 other) { return other > this ? 0 : this - other; }
+    const u16 fn saturatingSub(this, u16 other) { return other > this ? 0 : this - other; }
 }
 impl CheckedSub for u32 {
-    Option<u32> fn checkedSub(this, u32 other) {
+    const Option<u32> fn checkedSub(this, u32 other) {
         if (other > this) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for u32 {
-    u32 fn saturatingSub(this, u32 other) { return other > this ? 0 : this - other; }
+    const u32 fn saturatingSub(this, u32 other) { return other > this ? 0 : this - other; }
 }
 impl CheckedSub for u64 {
-    Option<u64> fn checkedSub(this, u64 other) {
+    const Option<u64> fn checkedSub(this, u64 other) {
         if (other > this) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for u64 {
-    u64 fn saturatingSub(this, u64 other) { return other > this ? 0 : this - other; }
+    const u64 fn saturatingSub(this, u64 other) { return other > this ? 0 : this - other; }
+}
+impl CheckedSub for u128 {
+    const Option<u128> fn checkedSub(this, u128 other) {
+        if (other > this) { return None; }
+        return Some(this - other);
+    }
+}
+impl SaturatingSub for u128 {
+    const u128 fn saturatingSub(this, u128 other) { return other > this ? 0 : this - other; }
 }
 impl CheckedSub for usize {
-    Option<usize> fn checkedSub(this, usize other) {
+    const Option<usize> fn checkedSub(this, usize other) {
         if (other > this) { return None; }
         return Some(this - other);
     }
 }
 impl SaturatingSub for usize {
-    usize fn saturatingSub(this, usize other) { return other > this ? 0 : this - other; }
+    const usize fn saturatingSub(this, usize other) { return other > this ? 0 : this - other; }
 }
+
+// Arithmetic that does not stop on overflow (like Rust's `wrapping_add`, `checked_mul`...).
+// `+`, `-` and `*` stop the program when the result does not fit.
+
+/// `a + b`: the low bits of the result, and whether it did not fit into the type.
+/// The compiler provides it (one instruction) for the built-in integers. Anyone can
+/// call it inside `unsafe { }`; the methods below are built on it.
+pub const unsafe extern (T, bool) fn addWithOverflow<T>(T a, T b) where T : Copy, Add<T>;
+
+/// `a - b`: the low bits of the result, and whether it did not fit into the type.
+pub const unsafe extern (T, bool) fn subWithOverflow<T>(T a, T b) where T : Copy, Sub<T>;
+
+/// `a * b`: the low bits of the result, and whether it did not fit into the type.
+pub const unsafe extern (T, bool) fn mulWithOverflow<T>(T a, T b) where T : Copy, Mul<T>;
+
+/// `a.wrappingAdd(b)`: `a + b` that wraps around when it does not fit (only the low
+/// bits stay), like Rust's `wrapping_add`. For hashes and random numbers.
+pub trait WrappingAdd { Self fn wrappingAdd(this, Self other); }
+
+/// `a.overflowingAdd(b)`: the wrapped result, and whether it wrapped around, like Rust's `overflowing_add`.
+pub trait OverflowingAdd { (Self, bool) fn overflowingAdd(this, Self other); }
+
+/// `a.checkedAdd(b)`: `a + b`, or `None` when the result does not fit into the type, like Rust's `checked_add`.
+pub trait CheckedAdd { Option<Self> fn checkedAdd(this, Self other); }
+
+/// `a.saturatingAdd(b)`: `a + b`, stopped at the smallest or largest value of the type, like Rust's `saturating_add`.
+pub trait SaturatingAdd { Self fn saturatingAdd(this, Self other); }
+
+/// `a.wrappingSub(b)`: `a - b` that wraps around when it does not fit (only the low
+/// bits stay), like Rust's `wrapping_sub`. For hashes and random numbers.
+pub trait WrappingSub { Self fn wrappingSub(this, Self other); }
+
+/// `a.overflowingSub(b)`: the wrapped result, and whether it wrapped around, like Rust's `overflowing_sub`.
+pub trait OverflowingSub { (Self, bool) fn overflowingSub(this, Self other); }
+
+/// `a.wrappingMul(b)`: `a * b` that wraps around when it does not fit (only the low
+/// bits stay), like Rust's `wrapping_mul`. For hashes and random numbers.
+pub trait WrappingMul { Self fn wrappingMul(this, Self other); }
+
+/// `a.overflowingMul(b)`: the wrapped result, and whether it wrapped around, like Rust's `overflowing_mul`.
+pub trait OverflowingMul { (Self, bool) fn overflowingMul(this, Self other); }
+
+/// `a.checkedMul(b)`: `a * b`, or `None` when the result does not fit into the type, like Rust's `checked_mul`.
+pub trait CheckedMul { Option<Self> fn checkedMul(this, Self other); }
+
+/// `a.saturatingMul(b)`: `a * b`, stopped at the smallest or largest value of the type, like Rust's `saturating_mul`.
+pub trait SaturatingMul { Self fn saturatingMul(this, Self other); }
+
+impl WrappingAdd for i8 { const i8 fn wrappingAdd(this, i8 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for i8 { const (i8, bool) fn overflowingAdd(this, i8 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for i8 {
+    const Option<i8> fn checkedAdd(this, i8 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for i8 { const i8 fn saturatingAdd(this, i8 other) { return this.checkedAdd(other).or(other < 0 ? -128 : 127); } }
+impl WrappingSub for i8 { const i8 fn wrappingSub(this, i8 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for i8 { const (i8, bool) fn overflowingSub(this, i8 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for i8 { const i8 fn wrappingMul(this, i8 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for i8 { const (i8, bool) fn overflowingMul(this, i8 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for i8 {
+    const Option<i8> fn checkedMul(this, i8 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for i8 { const i8 fn saturatingMul(this, i8 other) { return this.checkedMul(other).or((this < 0) != (other < 0) ? -128 : 127); } }
+
+impl WrappingAdd for i16 { const i16 fn wrappingAdd(this, i16 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for i16 { const (i16, bool) fn overflowingAdd(this, i16 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for i16 {
+    const Option<i16> fn checkedAdd(this, i16 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for i16 { const i16 fn saturatingAdd(this, i16 other) { return this.checkedAdd(other).or(other < 0 ? -32768 : 32767); } }
+impl WrappingSub for i16 { const i16 fn wrappingSub(this, i16 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for i16 { const (i16, bool) fn overflowingSub(this, i16 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for i16 { const i16 fn wrappingMul(this, i16 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for i16 { const (i16, bool) fn overflowingMul(this, i16 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for i16 {
+    const Option<i16> fn checkedMul(this, i16 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for i16 { const i16 fn saturatingMul(this, i16 other) { return this.checkedMul(other).or((this < 0) != (other < 0) ? -32768 : 32767); } }
+
+impl WrappingAdd for i32 { const i32 fn wrappingAdd(this, i32 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for i32 { const (i32, bool) fn overflowingAdd(this, i32 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for i32 {
+    const Option<i32> fn checkedAdd(this, i32 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for i32 { const i32 fn saturatingAdd(this, i32 other) { return this.checkedAdd(other).or(other < 0 ? -2147483648 : 2147483647); } }
+impl WrappingSub for i32 { const i32 fn wrappingSub(this, i32 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for i32 { const (i32, bool) fn overflowingSub(this, i32 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for i32 { const i32 fn wrappingMul(this, i32 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for i32 { const (i32, bool) fn overflowingMul(this, i32 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for i32 {
+    const Option<i32> fn checkedMul(this, i32 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for i32 { const i32 fn saturatingMul(this, i32 other) { return this.checkedMul(other).or((this < 0) != (other < 0) ? -2147483648 : 2147483647); } }
+
+impl WrappingAdd for i64 { const i64 fn wrappingAdd(this, i64 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for i64 { const (i64, bool) fn overflowingAdd(this, i64 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for i64 {
+    const Option<i64> fn checkedAdd(this, i64 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for i64 { const i64 fn saturatingAdd(this, i64 other) { return this.checkedAdd(other).or(other < 0 ? -9223372036854775808 : 9223372036854775807); } }
+impl WrappingSub for i64 { const i64 fn wrappingSub(this, i64 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for i64 { const (i64, bool) fn overflowingSub(this, i64 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for i64 { const i64 fn wrappingMul(this, i64 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for i64 { const (i64, bool) fn overflowingMul(this, i64 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for i64 {
+    const Option<i64> fn checkedMul(this, i64 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for i64 { const i64 fn saturatingMul(this, i64 other) { return this.checkedMul(other).or((this < 0) != (other < 0) ? -9223372036854775808 : 9223372036854775807); } }
+
+impl WrappingAdd for i128 { const i128 fn wrappingAdd(this, i128 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for i128 { const (i128, bool) fn overflowingAdd(this, i128 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for i128 {
+    const Option<i128> fn checkedAdd(this, i128 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for i128 { const i128 fn saturatingAdd(this, i128 other) { return this.checkedAdd(other).or(other < 0 ? -170141183460469231731687303715884105728 : 170141183460469231731687303715884105727); } }
+impl WrappingSub for i128 { const i128 fn wrappingSub(this, i128 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for i128 { const (i128, bool) fn overflowingSub(this, i128 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for i128 { const i128 fn wrappingMul(this, i128 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for i128 { const (i128, bool) fn overflowingMul(this, i128 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for i128 {
+    const Option<i128> fn checkedMul(this, i128 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for i128 { const i128 fn saturatingMul(this, i128 other) { return this.checkedMul(other).or((this < 0) != (other < 0) ? -170141183460469231731687303715884105728 : 170141183460469231731687303715884105727); } }
+
+impl WrappingAdd for isize { const isize fn wrappingAdd(this, isize other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for isize { const (isize, bool) fn overflowingAdd(this, isize other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for isize {
+    const Option<isize> fn checkedAdd(this, isize other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for isize { const isize fn saturatingAdd(this, isize other) { return this.checkedAdd(other).or(other < 0 ? -9223372036854775808 : 9223372036854775807); } }
+impl WrappingSub for isize { const isize fn wrappingSub(this, isize other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for isize { const (isize, bool) fn overflowingSub(this, isize other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for isize { const isize fn wrappingMul(this, isize other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for isize { const (isize, bool) fn overflowingMul(this, isize other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for isize {
+    const Option<isize> fn checkedMul(this, isize other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for isize { const isize fn saturatingMul(this, isize other) { return this.checkedMul(other).or((this < 0) != (other < 0) ? -9223372036854775808 : 9223372036854775807); } }
+
+impl WrappingAdd for u8 { const u8 fn wrappingAdd(this, u8 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for u8 { const (u8, bool) fn overflowingAdd(this, u8 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for u8 {
+    const Option<u8> fn checkedAdd(this, u8 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for u8 { const u8 fn saturatingAdd(this, u8 other) { return this.checkedAdd(other).or(255); } }
+impl WrappingSub for u8 { const u8 fn wrappingSub(this, u8 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for u8 { const (u8, bool) fn overflowingSub(this, u8 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for u8 { const u8 fn wrappingMul(this, u8 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for u8 { const (u8, bool) fn overflowingMul(this, u8 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for u8 {
+    const Option<u8> fn checkedMul(this, u8 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for u8 { const u8 fn saturatingMul(this, u8 other) { return this.checkedMul(other).or(255); } }
+
+impl WrappingAdd for u16 { const u16 fn wrappingAdd(this, u16 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for u16 { const (u16, bool) fn overflowingAdd(this, u16 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for u16 {
+    const Option<u16> fn checkedAdd(this, u16 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for u16 { const u16 fn saturatingAdd(this, u16 other) { return this.checkedAdd(other).or(65535); } }
+impl WrappingSub for u16 { const u16 fn wrappingSub(this, u16 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for u16 { const (u16, bool) fn overflowingSub(this, u16 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for u16 { const u16 fn wrappingMul(this, u16 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for u16 { const (u16, bool) fn overflowingMul(this, u16 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for u16 {
+    const Option<u16> fn checkedMul(this, u16 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for u16 { const u16 fn saturatingMul(this, u16 other) { return this.checkedMul(other).or(65535); } }
+
+impl WrappingAdd for u32 { const u32 fn wrappingAdd(this, u32 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for u32 { const (u32, bool) fn overflowingAdd(this, u32 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for u32 {
+    const Option<u32> fn checkedAdd(this, u32 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for u32 { const u32 fn saturatingAdd(this, u32 other) { return this.checkedAdd(other).or(4294967295); } }
+impl WrappingSub for u32 { const u32 fn wrappingSub(this, u32 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for u32 { const (u32, bool) fn overflowingSub(this, u32 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for u32 { const u32 fn wrappingMul(this, u32 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for u32 { const (u32, bool) fn overflowingMul(this, u32 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for u32 {
+    const Option<u32> fn checkedMul(this, u32 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for u32 { const u32 fn saturatingMul(this, u32 other) { return this.checkedMul(other).or(4294967295); } }
+
+impl WrappingAdd for u64 { const u64 fn wrappingAdd(this, u64 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for u64 { const (u64, bool) fn overflowingAdd(this, u64 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for u64 {
+    const Option<u64> fn checkedAdd(this, u64 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for u64 { const u64 fn saturatingAdd(this, u64 other) { return this.checkedAdd(other).or(18446744073709551615); } }
+impl WrappingSub for u64 { const u64 fn wrappingSub(this, u64 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for u64 { const (u64, bool) fn overflowingSub(this, u64 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for u64 { const u64 fn wrappingMul(this, u64 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for u64 { const (u64, bool) fn overflowingMul(this, u64 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for u64 {
+    const Option<u64> fn checkedMul(this, u64 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for u64 { const u64 fn saturatingMul(this, u64 other) { return this.checkedMul(other).or(18446744073709551615); } }
+
+impl WrappingAdd for u128 { const u128 fn wrappingAdd(this, u128 other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for u128 { const (u128, bool) fn overflowingAdd(this, u128 other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for u128 {
+    const Option<u128> fn checkedAdd(this, u128 other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for u128 { const u128 fn saturatingAdd(this, u128 other) { return this.checkedAdd(other).or(340282366920938463463374607431768211455); } }
+impl WrappingSub for u128 { const u128 fn wrappingSub(this, u128 other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for u128 { const (u128, bool) fn overflowingSub(this, u128 other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for u128 { const u128 fn wrappingMul(this, u128 other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for u128 { const (u128, bool) fn overflowingMul(this, u128 other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for u128 {
+    const Option<u128> fn checkedMul(this, u128 other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for u128 { const u128 fn saturatingMul(this, u128 other) { return this.checkedMul(other).or(340282366920938463463374607431768211455); } }
+
+impl WrappingAdd for usize { const usize fn wrappingAdd(this, usize other) { unsafe { return addWithOverflow(this, other).0; } } }
+impl OverflowingAdd for usize { const (usize, bool) fn overflowingAdd(this, usize other) { unsafe { return addWithOverflow(this, other); } } }
+impl CheckedAdd for usize {
+    const Option<usize> fn checkedAdd(this, usize other) {
+        r, over := this.overflowingAdd(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingAdd for usize { const usize fn saturatingAdd(this, usize other) { return this.checkedAdd(other).or(18446744073709551615); } }
+impl WrappingSub for usize { const usize fn wrappingSub(this, usize other) { unsafe { return subWithOverflow(this, other).0; } } }
+impl OverflowingSub for usize { const (usize, bool) fn overflowingSub(this, usize other) { unsafe { return subWithOverflow(this, other); } } }
+impl WrappingMul for usize { const usize fn wrappingMul(this, usize other) { unsafe { return mulWithOverflow(this, other).0; } } }
+impl OverflowingMul for usize { const (usize, bool) fn overflowingMul(this, usize other) { unsafe { return mulWithOverflow(this, other); } } }
+impl CheckedMul for usize {
+    const Option<usize> fn checkedMul(this, usize other) {
+        r, over := this.overflowingMul(other);
+        if (over) { return None; }
+        return Some(r);
+    }
+}
+impl SaturatingMul for usize { const usize fn saturatingMul(this, usize other) { return this.checkedMul(other).or(18446744073709551615); } }
 
 /// An error that can never happen (Rust's `Infallible`): an enum without
 /// variants has no values, so `Result<T, Infallible>` is always `Ok`. A GPIO

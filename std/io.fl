@@ -10,6 +10,8 @@
 // (a file, a socket, a buffer in memory). Errors are `io::Error` values with an
 // `ErrorKind` and, when they come from the system, its error number.
 
+use std::mem::ManuallyDrop;
+use std::ptr;
 use std::heap::{List, String};
 
 extern "C" i32 fn flint_fs_kind(i32 code);
@@ -262,5 +264,339 @@ pub trait Seek {
     /// The current position from the start.
     own Result<u64, Error> fn streamPosition(mut this) {
         return this.seek(SeekFrom::Current(0));
+    }
+}
+
+// ----- Buffers ---------------------------------------------------------------
+
+/// The room of a `BufReader` or a `BufWriter` made with `new`.
+const usize BUFFER = 8192;
+
+/// Something that reads ahead into a buffer, so it can give whole lines (like
+/// Rust's `io::BufRead`). A type gives `fillBuf` and `consume`, the rest is built on them.
+pub trait BufRead : Read {
+    /// The bytes read ahead; reads more when there are none. Empty: the end.
+    own Result<&u8[], Error> fn fillBuf(mut this);
+
+    /// Marks the first `amount` bytes of the buffer as read.
+    void fn consume(mut this, usize amount);
+
+    /// Reads up to `end` (also added) or up to the end of the data and adds it
+    /// to `out`; returns how many bytes were read, 0 at the end.
+    own Result<usize, Error> fn readUntil(mut this, u8 end, mut List<u8> out) {
+        mut usize total = 0;
+        while (true) {
+            mut usize used = 0;
+            mut bool found = false;
+            match (this.fillBuf()) {
+                Ok(data) => {
+                    while (used < data.len && !found) {
+                        found = data[used] == end;
+                        used += 1;
+                    }
+                    out.extendFromSlice(data[0..<used]);
+                }
+                Err(e) => {
+                    if (e.kind() == ErrorKind::Interrupted) {
+                        continue;
+                    }
+                    return Err(own e);
+                }
+            }
+            this.consume(used);
+            total += used;
+            if (found || used == 0) {
+                break;
+            }
+        }
+        return Ok(total);
+    }
+
+    /// Reads one line and adds it to `text`, with its `\n`; returns how many
+    /// bytes were read, 0 at the end. `InvalidData` (and nothing added) when the
+    /// line is not UTF-8.
+    own Result<usize, Error> fn readLine(mut this, mut String text) {
+        mut bytes := own List<u8>::new();
+        n := try this.readUntil(10, mut bytes);
+        match (String::fromUtf8(bytes.slice())) {
+            Ok(line) => { text.append(line.asStr()); }
+            Err(e) => { return Err(own Error::from(ErrorKind::InvalidData)); }
+        }
+        return Ok(n);
+    }
+
+    /// The lines one by one, without `\n` or `\r\n` at the end:
+    ///
+    ///     foreach (line in BufReader::new(own file).lines()) { println(line.unwrap()); }
+    own Lines<Self> fn lines(own this) {
+        return Lines<Self> { reader = own this };
+    }
+}
+
+/// The lines of a `BufRead` (from `lines()`); each is a `Result<String, Error>`.
+pub struct Lines<B> {
+    B reader;
+}
+
+impl<B> Iterator for Lines<B> where B : BufRead {
+    type Item = Result<String, Error>;
+    own Option<Result<String, Error>> fn next(mut this) {
+        mut bytes := own List<u8>::new();
+        match (this.reader.readUntil(10, mut bytes)) {
+            Ok(n) => {
+                if (n == 0) {
+                    return None;
+                }
+            }
+            Err(e) => { return Some(Err(own e)); }
+        }
+        if (bytes[$] == 10) {
+            bytes.pop();
+            if (!bytes.isEmpty() && bytes[$] == 13) {
+                bytes.pop();
+            }
+        }
+        match (String::fromUtf8(bytes.slice())) {
+            Ok(line) => { return Some(Ok(own line)); }
+            Err(e) => { return Some(Err(own Error::from(ErrorKind::InvalidData))); }
+        }
+    }
+}
+
+/// Reads from `R` in large pieces (8 KB), so many small reads are fast (like
+/// Rust's `BufReader`):
+///
+///     mut r := own BufReader::new(own File::open("log.txt").unwrap());
+///     mut line := own String::new();
+///     while (r.readLine(mut line).unwrap() > 0) { print(line); line.clear(); }
+///
+/// What was read ahead and not used is lost when the reader ends.
+pub struct BufReader<R> {
+    R inner;
+    List<u8> buf;
+    /// The bytes from `at` to `end` of `buf` wait to be read.
+    usize at;
+    usize end;
+}
+
+impl<R> BufReader<R> where R : Read {
+    /// A reader with a buffer of 8 KB.
+    pub own BufReader<R> fn new(own R inner) {
+        return BufReader::withCapacity(BUFFER, own inner);
+    }
+
+    /// A reader with a buffer of `capacity` bytes (at least 1).
+    pub own BufReader<R> fn withCapacity(usize capacity, own R inner) {
+        size := capacity > 0 ? capacity : 1;
+        mut buf := own List<u8>::withCapacity(size);
+        foreach (i in 0..<size) {
+            buf.push(0);
+        }
+        return BufReader<R> { inner = own inner, buf = own buf, at = 0, end = 0 };
+    }
+
+    /// What it reads from.
+    pub R fn getRef(this) {
+        return this.inner;
+    }
+
+    /// What it reads from, for changing (reading from it directly skips the
+    /// bytes already read ahead).
+    pub &mut R fn getMut(mut this) {
+        return &mut this.inner;
+    }
+
+    /// The bytes read ahead that wait to be read.
+    pub u8[] fn buffer(this) {
+        return this.buf[this.at..<this.end];
+    }
+
+    /// Gives back what it reads from; bytes read ahead are lost.
+    pub own R fn intoInner(own this) {
+        mut r := own this;
+        return r.inner;
+    }
+}
+
+impl<R> Read for BufReader<R> where R : Read {
+    own Result<usize, Error> fn read(mut this, mut u8[] out) {
+        // A large read needs no copy through an empty buffer.
+        if (this.at == this.end && out.len >= this.buf.len()) {
+            return this.inner.read(mut out);
+        }
+        data := try this.fillBuf();
+        n := data.len < out.len ? data.len : out.len;
+        foreach (i in 0..<n) {
+            out[i] = data[i];
+        }
+        this.consume(n);
+        return Ok(n);
+    }
+}
+
+impl<R> BufRead for BufReader<R> where R : Read {
+    own Result<&u8[], Error> fn fillBuf(mut this) {
+        if (this.at == this.end) {
+            this.at = 0;
+            this.end = 0;
+            this.end = try this.inner.read(mut this.buf[0..$]);
+        }
+        return Ok(&this.buf[this.at..<this.end]);
+    }
+
+    void fn consume(mut this, usize amount) {
+        left := this.end - this.at;
+        this.at += amount < left ? amount : left;
+    }
+}
+
+/// Collects small writes and passes them to `W` in large pieces (8 KB), like
+/// Rust's `BufWriter`:
+///
+///     mut out := own BufWriter::new(own File::create("log.txt").unwrap());
+///     out.writeAll("one line\n".bytes()).unwrap();
+///     out.flush().unwrap();
+///
+/// What still waits is written when the writer ends, but an error is lost
+/// then; call `flush()` to see it.
+pub struct BufWriter<W> where W : Write {
+    W inner;
+    List<u8> buf;
+    usize room;
+    /// `inner` panicked while writing: nothing is written again at the end.
+    bool writing;
+}
+
+impl<W> BufWriter<W> where W : Write {
+    /// A writer with a buffer of 8 KB.
+    pub own BufWriter<W> fn new(own W inner) {
+        return BufWriter::withCapacity(BUFFER, own inner);
+    }
+
+    /// A writer with a buffer of `capacity` bytes.
+    pub own BufWriter<W> fn withCapacity(usize capacity, own W inner) {
+        return BufWriter<W> { inner = own inner, buf = own List<u8>::withCapacity(capacity), room = capacity, writing = false };
+    }
+
+    /// What it writes to.
+    pub W fn getRef(this) {
+        return this.inner;
+    }
+
+    /// What it writes to, for changing (bytes written directly come before
+    /// those that wait).
+    pub &mut W fn getMut(mut this) {
+        return &mut this.inner;
+    }
+
+    /// The bytes that wait to be written.
+    pub u8[] fn buffer(this) {
+        return this.buf.slice();
+    }
+
+    /// Writes what waits and gives back what it writes to (without its `flush`).
+    /// When the writing fails, the error keeps the whole writer.
+    pub own Result<W, IntoInnerError<BufWriter<W>>> fn intoInner(own this) {
+        mut writer := own this;
+        match (writer.flushBuf()) {
+            Ok(_) => {}
+            Err(e) => { return Err(IntoInnerError { writer = own writer, reason = own e }); }
+        }
+        // A field cannot be moved out of a type with `Drop`, so the parts are
+        // read out of a writer that does not clean up.
+        kept := own ManuallyDrop::new(own writer);
+        unsafe {
+            buf := own ptr::read(&raw const kept.buf);
+            return Ok(own ptr::read(&raw const kept.inner));
+        }
+    }
+
+    /// Writes what waits to `inner`; after an error only the rest waits.
+    own Result<void, Error> fn flushBuf(mut this) {
+        mut usize done = 0;
+        mut Result<void, Error> result = own Ok();
+        while (done < this.buf.len()) {
+            this.writing = true;
+            r := own this.inner.write(this.buf[done..$]);
+            this.writing = false;
+            match (r) {
+                Ok(n) => {
+                    if (n == 0) {
+                        result = own Err(own Error::from(ErrorKind::WriteZero));
+                        break;
+                    }
+                    done += n;
+                }
+                Err(e) => {
+                    if (e.kind() != ErrorKind::Interrupted) {
+                        result = own Err(own e);
+                        break;
+                    }
+                }
+            }
+        }
+        this.buf.drain(0..<done);
+        return result;
+    }
+}
+
+/// The error of `BufWriter::intoInner` (like Rust's `io::IntoInnerError`): why the
+/// writing failed, and the writer with what still waits.
+pub struct IntoInnerError<W> {
+    W writer;
+    Error reason;
+}
+
+impl<W> IntoInnerError<W> {
+    /// Why the writing failed.
+    pub Error fn error(this) {
+        return this.reason;
+    }
+
+    /// The writer, to try again or to look at what waits.
+    pub own W fn intoInner(own this) {
+        return this.writer;
+    }
+
+    /// The error alone; the writer ends.
+    pub own Error fn intoError(own this) {
+        return this.reason;
+    }
+}
+
+impl<W> Printable for IntoInnerError<W> {
+    void fn write(this, mut Writer out) {
+        out.format("{0}", this.reason);
+    }
+}
+
+impl<W> Write for BufWriter<W> where W : Write {
+    own Result<usize, Error> fn write(mut this, u8[] data) {
+        if (data.len > this.room - this.buf.len()) {
+            try this.flushBuf();
+        }
+        if (data.len >= this.room) {
+            // It would fill the whole buffer: directly.
+            this.writing = true;
+            r := own this.inner.write(data);
+            this.writing = false;
+            return r;
+        }
+        this.buf.extendFromSlice(data);
+        return Ok(data.len);
+    }
+
+    own Result<void, Error> fn flush(mut this) {
+        try this.flushBuf();
+        return this.inner.flush();
+    }
+}
+
+impl<W> Drop for BufWriter<W> where W : Write {
+    void fn drop(mut this) {
+        if (!this.writing) {
+            // Nobody can be told about an error here (see `flush`).
+            r := own this.flushBuf();
+        }
     }
 }

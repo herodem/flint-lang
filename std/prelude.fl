@@ -5,4 +5,4 @@
 
 pub use std::core::*;
 pub use std::heap::{String, Format};
-pub use std::console::{print, println};
+pub use std::console::{print, println, eprint, eprintln};

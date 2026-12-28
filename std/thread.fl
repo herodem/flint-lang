@@ -1,44 +1,85 @@
-// std::thread – threads of the operating system.
+// std::thread – threads of the operating system (like Rust's `std::thread`).
 //
 //     use std::thread;
 //
-//     static Atomic<i32> HITS = own Atomic::new(0);
-//
-//     void fn worker() { HITS += 1; }
-//
 //     void fn main() {
-//         h := own thread::spawn(worker);   // starts `worker` in a new thread
-//         h.join();                          // waits until it ends
+//         names := own List<String>::new();
+//         h := own thread::spawn(move usize fn() => { return names.len(); });
+//         println("{0}", h.join().unwrap());    // waits until it ends, gives its result
 //     }
 //
+// The closure may run longer than the function that starts it, so it cannot borrow
+// its variables: `move` gives them to it. What several threads use together goes into
+// a `static` or an `Arc` (`std::sync`). What cannot be used by another thread is not
+// `Send`, and `spawn` does not take it.
+//
 // Written in plain Flint over the C runtime's `flint_thread_*` functions
-// (pthreads on Linux/macOS, Win32 threads on Windows). For now a thread runs
-// a function without parameters and result; the interpreter does not run
-// threads yet (`flint run` builds a native program).
+// (pthreads on Linux/macOS, Win32 threads on Windows). The interpreter does not run
+// threads (`flint run` builds a native program).
 
-use std::sync::Atomic;
+use std::alloc;
+use std::panic;
+use std::panic::PanicError;
+use std::ptr;
+use std::sync::Arc;
 
 extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
 extern "C" void fn flint_thread_join(u64 handle);
 extern "C" void fn flint_thread_detach(u64 handle);
 extern "C" void fn flint_thread_yield();
+extern "C" bool fn flint_thread_panicking();
 
-/// A running thread. `join()` waits for it; a handle dropped without `join()`
-/// lets the thread run on by itself (like Rust).
-pub struct JoinHandle {
-    u64 handle;
+/// Where a thread leaves its result for `join()`. Only the thread writes it, and
+/// `join()` reads it after the thread has ended.
+struct Slot<T> {
+    Option<Result<T, PanicError>> result;
 }
 
-impl JoinHandle {
-    /// Waits until the thread ends.
-    pub void fn join(own this) {
-        mut h := own this;
-        unsafe { flint_thread_join(h.handle); }
-        h.handle = 0;
+impl<T> InnerMut for Slot<T> { }
+unsafe impl<T> Send for Slot<T> where T : Send { }
+unsafe impl<T> Sync for Slot<T> where T : Send { }
+
+impl<T> Slot<T> {
+    unsafe void fn put(this, own Result<T, PanicError> result) {
+        unsafe { *(*mut Option<Result<T, PanicError>>)&this.result = Some(own result); }
+    }
+
+    unsafe own Result<T, PanicError> fn take(this) {
+        unsafe {
+            place := (*mut Option<Result<T, PanicError>>)&this.result;
+            result := own ptr::read(place);
+            ptr::write(place, None);
+            return result.unwrap();
+        }
     }
 }
 
-impl Drop for JoinHandle {
+/// A running thread. `join()` waits for it; a handle dropped without `join()`
+/// lets the thread run on by itself (like Rust).
+pub struct JoinHandle<T> {
+    u64 handle;
+    Arc<Slot<T>> slot;
+}
+
+impl<T> JoinHandle<T> {
+    /// Waits until the thread ends. `Ok` holds the result of its closure; when it
+    /// panicked, `Err` holds the message.
+    pub own Result<T, PanicError> fn join(own this) {
+        mut h := own this;
+        unsafe {
+            flint_thread_join(h.handle);
+            h.handle = 0;
+            return h.slot.take();
+        }
+    }
+
+    /// Whether the thread has already ended (`join()` then does not wait).
+    pub bool fn isFinished(this) {
+        return this.slot.strongCount() == 1;
+    }
+}
+
+impl<T> Drop for JoinHandle<T> {
     void fn drop(mut this) {
         if (this.handle != 0) {
             unsafe { flint_thread_detach(this.handle); }
@@ -46,37 +87,66 @@ impl Drop for JoinHandle {
     }
 }
 
-/// What a new thread needs to start: the function, and a flag it sets once it
-/// has taken the function (the value lives in `spawn` only until then).
+/// What a new thread gets: `run(data)` in memory of its own.
 struct Start {
-    void fn() f;
-    Atomic<bool> taken;
+    void fn(*mut void) run;
+    *mut void data;
+}
+
+/// The closure of a thread, and where its result goes.
+struct Work<T, F> {
+    F f;
+    Arc<Slot<T>> slot;
 }
 
 extern "C" void fn threadStart(*mut void arg) {
-    mut void fn() f = nothing;
     unsafe {
-        s := (*mut Start)arg;
-        f = (*s).f;
-        (*s).taken.store(true, Ordering::Release);
+        p := (*mut Start)arg;
+        s := *p;
+        alloc::dealloc(p, 1);
+        s.run(s.data);
     }
-    f();
 }
 
-void fn nothing() { }
-
-/// Starts `f` in a new thread. Stops the program (panic) when the system
+/// Starts `f` in a new thread. `f` and its result go from one thread to another
+/// (`Send`) and may live as long as the program (`'static`). Panics when the system
 /// cannot start a thread.
-pub own JoinHandle fn spawn(void fn() f) {
-    mut s := Start { f = f, taken = own Atomic::new(false) };
-    mut u64 h = 0;
-    unsafe { h = flint_thread_spawn(threadStart, (*mut void)&mut s); }
-    if (h == 0) {
-        panic("thread::spawn: the system could not start a thread");
+pub own JoinHandle<T> fn spawn<T, F>(own F f) where F : own T FnOnce(), Send, 'static where T : Send, 'static {
+    slot := own Arc::new(own Slot<T> { result = None });
+    void fn(*mut void) run = void fn(*mut void data) => {
+        unsafe {
+            p := (*mut Work<T, F>)data;
+            work := own ptr::read(p);
+            alloc::dealloc(p, 1);
+            slot := own work.slot;
+            slot.put(own panic::catchUnwind(own work.f));
+        }
+    };
+    unsafe {
+        start := alloc::alloc<Start>(1);
+        data := alloc::alloc<Work<T, F>>(1);
+        if (start.isNull() || data.isNull()) {
+            panic("out of memory");
+        }
+        ptr::write(data, own Work<T, F> { f = own f, slot = own slot.copy() });
+        ptr::write(start, own Start { run = run, data = (*mut void)data });
+        h := flint_thread_spawn(threadStart, (*mut void)start);
+        if (h == 0) {
+            alloc::dealloc(start, 1);
+            ptr::dropInPlace(data, 1);
+            alloc::dealloc(data, 1);
+            panic("thread::spawn: the system could not start a thread");
+        }
+        return JoinHandle<T> { handle = h, slot = own slot };
     }
-    while (!s.taken.load(Ordering::Acquire)) {
-        unsafe { flint_thread_yield(); }
-    }
-    return JoinHandle { handle = h };
 }
 
+/// Lets other threads run first.
+pub void fn yieldNow() {
+    unsafe { flint_thread_yield(); }
+}
+
+/// Whether this thread is cleaning up after a panic (asked in `drop`).
+pub bool fn panicking() {
+    unsafe { return flint_thread_panicking(); }
+}

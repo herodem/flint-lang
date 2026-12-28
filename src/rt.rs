@@ -50,6 +50,9 @@ impl Interpreter<'_> {
                 }
                 Value::Void
             }
+            // There is one thread, and nobody waits.
+            "flint_thread_id" => Value::UInt(1, Type::U64),
+            "flint_thread_wake" | "flint_thread_yield" => Value::Void,
             "flint_term_flush" => {
                 let _ = out.flush();
                 Value::Void

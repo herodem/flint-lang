@@ -200,7 +200,7 @@ use std::sync::Mutex;
 use std::heapless::List;
 static Mutex<List<i32, 8>> DATA = own Mutex::new(own List<i32, 8>::new());
 void fn add(i32 x) {
-    mut g := own DATA.lock();
+    mut g := own DATA.lock().unwrap();
     g.push(x);
     if (g.len() > 2) { return; }
     println("{0}", DATA.isLocked());
@@ -210,7 +210,7 @@ void fn main() {
     add(2);
     add(3);
     println("{0}", DATA.isLocked());
-    g := own DATA.lock();
+    g := own DATA.lock().unwrap();
     println("{0}", g.len());
     foreach (x in g.slice()) { println("{0}", x); }
 }
@@ -228,15 +228,15 @@ impl Stats { void fn note(mut this, string s) { this.count++; this.last = own St
 void fn main() {
     m := own Mutex::new(own Stats { count = 0, last = own String::from("-") });
     if (true) {
-        mut g := own m.lock();
+        mut g := own m.lock().unwrap();
         g.note("a");
         g.note("b");
     }
-    g := own m.lock();
+    g := own m.lock().unwrap();
     println("{0}", g.count);
     println("{0}", g.last);
     l := own Mutex::new(own List<i32>::new());
-    mut h := own l.lock();
+    mut h := own l.lock().unwrap();
     h.push(4);
     println("{0}", h.len());
 }
@@ -250,8 +250,8 @@ fn locking_twice_is_a_deadlock() {
 use std::sync::Mutex;
 static Mutex<i32> M = own Mutex::new(0);
 void fn main() {
-    a := own M.lock();
-    b := own M.lock();
+    a := own M.lock().unwrap();
+    b := own M.lock().unwrap();
 }
 "#);
     assert!(err.contains("the Mutex is already locked"), "{err}");
@@ -264,17 +264,17 @@ use std::sync::{Mutex, MutexGuard};
 struct C { i32 hp; }
 own MutexGuard<C> fn leak() {
     m := own Mutex::new(own C { hp = 1 });
-    return m.lock();
+    return m.lock().unwrap();
 }
 void fn main() {
     mut m := own Mutex::new(own C { hp = 1 });
-    mut g := own m.lock();
+    mut g := own m.lock().unwrap();
     m = own Mutex::new(own C { hp = 2 });
     g.hp = 3;
     h := own g.copy();
 }
 "#);
-    assert!(err.contains("the guard points to `m`, which ends when this function returns"), "{err}");
+    assert!(err.contains("cannot return a borrow of the local variable `m`"), "{err}");
     assert!(err.contains("cannot change `m` because it is borrowed"), "{err}");
     assert!(err.contains("cannot be copied"), "{err}");
 }
@@ -286,7 +286,7 @@ use std::sync::Mutex;
 struct C { i32 hp; }
 static Mutex<C> M = own Mutex::new(own C { hp = 0 });
 void fn main() {
-    g := own M.lock();
+    g := own M.lock().unwrap();
     g.hp = 3;
 }
 "#);
@@ -359,20 +359,20 @@ use std::heapless::List;
 static Mutex<i32> COUNT = own Mutex::new(0);
 static Mutex<List<i32, 8>> DATA = own Mutex::new(own List<i32, 8>::new());
 void fn bump() {
-    mut g := own COUNT.lock();
+    mut g := own COUNT.lock().unwrap();
     *g += 1;
 }
 void fn main() {
     bump();
     bump();
     if (true) {
-        mut g := own COUNT.lock();
+        mut g := own COUNT.lock().unwrap();
         *g = *g * 10;
     }
-    g := own COUNT.lock();
+    g := own COUNT.lock().unwrap();
     x := *g;
     println("{0}", x);
-    mut d := own DATA.lock();
+    mut d := own DATA.lock().unwrap();
     (*d).push(5);
     println("{0}", (*d).len());
 }
@@ -414,11 +414,11 @@ void fn main() {
     x := (*TABLE)[2];
     println("{0}", x);
     {
-        mut g := own LOG.lock();
+        mut g := own LOG.lock().unwrap();
         g.push(7);
         g.push(8);
     }
-    println("{0}", LOG.lock().len());
+    println("{0}", LOG.lock().unwrap().len());
     println("{0}", *ANSWER + 1);
 }
 "#);
@@ -457,19 +457,19 @@ use std::heap::List;
 static Mutex<List<i32>> LOG = own Mutex::new(own List<i32>::new());
 static Mutex<String> TEXT = own Mutex::new(own String::new());
 void fn add(i32 x) {
-    mut g := own LOG.lock();
+    mut g := own LOG.lock().unwrap();
     g.push(x);
 }
 void fn main() {
-    println("{0}", LOG.lock().capacity());
+    println("{0}", LOG.lock().unwrap().capacity());
     add(1);
     add(2);
-    println("{0}", LOG.lock().len());
+    println("{0}", LOG.lock().unwrap().len());
     {
-        mut t := own TEXT.lock();
+        mut t := own TEXT.lock().unwrap();
         t.append("ahoj");
     }
-    println("{0}", *TEXT.lock());
+    println("{0}", *TEXT.lock().unwrap());
 }
 "#);
     assert_eq!(out, "0\n2\nahoj\n");
@@ -615,6 +615,7 @@ fn atomic_functions_and_own_inner_mut_types() {
     let out = run_ok(r#"
 struct Counter { u32 hits; Ordering order; }
 impl InnerMut for Counter { }
+unsafe impl Sync for Counter { }
 impl Counter {
     void fn hit(this) { unsafe { atomicAdd((*mut u32)&this.hits, 1, this.order); } }
     u32 fn get(this) { unsafe { return atomicLoad(&this.hits, Ordering::Acquire); } }
@@ -673,4 +674,85 @@ void fn main() {
 }
 "#);
     assert!(err.contains("`bool` does not have the trait `Add`") && err.contains("only numbers have `+ - * / %`"), "{err}");
+}
+
+#[test]
+fn a_panic_poisons_the_mutex() {
+    let out = run_ok(r#"
+use std::panic;
+use std::sync::{LazyLock, Mutex, OnceLock};
+static Mutex<i32> M = own Mutex::new(5);
+static OnceLock<String> O = own OnceLock::new();
+own String fn bad() { panic("bad init"); }
+static LazyLock<String> L = own LazyLock::new(bad);
+void fn main() {
+    r := own panic::catchUnwind(void fn() => { mut g := own M.lock().unwrap(); *g = 100; panic("in lock"); });
+    println("{0} {1} {2}", r.isErr(), M.isPoisoned(), M.isLocked());
+    match (own M.lock()) { Ok(_) => { println("no"); } Err(e) => { g := own e.intoInner(); println("{0}", *g); } }
+    M.clearPoison();
+    { g := own M.lock().unwrap(); println("{0} {1}", *g, M.tryLock().isErr()); }
+    x := own panic::catchUnwind(void fn() => { s := O.getOrInit(own String fn() => { panic("init"); }); });
+    println("{0} {1}", x.isErr(), O.isSet());
+    n := 7;
+    println("{0}", O.getOrInit(own String fn() => string::format("n{0}", n)));
+    y := own panic::catchUnwind(void fn() => { println("{0}", L.len()); });
+    z := own panic::catchUnwind(void fn() => { println("{0}", L.len()); });
+    println("{0} {1}", y.isErr(), z.isErr());
+}
+"#);
+    assert_eq!(out, "true true false\n100\n100 true\ntrue false\nn7\ntrue true\n");
+}
+
+#[test]
+fn condvar_waits_with_a_time_limit() {
+    let out = run_ok(r#"
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+static Mutex<i32> M = own Mutex::new(5);
+static Condvar C = own Condvar::new();
+void fn main() {
+    g := own M.lock().unwrap();
+    h, late := own C.waitTimeout(own g, Duration::fromMillis(20)).unwrap();
+    println("{0} {1}", *h, late);
+    k := own C.waitWhile(own h, bool fn(mut i32 v) => { v++; return v < 6; }).unwrap();
+    println("{0}", *k);
+}
+"#);
+    assert_eq!(out, "5 true\n6\n");
+}
+
+#[test]
+fn compound_assignment_locks_once() {
+    let out = run_ok(r#"
+use std::heap::Box;
+use std::sync::Mutex;
+struct P { i32 x; }
+static Mutex<i32> M = own Mutex::new(5);
+static Mutex<P> N = own Mutex::new(own P { x = 1 });
+struct H { Box<i32> b; }
+impl H { mut Box<i32> fn at(mut this) { println("at"); return this.b; } }
+void fn main() {
+    *M.lock().unwrap() += 1;
+    (*N.lock().unwrap()).x *= 3;
+    mut h := own H { b = own Box::new(1) };
+    *h.at() += 5;
+    println("{0} {1} {2}", *M.lock().unwrap(), N.lock().unwrap().x, *h.b);
+}
+"#);
+    assert_eq!(out, "at\n6 3 6\n");
+}
+
+#[test]
+fn an_own_guard_borrows_like_the_one_of_std() {
+    let src = |body: &str| format!(r#"
+struct Mx {{ i32 v; }}
+struct Guard {{ 'a Mx m; }}
+impl Mx {{ own Result<Guard, i32> fn lock(this) {{ return Ok(own Guard {{ m = this }}); }} }}
+void fn eat(own Mx m) {{ }}
+{body}
+"#);
+    let err = check_err(&src("own Result<Guard, i32> fn leak() { m := own Mx { v = 1 }; return m.lock(); }\nvoid fn main() { }"));
+    assert!(err.contains("cannot return a borrow of the local variable `m`"), "{err}");
+    let err = check_err(&src("void fn main() { m := own Mx { v = 1 }; g := own m.lock().unwrap(); eat(own m); println(\"{0}\", g.m.v); }"));
+    assert!(err.contains("because it is borrowed"), "{err}");
 }

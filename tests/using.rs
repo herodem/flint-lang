@@ -148,14 +148,14 @@ static Mutex<List<i32>> DATA = own Mutex::new(own List<i32>::new());
 void fn main() {
     mut player := own P { x = 4, y = 0, hp = 1 };
     using (mut p := mut player) {
-        using (mut d := own DATA.lock()) {
+        using (mut d := own DATA.lock().unwrap()) {
             n := .len();
             .push((i32)n);
             .push(p.x);
         }
         .x = 1;
     }
-    using (g := own DATA.lock()) {
+    using (g := own DATA.lock().unwrap()) {
         println("{0}", .len());
         println("{0}", g[1]);
     }

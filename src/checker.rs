@@ -33,28 +33,45 @@ mod closures;
 mod drop_check;
 #[path = "two_phase.rs"]
 mod two_phase;
+#[path = "borrow_parts.rs"]
+mod borrow_parts;
+use borrow_parts::{part_text, parts_meet};
 #[path = "contracts.rs"]
 mod contracts;
 pub use contracts::{Conditions, ContractInfo, REQ_FN};
 pub use generics::{ConstArg, EmptyShape};
 use generics::{GScope, GenericEnum, GenericFn, GenericStruct, ImplInfo, TraitInfo, GP};
 use crate::types::{
-    array_info, enum_payloads, fn_sig, intern_array, intern_ptr, intern_fn, intern_fn_abi, intern_result, intern_slice, intern_tuple, parse_int_literal,
+    array_info, enum_payloads, fn_sig, intern_array, intern_ptr, intern_fn, intern_fn_abi, intern_result, intern_slice, intern_tuple, parse_float_literal, parse_int_literal,
     register_enum, register_struct, result_types, set_enum_payloads, tuple_elems, type_key, RefKind, Ty, Type,
 };
 
 /// Types of number literals, keyed by the literal's span. Used by the interpreter.
 pub type LitTypes = HashMap<(usize, usize), Type>;
 
+/// Where a closure (by its span) takes the n-th thing it keeps from: a variable and the
+/// steps from it.
+type CaptureFrom = HashMap<((usize, usize), usize), (String, Vec<String>)>;
+
 /// What running a closure needs to know.
 #[derive(Debug, Clone)]
 pub struct ClosureInfo {
     /// The variables it uses, in the order it keeps them.
-    pub captures: Vec<(String, Kept)>,
+    pub captures: Vec<KeptPart>,
     /// It gives away something it keeps, so it is called only once (`FnOnce`).
     pub once: bool,
     /// It is copied like a number.
     pub copy: bool,
+}
+
+/// A variable, or a part of one, that a closure keeps.
+#[derive(Debug, Clone)]
+pub struct KeptPart {
+    /// Its name in the body of the lambda (`p`, or `p.pos` for a part; see `capture_parts`).
+    pub name: String,
+    /// The place it is taken from where the lambda is written: a variable and the steps from it.
+    pub from: Spanned<Expr>,
+    pub kept: Kept,
 }
 
 /// How a closure keeps a variable.
@@ -69,8 +86,14 @@ pub enum Kept {
     Moved,
 }
 
+/// The place `recv.field` of a call `recv.field(...)`.
+pub fn field_of(recv: &Spanned<Expr>, field: &Spanned<String>) -> Spanned<Expr> {
+    (Expr::Field { base: Box::new(recv.clone()), field: field.clone() }, recv.1.start..field.1.end)
+}
+
 impl ClosureInfo {
-    fn new(t: Type) -> Self {
+    /// `at`: where the lambda is; `from`: where the parts it keeps come from.
+    fn new(t: Type, at: (usize, usize), from: &CaptureFrom) -> Self {
         let Type::Closure(id) = t else { unreachable!("a closure") };
         let c = crate::types::closure(id);
         let kept = |c: &crate::types::Captured| {
@@ -84,7 +107,16 @@ impl ClosureInfo {
                 Kept::Moved
             }
         };
-        ClosureInfo { captures: c.captures.iter().map(|c| (c.name.clone(), kept(c))).collect(), once: c.kind == 2, copy: t.is_copy() }
+        let part = |(i, c): (usize, &crate::types::Captured)| {
+            let (root, steps) = from.get(&(at, i)).cloned().unwrap_or((c.name.clone(), Vec::new()));
+            let name = c.key.clone();
+            let from = steps.into_iter().fold((Expr::Var(root), 0..0), |base, s| {
+                let e = if s == "*" { Expr::Deref(Box::new(base)) } else { Expr::Field { base: Box::new(base), field: (s, 0..0) } };
+                (e, 0..0)
+            });
+            KeptPart { name, from, kept: kept(c) }
+        };
+        ClosureInfo { captures: c.captures.iter().enumerate().map(part).collect(), once: c.kind == 2, copy: t.is_copy() }
     }
 }
 
@@ -180,6 +212,9 @@ pub struct Info {
     pub amp_uses: HashSet<(usize, usize)>,
     /// Methods that use the default body of a trait: `Shape::describe` → `Named::describe`.
     pub default_methods: Vec<(String, String)>,
+    /// `[G<T>]` → `T`: the parameters of the impls whose trait has these arguments
+    /// (what stands after the name of their methods), when the trait's arguments use them.
+    pub variant_params: HashMap<String, Vec<String>>,
     /// `foreach` over a value with `impl Iterable`: the loop goes through `x.iter()`
     /// (by the span of the expression after `in`).
     pub iter_calls: HashSet<(usize, usize)>,
@@ -216,6 +251,12 @@ pub struct Info {
     /// with `T : Scale<f64>`): by the call's span, the trait's arguments as
     /// written in the impl's method names (`f64`), when they are known here.
     pub variant_hints: HashMap<(usize, usize), String>,
+    /// For a trait with default types (`x.equals(y)` with `T : Equatable<U>`), next to
+    /// `variant_hints`: its default arguments (`T`). When both are the same type while
+    /// the program runs, the method of the plain trait is called.
+    pub variant_defaults: HashMap<(usize, usize), String>,
+    /// The methods of traits whose parameters all have a default type.
+    pub default_trait_methods: HashSet<String>,
     /// Struct literals of structs with `Enum` type parameters: the types, kept
     /// in the value after its fields (by the span of the literal).
     pub struct_targs: HashMap<(usize, usize), Vec<ConstArg>>,
@@ -225,6 +266,11 @@ pub struct Info {
     pub moves: HashSet<(usize, usize)>,
     /// Lambdas that use variables from outside, by their span.
     pub closures: HashMap<(usize, usize), ClosureInfo>,
+    /// Uses of a variable in a lambda that keeps only a part of it (`p.pos` of `p.pos.x`):
+    /// the part, by the span of the variable. See `capture_parts`.
+    pub capture_uses: HashMap<(usize, usize), Vec<String>>,
+    /// `button.onClick()` where `onClick` is a field: by the span of its name.
+    pub field_calls: HashSet<(usize, usize)>,
     /// Types and called methods, for `prove.rs`.
     pub types: ExprTypes,
     /// The conditions of all contracts, checked (`None`: the program has none).
@@ -411,12 +457,14 @@ enum Access {
     AddrMut,
 }
 
-/// An active borrow of a local variable (a borrowed field counts as the whole variable).
+/// An active borrow of a local variable or of a part of it.
 #[derive(Clone, Debug)]
 struct Loan {
     id: usize,
     /// The borrowed variable.
     target: usize,
+    /// The borrowed part of it (see `part_of`); empty: all of it.
+    part: Vec<String>,
     mutable: bool,
     /// The variable holding the borrow; `None` while it is a function argument.
     holder: Option<usize>,
@@ -436,6 +484,7 @@ enum Origin {
     /// used meanwhile; the real target is in the other origins).
     Local {
         target: usize,
+        part: Vec<String>,
         mutable: bool,
         span: Span,
         reborrow: bool,
@@ -602,11 +651,15 @@ struct MethodSig {
 struct PlaceInfo {
     /// The variable at the start of the place.
     root: usize,
+    /// The part of it the place is (see `part_of`).
+    part: Vec<String>,
     /// Type of the whole place (always a value type).
     ty: Ty,
     /// The place is reached through a field that keeps a borrow
     /// (`e.p.score` with `'a mut Player p;`).
     via_borrow: bool,
+    /// ... and one of these fields keeps it only for reading.
+    via_read: bool,
     /// The packed struct the place lies in, so its address may be unaligned.
     packed: Option<Type>,
 }
@@ -742,6 +795,10 @@ struct Checker {
     callee_carried: Option<Vec<Origin>>,
     /// The types of closures by the span of the lambda.
     closures: HashMap<(usize, usize), Type>,
+    capture_from: CaptureFrom,
+    capture_uses: HashMap<(usize, usize), Vec<String>>,
+    /// See `Info::field_calls`.
+    field_calls: HashSet<(usize, usize)>,
     /// The type arguments of the `impl` of the method called now, for its bounds.
     outer_env: Option<generics::Env>,
     scopes: Vec<HashMap<String, usize>>,
@@ -818,6 +875,9 @@ struct Checker {
     /// the span of `p`): a variable with some fields given away can still be
     /// used for its other fields.
     part_hint: HashMap<(usize, usize), Vec<String>>,
+    /// The variable at the start of the place being checked and the part of it that is
+    /// used (see `enter_part`).
+    used_part: Option<((usize, usize), Vec<String>)>,
     /// `resolve_place` is for the target of `=`.
     assign_target: bool,
     /// `resolve_place` decides itself whether a field of a union needs `unsafe`.
@@ -917,6 +977,9 @@ struct Checker {
     impl_infos: Vec<Option<ImplInfo>>,
     /// `where T : Convert<f64>`: the type arguments of a trait a type parameter needs.
     bound_args: HashMap<(usize, String), Vec<Type>>,
+    /// `where I : Iterator<Item = T>`: the associated type a type parameter's trait
+    /// must have (parameter, trait, name). `I::Item` is then simply this type.
+    bound_assoc: HashMap<(usize, String, String), Type>,
     /// `T::Output`: a type parameter that stands for the associated type `Output`
     /// of trait `tr` of `T` (its id → (`T`, trait, name)).
     projections: HashMap<usize, (usize, String, String)>,
@@ -924,10 +987,14 @@ struct Checker {
     /// `impl Add<Vec2> for Vec2 { type Output = Vec2; }`: trait, type (template),
     /// the impl's type parameters, name and type.
     /// The last field: the trait's arguments of that impl (`[f64]` of `Mul<f64>`).
-    impl_assoc: Vec<(String, usize, Vec<usize>, String, Type, Vec<Type>)>,
+    impl_assoc: Vec<(String, usize, Vec<crate::types::GArg>, String, Type, Vec<Type>)>,
     /// `impl<T> Convert<T> for Wrap<T>`: trait, type (template), the impl's
-    /// type parameters (in the order of the type's) and the trait's arguments.
-    impl_trait_args: Vec<(String, usize, Vec<usize>, Vec<Type>)>,
+    /// parameters (in the order of the type's) and the trait's arguments.
+    impl_trait_args: Vec<(String, usize, Vec<crate::types::GArg>, Vec<Type>)>,
+    /// The parameters of impls that only the trait's arguments use (`T` and `N` of
+    /// `impl<T, usize N> Equatable<List<T, N>> for Text`): they stand for any type
+    /// (that fits their `where`) in the arguments above.
+    impl_extras: Vec<crate::types::GArg>,
     /// The `impl` block (position) of every method.
     method_impl: HashMap<(usize, String), usize>,
     /// Impls for tuple types: the trait, the tuple followed by the trait's
@@ -944,6 +1011,8 @@ struct Checker {
     method_consts: HashMap<String, Vec<(String, usize)>>,
     value_results: HashSet<(usize, usize)>,
     ref_rets: HashSet<(usize, usize)>,
+    /// Arguments of calls that must not borrow anything that may end (`where F : 'static`): which, and of what.
+    static_args: HashMap<(usize, usize), (Vec<bool>, String)>,
     amp_uses: HashSet<(usize, usize)>,
     /// Calls whose result borrows only through a type parameter (`own T fn
     /// remove(mut this)` of `List<Token>`): it borrows what the values given
@@ -1008,6 +1077,9 @@ struct Checker {
     trait_statics: HashMap<(usize, usize), String>,
     builtin_statics: HashMap<(usize, usize), String>,
     variant_hints: HashMap<(usize, usize), String>,
+    variant_defaults: HashMap<(usize, usize), String>,
+    /// The bound that `param_method` looks at next (see `pick_bound`).
+    bound_choice: Option<String>,
     struct_targs: HashMap<(usize, usize), Vec<ConstArg>>,
     moves: HashSet<(usize, usize)>,
     /// The argument being checked goes to a read-only parameter (a `String` may be lent as `string`).
@@ -1053,11 +1125,12 @@ enum EachVar<'a> {
 /// run comes back too.
 pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     let mut program = program;
+    add_main_exit(&mut program);
     let found = contracts::check(&program);
     if found.is_ok() {
         contracts::add_checks(&mut program);
     }
-    let (program, info) = match (check_program(program), found) {
+    let (program, mut info) = match (check_program(program), found) {
         (Ok((p, mut info)), Ok((warnings, contracts))) => {
             // (The conditions of `req` were checked once more, as the checks at run time.)
             let more: Vec<Diag> = warnings.into_iter().filter(|w| !info.warnings.iter().any(|i| i.span == w.span && i.msg == w.msg)).collect();
@@ -1075,7 +1148,8 @@ pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     };
     // `const { }` blocks run now, for every call (with its `const` arguments).
     if !info.const_calls.is_empty() || program.funcs.iter().any(|f| f.body.iter().any(|(s, _)| matches!(s, Stmt::ConstBlock(_)))) {
-        let errs = crate::interp::const_checks(&program, &info);
+        let split = crate::capture_parts::split(program.clone(), &mut info);
+        let errs = crate::interp::const_checks(&split, &info);
         if !errs.is_empty() {
             return Err(errs);
         }
@@ -1102,6 +1176,40 @@ fn check_program(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     // As the program was written, not as it was lowered.
     info.warnings = warnings;
     Ok((lowered, info))
+}
+
+/// The function that starts a program whose `main` gives something else than `void` or
+/// `i32`: `i32 fn main#exit() { return main().report(); }`. No program can use this name.
+pub const MAIN_EXIT: &str = "main#exit";
+const TERMINATION: &str = "std::core::Termination";
+
+/// Adds `MAIN_EXIT` when `main` needs it: like in Rust, the trait `Termination` of its
+/// result makes the exit code.
+fn add_main_exit(program: &mut Program) {
+    if crate::modules::NO_MAIN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(main) = program.funcs.iter().find(|f| f.name.0 == "main") else { return };
+    let plain = |n: &str| matches!(&main.ret.0, TypeExpr::Named { name, mark: Mode::Read, legacy: None } if name == n);
+    if plain("void") || plain("i32") || !main.generics.is_empty() || !main.params.is_empty() || main.is_unsafe {
+        return;
+    }
+    // Every part has a place of its own inside the name `main`: the tables of the checker go by places.
+    let at = |a: usize, b: usize| main.name.1.start + a..main.name.1.start + b;
+    let mut value = (Expr::Call(Box::new((Expr::Var("main".to_string()), at(0, 1))), Vec::new()), at(0, 2));
+    if matches!(&main.ret.0, TypeExpr::Named { mark: Mode::Own, .. } | TypeExpr::Generic { mark: Mode::Own, .. } | TypeExpr::Tuple { mark: Mode::Own, .. } | TypeExpr::Array { mark: Mode::Own, .. }) {
+        value = (Expr::Own(Box::new(value)), at(0, 3));
+    }
+    let report = Expr::MethodCall { recv: Box::new(value), method: ("report".to_string(), at(1, 2)), args: Vec::new(), path: false };
+    let mut exit = main.clone();
+    exit.name = (MAIN_EXIT.to_string(), at(2, 3));
+    exit.ret = (TypeExpr::Named { name: "i32".to_string(), mark: Mode::Read, legacy: None }, at(2, 4));
+    exit.is_const = false;
+    exit.contracts = Default::default();
+    exit.trusted = None;
+    exit.checks = Vec::new();
+    exit.body = vec![(Stmt::Return(Some((report, at(1, 3)))), at(1, 4))];
+    program.funcs.push(exit);
 }
 
 /// The types of variables declared from a bare integer literal (`mut i := 0;`),
@@ -1159,6 +1267,9 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         closure_lends: None,
         callee_carried: None,
         closures: HashMap::new(),
+        capture_from: HashMap::new(),
+        capture_uses: HashMap::new(),
+        field_calls: HashSet::new(),
         outer_env: None,
         scopes: Vec::new(),
         vars: Vec::new(),
@@ -1200,6 +1311,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         own_lit_site: None,
         own_lit_ty: None,
         part_hint: HashMap::new(),
+        used_part: None,
         assign_target: false,
         union_quiet: false,
         origins: Vec::new(),
@@ -1255,8 +1367,10 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         bound_args: HashMap::new(),
         projections: HashMap::new(),
         proj_ids: HashMap::new(),
+        bound_assoc: HashMap::new(),
         impl_assoc: Vec::new(),
         impl_trait_args: Vec::new(),
+            impl_extras: Vec::new(),
         method_impl: HashMap::new(),
         tuple_impls: Vec::new(),
         tuple_owners: Vec::new(),
@@ -1268,6 +1382,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         method_consts: HashMap::new(),
         value_results: HashSet::new(),
         ref_rets: HashSet::new(),
+        static_args: HashMap::new(),
         amp_uses: HashSet::new(),
         content_results: HashSet::new(),
         view_cache: HashMap::new(),
@@ -1305,6 +1420,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         trait_statics: HashMap::new(),
         builtin_statics: HashMap::new(),
         variant_hints: HashMap::new(),
+        variant_defaults: HashMap::new(),
+        bound_choice: None,
         struct_targs: HashMap::new(),
         moves: HashSet::new(),
         str_arg: false,
@@ -1338,7 +1455,9 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
     c.collect_lifetimes(program);
     let global_order = c.check_globals(program);
     for f in &program.funcs {
-        c.check_func(f);
+        if f.name.0 != MAIN_EXIT || c.check_main_result(program) {
+            c.check_func(f);
+        }
     }
     c.check_exports(program);
     for (text, span) in &program.global_asm {
@@ -1400,6 +1519,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             ref_rets: c.ref_rets,
             amp_uses: c.amp_uses,
             default_methods: c.default_methods,
+            variant_params: variant_params(program),
             iter_calls: c.iter_calls,
             slice_methods: c.slice_methods,
             slice_owners: c.slice_owners,
@@ -1413,13 +1533,17 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             trait_statics: c.trait_statics,
             builtin_statics: c.builtin_statics,
             variant_hints: c.variant_hints,
+            variant_defaults: c.variant_defaults,
+            default_trait_methods: c.traits.iter().filter(|(n, _)| crate::types::plain_trait(n).is_some()).flat_map(|(_, t)| t.methods.iter().map(|m| m.0.clone())).collect(),
             struct_targs: c.struct_targs,
             moves: c.moves,
             types: c.expr_types,
             contracts: None,
             proven_calls: HashMap::new(),
             proven_indexes: HashSet::new(),
-            closures: c.closures.into_iter().map(|(k, t)| (k, ClosureInfo::new(t))).collect(),
+            closures: c.closures.into_iter().map(|(k, t)| (k, ClosureInfo::new(t, k, &c.capture_from))).collect(),
+            capture_uses: c.capture_uses,
+            field_calls: c.field_calls,
             global_order,
             counts: c.counts,
             ptr_slices: c.ptr_slices,
@@ -1903,6 +2027,20 @@ fn is_simple(t: Ty) -> bool {
 /// Whether a value of type `t` may hold borrowed text (a `string`, also inside
 /// a tuple, an array, `Option` or `Result`) or a borrow (`&i32`): it is copied, but what it borrows
 /// must still be alive (like a Rust type with a lifetime).
+/// See `ProgramInfo::variant_params`.
+fn variant_params(program: &Program) -> HashMap<String, Vec<String>> {
+    let mut all: HashMap<String, Vec<String>> = HashMap::new();
+    for imp in program.impls.iter().filter(|i| !i.generics.is_empty() && !i.trait_args.is_empty()) {
+        let names = all.entry(crate::ast::variant_name("", &imp.trait_args)).or_default();
+        for g in &imp.generics {
+            if !names.contains(&g.name.0) {
+                names.push(g.name.0.clone());
+            }
+        }
+    }
+    all
+}
+
 pub(crate) fn carries_borrow(t: Type) -> bool {
     carries_borrow_in(t, &mut Vec::new())
 }
@@ -1947,7 +2085,7 @@ fn holds_type(t: Type, part: Type) -> bool {
 }
 
 /// Whether `t` is, or holds, a type for which `leaf` is true.
-fn holds_in(t: Type, seen: &mut Vec<Type>, leaf: &dyn Fn(Type) -> bool) -> bool {
+pub(crate) fn holds_in(t: Type, seen: &mut Vec<Type>, leaf: &dyn Fn(Type) -> bool) -> bool {
     if seen.contains(&t) {
         return false;
     }
@@ -3349,19 +3487,12 @@ impl Checker {
                     .help("add `void fn main() { ... }`");
             }
             Some(main) => {
-                let ret = match &main.ret.0 {
-                    TypeExpr::Named { name, mark: Mode::Read, legacy: None } => name.as_str(),
-                    _ => "",
-                };
                 if !main.generics.is_empty() {
                     self.err(&main.name.1, "`main` cannot have type parameters")
                         .help("declare it as `void fn main()` or `i32 fn main()`");
                 } else if !main.params.is_empty() {
                     self.err(&main.name.1, "`main` must not have parameters")
                         .help("declare it as `void fn main()` or `i32 fn main()`");
-                } else if ret != "void" && ret != "i32" {
-                    self.err(&main.ret.1, "`main` must return `void` or `i32`")
-                        .help("use `void fn main()`, or `i32 fn main()` to return an exit code (0 = success)");
                 } else if main.contracts.req.iter().any(|c| !matches!(c.0, Expr::Bool(true))) {
                     self.err(&main.contracts.req[0].1, "`main` cannot ask for anything in `req`: nothing in the program calls it")
                         .help("only `req true` is possible: it says that the body is proven");
@@ -3371,6 +3502,30 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// Whether the result of `main` can end the program (it has `Termination`).
+    fn check_main_result(&mut self, program: &Program) -> bool {
+        let Some(main) = program.funcs.iter().find(|f| f.name.0 == "main") else { return false };
+        let Some(ret) = self.sigs.get("main").map(|s| s.ret) else { return false };
+        if ret.is_unknown() {
+            return false;
+        }
+        if ret.reference == RefKind::None && crate::types::implements(ret.base, TERMINATION) {
+            return true;
+        }
+        let e = self.err(&main.ret.1, format!("`main` cannot return `{ret}`: it does not say how the program ends"));
+        if let Type::Result(id) = ret.base {
+            let (ok, err) = result_types(id);
+            if !crate::types::implements(ok, TERMINATION) {
+                e.help(format!("a `Result` from `main` holds nothing (`Result<void, {err}>`), an exit code (`Result<i32, {err}>`) or a type with `impl Termination`"));
+            } else {
+                e.help(format!("the error is printed when `main` ends with it, so `{err}` needs `impl Printable`"));
+            }
+        } else {
+            e.help("use `void fn main()`, `i32 fn main()` (an exit code, 0 = success), `own Result<void, E> fn main()`, or give your own type `impl Termination { i32 fn report(own this) { ... } }`");
+        }
+        false
     }
 
     fn collect_methods(&mut self, program: &Program) {
@@ -3418,11 +3573,11 @@ impl Checker {
                     continue;
                 }
                 // Two traits may not give one tuple type a method of the same name, as for other types.
-                if let Type::Tuple(_) = info.self_ty {
+                if let Type::Tuple(_) | Type::Result(_) = info.self_ty {
                     let same = self.methods.keys().filter(|(k, n)| n == name && *k != sid).filter_map(|k| self.method_impl.get(k));
-                    let other = same.filter_map(|&j| self.impl_infos[j].as_ref()).find(|o| matches!(o.self_ty, Type::Tuple(_)) && crate::types::types_overlap(&[o.self_ty], &[info.self_ty]));
+                    let other = same.filter_map(|&j| self.impl_infos[j].as_ref()).find(|o| matches!(o.self_ty, Type::Tuple(_) | Type::Result(_)) && crate::types::types_overlap(&[o.self_ty], &[info.self_ty]));
                     if let Some(o) = other.map(|o| o.owner.clone()) {
-                        self.err(span, format!("`{o}` already has a method `{name}`, and `{target}` fits the same tuple"))
+                        self.err(span, format!("`{o}` already has a method `{name}`, and `{target}` fits the same type"))
                             .help("a type cannot have two methods of the same name; rename one of them");
                         continue;
                     }
@@ -3987,7 +4142,7 @@ impl Checker {
         self.loans.retain(|l| keep.contains(&l.id));
     }
 
-    fn add_loan(&mut self, target: usize, mutable: bool, holder: Option<usize>, span: Span, reborrow: bool) {
+    fn add_loan(&mut self, target: usize, part: Vec<String>, mutable: bool, holder: Option<usize>, span: Span, reborrow: bool) {
         let id = self.next_loan;
         self.next_loan += 1;
         let dropped = holder.is_some_and(|h| !self.vars[h].ty.is_ref() && self.drop_reads(self.vars[h].ty.base));
@@ -3995,6 +4150,7 @@ impl Checker {
             id,
             dropped,
             target,
+            part,
             mutable,
             holder,
             span,
@@ -4010,10 +4166,11 @@ impl Checker {
                 Origin::Local { target, reborrow: true, .. } if target == holder => {}
                 Origin::Local {
                     target,
+                    part,
                     mutable,
                     span,
                     reborrow,
-                } => self.add_loan(target, mutable, Some(holder), span, reborrow),
+                } => self.add_loan(target, part, mutable, Some(holder), span, reborrow),
                 Origin::Param(bits) => {
                     self.vars[holder].from_param = true;
                     self.vars[holder].param_bits |= bits;
@@ -4028,12 +4185,13 @@ impl Checker {
         for o in origins {
             if let Origin::Local {
                 target,
+                part,
                 mutable,
                 span,
                 ..
             } = o
             {
-                self.add_loan(*target, *mutable, None, span.clone(), false);
+                self.add_loan(*target, part.clone(), *mutable, None, span.clone(), false);
             }
         }
     }
@@ -4169,6 +4327,7 @@ impl Checker {
             let lent = t.param.is_some() && t.param != Some(Mode::Own) && t.ty.is_ref();
             out.push(Origin::Local {
                 target: l.target,
+                part: l.part.clone(),
                 mutable: l.mutable,
                 span: l.span.clone(),
                 reborrow: lent || l.reborrow,
@@ -4192,11 +4351,13 @@ impl Checker {
             .map(|o| match o {
                 Origin::Local {
                     target,
+                    part,
                     span,
                     reborrow,
                     ..
                 } => Origin::Local {
                     target,
+                    part,
                     mutable,
                     span,
                     reborrow,
@@ -4224,9 +4385,15 @@ impl Checker {
         }
     }
 
-    /// Checks a direct use of variable `id` against active borrows.
+    /// Checks a direct use of the whole variable `id` against active borrows.
     fn access(&mut self, id: usize, kind: Access, span: &Span) {
-        self.note_capture(id, kind, span);
+        self.access_part(id, &[], kind, span);
+    }
+
+    /// Checks a use of a part of variable `id` against active borrows: only a borrow of
+    /// the same part, of something in it or of something around it is in the way.
+    fn access_part(&mut self, id: usize, part: &[String], kind: Access, span: &Span) {
+        self.note_capture(id, part, kind, span);
         if matches!(kind, Access::Borrow | Access::BorrowMut)
             && self.vars[id].global == Some(GlobalKind::Mut)
             && !self.errors.iter().any(|d| d.span.start < span.end && span.start < d.span.end && d.msg.starts_with("cannot borrow the `static mut`"))
@@ -4246,6 +4413,7 @@ impl Checker {
             .iter()
             .find(|l| {
                 l.target == id
+                    && parts_meet(&l.part, part)
                     && match kind {
                         Access::Read | Access::Borrow | Access::Addr => l.mutable,
                         Access::Write | Access::Move | Access::BorrowMut | Access::AddrMut => true,
@@ -4253,12 +4421,17 @@ impl Checker {
             })
             .cloned();
         if let Some(loan) = conflict {
-            let name = self.vars[id].name.clone();
-            let how = if loan.mutable {
-                "it is lent for changing"
-            } else {
-                "it is borrowed"
-            };
+            let mut name = self.vars[id].name.clone();
+            let mut it = "it".to_string();
+            if !loan.part.is_empty() {
+                // Only a part is borrowed: say which one.
+                let lent = part_text(&name, &loan.part);
+                name = part_text(&name, part);
+                if lent != name {
+                    it = format!("`{lent}`");
+                }
+            }
+            let how = if loan.mutable { format!("{it} is lent for changing") } else { format!("{it} is borrowed") };
             let msg = match kind {
                 Access::Read => format!("cannot use `{name}` because {how}"),
                 Access::Write => format!("cannot change `{name}` because {how}"),
@@ -4267,7 +4440,7 @@ impl Checker {
                 Access::Addr => format!("cannot take the address of `{name}` because {how}"),
                 Access::AddrMut => format!("cannot take a writable address of `{name}` because {how}"),
                 Access::BorrowMut if loan.mutable => {
-                    format!("cannot lend `{name}` for changing because it is already lent for changing")
+                    format!("cannot lend `{name}` for changing because {it} is already lent for changing")
                 }
                 Access::BorrowMut => format!("cannot lend `{name}` for changing because {how}"),
             };
@@ -4291,7 +4464,8 @@ impl Checker {
             VarState::Ok => true,
             VarState::Moved(at) => {
                 let t = self.vars[id].ty.base;
-                let no_copy = self.keeps_receiver(t) || self.has_interior_mut(t);
+                let has = |tr: &str| crate::types::has_impl(t, tr);
+                let no_copy = self.has_interior_mut(t) || has("std::core::Drop") && !has("std::core::Clone");
                 let e = self.err(span, format!("`{name}` was given away and cannot be used any more"))
                     .label("used here")
                     .note(at, "given away here");
@@ -4440,17 +4614,30 @@ impl Checker {
                 return false;
             }
             match self.member_of(t.base, f) {
+                // (the field holds only a borrow, `'a Player p;`: its value has another owner)
+                Some(ft) if ft.is_ref() => {
+                    self.err(span, format!("cannot give away `{text}`: `{}` is only borrowed", f.0))
+                        .label("borrowed, not owned")
+                        .help(copy);
+                    return false;
+                }
                 Some(ft) => t = ft,
                 None => return false,
             }
         }
-        self.access(id, Access::Move, &vspan);
-        let mut path = path;
+        let part = self.part_of(e);
+        self.access_part(id, &part, Access::Move, &vspan);
+        self.part_given(id, path, span);
+        self.moves.insert((e.1.start, e.1.end));
+        true
+    }
+
+    /// A part of the variable `id` was given away.
+    fn part_given(&mut self, id: usize, mut path: Vec<String>, span: &Span) {
         path.truncate(self.whole_union(self.vars[id].ty.base, &path));
         if path.is_empty() {
             self.states[id] = VarState::Moved(span.clone());
-            self.moves.insert((e.1.start, e.1.end));
-            return true;
+            return;
         }
         let mut parts = match self.states[id].clone() {
             VarState::Partial(p) => p,
@@ -4459,8 +4646,6 @@ impl Checker {
         parts.retain(|m| !path_prefix(&path, &m.path));
         parts.push(PartMove { path, at: span.clone(), maybe: false });
         self.states[id] = VarState::Partial(parts);
-        self.moves.insert((e.1.start, e.1.end));
-        true
     }
 
     // ----- places ---------------------------------------------------------
@@ -4666,7 +4851,7 @@ impl Checker {
         let mut only_place = target || raw;
         let quiet = std::mem::replace(&mut self.union_quiet, true);
         let mut through_read: Option<String> = None;
-        let mut via_borrow = false;
+        let (mut via_borrow, mut via_read) = (false, false);
         for (i, seg) in place.path.iter().enumerate() {
             let of = ty.base;
             if union_at.is_some() {
@@ -4701,6 +4886,7 @@ impl Checker {
                 Seg::Index(..) => packed.filter(|_| matches!(of, Type::Array(_))),
             };
             via_borrow |= ty.is_ref();
+            via_read |= ty.reference == RefKind::Shared;
             if ty.reference == RefKind::Shared && matches!(seg, Seg::Field(_)) && through_read.is_none() {
                 let part = Place { root: place.root.clone(), path: place.path[..=i].to_vec() };
                 through_read = Some(place_string(&part));
@@ -4718,7 +4904,8 @@ impl Checker {
                 .help("let the struct borrow for changing: `'a mut T field;`, and lend the value with `mut`");
             return None;
         }
-        Some(PlaceInfo { root, ty, via_borrow, packed })
+        let part = self.part_of(&place.to_expr());
+        Some(PlaceInfo { root, part, ty, via_borrow, via_read, packed })
     }
 
     /// Reading or lending a field of a union needs `unsafe` (like Rust).
@@ -4811,50 +4998,64 @@ impl Checker {
 
     /// Like `resolve_place`, for an expression; `None` (silently) if it is not a place.
     fn expr_place(&self, e: &Expr) -> Option<PlaceInfo> {
+        let info = self.place_info(e)?;
+        Some(PlaceInfo { part: self.part_of(&(e.clone(), 0..0)), ..info })
+    }
+
+    /// `expr_place` without the part.
+    fn place_info(&self, e: &Expr) -> Option<PlaceInfo> {
         match e {
             Expr::Var(n) => {
                 let root = self.lookup(n)?;
                 Some(PlaceInfo {
+                    part: Vec::new(),
                     root,
                     ty: Ty::value(self.vars[root].ty.base),
                     via_borrow: false,
+                    via_read: false,
                     packed: None,
                 })
             }
             Expr::Field { base, field } => {
-                let b = self.expr_place(&base.0)?;
+                let b = self.place_info(&base.0)?;
                 let ty = self.member_of(b.ty.base, field)?;
                 Some(PlaceInfo {
+                    part: Vec::new(),
                     root: b.root,
                     ty,
                     via_borrow: b.via_borrow || ty.is_ref(),
+                    via_read: b.via_read || ty.reference == RefKind::Shared,
                     packed: self.packed_field(b.packed, b.ty.base, &field.0, ty),
                 })
             }
             Expr::Index { base, index } => {
-                let b = self.expr_place(&base.0)?;
+                let b = self.place_info(&base.0)?;
                 if let Some(&out) = self.index_out.get(&(index.1.start, index.1.end)) {
                     // An element reached through an indexer (`index` / `indexMut`).
-                    return Some(PlaceInfo { root: b.root, ty: Ty::value(out), via_borrow: b.via_borrow, packed: None });
+                    return Some(PlaceInfo { part: Vec::new(), root: b.root, ty: Ty::value(out), via_borrow: b.via_borrow, via_read: b.via_read, packed: None });
                 }
                 Some(PlaceInfo {
+                    part: Vec::new(),
                     root: b.root,
                     ty: Ty::value(b.ty.base.elem().or_else(|| self.cached_view(b.ty.base))?),
                     via_borrow: b.via_borrow,
+                    via_read: b.via_read,
                     packed: b.packed.filter(|_| matches!(b.ty.base, Type::Array(_))),
                 })
             }
             // `*b` on a wrapper with `Deref` (not through a pointer).
             Expr::Deref(p) => {
-                let b = self.expr_place(&p.0)?;
-                if let Some((elem, _)) = b.ty.base.amp() {
-                    return Some(PlaceInfo { root: b.root, ty: Ty::value(elem), via_borrow: true, packed: None });
+                let b = self.place_info(&p.0)?;
+                if let Some((elem, w)) = b.ty.base.amp() {
+                    return Some(PlaceInfo { part: Vec::new(), root: b.root, ty: Ty::value(elem), via_borrow: true, via_read: b.via_read || !w, packed: None });
                 }
                 let Type::Struct(sid) = b.ty.base else { return None };
                 Some(PlaceInfo {
+                    part: Vec::new(),
                     root: b.root,
                     ty: Ty::value(self.deref_cache.get(&sid).copied().flatten()?),
                     via_borrow: b.via_borrow,
+                    via_read: b.via_read,
                     packed: None,
                 })
             }
@@ -4909,7 +5110,7 @@ impl Checker {
     }
 
     fn check_index(&mut self, bt: Ty, index: &Spanned<Expr>) -> Option<Ty> {
-        if matches!(bt.base, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_)) || crate::types::IMPL_BUILTINS.contains(&bt.base) {
+        if matches!(bt.base, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) | Type::Result(_)) || crate::types::IMPL_BUILTINS.contains(&bt.base) {
             // `cfg["port"]` with `impl Index<K>`, `text[r]` with `impl Index<Range> for string`.
             let write = self.deref_write;
             // `text[$]`: `$` is `text.len() - 1` (put in by `lower`).
@@ -4974,24 +5175,33 @@ impl Checker {
     fn bind_place(&mut self, info: &PlaceInfo, span: &Span) -> (Ty, Vec<Origin>) {
         let base = info.ty.base;
         if info.ty.is_copy() && !self.forced_borrow(span) {
-            self.access(info.root, Access::Read, span);
+            self.access_part(info.root, &info.part, Access::Read, span);
             return plain(base);
         }
         self.unaligned(info.packed, base, span, "borrow this value");
         self.borrows.insert((span.start, span.end));
         let root_ty = self.vars[info.root].ty;
-        let origins = if info.via_borrow && self.vars[info.root].param.is_some() {
+        let origins = if info.via_borrow && !root_ty.is_ref() {
+            self.access_part(info.root, &info.part, Access::Read, span);
+            self.field_borrow(info, false, span)
+        } else if info.via_borrow && self.vars[info.root].param.is_some() {
             // `this.p` with `'a Player p;`: what the parameter keeps, not the parameter.
-            self.access(info.root, Access::Read, span);
-            vec![Origin::Param((self.vars[info.root].param_bits & !CONTENTS_MASK) << 32)]
+            self.access_part(info.root, &info.part, Access::Read, span);
+            let mut o = vec![Origin::Param((self.vars[info.root].param_bits & !CONTENTS_MASK) << 32)];
+            if root_ty.reference == RefKind::Mut && !info.via_read {
+                // While it is used, nothing may change through the field.
+                o.push(Origin::Local { target: info.root, part: info.part.clone(), mutable: false, span: span.clone(), reborrow: true });
+            }
+            o
         } else if root_ty.is_ref() {
             // Borrowing from a borrow: point to the same data.
-            self.access(info.root, Access::Read, span);
+            self.access_part(info.root, &info.part, Access::Read, span);
             let mut o = Self::with_mutability(self.origins_of(info.root), false);
             if root_ty.reference == RefKind::Mut {
                 // While the new borrow is used, nothing may change through `root`.
                 o.push(Origin::Local {
                     target: info.root,
+                    part: info.part.clone(),
                     mutable: false,
                     span: span.clone(),
                     reborrow: true,
@@ -4999,9 +5209,10 @@ impl Checker {
             }
             o
         } else {
-            self.access(info.root, Access::Borrow, span);
+            self.access_part(info.root, &info.part, Access::Borrow, span);
             vec![Origin::Local {
                 target: info.root,
+                part: info.part.clone(),
                 mutable: false,
                 span: span.clone(),
                 reborrow: false,
@@ -5481,10 +5692,6 @@ impl Checker {
                         // `return make();` in an `own T fn`: the signature already says `own`.
                         self.marker_optional = Some((v.1.start, v.1.end));
                         self.check_expr_expect(v, ret, Ctx::Return);
-                        if self.keeps_receiver(ret.base) {
-                            let origins = self.take_origins();
-                            self.guard_escape(&origins, &v.1);
-                        }
                         if carries_borrow(ret.base) {
                             let mut origins = self.take_origins();
                             origins.extend(self.carried(v));
@@ -5719,6 +5926,13 @@ impl Checker {
     /// The type of a place reached through a pointer (`*p`, `(*p).x`, `(*p)[i]`).
     /// With `write`, the pointer must allow writing.
     fn deref_place_type(&mut self, e: &Spanned<Expr>, write: bool) -> Ty {
+        let part = self.enter_part(e);
+        let t = self.deref_place_type_in(e, write);
+        self.leave_part(part);
+        t
+    }
+
+    fn deref_place_type_in(&mut self, e: &Spanned<Expr>, write: bool) -> Ty {
         match &e.0 {
             Expr::Deref(p) => {
                 if let Some(t) = self.deref_wrapper(p, &e.1, write) {
@@ -5833,7 +6047,7 @@ impl Checker {
         if self.vars[root].ty.is_ref() {
             self.origins_of(root)
         } else {
-            vec![Origin::Local { target: root, mutable, span: span.clone(), reborrow: false }]
+            vec![Origin::Local { target: root, part: Vec::new(), mutable, span: span.clone(), reborrow: false }]
         }
     }
 
@@ -5907,7 +6121,7 @@ impl Checker {
                     self.ref_borrow(inner, t, mutable, &inner.1).1
                 } else if let Some(pl) = self.expr_place(&inner.0) {
                     // `&*b` on a wrapper with `Deref`: a borrow of the wrapper.
-                    self.root_origins(pl.root, mutable, span)
+                    self.root_origins(&pl, mutable, span)
                 } else {
                     let p = deref_root(&inner.0).cloned();
                     p.map(|p| self.ptr_origins(&p.0, mutable, span)).unwrap_or_default()
@@ -5980,7 +6194,7 @@ impl Checker {
         }
         // Like Rust: making the pointer uses the variable, so it must not be
         // lent in a conflicting way now. The pointer itself is not tracked.
-        self.access(info.root, if mutable { Access::AddrMut } else { Access::Addr }, span);
+        self.access_part(info.root, &info.part, if mutable { Access::AddrMut } else { Access::Addr }, span);
         plain(intern_ptr(info.ty.base, mutable))
     }
 
@@ -6676,7 +6890,8 @@ impl Checker {
                     self.amp_uses.insert((name.1.start, name.1.end));
                     let mut kept = self.carried(value);
                     if let Some(root) = self.ref_root(&strip_marker(value).0) {
-                        kept.push(Origin::Local { target: root, mutable: !read_only_value, span: value.1.clone(), reborrow: true });
+                        let part = self.part_of(&strip_marker(value));
+                        kept.push(Origin::Local { target: root, part, mutable: !read_only_value, span: value.1.clone(), reborrow: true });
                     }
                     self.hold(id, kept);
                     continue;
@@ -6982,6 +7197,15 @@ impl Checker {
         };
         if v.1.start >= inner_start {
             return;
+        }
+        // `return a * b;` with an operator that gives a new value: nobody wrote this `own`
+        // (the call it became has the span of the operator, see `op_traits`).
+        if let Expr::Own(inner) = &v.0 {
+            if matches!(&inner.0, Expr::MethodCall { recv, .. } if inner.1.start >= recv.1.end && recv.1.start < recv.1.end)
+                || matches!(&inner.0, Expr::MethodCall { recv, .. } if inner.1.end <= recv.1.start)
+            {
+                return;
+            }
         }
         let what = if ret.reference == RefKind::Mut { format!("mut {} fn", ret.base) } else { format!("own {} fn", ret.base) };
         let help = match text {
@@ -7386,6 +7610,10 @@ impl Checker {
                     }
                 }
                 self.check_expr_expect(value, base, Ctx::Own);
+                // Writing through a borrow that a `move` closure took.
+                if self.vars[id].param == Some(Mode::Mut) && !self.check_not_moved(id, &name.1) {
+                    return;
+                }
                 if carries_borrow(base.base) {
                     let mut origins = self.take_origins();
                     origins.extend(self.carried(value));
@@ -7482,10 +7710,14 @@ impl Checker {
         }
         let action = format!("change `{}`", place_string(target));
         if self.check_changeable(info.root, &target.root.1, &action) {
-            self.access(info.root, Access::Write, &target.root.1);
+            self.access_part(info.root, &info.part, Access::Write, &target.root.1);
         }
-        // `p.name = ...` puts back a field that was given away.
-        if let VarState::Partial(parts) = self.states[info.root].clone() {
+        self.part_back(info.root, target);
+    }
+
+    /// `p.name = ...` puts back a field that was given away.
+    fn part_back(&mut self, root: usize, target: &Place) {
+        if let VarState::Partial(parts) = self.states[root].clone() {
             let mut path = Vec::new();
             for seg in &target.path {
                 match seg {
@@ -7494,7 +7726,7 @@ impl Checker {
                 }
             }
             let left: Vec<PartMove> = parts.into_iter().filter(|m| !path_prefix(&path, &m.path)).collect();
-            self.states[info.root] = if left.is_empty() { VarState::Ok } else { VarState::Partial(left) };
+            self.states[root] = if left.is_empty() { VarState::Ok } else { VarState::Partial(left) };
         }
     }
 
@@ -7514,9 +7746,10 @@ impl Checker {
         let origins = self.kept_borrow(value, b, Some(&last.0));
         let action = format!("change `{}`", place_string(target));
         if self.check_changeable(info.root, &target.root.1, &action) {
-            self.access(info.root, Access::Write, &target.root.1);
+            self.access_part(info.root, &info.part, Access::Write, &target.root.1);
         }
         self.store_borrowed(info.root, origins, &place_string(target), value);
+        self.part_back(info.root, target);
         Some(())
     }
 
@@ -7878,12 +8111,17 @@ impl Checker {
                 unknown()
             }
             Expr::Int(text) => plain(self.int_literal(text, span, expected_value, false)),
-            Expr::Float(_) => {
+            Expr::Float(text) => {
                 let t = match expected_value {
                     Some(t) if t.is_float() => t,
                     _ => Type::F64,
                 };
                 self.lit_types.insert((span.start, span.end), t);
+                let v = parse_float_literal(text);
+                if v.is_infinite() || (t == Type::F32 && (v as f32).is_infinite()) {
+                    self.err(span, format!("literal `{text}` does not fit into `{t}`"))
+                        .label(format!("out of range for `{t}`"));
+                }
                 plain(t)
             }
             Expr::Bool(_) => plain(Type::Bool),
@@ -7955,7 +8193,7 @@ impl Checker {
             Expr::Binary(l, op, r) => plain(self.binary(l, *op, r, span, expected)),
             Expr::Ternary(c, a, b) => self.ternary(c, a, b, expected, ctx),
             Expr::Tuple(items) => self.tuple_lit(items, expected, ctx),
-            Expr::Try(inner) => self.try_expr(inner),
+            Expr::Try(inner) => self.try_expr(inner, span, ctx, false),
             Expr::Call(callee, args) if self.is_result_ctor(callee) => {
                 self.result_ctor(callee, args, span, expected, ctx)
             }
@@ -7968,6 +8206,15 @@ impl Checker {
                     self.mut_wants_ref = expected_value.is_some_and(|t| t.amp().is_some());
                     let (t, o) = self.check_call(inner, ctx, Some(Mode::Mut));
                     self.lent_by_call(inner, t, o, span)
+                }
+                // `mut try s.getMut()`: the borrow for changing that the `Option` keeps.
+                Expr::Try(ref value) => {
+                    let (t, o) = self.try_expr(value, &inner.1, ctx, true);
+                    let (t, o) = self.lent_by_call(inner, t, o, span);
+                    if t.reference != RefKind::Mut && !t.is_unknown() {
+                        self.err(span, "this `try` does not give a borrow for changing").help("remove `mut`");
+                    }
+                    (t, o)
                 }
                 _ if ctx == Ctx::Bind && self.lends_through(inner, expected).is_some() => {
                     self.mut_through(inner, span, expected, ctx).unwrap_or_else(unknown)
@@ -8374,7 +8621,9 @@ impl Checker {
     /// `a[i]` – an element. Read, it is a copy (copy types) or read only; bound,
     /// it is a borrow of the whole array.
     fn index_expr(&mut self, whole: &Spanned<Expr>, base: &Spanned<Expr>, index: &Spanned<Expr>, ctx: Ctx) -> (Ty, Vec<Origin>) {
+        let part = self.enter_part(whole);
         let bt = self.check_expr(base, None, Ctx::Read);
+        self.leave_part(part);
         self.take_origins();
         if let Some(n) = Self::ref_depth(bt.base) {
             // `r[i]` through a borrow: `(*r)[i]`.
@@ -8568,8 +8817,20 @@ impl Checker {
     }
 
     /// `try value` – the value of an `Ok`; an `Err` is returned to the caller at once.
-    fn try_expr(&mut self, inner: &Spanned<Expr>) -> (Ty, Vec<Origin>) {
-        let t = self.consume(inner, "`try`");
+    /// `marked`: it is written `mut try value`.
+    fn try_expr(&mut self, inner: &Spanned<Expr>, span: &Span, ctx: Ctx, marked: bool) -> (Ty, Vec<Origin>) {
+        let optional = marked || ctx == Ctx::Read || self.marker_optional == Some((span.start, span.end));
+        // An `Option` that keeps a borrow for reading is copied, like Rust's `Option<&T>`.
+        let copied = matches!(&inner.0, Expr::Var(n) if self.lookup(n).is_some_and(|id| {
+            matches!(self.option_inner(self.vars[id].ty.base), Some(Type::Borrow(b)) if !crate::types::borrow_info(b).1)
+        }));
+        let t = if copied {
+            let t = self.check_expr(inner, None, Ctx::Read);
+            self.take_origins();
+            t
+        } else {
+            self.consume(inner, "`try`")
+        };
         // `try` may return from the function here.
         self.check_clean_up(&|_| true);
         if let Some(value) = self.option_inner(t.base) {
@@ -8582,6 +8843,16 @@ impl Checker {
                     e.label("`try` on an `Option` needs a function that returns an `Option`");
                 }
                 e.help("handle it here with `match` or `.or(default)`, or make the function return an `Option<...>`");
+            }
+            if let Type::Borrow(b) = value {
+                // `l := try s.get();`: the borrow the `Option` keeps, like `s.get().unwrap()`.
+                let (base, mutable) = crate::types::borrow_info(b);
+                if mutable && !optional {
+                    self.err(span, "this `try` gives a borrow for changing, so it must be marked `mut`")
+                        .help("write `mut try ...`");
+                }
+                self.kept_borrows.insert((span.start, span.end));
+                return (Ty { base, reference: if mutable { RefKind::Mut } else { RefKind::Shared } }, self.carried(inner));
             }
             return plain(value);
         }
@@ -8632,7 +8903,7 @@ impl Checker {
             return unknown();
         }
         if self.check_changeable(root, span, &format!("change `{text}`")) {
-            self.access(root, Access::Write, span);
+            self.access_part(root, &info.part, Access::Write, span);
         }
         (ty, Vec::new())
     }
@@ -8841,11 +9112,12 @@ impl Checker {
         }
         match ctx {
             Ctx::Read => {
-                self.access(id, Access::Read, span);
+                let part = self.part_at(span);
+                self.access_part(id, &part, Access::Read, span);
                 (base, Vec::new())
             }
             _ if matches!(base.base.amp(), Some((_, true))) => self.take_ref(&(Expr::Var(name.to_string()), span.clone()), base.base, want),
-            Ctx::Bind => self.bind_place(&PlaceInfo { root: id, ty: base, via_borrow: false, packed: None }, span),
+            Ctx::Bind => self.bind_place(&PlaceInfo { root: id, part: Vec::new(), ty: base, via_borrow: false, via_read: false, packed: None }, span),
             Ctx::Own | Ctx::Return => {
                 if base.is_copy() {
                     self.access(id, Access::Read, span);
@@ -9152,22 +9424,33 @@ impl Checker {
         self.unaligned(info.packed, info.ty.base, span, &format!("lend `{text}` for changing"));
         let root = info.root;
         let root_ty = self.vars[root].ty;
-        if info.via_borrow && self.vars[root].param.is_some() {
+        if info.via_borrow && self.vars[root].param.is_some() && root_ty.is_ref() {
             // `mut this.map` with `'a mut HashMap<K, V> map;`: what the parameter keeps.
             if !self.check_changeable(root, span, &format!("lend `{text}` for changing")) {
                 return (Ty { base: info.ty.base, reference: RefKind::Mut }, Vec::new());
             }
-            self.access(root, Access::BorrowMut, span);
+            self.access_part(root, &info.part, Access::BorrowMut, span);
             let bits = (self.vars[root].param_bits & !CONTENTS_MASK) << 32;
-            return (Ty { base: info.ty.base, reference: RefKind::Mut }, vec![Origin::Param(bits)]);
+            // The field waits until the new borrow ends.
+            let waits = Origin::Local { target: root, part: info.part.clone(), mutable: true, span: span.clone(), reborrow: true };
+            return (Ty { base: info.ty.base, reference: RefKind::Mut }, vec![Origin::Param(bits), waits]);
         }
         let origins = match root_ty.reference {
+            _ if info.via_borrow && !root_ty.is_ref() => {
+                if self.check_changeable(root, span, &format!("lend `{text}` for changing")) {
+                    self.access_part(root, &info.part, Access::BorrowMut, span);
+                    self.field_borrow(&info, true, span)
+                } else {
+                    Vec::new()
+                }
+            }
             RefKind::Mut => {
                 // Lending again what was lent to us; `root` waits meanwhile.
-                self.access(root, Access::BorrowMut, span);
+                self.access_part(root, &info.part, Access::BorrowMut, span);
                 let mut o = Self::with_mutability(self.origins_of(root), true);
                 o.push(Origin::Local {
                     target: root,
+                    part: info.part.clone(),
                     mutable: true,
                     span: span.clone(),
                     reborrow: true,
@@ -9183,9 +9466,10 @@ impl Checker {
                     };
                     return (t, Vec::new());
                 }
-                self.access(root, Access::BorrowMut, span);
+                self.access_part(root, &info.part, Access::BorrowMut, span);
                 vec![Origin::Local {
                     target: root,
+                    part: info.part.clone(),
                     mutable: true,
                     span: span.clone(),
                     reborrow: false,
@@ -9221,12 +9505,15 @@ impl Checker {
         // `x << n`, `x >> n`: the type of `x`; `n` may be any integer type (like Rust).
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             let lt = self.check_expr(l, hint, Ctx::Read);
-            if let Some(t) = self.op_binary(lt, op, r, span) {
+            if let Some(t) = self.op_binary(lt, op, l, r, span) {
                 return t;
             }
             let rt = self.check_expr(r, None, Ctx::Read);
             if lt.is_unknown() || rt.is_unknown() {
                 return Type::Unknown;
+            }
+            if let Some(t) = self.op_builtin(lt.base, rt.base, op, l, r, span) {
+                return t;
             }
             if !lt.base.is_int() || !rt.base.is_int() {
                 self.err(span, format!("cannot apply `{}` to `{lt}` and `{rt}`", op.symbol()))
@@ -9237,23 +9524,38 @@ impl Checker {
         }
 
         // A literal takes its type from the other operand: `x + 1`, `1 + x`.
-        let left_needs = (is_untyped_literal(&l.0) || self.needs_context(&l.0)) && !self.needs_context(&r.0);
+        let equals = matches!(op, BinOp::Eq | BinOp::Ne);
+        let list = |e: &Spanned<Expr>| equals && matches!(e.0, Expr::Array(_) | Expr::ArrayRepeat { .. });
+        let left_needs = (is_untyped_literal(&l.0) || self.needs_context(&l.0) || list(l) && !list(r)) && !self.needs_context(&r.0);
+        // `list == [1, 2]`: the literal is an array of the elements it is compared with.
+        let other = |c: &mut Self, t: Ty, lit: bool| match t.base {
+            Type::Array(_) if lit => t.base.elem().map(|e| Ty::value(crate::types::intern_slice(e))),
+            Type::Slice(_) => None,
+            _ if lit => c.equals_slice(t.base).map(Ty::value),
+            _ => None,
+        }
+        .unwrap_or(t);
         let (lt, rt) = if left_needs && !is_untyped_literal(&r.0) {
             let rt = self.check_expr(r, hint, Ctx::Read);
-            let lt = self.check_expr(l, Some(rt), Ctx::Read);
+            let want = other(self, rt, list(l));
+            let lt = self.check_expr(l, Some(want), Ctx::Read);
             (lt, rt)
         } else {
             let lt = self.check_expr(l, hint, Ctx::Read);
-            if let Some(t) = self.op_binary(lt, op, r, span) {
+            if let Some(t) = self.op_binary(lt, op, l, r, span) {
                 return t;
             }
-            let rt = self.check_expr(r, Some(lt), Ctx::Read);
+            let want = other(self, lt, list(r));
+            let rt = self.check_expr(r, Some(want), Ctx::Read);
             (lt, rt)
         };
         let result = |t: Type| if arith { t } else { Type::Bool };
 
         if lt.is_unknown() || rt.is_unknown() {
             return result(Type::Unknown);
+        }
+        if let Some(t) = self.op_builtin(lt.base, rt.base, op, l, r, span) {
+            return t;
         }
         // `&x == p`: the borrow is used as a pointer.
         let (mut lt, mut rt) = (lt, rt);
@@ -9318,6 +9620,31 @@ impl Checker {
                 return Type::Bool;
             }
         }
+        // `list == slice`: `impl Equatable<T[]> for List<T>`; an array is lent as a slice.
+        if equals && lt.base != rt.base {
+            let lent = |t: Type| match t {
+                Type::Array(_) => vec![t, crate::types::intern_slice(t.elem().unwrap())],
+                _ => vec![t],
+            };
+            let (ls, rs) = (lent(lt.base), lent(rt.base));
+            // A slice and an array: element by element, as two slices.
+            if matches!((lt.base, rt.base), (Type::Slice(_), Type::Array(_)) | (Type::Array(_), Type::Slice(_))) && ls.last() == rs.last() && comparable(*ls.last().unwrap()) {
+                return Type::Bool;
+            }
+            for a in &ls {
+                for b in &rs {
+                    if a == b {
+                        continue;
+                    }
+                    if let Some(name) = self.equals_of(*a, *b, span) {
+                        let at = if op == BinOp::Ne { l.1.end..r.1.start } else { span.clone() };
+                        self.note_equals(*a, &name, r, span, &at);
+                        self.op_uses.insert((span.start, span.end), op_traits::OpUse::Equals(name, op == BinOp::Ne));
+                        return Type::Bool;
+                    }
+                }
+            }
+        }
         if lt != rt {
             self.note_lit(l, rt.base);
             self.note_lit(r, lt.base);
@@ -9325,6 +9652,8 @@ impl Checker {
                 format!(
                     "both sides must have the same type; Flint has no implicit conversions – convert one side with a cast, e.g. `({lt})` or `({rt})` in front of it"
                 )
+            } else if let (true, Type::Struct(_) | Type::Enum(_)) = (equals, lt.base) {
+                format!("both sides must have the same type, or the left one needs `impl Equatable<{0}> for {1} {{ bool fn equals(this, {0} other) {{ ... }} }}`", rt.base, lt.base)
             } else {
                 "both sides must have the same type; Flint has no implicit conversions".to_string()
             };
@@ -9516,7 +9845,9 @@ impl Checker {
         if let Some((vspan, path)) = field_chain(&whole.0) {
             self.part_hint.entry((vspan.start, vspan.end)).or_insert(path);
         }
+        let part = self.enter_part(whole);
         let bt = self.check_expr(base, None, Ctx::Read);
+        self.leave_part(part);
         self.take_origins();
         if let Some(n) = Self::ref_depth(bt.base) {
             // `r.x` through a borrow: `(*r).x`.
@@ -9714,10 +10045,10 @@ impl Checker {
             self.err(&recv.1, "cannot copy a `void` value");
             return unknown();
         }
-        if !crate::types::has_impl(t.base, "std::core::Clone") && (self.keeps_receiver(t.base) || self.has_interior_mut(t.base)) {
+        if !crate::types::has_impl(t.base, "std::core::Clone") && self.has_interior_mut(t.base) {
             self.err(span, format!("a `{}` cannot be copied", t.base))
                 .label("there must be only one of it")
-                .help("a value with `InnerMut` (like `Atomic`, `Mutex`, `OnceLock`) or a guard is shared by borrowing it, not by copying (use it from a `static`, or lend it to functions)");
+                .help("a value with `InnerMut` (like `Atomic`, `Mutex`, `OnceLock`) is shared by borrowing it, not by copying (use it from a `static`, or lend it to functions)");
             return unknown();
         }
         if let Type::Slice(_) = t.base {
@@ -9939,11 +10270,12 @@ impl Checker {
         // (also a method of a generic trait, named after the impl's arguments: `asRef[u8[]]`)
         // An array is lent as a slice without a call, unlike a wrapper through `derefMut`.
         let as_slice = matches!(b, Type::Array(_));
-        let mut own_method = self.method_at(b, &method.0).is_some() || !self.method_variants(b, &method.0).is_empty();
+        let builtin = !path && self.wants_builtin(b, &method.0, args);
+        let mut own_method = !builtin && (self.method_at(b, &method.0).is_some() || !self.method_variants(b, &method.0).is_empty());
         // A method of the value inside a wrapper (`b.heal(5)` on a `Box<Player>`).
         // or of the slice of an array (`arr.first()`).
         // Neither a field nor a private method of the wrapper stands in its way (like Rust).
-        if (!own_method || self.hidden_method(b, method)) && matches!(b, Type::Struct(_) | Type::Array(_)) && !self.function_field(b, method) {
+        if !builtin && (!own_method || self.hidden_method(b, method)) && matches!(b, Type::Struct(_) | Type::Array(_)) && !self.function_field(b, method) {
             if let Some(inner) = self.deref_for_method(b, method) {
                 recv_ty = Ty::value(inner);
                 b = inner;
@@ -9996,7 +10328,7 @@ impl Checker {
         if b == Type::Writer && method.0 == "write" {
             return self.writer_method(recv, method, args, span);
         }
-        if let Type::Result(id) = b {
+        if let (Type::Result(id), false) = (b, own_method) {
             return self.result_method(recv, id, method, args, span);
         }
         if let Some(inner) = self.option_inner(b) {
@@ -10017,7 +10349,7 @@ impl Checker {
             // A trait method of every array (`impl<T, usize N> AsRef<T[]> for T[N]`).
             Type::Array(_) | Type::Slice(_) if own_method => Some(recv_ty.base),
             // A trait method of a tuple type (`impl MyTrait for (string, u16)`).
-            Type::Tuple(_) if own_method => Some(recv_ty.base),
+            Type::Tuple(_) | Type::Result(_) if own_method => Some(recv_ty.base),
             // A method of a blanket impl (`impl<T> Describe for T`) on any other type.
             t if own_method && !self.blanket_names(t, &method.0).is_empty() => Some(t),
             _ => {
@@ -10056,13 +10388,14 @@ impl Checker {
         };
         // Arrays and slices do not know the type of their elements while the
         // program runs: it is told whose method this is (`T[]`, `u8[]`, `T[N]`).
-        if let Some(t @ (Type::Array(_) | Type::Slice(_) | Type::Tuple(_))) = sid.filter(|t| self.method_at(*t, &method.0).is_some()) {
+        if let Some(t @ (Type::Array(_) | Type::Slice(_) | Type::Tuple(_) | Type::Result(_))) = sid.filter(|t| self.method_at(*t, &method.0).is_some()) {
             let owner = self.method_owner(t, &method.0);
             self.slice_methods.insert((method.1.start, method.1.end), owner);
         }
         let found = match (sid, b) {
             (Some(t), _) => self.type_method(t, method, span),
             (None, Type::Param(p)) => {
+                self.bound_choice = self.pick_bound(p, &method.0, args);
                 let mut s = self.param_method(p, &method.0, span);
                 if self.may_be_tuple(p) {
                     self.recv_params.insert((method.1.start, method.1.end), crate::types::param_name(p));
@@ -10079,6 +10412,9 @@ impl Checker {
                 }
                 if let Some(h) = self.variant_hints.get(&(span.start, span.end)).cloned() {
                     self.variant_hints.insert((method.1.start, method.1.end), h);
+                }
+                if let Some(h) = self.variant_defaults.get(&(span.start, span.end)).cloned() {
+                    self.variant_defaults.insert((method.1.start, method.1.end), h);
                 }
                 s
             }
@@ -10117,12 +10453,14 @@ impl Checker {
                     if crate::defs::enabled() {
                         crate::defs::record(&method.1, crate::defs::Target::Field(self.base_struct_name(sid), method.0.clone()));
                     }
-                    self.check_expr(recv, None, Ctx::Read);
+                    // Only the field is used, like in `(button.on_click)()`.
+                    self.field_calls.insert((method.1.start, method.1.end));
+                    let field = field_of(recv, method);
+                    self.check_expr(&field, None, Ctx::Read);
                     self.take_origins();
                     self.const_call(None, span, "");
                     let what = format!("`{}`", method.0);
                     if let (Type::Closure(_) | Type::Param(_), Some((kind, sig))) = (ft.base, self.callable(ft.base)) {
-                        let field = (Expr::Field { base: Box::new(recv.clone()), field: method.clone() }, recv.1.start..method.1.end);
                         let lent = self.call_closure(&field, ft.base, kind);
                         self.set_call_effects(None);
                         return self.call_with(Ty::value(sig), args, span, what, lent);
@@ -10148,7 +10486,7 @@ impl Checker {
         let mut packed: Option<Vec<Spanned<Expr>>> = None;
         if let (Some(gp), Some(pi)) = (&own_gp, mkey.as_ref().and_then(|k| self.fn_packs.get(k).copied())) {
             let key = mkey.clone().unwrap_or_default();
-            let what = format!("method `{}`", method.0);
+            let what = format!("method `{}`", crate::ast::base_method_name(&method.0));
             if let Some(&fi) = self.format_fns.get(&key) {
                 let shown = format!("{}.{}", expr_text(&recv.0).unwrap_or("x".to_string()), method.0);
                 if !self.format_text_arg(&shown, fi, args, span) {
@@ -10172,10 +10510,12 @@ impl Checker {
         };
         let own_gp = if packed.is_some() { None } else { own_gp };
         if let Some(gp) = own_gp {
-            let what = format!("method `{}`", method.0);
+            let what = format!("method `{}`", crate::ast::base_method_name(&method.0));
             if let Some((key, targs)) = sid.and_then(|t| self.method_at(t, &method.0)) {
                 let info = self.method_impl.get(&(key, method.0.clone())).and_then(|&i| self.impl_infos.get(i).cloned().flatten());
                 self.outer_env = info.map(|i| Self::env_of(&i.params, &targs));
+            } else if let (None, Type::Param(p)) = (sid, b) {
+                self.outer_env = Some(self.trait_method_env(p, &method.0));
             }
             let Some(mut env) = self.infer_generic_env(&gp, &sig.params, sig.ret, args, span, None, &what, &method.0) else {
                 self.check_args_read(args);
@@ -10184,6 +10524,7 @@ impl Checker {
             if let Some(t) = sid {
                 self.refine_literal_args(t, &method.0, args, &sig.params, &mut env);
             }
+            let generic_sig = sig.params.clone();
             sig = MethodSig {
                 receiver: sig.receiver,
                 params: sig.params.iter().map(|p| self.subst_ty(*p, &env)).collect(),
@@ -10193,11 +10534,12 @@ impl Checker {
                 self.check_outer_bounds(t, &method.0, &env, span);
             }
             self.note_generic_call(&gp, &env, span);
+            self.note_static_args(&gp, &generic_sig, span, &what);
         }
         // `V::default()` in a method of `impl<K, V> Entry<K, V>`: the types of the
         // impl's parameters at run time, from the type of the value.
         if let Some(t) = sid {
-            if matches!(t, Type::Tuple(_)) {
+            if matches!(t, Type::Tuple(_) | Type::Result(_)) {
                 // `this.name()` in the default body of a trait method: the exact type of `this`.
                 let arg = self.rt_type_arg(t);
                 self.generic_args.entry((span.start, span.end)).or_default().push(("Self".to_string(), arg));
@@ -10232,7 +10574,7 @@ impl Checker {
         if let Some(k) = unsafe_key {
             self.unsafe_call(&k, span);
         }
-        let what = format!("method `{}`", method.0);
+        let what = format!("method `{}`", crate::ast::base_method_name(&method.0));
         let m = method.0.clone();
 
         let mut recv_origins = Vec::new();
@@ -10268,13 +10610,27 @@ impl Checker {
                     }
                     self.const_global_use(info.root, &recv.1);
                     let root_ty = self.vars[info.root].ty;
-                    if root_ty.is_ref() {
-                        self.access(info.root, Access::Read, &recv.1);
+                    if info.via_borrow && !root_ty.is_ref() {
+                        self.access_part(info.root, &info.part, Access::Read, &recv.1);
+                        recv_origins = self.field_borrow(&info, false, &recv.1);
+                    } else if root_ty.is_ref() {
+                        self.access_part(info.root, &info.part, Access::Read, &recv.1);
                         recv_origins = Self::with_mutability(self.origins_of(info.root), false);
+                        if root_ty.reference == RefKind::Mut {
+                            // While the result is used, nothing may change through `root`.
+                            recv_origins.push(Origin::Local {
+                                target: info.root,
+                                part: info.part.clone(),
+                                mutable: false,
+                                span: recv.1.clone(),
+                                reborrow: true,
+                            });
+                        }
                     } else {
-                        self.access(info.root, Access::Borrow, &recv.1);
+                        self.access_part(info.root, &info.part, Access::Borrow, &recv.1);
                         recv_origins = vec![Origin::Local {
                             target: info.root,
+                            part: info.part.clone(),
                             mutable: false,
                             span: recv.1.clone(),
                             reborrow: false,
@@ -10312,7 +10668,7 @@ impl Checker {
                         }
                         recv_origins = self.ref_borrow(recv, t, true, &recv.1).1;
                         self.two_phase = direct && self.plain_receiver(recv);
-                        return self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, ret, recv_origins);
+                        return self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, recv_origins);
                     }
                     return self.call_with(fn_ty, args, span, what, Vec::new());
                 }
@@ -10338,7 +10694,7 @@ impl Checker {
                         return unknown();
                     }
                     recv_origins = Self::with_mutability(o, true);
-                    return self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, ret, recv_origins);
+                    return self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, recv_origins);
                 };
                 let part = field_chain(&recv.0).map(|(_, p)| p).unwrap_or_default();
                 if !self.check_part_not_moved(info.root, &part, &recv.1, false) {
@@ -10355,12 +10711,15 @@ impl Checker {
                     return self.call_with(fn_ty, args, span, what, Vec::new());
                 }
                 self.unaligned(info.packed, info.ty.base, &recv.1, &format!("lend `{text}` to `{m}` for changing"));
-                self.access(info.root, Access::BorrowMut, &recv.1);
+                self.access_part(info.root, &info.part, Access::BorrowMut, &recv.1);
                 two_phase = direct && self.plain_receiver(recv);
-                if self.vars[info.root].ty.reference == RefKind::Mut {
+                if info.via_borrow && !self.vars[info.root].ty.is_ref() {
+                    recv_origins = self.field_borrow(&info, true, &recv.1);
+                } else if self.vars[info.root].ty.reference == RefKind::Mut {
                     recv_origins = Self::with_mutability(self.origins_of(info.root), true);
                     recv_origins.push(Origin::Local {
                         target: info.root,
+                        part: info.part.clone(),
                         mutable: true,
                         span: recv.1.clone(),
                         reborrow: true,
@@ -10368,6 +10727,7 @@ impl Checker {
                 } else {
                     recv_origins = vec![Origin::Local {
                         target: info.root,
+                        part: info.part.clone(),
                         mutable: true,
                         span: recv.1.clone(),
                         reborrow: false,
@@ -10441,7 +10801,7 @@ impl Checker {
             }
         }
         self.two_phase = two_phase;
-        self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, ret, recv_origins)
+        self.finish_method_call(effects_key, b, m, what, span, fn_ty, args, recv_origins)
     }
 
     /// The receiver of a method that is not a variable: a call or a temporary
@@ -10484,6 +10844,11 @@ impl Checker {
                 self.value_results.remove(&(recv.1.start, recv.1.end));
             }
             r
+        } else if matches!(recv.0, Expr::Try(_)) {
+            // `(try s.get()).len()`: it may be a borrow.
+            self.marker_optional = Some((recv.1.start, recv.1.end));
+            let t = self.check_expr(recv, None, Ctx::Bind);
+            (t, self.take_origins())
         } else {
             let t = self.check_expr(recv, None, Ctx::Read);
             self.take_origins();
@@ -10506,7 +10871,6 @@ impl Checker {
         span: &Span,
         fn_ty: Ty,
         args: &[Spanned<Expr>],
-        ret: Ty,
         recv_origins: Vec<Origin>,
     ) -> (Ty, Vec<Origin>) {
         match (&effects_key, b) {
@@ -10522,14 +10886,7 @@ impl Checker {
             }
         }
         self.set_call_effects(effects_key);
-        let keeps = self.keeps_receiver(ret.base);
-        let kept = if keeps { recv_origins.clone() } else { Vec::new() };
-        let (t, mut origins) = self.call_with(fn_ty, args, span, what, recv_origins);
-        if keeps {
-            // `g := own m.lock()`: the guard borrows the `Mutex` while it lives.
-            origins.extend(kept);
-        }
-        (t, origins)
+        self.call_with(fn_ty, args, span, what, recv_origins)
     }
 
     /// Reports a value that `print` / `string::format` cannot show; returns whether it is fine.
@@ -10980,7 +11337,7 @@ impl Checker {
                 self.check_expr(recv, None, Ctx::Read);
                 self.take_origins();
                 self.err(&method.1, format!("`Result` has no method `{}`", method.0))
-                    .help("use `.or(default)`, `.unwrap()`, `.expect(message)`, `.isOk()`, `.isErr()`, or `match`");
+                    .help("use `.or(default)`, `.unwrap()`, `.expect(message)`, `.isOk()`, `.isErr()`, or `match`; a trait can give it more (`impl MyTrait for Result<i32, string> { ... }`)");
                 self.check_args_read(args);
                 unknown()
             }
@@ -11356,6 +11713,47 @@ impl Checker {
 
     /// Checks a call of a value of function type `ft`. `recv_origins` are the borrows
     /// made for `this`; they last for the call like those of the arguments.
+    /// The argument `a` is for a parameter with `'static`: what it borrows must
+    /// live for the whole program.
+    fn check_static(&mut self, a: &Spanned<Expr>, p: Ty, origins: &[Origin], what: &str) {
+        if !carries_borrow(p.base) {
+            return;
+        }
+        let mut all = self.carried(a);
+        // (Of a value only lent, it matters what is in it.)
+        if !p.is_ref() || matches!(p.base, Type::Str | Type::Slice(_) | Type::Borrow(_) | Type::Ref(_)) {
+            all.extend(origins.iter().cloned());
+        }
+        let closure = matches!(p.base, Type::Closure(_));
+        let thing = if closure { "this closure" } else { "this value" };
+        let msg = format!("{thing} may borrow only what lives for the whole program (`'static`), because {what} may keep it longer than this function runs");
+        let keeps = matches!(p.base, Type::Closure(id) if crate::types::closure(id).captures.iter().all(|c| c.mode == crate::types::Capture::Value));
+        let help = if closure && keeps {
+            "the closure owns its variables, but one of them only borrows; copy the text into a `String` first (`s := own String::from(text);`)"
+        } else if closure {
+            "write `move` in front of the lambda, so that it takes over the variables it uses (`move void fn() => { ... }`)"
+        } else {
+            "give away a value that owns its data (a `String` instead of a `string`), or borrow a `static`"
+        };
+        for o in all {
+            let (label, at) = match o {
+                Origin::Local { target, .. } if self.vars[target].global == Some(GlobalKind::Static) => continue,
+                Origin::Local { target, .. } if self.vars[target].global == Some(GlobalKind::Const) => continue,
+                Origin::Local { reborrow: true, .. } => continue,
+                Origin::Local { target, span, .. } => (format!("it borrows `{}`, which ends sooner", self.vars[target].name), Some(span)),
+                Origin::Param(_) => ("it borrows what the caller lent to this function".to_string(), None),
+                Origin::Temp(at) => ("it borrows a value that ends with this statement".to_string(), Some(at)),
+            };
+            let e = self.err(&a.1, msg);
+            e.label(label);
+            if let Some(at) = at.filter(|at| *at != a.1) {
+                e.note(at, "borrowed here");
+            }
+            e.help(help);
+            return;
+        }
+    }
+
     fn call_with(
         &mut self,
         ft: Ty,
@@ -11368,6 +11766,7 @@ impl Checker {
         let callee_carried = self.callee_carried.take().unwrap_or_default();
         let tie = self.call_key.take().and_then(|k| self.ties.get(&k).cloned());
         let call_recv = self.call_recv.remove(&(span.start, span.end));
+        let statics = self.static_args.remove(&(span.start, span.end));
         let deref_recv = self.deref_recv.remove(&(span.start, span.end));
         // Values lent for changing that may keep what the other arguments borrow:
         // the type, the variables they are in, the index of the argument.
@@ -11440,6 +11839,9 @@ impl Checker {
         let mut stored: Vec<Origin> = Vec::new();
         for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
             let origins = self.check_arg(a, *p, &what);
+            if let Some((_, what)) = statics.as_ref().filter(|s| s.0.get(i) == Some(&true)) {
+                self.check_static(a, *p, &origins, what);
+            }
             if p.reference == RefKind::Mut && carries_borrow(p.base) && self.callable(p.base).is_none() {
                 changed.push((p.base, self.changed_roots(a, &origins), Some(i)));
                 if self.behind_ref(&strip_marker(a).0) {
@@ -11886,6 +12288,9 @@ impl Checker {
                 self.err(span, format!("`{name}` cannot be a `const`: a `{t}` changes while the program runs"))
                     .label("every use of a `const` would get its own new copy")
                     .help(format!("declare it as `static {t} {name} = ...;`: a `static` exists once and its methods change it safely"));
+            }
+            if g.kind == GlobalKind::Static && !crate::types::implements(ty.base, crate::types::SYNC) {
+                self.lacks_auto_err(ty.base, crate::types::SYNC, span, format!("the `static` `{name}` needs"));
             }
             if g.value.is_none() && g.bad.is_none() {
                 let t = g.ty.as_ref().map(|t| t.0.to_string()).unwrap_or("T".to_string());

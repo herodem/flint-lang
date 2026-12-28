@@ -524,6 +524,11 @@ impl Loader<'_> {
             (self.root.clone(), &segs[..], String::new())
         };
         if let Some(m) = rest.first().filter(|m| is_std && matches!(**m, "heap" | "alloc") && NO_HEAP.load(std::sync::atomic::Ordering::Relaxed)) {
+            if u.is_pub {
+                // A module that passes on something with the heap (`std::sync` and `Arc`)
+                // has the rest without it.
+                return;
+            }
             let why = if NO_STD.load(std::sync::atomic::Ordering::Relaxed) { "a `#![noStd]` program has no heap" } else { "the heap is turned off (`--no-heap`)" };
             let mut d = Diag::new(whole, format!("{why}, so `std::{m}` cannot be used"));
             d.label("needs the heap");
@@ -936,6 +941,7 @@ impl Loader<'_> {
                 by_module: &self.by_module,
                 ret_mut: Vec::new(),
                 lifetimes: HashMap::new(),
+                stand_ins: HashMap::new(),
             };
             let mut p = self.mods[i].program.take().unwrap();
             r.program(&mut p);
@@ -1035,6 +1041,7 @@ impl Loader<'_> {
         if !self.errors.is_empty() {
             return Err(std::mem::take(&mut self.errors));
         }
+        crate::trait_defaults::apply(&mut out);
         // `#[trackCaller]` on a method of a trait holds for every impl of it (as in Rust).
         let tracked: HashSet<(String, String)> = out.traits.iter().flat_map(|t| t.methods.iter().filter(|m| m.func.track_caller).map(|m| (t.name.0.clone(), m.func.name.0.clone()))).collect();
         for imp in &mut out.impls {
@@ -1363,6 +1370,9 @@ struct Renamer<'a> {
     ret_mut: Vec<bool>,
     /// Lifetimes taken off the types (`'a string`), by the place of the type.
     lifetimes: HashMap<(usize, usize), Spanned<String>>,
+    /// In the plain declaration of `trait Add<T = List<Self>>`: the type a
+    /// parameter stands for, by the name the parameter gets there.
+    stand_ins: HashMap<String, TypeExpr>,
 }
 
 impl Renamer<'_> {
@@ -1452,16 +1462,20 @@ impl Renamer<'_> {
             if let Some(l) = self.local(first) {
                 c.param.0 = format!("{l}{rest}");
             }
-            for t in &mut c.traits {
+            for t in c.traits.iter_mut().filter(|t| t.0 != crate::types::STATIC) {
                 self.name(&mut t.0, &t.1);
             }
             for args in &mut c.trait_args {
                 args.iter_mut().for_each(|a| self.ty(a));
             }
+            for (_, t) in c.assoc.iter_mut().flatten() {
+                self.ty(t);
+            }
         }
     }
 
     fn program(&mut self, p: &mut Program) {
+        let mut plain_traits: Vec<TraitDecl> = Vec::new();
         for a in &mut p.aliases {
             self.decl(&mut a.name.0);
             self.ty(&mut a.target);
@@ -1490,18 +1504,65 @@ impl Renamer<'_> {
             }
             self.pop();
         }
-        for t in &mut p.traits {
+        // `trait Equatable<T = Self>`: one declaration with the defaults in the
+        // place of the parameters and one with the parameters (see trait_defaults.rs).
+        let all_default = |t: &TraitDecl| !t.generics.is_empty() && t.generics.iter().all(|g| g.default.is_some());
+        let plain: Vec<TraitDecl> = p.traits.iter().filter(|t| all_default(t)).cloned().collect();
+        let errors = self.errors.len();
+        for mut t in plain {
             self.decl(&mut t.name.0);
             for s in &mut t.supers {
                 self.name(&mut s.0, &s.1);
             }
             self.push();
+            for g in std::mem::take(&mut t.generics) {
+                let Some(mut d) = g.default else { continue };
+                self.ty(&mut d);
+                let name = match d.0 {
+                    TypeExpr::Named { name, .. } => name,
+                    other => {
+                        let name = format!("{}{}", g.name.0, crate::types::TRAIT_MARK);
+                        self.stand_ins.insert(name.clone(), other);
+                        name
+                    }
+                };
+                if let Some(s) = self.scopes.last_mut() {
+                    s.insert(g.name.0, name);
+                }
+            }
+            self.wheres(&mut t.assoc_bounds);
+            for m in &mut t.methods {
+                self.func(&mut m.func, false);
+            }
+            self.pop();
+            self.stand_ins.clear();
+            plain_traits.push(t);
+        }
+        // (the other declaration reports them)
+        self.errors.truncate(errors);
+        for t in &mut p.traits {
+            let marked = all_default(t);
+            self.decl(&mut t.name.0);
+            if marked {
+                t.name.0.push(crate::types::TRAIT_MARK);
+            }
+            for s in &mut t.supers {
+                self.name(&mut s.0, &s.1);
+            }
+            self.push();
             self.generics(&mut t.generics);
+            for g in &mut t.generics {
+                if let Some(d) = &mut g.default {
+                    self.ty(d);
+                }
+            }
+            self.wheres(&mut t.assoc_bounds);
             for m in &mut t.methods {
                 self.func(&mut m.func, false);
             }
             self.pop();
         }
+        p.traits.append(&mut plain_traits);
         for imp in &mut p.impls {
             self.push();
             self.generics(&mut imp.generics);
@@ -1613,7 +1674,16 @@ impl Renamer<'_> {
         }
         let span = t.1.clone();
         match &mut t.0 {
-            TypeExpr::Named { name, .. } => self.name(name, &span),
+            TypeExpr::Named { name, mark, .. } => {
+                self.name(name, &span);
+                if let Some(mut other) = self.stand_ins.get(name).cloned() {
+                    match &mut other {
+                        TypeExpr::Named { mark: m, .. } | TypeExpr::Tuple { mark: m, .. } | TypeExpr::Generic { mark: m, .. } | TypeExpr::Array { mark: m, .. } | TypeExpr::Ptr { mark: m, .. } => *m = *mark,
+                        TypeExpr::Func { .. } | TypeExpr::Lifetime { .. } => {}
+                    }
+                    t.0 = other;
+                }
+            }
             TypeExpr::Tuple { elems, .. } => elems.iter_mut().for_each(|e| self.ty(e)),
             TypeExpr::Generic { name, args, .. } => {
                 self.name(name, &span);

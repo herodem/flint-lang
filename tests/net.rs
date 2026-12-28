@@ -372,7 +372,7 @@ void fn main() {
     c.shutdown(Shutdown::Write).unwrap();
     mut text := own String::new();
     c.readToString(mut text).unwrap();
-    h.join();
+    h.join().unwrap();
     println("{0}", text);
 }
 "#.replace("SocketAddr, TcpL", "Shutdown, TcpL").as_str(),

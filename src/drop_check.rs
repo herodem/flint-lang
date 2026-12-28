@@ -24,7 +24,7 @@ impl Checker {
                     return false;
                 }
                 if crate::types::has_impl(t, DROP) {
-                    return carries_borrow(t) || self.keeps_receiver(t);
+                    return carries_borrow(t);
                 }
                 if crate::types::is_union(id) {
                     return false;

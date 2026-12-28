@@ -189,7 +189,7 @@ impl Gen<'_> {
         let p = if t.is_mem() {
             v.to_string()
         } else {
-            let p = self.alloca(&Ty::Int(64, false), "bits");
+            let p = self.alloca(&Ty::Int(64, super::Sg::U), "bits");
             self.emit(&format!("store i64 0, ptr {p}"));
             self.store(&p, v, t);
             p
@@ -201,7 +201,7 @@ impl Gen<'_> {
 
     /// The integer of an atomic instruction as a value of type `t`.
     fn from_bits(&mut self, r: &str, it: &str, t: &Ty) -> String {
-        let p = self.alloca(&Ty::Int(64, false), "bits");
+        let p = self.alloca(&Ty::Int(64, super::Sg::U), "bits");
         self.emit(&format!("store {it} {r}, ptr {p}"));
         if t.is_mem() {
             let c = self.alloca(t, "atomic");

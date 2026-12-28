@@ -1,0 +1,116 @@
+// std::heap::arc – one value with several owners, also in several threads (like
+// Rust's `Arc`). Use it as `std::sync::Arc`:
+//
+//     use std::sync::{Arc, Mutex};
+//     use std::thread;
+//
+//     total := own Arc::new(own Mutex::new(0));
+//     mine := own total.copy();                     // another owner of the same value
+//     h := own thread::spawn(move void fn() => { *mine.lock().unwrap() += 1; });
+//     h.join().unwrap();
+//     println("{0}", *total.lock().unwrap());
+//
+// The value ends with its last owner. The owners only read it; what they are to
+// change goes into a `Mutex` or an `Atomic` inside.
+
+use std::alloc;
+use std::mem;
+use std::ptr;
+use std::sync::{Atomic, Ordering};
+
+/// The value on the heap, and how many owners it has.
+struct Shared<T> {
+    Atomic<usize> owners;
+    T value;
+}
+
+/// One of the owners of a value on the heap.
+pub struct Arc<T> {
+    /// Memory from `alloc`; it lives as long as `owners` is not 0.
+    *mut Shared<T> data;
+}
+
+// Every thread with an owner may read the value, and the last one ends it.
+unsafe impl<T> Send for Arc<T> where T : Send, Sync { }
+unsafe impl<T> Sync for Arc<T> where T : Send, Sync { }
+
+impl<T> Arc<T> {
+    /// Moves the value to the heap, with one owner.
+    #[trackCaller]
+    pub own Arc<T> fn new(own T value) {
+        unsafe {
+            p := alloc::alloc<Shared<T>>(1);
+            if (p.isNull()) {
+                panic("out of memory");
+            }
+            ptr::write(p, own Shared<T> { owners = own Atomic::new(1), value = own value });
+            return Arc<T> { data = p };
+        }
+    }
+
+    /// How many owners the value has right now.
+    pub usize fn strongCount(this) {
+        unsafe { return (*this.data).owners.load(Ordering::Acquire); }
+    }
+
+    /// Whether both own the same value (not only an equal one).
+    pub bool fn ptrEq(this, Arc<T> other) {
+        return this.data == other.data;
+    }
+
+    /// The value for changing, when this is its only owner.
+    pub Option<&mut T> fn getMut(mut this) {
+        if (this.strongCount() != 1) {
+            return None;
+        }
+        unsafe { return Some(&mut (*this.data).value); }
+    }
+
+    /// The value itself, when this is its only owner; else the `Arc` comes back in `Err`.
+    pub own Result<T, Arc<T>> fn tryUnwrap(own this) {
+        unsafe {
+            match ((*this.data).owners.compareExchange(1, 0, Ordering::AcqRel)) {
+                Ok(_) => {}
+                Err(_) => { return Err(own this); }
+            }
+            value := own ptr::read(&(*this.data).value);
+            alloc::dealloc(this.data, 1);
+            mem::forget(own this);
+            return Ok(own value);
+        }
+    }
+}
+
+impl<T> Clone for Arc<T> {
+    /// Another owner of the same value; the value itself is not copied.
+    own Arc<T> fn copy(this) {
+        unsafe { (*this.data).owners.fetchAdd(1, Ordering::Relaxed); }
+        return Arc<T> { data = this.data };
+    }
+}
+
+impl<T> Deref for Arc<T> {
+    type Target = T;
+    T fn deref(this) {
+        unsafe { return (*this.data).value; }
+    }
+}
+
+impl<T> Drop for Arc<T> {
+    void fn drop(mut this) {
+        unsafe {
+            if ((*this.data).owners.fetchSub(1, Ordering::AcqRel) != 1) {
+                return;
+            }
+            data := this.data;
+            ptr::dropInPlace(&raw mut (*data).value, 1);
+            alloc::dealloc(data, 1);
+        }
+    }
+}
+
+impl<T> Printable for Arc<T> where T : Printable {
+    void fn write(this, mut Writer out) {
+        unsafe { (*this.data).value.write(mut out); }
+    }
+}

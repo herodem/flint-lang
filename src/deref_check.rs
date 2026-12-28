@@ -117,7 +117,7 @@ impl Checker {
             if let Some(pl) = self.expr_place(&p.0) {
                 let text = expr_text(&p.0).map(|n| format!("change `*{n}`")).unwrap_or("change this value".to_string());
                 if self.check_changeable(pl.root, star, &text) {
-                    self.access(pl.root, Access::Write, star);
+                    self.access_part(pl.root, &pl.part, Access::Write, star);
                 }
             }
         }

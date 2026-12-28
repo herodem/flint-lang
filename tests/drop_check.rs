@@ -117,7 +117,9 @@ fn parts_with_drop() {
         (r#"mut e := E::Two; s := own str(); e = own E::One(Show { t = s });"#, "which ends before `"),
         (r#"mut Option<Show> e = None; s := own str(); e = own Some(Show { t = s });"#, "which ends before `"),
         (r#"mut e := own (Show { t = "x" }, 1); s := own str(); e = own (Show { t = s }, 1);"#, "which ends before `"),
-        (r#"mut l := own Show { t = "x" }; s := own str(); l.t = s; f := move void fn() => { println("{0}", l.t); }; f();"#, ""),
+        (r#"mut l := own Show { t = "x" }; s := own str(); l.t = s; f := move void fn() => { println("{0}", l.t); }; f();"#, "which ends before `"),
+        // (`move` copies only the text `l.t`, like Rust 2021; here the closure takes all of `l`.)
+        (r#"mut l := own Show { t = "x" }; s := own str(); l.t = s; f := void fn() => { drop(own l); }; f();"#, ""),
         (r#"s := own str(); l := own Show { t = s }; f := move void fn() => { println("{0}", l.t); }; f();"#, ""),
     ]);
 }
@@ -137,9 +139,9 @@ fn source_stays_borrowed() {
 #[test]
 fn mutex_guard() {
     cases(&[
-        (r#"mutex0 := own Mutex::new(1); mut g := own mutex0.lock(); m := own Mutex::new(2); g = own m.lock();"#, "which ends before `"),
-        (r#"m := own Mutex::new(own str()); g := own m.lock(); drop(own m);"#, "cannot give away `m` because it is borrowed"),
-        (r#"m := own Mutex::new(1); mut g := own m.lock(); *g += 1; println("{0}", *g);"#, ""),
+        (r#"mutex0 := own Mutex::new(1); mut g := own mutex0.lock().unwrap(); m := own Mutex::new(2); g = own m.lock().unwrap();"#, "which ends before `"),
+        (r#"m := own Mutex::new(own str()); g := own m.lock().unwrap(); drop(own m);"#, "cannot give away `m` because it is borrowed"),
+        (r#"m := own Mutex::new(1); mut g := own m.lock().unwrap(); *g += 1; println("{0}", *g);"#, ""),
     ]);
 }
 

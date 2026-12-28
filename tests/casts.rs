@@ -262,3 +262,44 @@ fn mixed_number_error_suggests_cast() {
         &["expected `i32`, found `f64`", "`(i32)value`"],
     );
 }
+
+/// `1e9`, `2.5e3`, `1e-3`: an exponent makes the number a float, like in Rust.
+#[test]
+fn float_literals_with_an_exponent() {
+    let src = r#"
+f64 fn f() { return 1e9; }
+void fn main() {
+    println("{0} {1} {2}", f(), 2.5e3, 1e-3);
+    println("{0} {1} {2} {3}", 1E3, 1e+2, 1_0e0_2, 2.5e0_1);
+    f32 a = 1e3;
+    println("{0} {1} {2}", a, -1e2, 1e-9 * 1e9);
+    println("{0} {1}", (i32)1e9, (u8)1e9);
+    println("{0} {1}", 0x1e9, 0x1e+3);
+    e9 := 4;
+    println("{0}", 1+e9);
+    t := ((1, 2), 3);
+    println("{0} {1}", t.0.1, t.1);
+    foreach (i in 1..2) { print("{0} ", i); }
+    println("");
+}
+"#;
+    let out = run_ok(src);
+    assert_eq!(out, "1000000000 2500 0.001\n1000 100 1000 25\n1000 -100 1\n1000000000 255\n489 33\n5\n2 3\n1 2 \n");
+}
+
+#[test]
+fn float_literals_with_an_exponent_are_never_integers() {
+    check_err("void fn main() { i32 x = 1e9; }", &["expected `i32`, found `f64`", "`(i32)value`"]);
+    check_err("void fn main() { i32[2] a = [1, 2]; b := a[1e0]; }", &["an index must be `usize`"]);
+    check_err("void fn main() { t := (1, 2); x := t.0e3; }", &["has no element `0e3`"]);
+    for bad in ["1e", "1e+"] {
+        check_err(&format!("void fn main() {{ f64 x = {bad}; }}"), &["not valid here"]);
+    }
+}
+
+#[test]
+fn float_literals_must_fit() {
+    check_err("void fn main() { f64 x = 1e400; }", &["literal `1e400` does not fit into `f64`"]);
+    check_err("void fn main() { f32 x = -1e39; }", &["literal `1e39` does not fit into `f32`"]);
+    check_err("void fn main() { x := (f32)1e39; }", &["literal `1e39` does not fit into `f32`"]);
+}

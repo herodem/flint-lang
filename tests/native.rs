@@ -77,15 +77,15 @@ fn modules_and_incremental_rebuild() {
     ]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync;"), "{out}");
+    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.heap.arc, std.time;"), "{out}");
     assert_eq!(run(&dir).1, "main\nhello\n");
 
     // Nothing changed: nothing is compiled again.
-    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync"));
+    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.heap.arc, std.time"));
 
     // Only the body of `greet` changed: only `greet` is compiled again.
     std::fs::write(dir.join("greet.fl"), "pub void fn hello() { println(\"hi\"); }\n").unwrap();
-    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync"));
+    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.heap.arc, std.time"));
     assert_eq!(run(&dir).1, "main\nhi\n");
 
     // The interface of `greet` changed: `main`, which uses it, is compiled too.
@@ -567,7 +567,7 @@ fn shared_code_is_in_comdat_groups() {
         let ir = std::fs::read_to_string(dir.join("build").join(m)).unwrap();
         for line in ir.lines().filter(|l| l.starts_with("define linkonce_odr ")) {
             seen += 1;
-            assert!(line.ends_with(" comdat {"), "{line}");
+            assert!(line.ends_with(" comdat {") || line.contains(" comdat personality "), "{line}");
             let sym = &line[line.find("@\"").unwrap() + 1..];
             let sym = &sym[..sym[1..].find('"').unwrap() + 2];
             assert!(ir.contains(&format!("${sym} = comdat any")), "{sym}");
@@ -1221,13 +1221,13 @@ fn std_thread_spawn_and_join() {
         void fn hello() { println(\"hello from a thread\"); }\n\
         void fn main() {\n\
             h := own thread::spawn(hello);\n\
-            h.join();\n\
+            h.join().unwrap();\n\
             mut i32 n = 0;\n\
             while (n < 3) {\n\
                 a := own thread::spawn(worker);\n\
                 b := own thread::spawn(worker);\n\
-                a.join();\n\
-                b.join();\n\
+                a.join().unwrap();\n\
+                b.join().unwrap();\n\
                 n++;\n\
             }\n\
             println(\"{0}\", HITS.load(Ordering::SeqCst));\n\

@@ -2433,7 +2433,7 @@ fn root(e: &Spanned<Expr>) -> Option<&str> {
     match &e.0 {
         Expr::Var(n) => Some(n),
         Expr::MutRef(p) => Some(&p.root.0),
-        Expr::Field { base: x, .. } | Expr::Index { base: x, .. } | Expr::Slice { base: x, .. } | Expr::Deref(x) | Expr::MutOf(x) | Expr::AddrOf { inner: x, .. } => root(x),
+        Expr::Field { base: x, .. } | Expr::Index { base: x, .. } | Expr::Slice { base: x, .. } | Expr::Deref(x) | Expr::MutOf(x) | Expr::Try(x) | Expr::AddrOf { inner: x, .. } => root(x),
         // `mut b.getMut()`, `b.add(1).add(2)`: the value behind.
         Expr::MethodCall { recv, path: false, .. } => root(recv),
         _ => None,

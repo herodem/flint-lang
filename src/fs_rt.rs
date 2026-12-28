@@ -108,6 +108,26 @@ fn stat_values(m: &std::fs::Metadata) -> [i128; 4] {
     [kind, m.len() as i128, secs as i128, nanos as i128 + ro]
 }
 
+/// The arguments of the program that runs in the interpreter, its file first.
+pub static PROGRAM_ARGS: std::sync::Mutex<Vec<std::ffi::OsString>> = std::sync::Mutex::new(Vec::new());
+
+/// Text of the system as UTF-8; what is not Unicode is not valid UTF-8 here either.
+fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+    match s.to_str() {
+        Some(t) => t.as_bytes().to_vec(),
+        None => vec![0xFF],
+    }
+}
+
+/// Puts `bytes` where `p` points if they fit into `cap`; their number.
+fn answer(p: &Value, cap: i128, bytes: &[u8]) -> Value {
+    if bytes.len() as i128 <= cap {
+        let vals: Vec<i128> = bytes.iter().map(|x| *x as i128).collect();
+        write_values(p, &vals, Type::U8);
+    }
+    int(bytes.len() as i64, Type::I64)
+}
+
 /// Seconds and nanoseconds since 1970-01-01 (also before it).
 fn time_parts(t: std::time::SystemTime) -> (i64, i64) {
     match t.duration_since(std::time::UNIX_EPOCH) {
@@ -340,6 +360,43 @@ impl Interpreter<'_> {
                 let vals: Vec<i128> = b.iter().map(|x| *x as i128).collect();
                 write_values(&args[1], &vals, Type::U8);
                 int(b.len() as i64, Type::I64)
+            }
+            "flint_env_arg" => {
+                let list = PROGRAM_ARGS.lock().map(|a| a.clone()).unwrap_or_default();
+                match list.get(num(&args[0]) as usize) {
+                    Some(a) => answer(&args[1], num(&args[2]), &os_bytes(a)),
+                    None => int(-1, Type::I64),
+                }
+            }
+            "flint_env_var" => {
+                let name = read_bytes(&args[0], num(&args[1]) as usize).unwrap_or_default();
+                match std::env::var_os(String::from_utf8_lossy(&name).as_ref()) {
+                    Some(v) => answer(&args[2], num(&args[3]), &os_bytes(&v)),
+                    None => int(-1, Type::I64),
+                }
+            }
+            "flint_env_all" => {
+                let mut all = Vec::new();
+                for (k, v) in std::env::vars_os() {
+                    all.extend(os_bytes(&k));
+                    all.push(b'=');
+                    all.extend(os_bytes(&v));
+                    all.push(0);
+                }
+                answer(&args[0], num(&args[1]), &all)
+            }
+            "flint_env_set" | "flint_env_remove" => {
+                let text = |p: usize| String::from_utf8_lossy(&read_bytes(&args[p], num(&args[p + 1]) as usize).unwrap_or_default()).to_string();
+                // SAFETY: the interpreter runs the program in one thread, and nothing else
+                // of `flint` reads the environment while a program runs.
+                unsafe {
+                    if name == "flint_env_set" {
+                        std::env::set_var(text(0), text(2));
+                    } else {
+                        std::env::remove_var(text(0));
+                    }
+                }
+                int(0, Type::I32)
             }
             _ => return net_rt::net_fn(name, args),
         })

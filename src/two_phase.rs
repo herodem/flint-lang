@@ -28,6 +28,13 @@ impl Checker {
     /// receiver (loans with the numbers `reserved`) are for changing from here on, so
     /// no argument may keep a borrow of it (`v.add(v)`).
     pub(super) fn activate(&mut self, reserved: std::ops::Range<usize>, origins: &[Origin]) {
+        // The place of the receiver itself is the last one. The others are what a borrow
+        // it goes through borrows: an argument may use another part of that borrow
+        // (`r.a.add(r.b)`), and anything else could not get to them at all.
+        let place = match origins.last() {
+            Some(Origin::Local { target, part, .. }) => Some((*target, part.clone())),
+            _ => None,
+        };
         let mutable: HashSet<usize> = origins
             .iter()
             .filter_map(|o| match o {
@@ -38,10 +45,11 @@ impl Checker {
         for l in self.loans.iter_mut().filter(|l| reserved.contains(&l.id)) {
             l.mutable = mutable.contains(&l.target);
         }
-        let kept: Option<Loan> = self.loans.iter().find(|l| l.id >= reserved.end && l.holder.is_none() && mutable.contains(&l.target)).cloned();
+        let Some((target, part)) = place else { return };
+        let kept: Option<Loan> = self.loans.iter().find(|l| l.id >= reserved.end && l.holder.is_none() && l.target == target && parts_meet(&l.part, &part)).cloned();
         let Some(l) = kept else { return };
         let recv = self.loans.iter().find(|r| reserved.contains(&r.id) && r.target == l.target).map(|r| r.span.clone());
-        let name = self.vars[l.target].name.clone();
+        let name = part_text(&self.vars[l.target].name, &l.part);
         let e = self.err(&l.span, format!("cannot lend `{name}` because it is lent for changing"));
         e.label(format!("the method still uses this borrow of `{name}`"));
         if let Some(r) = recv {

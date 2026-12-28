@@ -59,7 +59,7 @@ What you can find in the language:
   a new value of a move type also shows that it gets an owner (`p := own Player { ... }`)
 - structs, enums with data, tuples, `match`, `Option` / `Result` with `try`
 - generics and traits (operator traits, `Deref`, indexers `impl Index<K>`), modules with `use` / `pub`
-- a standard library (`std::heap`, `std::sync` with `Atomic`, `Mutex`, `OnceLock`, threads, files, TCP/UDP sockets, `std::math`, …)
+- a standard library (`std::heap`, `std::sync` with `Atomic`, `Mutex`, `OnceLock`, `Arc`, threads and channels, files, TCP/UDP sockets, `std::math`, …)
 - raw pointers and `unsafe`, calling C (`extern "C"`, `use c "file.h"`), inline `asm`
 - `#![noStd]` programs for bare-metal targets
 
@@ -100,6 +100,7 @@ The compiler is then `target/release/flint` (`flint.exe` on Windows).
 ```
 flint run main.fl            # check, compile to a native program (via clang) and run it
 flint run --interp main.fl   # run it in the interpreter instead
+flint run main.fl -- a b     # arguments for the program (std::env::args)
 flint build main.fl          # only compile; only changed modules are compiled again (cache in build/)
 flint build --release        # optimized build
 flint check main.fl          # only check for errors
@@ -119,7 +120,7 @@ The [examples](examples) folder has a small program for each part of the languag
 | [results.fl](examples/results.fl) | error handling with `Result` and `try` |
 | [enums.fl](examples/enums.fl), [generics.fl](examples/generics.fl) | enums with data, generics and traits |
 | [modules](examples/modules) | a program made of several files |
-| [threads.fl](examples/threads.fl), [sync.fl](examples/sync.fl) | threads, `Mutex`, `Atomic` |
+| [threads.fl](examples/threads.fl), [sync.fl](examples/sync.fl) | threads, channels, `Arc`, `Mutex`, `Atomic` |
 | [c_import](examples/c_import), [native_c](examples/native_c) | calling C code |
 | [esp32_blink](examples/esp32_blink) | bare-metal LED blink on ESP32 / ESP32-C3, no SDK |
 

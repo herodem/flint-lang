@@ -1,0 +1,66 @@
+// std::panic – a panic and how to stop it (like Rust's `std::panic`).
+//
+// A panic (`panic("...")`, a wrong index, `unwrap()` of an `Err`...) writes its
+// message and leaves the running functions. Every one of them cleans up its values
+// on the way (`Drop`). It ends the thread; in the main thread it ends the program.
+// `catchUnwind` stops it earlier:
+//
+//     use std::panic;
+//
+//     r := own panic::catchUnwind(i32 fn() => { return parts[7]; });
+//     match (r) {
+//         Ok(n) => { println("{0}", n); }
+//         Err(e) => { println("it failed: {0}", e.message()); }
+//     }
+//
+// It is meant for borders (a thread, a server that goes on after a bad request),
+// not for ordinary errors: those are a `Result`.
+
+use std::ptr;
+
+/// What is left of a panic: its message.
+pub struct PanicError {
+    String text;
+}
+
+impl PanicError {
+    /// The message of the panic, e.g. the text given to `panic("...")`.
+    pub string fn message(this) { return this.text.asStr(); }
+}
+
+impl Printable for PanicError {
+    void fn write(this, mut Writer out) { out.write(this.text.asStr()); }
+}
+
+/// Calls `f(data)` and says whether it panicked; then the message of the panic is
+/// added to `message`. What `catchUnwind` is written with; for code that has to
+/// catch a panic without a closure. Only inside `unsafe`: `data` must be what `f` expects.
+pub unsafe extern bool fn tryCall(void fn(*mut void) f, *mut void data, mut String message);
+
+/// What `catchUnwind` gives to `tryCall`: the closure, and its result once there is one.
+struct Call<T, F> {
+    Option<F> f;
+    Option<T> result;
+}
+
+/// Calls the closure. `Ok` holds its result; when it panics, `Err` holds the
+/// message (it was already written to stderr).
+pub own Result<T, PanicError> fn catchUnwind<T, F>(own F f) where F : own T FnOnce() {
+    mut call := own Call<T, F> { f = Some(own f), result = None };
+    mut message := own String::new();
+    void fn(*mut void) run = void fn(*mut void data) => {
+        unsafe {
+            c := (*mut Call<T, F>)data;
+            f := own ptr::read(&(*c).f).unwrap();
+            ptr::write(&mut (*c).f, None);
+            ptr::write(&mut (*c).result, own Some(own f()));
+        }
+    };
+    unsafe {
+        if (tryCall(run, (*mut void)&mut call, mut message)) {
+            return Err(PanicError { text = own message });
+        }
+    }
+    result := own call.result;
+    return Ok(own result.unwrap());
+}

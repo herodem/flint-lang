@@ -189,19 +189,17 @@ impl<T, usize N> Printable for List<T, N> where T : Printable {
 }
 
 impl<T, usize N> Equatable for List<T, N> where T : Equatable {
-    bool fn equals(this, List<T, N> other) {
-        a := this.slice();
-        b := other.slice();
-        if (a.len != b.len) {
-            return false;
-        }
-        foreach (i in 0..<a.len) {
-            if (a[i] != b[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
+    bool fn equals(this, List<T, N> other) { return this.slice() == other.slice(); }
+}
+
+/// `list == slice`, also `list == [1, 2]`: an array is lent as a slice.
+impl<T, usize N> Equatable<T[]> for List<T, N> where T : Equatable {
+    bool fn equals(this, T[] other) { return this.slice() == other; }
+}
+
+/// `slice == list`, also `array == list`.
+impl<T, usize N> Equatable<List<T, N>> for T[] where T : Equatable {
+    bool fn equals(this, List<T, N> other) { return this == other.slice(); }
 }
 
 /// A set of variants of an enum without data, stored as the bits of one

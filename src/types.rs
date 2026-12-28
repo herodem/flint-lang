@@ -331,7 +331,10 @@ pub enum Capture {
 
 #[derive(Debug, Clone)]
 pub struct Captured {
+    /// As it is written (`p.pos`).
     pub name: String,
+    /// Its name in the body of the lambda.
+    pub key: String,
     pub ty: Ty,
     pub mode: Capture,
 }
@@ -1055,6 +1058,13 @@ pub fn match_type(pat: Type, t: Type, params: &[GArg]) -> Option<Vec<GArg>> {
     found.into_iter().collect()
 }
 
+/// `match_type` of several types at once.
+pub fn match_types(pats: &[Type], ts: &[Type], params: &[GArg]) -> Option<Vec<GArg>> {
+    let mut found = vec![None; params.len()];
+    let ok = pats.len() == ts.len() && pats.iter().zip(ts).all(|(p, t)| match_into(*p, *t, params, &mut found));
+    if ok { found.into_iter().collect() } else { None }
+}
+
 fn match_into(pat: Type, t: Type, params: &[GArg], found: &mut Vec<Option<GArg>>) -> bool {
     let bind = |p: GArg, v: GArg, found: &mut Vec<Option<GArg>>| {
         params.iter().position(|x| *x == p).map(|i| match found[i] {
@@ -1227,10 +1237,11 @@ fn mentions_through(t: Type, p: usize, found: &[(GArg, GArg)]) -> bool {
 }
 
 /// The built-in types an `impl Trait for ...` may name.
-pub const IMPL_BUILTINS: [Type; 18] = [
+pub const IMPL_BUILTINS: [Type; 19] = [
     Type::I8, Type::I16, Type::I32, Type::I64, Type::I128, Type::Isize,
     Type::U8, Type::U16, Type::U32, Type::U64, Type::U128, Type::Usize,
     Type::F32, Type::F64, Type::Bool, Type::Char, Type::Str, Type::Writer,
+    Type::Void,
 ];
 
 /// The key of a struct or an enum (its template) in tables of methods and impls.
@@ -1279,7 +1290,7 @@ pub fn keys_and_args(t: Type) -> Vec<(usize, Vec<GArg>)> {
     if let Type::Slice(id) = t {
         v.push((SLICES_KEY, vec![GArg::Type(slice_elem(id))]));
     }
-    if let Type::Tuple(_) = t {
+    if let Type::Tuple(_) | Type::Result(_) = t {
         let entries = TUPLE_TARGETS.with(|x| x.borrow().clone());
         v.extend(entries.iter().enumerate().filter_map(|(i, (pat, ps))| Some((TUPLE_KEY + i, match_type(*pat, t, ps)?))));
     }
@@ -1299,6 +1310,7 @@ pub fn params_in(t: Type, types: &mut Vec<String>, lens: &mut Vec<String>) {
     let args = match t {
         Type::Param(p) => return types.push(param_name(p)),
         Type::Tuple(id) => tuple_elems(id).into_iter().map(GArg::Type).collect(),
+        Type::Result(id) => vec![GArg::Type(result_types(id).0), GArg::Type(result_types(id).1)],
         Type::Slice(id) => vec![GArg::Type(slice_elem(id))],
         Type::Borrow(id) => vec![GArg::Type(borrow_info(id).0)],
         Type::Ref(id) => vec![GArg::Type(ref_info(id).0)],
@@ -1331,9 +1343,110 @@ pub fn mentions_param(t: Type, p: usize) -> bool {
     }
 }
 
+/// Whether the parameter `p` (of a type or a number) occurs in `t`.
+pub fn mentions_arg(t: Type, p: GArg) -> bool {
+    if GArg::Type(t) == p {
+        return true;
+    }
+    match type_parts(t, t) {
+        Some((parts, _)) => parts.into_iter().any(|a| match a {
+            GArg::Type(x) => mentions_arg(x, p),
+            GArg::Len(_) => a == p,
+        }),
+        None => false,
+    }
+}
+
 /// Whether a blanket `impl<T> tr for T` gives `t` the trait.
 pub fn blanket_applies(t: Type, tr: &str) -> bool {
     !matches!(t, Type::Unknown) && has_rule(BLANKET_KEY, &[GArg::Type(t)], tr)
+}
+
+thread_local! {
+    /// The types whose `Send` (`true`) or `Sync` is being found out.
+    static AUTO_OPEN: RefCell<Vec<(Type, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `where F : 'static`, kept among the traits a type parameter needs.
+pub const STATIC: &str = "'static";
+/// A value of the type may be given to another thread.
+pub const SEND: &str = "std::core::Send";
+/// Several threads may use a value of the type through read-only borrows.
+pub const SYNC: &str = "std::core::Sync";
+
+/// `Send` and `Sync` are not written: a type has them when all its parts do (like in
+/// Rust), unless an `unsafe impl` says it. Gives `t`, the part of it
+/// that lacks what it needs, the part of that one... down to the reason
+/// (each with whether it is `Send` it lacks).
+pub fn lacks_auto(t: Type, tr: &str, seen: &mut Vec<(Type, bool)>) -> Option<Vec<(Type, bool)>> {
+    let send = tr == SEND;
+    let within = |mut inner: Vec<(Type, bool)>| {
+        inner.insert(0, (t, send));
+        inner
+    };
+    if seen.contains(&(t, send)) {
+        return None;
+    }
+    // Behind a borrow: `&T` can be sent when `T` can be shared, `&mut T` like a `T`.
+    let mut behind = |x: Type, mutable: bool| {
+        let need = if send && mutable { SEND } else { SYNC };
+        match x {
+            Type::Slice(id) => lacks_auto(slice_elem(id), need, seen),
+            x => lacks_auto(x, need, seen),
+        }
+        .map(within)
+    };
+    let parts = match t {
+        Type::Ptr(_) => return Some(vec![(t, send)]),
+        Type::Param(p) => return (!param_bounds(p).iter().any(|b| b == tr)).then(|| vec![(t, send)]),
+        Type::Slice(_) => return behind(t, false),
+        Type::Borrow(id) => return behind(borrow_info(id).0, borrow_info(id).1),
+        Type::Ref(id) => return behind(ref_info(id).0, ref_info(id).1),
+        Type::Closure(id) => {
+            return closure(id).captures.iter().find_map(|c| {
+                let read = match c.mode {
+                    Capture::Value => c.ty.reference == RefKind::Shared,
+                    m => m != Capture::Mut && c.ty.reference != RefKind::Mut,
+                };
+                lacks_auto(c.ty.base, if read { SYNC } else { tr }, seen).map(within)
+            });
+        }
+        Type::Array(id) => vec![array_info(id).0],
+        Type::Tuple(id) => tuple_elems(id),
+        Type::Result(id) => <[Type; 2]>::from(result_types(id)).to_vec(),
+        Type::Struct(_) | Type::Enum(_) => {
+            let rules: Vec<Vec<Vec<String>>> = IMPL_RULES.with(|r| r.borrow().iter().filter(|(n, k, _)| n == tr && Some(*k) == type_key(t)).map(|r| r.2.clone()).collect());
+            if let Some(rule) = rules.first() {
+                if has_impl(t, tr) {
+                    return None;
+                }
+                // Which of its arguments lacks what the `impl` asks for.
+                let args = key_and_args(t).map(|k| k.1).unwrap_or_default();
+                let lacking = rule.iter().zip(args).find_map(|(need, a)| match a {
+                    GArg::Type(a) => need.iter().filter(|b| *b == SEND || *b == SYNC).find_map(|b| lacks_auto(a, b, seen)),
+                    GArg::Len(_) => None,
+                });
+                return Some(within(lacking.unwrap_or_default()));
+            }
+            // Threads could change it at the same time.
+            if !send && has_impl(t, "std::core::InnerMut") {
+                return Some(vec![(t, send)]);
+            }
+            match t {
+                Type::Struct(id) => struct_fields(id),
+                Type::Enum(id) => enum_payloads(id),
+                _ => Vec::new(),
+            }
+        }
+        _ => return None,
+    };
+    seen.push((t, send));
+    parts.into_iter().find_map(|x| lacks_auto(x, tr, seen)).map(within)
+}
+
+/// Whether there is an `impl` of `tr` for the type, whatever it asks of the arguments.
+pub fn has_rule_for(t: Type, tr: &str) -> bool {
+    IMPL_RULES.with(|r| r.borrow().iter().any(|(n, k, _)| n == tr && Some(*k) == type_key(t)))
 }
 
 /// Whether an `impl` of `tr` for the type with this key (template) fits the arguments.
@@ -1546,10 +1659,10 @@ pub fn type_expr(t: Type, span: &crate::ast::Span) -> Option<crate::ast::Spanned
     Some((te, span.clone()))
 }
 
-/// Whether `==` / `!=` work on this type (arrays element by element; not slices).
+/// Whether `==` / `!=` work on this type (arrays and slices element by element).
 pub fn equatable(t: Type) -> bool {
     match t {
-        Type::Slice(_) => false,
+        Type::Slice(id) => equatable(slice_elem(id)),
         Type::Ptr(_) => true,
         Type::Array(id) => equatable(array_info(id).0),
         Type::Enum(id) => has_impl(t, "std::core::Equatable") || enum_payloads(id).into_iter().all(equatable),
@@ -1596,7 +1709,34 @@ pub fn builtin_op_trait_args(t: Type, tr: &str) -> Vec<Vec<Type>> {
     vec![vec![t]]
 }
 
+/// Ends the name of the declaration with parameters of a trait whose
+/// parameters all have a default (see trait_defaults.rs).
+pub const TRAIT_MARK: char = '\u{2B9}';
+
+/// `std::core::Equatable` of its declaration with the parameters.
+pub fn plain_trait(tr: &str) -> Option<&str> {
+    tr.strip_suffix(TRAIT_MARK)
+}
+
 pub fn implements(t: Type, tr: &str) -> bool {
+    // `T : Equatable` is `T : Equatable<T>` too.
+    if plain_trait(tr).is_some_and(|plain| implements(t, plain)) {
+        return true;
+    }
+    if tr == STATIC {
+        return !crate::checker::holds_in(t, &mut Vec::new(), &|t| matches!(t, Type::Param(p) if !param_bounds(p).iter().any(|b| b == STATIC)));
+    }
+    if tr == SEND || tr == SYNC {
+        // A type inside itself (`struct Node { Option<Box<Node>> next; }`) decides nothing new.
+        let at = (t, tr == SEND);
+        if AUTO_OPEN.with(|o| o.borrow().contains(&at)) {
+            return true;
+        }
+        AUTO_OPEN.with(|o| o.borrow_mut().push(at));
+        let has = lacks_auto(t, tr, &mut Vec::new()).is_none();
+        AUTO_OPEN.with(|o| o.borrow_mut().pop());
+        return has;
+    }
     if !matches!(t, Type::Unknown) && has_rule(BLANKET_KEY, &[GArg::Type(t)], tr) {
         return true;
     }
@@ -1612,7 +1752,7 @@ pub fn implements(t: Type, tr: &str) -> bool {
         _ if fn_trait(tr).is_some() => callable(t).is_some_and(|(kind, _)| Some(kind) <= fn_trait(tr)),
         Type::Enum(id) if tr == "std::core::Enum" => enum_payloads(id).is_empty(),
         _ if builtin_op_trait(t, tr) => true,
-        _ if (type_key(t).is_some() || matches!(t, Type::Tuple(_))) && has_impl(t, tr) => true,
+        _ if (type_key(t).is_some() || matches!(t, Type::Tuple(_) | Type::Result(_))) && has_impl(t, tr) => true,
         _ => match tr {
             "std::core::Printable" => printable(t),
             "std::core::Equatable" => equatable(t),

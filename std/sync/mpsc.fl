@@ -1,0 +1,259 @@
+// std::sync::mpsc – channels: threads send values, one thread receives them (like
+// Rust's `std::sync::mpsc`: many producers, a single consumer).
+//
+//     use std::sync::mpsc;
+//     use std::thread;
+//
+//     tx, rx := own mpsc::channel<String>();
+//     tx2 := own tx.copy();                         // another sender of the same channel
+//     thread::spawn(move void fn() => { tx.send(own String::from("a")).unwrap(); });
+//     thread::spawn(move void fn() => { tx2.send(own String::from("b")).unwrap(); });
+//     foreach (msg in rx) { println("{0}", msg); }  // ends when all senders are gone
+//
+// A value sent belongs to the receiver. The channel has room for any number of
+// values, so `send` never waits.
+
+use std::heap::List;
+use std::mem;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time;
+use std::time::Duration;
+
+/// The values that wait, in a circle: the oldest one is at `first`.
+struct Queue<T> {
+    List<Option<T>> places;
+    usize first;
+    usize count;
+    usize senders;
+    bool receiver;
+}
+
+impl<T> Queue<T> {
+    void fn push(mut this, own T value) {
+        size := this.places.len();
+        if (this.count == size) {
+            // Full: twice the room, the oldest value first.
+            mut List<Option<T>> bigger = own List::new();
+            for (mut usize i = 0; i < size; i++) {
+                bigger.push(own mem::replace(mut this.places[(this.first + i) % size], None));
+            }
+            bigger.push(own Some(own value));
+            while (bigger.len() < size * 2 || bigger.len() < 4) {
+                bigger.push(None);
+            }
+            this.places = own bigger;
+            this.first = 0;
+        } else {
+            this.places[(this.first + this.count) % size] = own Some(own value);
+        }
+        this.count++;
+    }
+
+    own Option<T> fn pop(mut this) {
+        if (this.count == 0) {
+            return None;
+        }
+        value := own mem::replace(mut this.places[this.first], None);
+        this.first = (this.first + 1) % this.places.len();
+        this.count--;
+        return value;
+    }
+}
+
+struct Channel<T> {
+    Mutex<Queue<T>> queue;
+    /// A value came, or the last sender is gone.
+    Condvar changed;
+}
+
+/// Makes a channel: the sender and the receiver.
+pub own (Sender<T>, Receiver<T>) fn channel<T>() {
+    queue := own Queue<T> { places = own List::new(), first = 0, count = 0, senders = 1, receiver = true };
+    shared := own Arc::new(own Channel<T> { queue = own Mutex::new(own queue), changed = own Condvar::new() });
+    return (Sender<T> { channel = own shared.copy() }, Receiver<T> { channel = own shared, oneThread = own OneThread::new() });
+}
+
+/// Sends values into a channel. Every thread can have its own (`tx.copy()`); the
+/// channel closes when the last one ends.
+pub struct Sender<T> {
+    Arc<Channel<T>> channel;
+}
+
+impl<T> Sender<T> {
+    /// Sends the value; it never waits. When the receiver is gone, the value comes
+    /// back in `Err`.
+    pub own Result<void, SendError<T>> fn send(this, own T value) {
+        {
+            mut q := own this.channel.queue.lock().unwrap();
+            if (!q.receiver) {
+                return Err(SendError<T> { value = own value });
+            }
+            q.push(own value);
+        }
+        this.channel.changed.notifyOne();
+        return Ok();
+    }
+}
+
+impl<T> Clone for Sender<T> {
+    own Sender<T> fn copy(this) {
+        mut q := own this.channel.queue.lock().unwrap();
+        q.senders++;
+        drop(own q);
+        return Sender<T> { channel = own this.channel.copy() };
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    void fn drop(mut this) {
+        mut last := false;
+        {
+            mut q := own this.channel.queue.lock().unwrap();
+            q.senders--;
+            last = q.senders == 0;
+        }
+        if (last) {
+            this.channel.changed.notifyOne();
+        }
+    }
+}
+
+/// Takes no room; a pointer is not `Sync`, so neither is what holds it.
+struct OneThread {
+    (*const u8)[0] none;
+}
+
+unsafe impl Send for OneThread { }
+
+impl OneThread {
+    own OneThread fn new() {
+        (*const u8)[0] none = [];
+        return OneThread { none = none };
+    }
+}
+
+/// Receives the values of a channel, in the order they were sent. There is one; it
+/// can be given to another thread, but not used by two at once.
+pub struct Receiver<T> {
+    Arc<Channel<T>> channel;
+    OneThread oneThread;
+}
+
+impl<T> Receiver<T> {
+    /// The next value; waits for it. `Err` when there is none and all senders are gone.
+    pub own Result<T, RecvError> fn recv(this) {
+        mut q := own this.channel.queue.lock().unwrap();
+        while (true) {
+            match (own q.pop()) {
+                Some(value) => { return Ok(own value); }
+                None => {}
+            }
+            if (q.senders == 0) {
+                return Err(RecvError { });
+            }
+            q = own this.channel.changed.wait(own q).unwrap();
+        }
+        return Err(RecvError { });
+    }
+
+    /// The next value when there is one already; it does not wait.
+    pub own Result<T, TryRecvError> fn tryRecv(this) {
+        mut q := own this.channel.queue.lock().unwrap();
+        match (own q.pop()) {
+            Some(value) => { return Ok(own value); }
+            None => {}
+        }
+        return Err(q.senders == 0 ? TryRecvError::Disconnected : TryRecvError::Empty);
+    }
+
+    /// Like `recv`, but it waits at most for `wait`.
+    pub own Result<T, RecvTimeoutError> fn recvTimeout(this, Duration wait) {
+        end := time::now() + (i64)wait.asMillis();
+        mut q := own this.channel.queue.lock().unwrap();
+        while (true) {
+            match (own q.pop()) {
+                Some(value) => { return Ok(own value); }
+                None => {}
+            }
+            if (q.senders == 0) {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            left := end - time::now();
+            if (left <= 0) {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            next, late := own this.channel.changed.waitTimeout(own q, Duration::fromMillis((u64)left)).unwrap();
+            q = own next;
+        }
+        return Err(RecvTimeoutError::Timeout);
+    }
+}
+
+impl<T> Iterable for Receiver<T> {
+    type Iter = Iter<T>;
+    /// `foreach (x in rx)`: waits for every value, until all senders are gone.
+    own Iter<T> fn iter(this) { return Iter<T> { receiver = this }; }
+}
+
+impl<T> Drop for Receiver<T> {
+    void fn drop(mut this) {
+        // What nobody will receive ends here (after the lock opens: it may have a `Drop`).
+        mut List<Option<T>> rest = own List::new();
+        mut q := own this.channel.queue.lock().unwrap();
+        q.receiver = false;
+        q.count = 0;
+        mem::swap(mut q.places, mut rest);
+        drop(own q);
+    }
+}
+
+/// The values of a channel one by one (see `Receiver`).
+pub struct Iter<T> {
+    'a Receiver<T> receiver;
+}
+
+impl<T> Iterator for Iter<T> {
+    type Item = T;
+    own Option<T> fn next(mut this) {
+        match (own this.receiver.recv()) {
+            Ok(value) => { return Some(own value); }
+            Err(_) => { return None; }
+        }
+    }
+}
+
+/// The receiver is gone; the value that could not be sent is inside.
+pub struct SendError<T> {
+    T value;
+}
+
+impl<T> SendError<T> {
+    pub own T fn intoInner(own this) { return this.value; }
+}
+
+impl<T> Printable for SendError<T> {
+    void fn write(this, mut Writer out) { out.write("sending on a closed channel"); }
+}
+
+/// The channel is empty and all senders are gone.
+pub copy struct RecvError { }
+
+impl Printable for RecvError {
+    void fn write(this, mut Writer out) { out.write("receiving on a closed channel"); }
+}
+
+/// Why `tryRecv()` gave no value.
+pub enum TryRecvError {
+    /// No value yet; one may still come.
+    Empty,
+    /// All senders are gone.
+    Disconnected,
+}
+
+/// Why `recvTimeout()` gave no value.
+pub enum RecvTimeoutError {
+    /// No value came in time; one may still come.
+    Timeout,
+    /// All senders are gone.
+    Disconnected,
+}

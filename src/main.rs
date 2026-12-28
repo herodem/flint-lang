@@ -2,6 +2,7 @@
 
 mod ast;
 mod checker;
+mod capture_parts;
 mod cimport;
 mod defs;
 mod error;
@@ -15,6 +16,7 @@ mod project;
 mod prove;
 mod report;
 mod solver;
+mod trait_defaults;
 mod types;
 
 use std::path::{Path, PathBuf};
@@ -68,6 +70,9 @@ enum Command {
         /// once (more = out of memory; interpreter)
         #[arg(long)]
         heap_limit: Option<u64>,
+        /// Arguments of the program (`std::env::args`), after `--`
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<std::ffi::OsString>,
     },
     /// Compile a program to a native executable (LLVM IR + clang); only
     /// changed modules are compiled again (cache in `build/`)
@@ -163,6 +168,7 @@ fn main() -> ExitCode {
         dirs.into_iter().map(|d| format!("-L{d}")).chain(files).chain(lib.into_iter().map(|l| format!("-l{l}"))).collect()
     };
     // `flint run` without `--interp`: compile and run natively (`Some(release)`).
+    let mut program_args: Vec<std::ffi::OsString> = Vec::new();
     let mut native_run: Option<bool> = None;
     // `flint def` / `flint refs`: (line, column, whether references are wanted).
     let mut query: Option<(usize, usize, bool)> = None;
@@ -184,7 +190,8 @@ fn main() -> ExitCode {
             build_out = Some((output, release, target));
             (file, true, false, None, false)
         }
-        Command::Run { file, interp, include, release, lib, lib_dir, link: files, no_heap, heap_stats, heap_limit } => {
+        Command::Run { file, interp, include, release, lib, lib_dir, link: files, no_heap, heap_stats, heap_limit, args } => {
+            program_args = args;
             set_includes(include);
             link = link_args(lib, lib_dir, files);
             // The heap simulation and a program read from stdin need the interpreter.
@@ -341,6 +348,9 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // (The proofs follow whole variables, so only now.)
+    let program = capture_parts::split(program, &mut info);
+
     if !run && json {
         println!("{}", json_for(&project, focus, &info.warnings, "warning"));
         return ExitCode::SUCCESS;
@@ -367,17 +377,22 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     if let Some(release) = native_run {
-        if let Some(code) = run_native(&project, &program, &info, &real, release, link.clone()) {
+        if let Some(code) = run_native(&project, &program, &info, &real, release, link.clone(), &program_args) {
             return code;
         }
     }
+    if let Ok(mut a) = interp::PROGRAM_ARGS.lock() {
+        *a = std::iter::once(file.clone().into_os_string()).chain(program_args).collect();
+    }
 
-    let handle = std::thread::Builder::new()
-        .stack_size(INTERPRETER_STACK)
-        .spawn(move || interp::run(&program, &info, heap))
-        .expect("failed to start the interpreter thread");
-
-    match handle.join() {
+    let result = std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(INTERPRETER_STACK)
+            .spawn_scoped(s, || interp::run(&program, &info, heap, &|d| report_one(&project, d, "Runtime error")))
+            .expect("failed to start the interpreter thread")
+            .join()
+    });
+    match result {
         // The OS keeps only the low 8 bits of the exit code (Unix); Windows would keep all 32,
         // but Rust's ExitCode can only carry a u8, so the code is truncated everywhere.
         Ok(Ok(code)) => ExitCode::from(code as u8),
@@ -430,7 +445,7 @@ fn build_dir(file: &Path, release: bool, target: Option<&str>) -> PathBuf {
 /// cannot do it (clang or the linker missing or failing, a feature not
 /// supported yet): a note was
 /// printed and the interpreter runs the program instead.
-fn run_native(project: &modules::Project, program: &ast::Program, info: &checker::Info, file: &Path, release: bool, link: Vec<String>) -> Option<ExitCode> {
+fn run_native(project: &modules::Project, program: &ast::Program, info: &checker::Info, file: &Path, release: bool, link: Vec<String>, args: &[std::ffi::OsString]) -> Option<ExitCode> {
     let clang = native::find_clang();
     if std::process::Command::new(&clang).arg("--version").output().is_err() {
         eprintln!("note: clang was not found, so the program runs in the interpreter (install LLVM, set FLINT_CLANG, or use `flint run --interp`)");
@@ -465,7 +480,7 @@ fn run_native(project: &modules::Project, program: &ast::Program, info: &checker
     }
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    match std::process::Command::new(&output).status() {
+    match std::process::Command::new(&output).args(args).status() {
         Ok(st) => match st.code() {
             Some(c) => Some(ExitCode::from(c as u8)),
             None => {
@@ -551,6 +566,11 @@ fn local(project: &modules::Project, file: usize, d: &error::Diag) -> error::Dia
     let end = f.base + f.src.len();
     let fix = |s: &error::Span| s.start.saturating_sub(f.base).min(f.src.len())..s.end.saturating_sub(f.base).min(f.src.len());
     let mut out = d.clone();
+    // (the mark in the name of a trait with a default type, see trait_defaults.rs)
+    let clean = |s: &str| s.replace(types::TRAIT_MARK, "");
+    out.msg = clean(&d.msg);
+    out.label = d.label.as_deref().map(clean);
+    out.help = d.help.as_deref().map(clean);
     out.span = fix(&d.span);
     out.notes = d
         .notes

@@ -4,8 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::borrow_parts::place_root;
 use super::*;
 use crate::types::{Capture, Captured, Closure};
+
+/// A part of a variable (see `borrow_parts`) and the place where it is used.
+type PartUse = (Vec<String>, Span);
 
 /// What the body of a lambda does with a variable from outside.
 #[derive(Clone)]
@@ -14,12 +18,27 @@ pub(super) struct CaptureUse {
     outer: usize,
     /// The first use.
     used: Option<Span>,
-    /// The first place that changes it or lends it for changing.
-    changed: Option<Span>,
-    /// The place that gives it away.
-    moved: Option<Span>,
+    /// The parts that are changed or lent for changing.
+    changed: Vec<PartUse>,
+    /// The parts that are given away.
+    moved: Vec<PartUse>,
+    /// The parts that lambdas inside this one keep: the lambda, which of the things it
+    /// keeps, and the part.
+    inner: Vec<((usize, usize), usize, PartUse)>,
     /// A borrow of it is returned.
     returned: Option<Span>,
+}
+
+impl CaptureUse {
+    fn new(outer: usize) -> Self {
+        CaptureUse { outer, used: None, changed: Vec::new(), moved: Vec::new(), inner: Vec::new(), returned: None }
+    }
+}
+
+/// The name under which a lambda knows the part of `name` it keeps (no variable of the
+/// program can be called that).
+fn part_name(name: &str, part: &[String]) -> String {
+    std::iter::once(name).chain(part.iter().map(String::as_str)).collect::<Vec<_>>().join(".")
 }
 
 /// The variables used in a lambda that it does not declare itself, in the order of
@@ -29,12 +48,28 @@ struct FreeVars {
     scopes: Vec<HashSet<String>>,
     seen: HashSet<String>,
     out: Vec<Spanned<String>>,
+    /// Lambdas around this place, with the one looked at.
+    depth: usize,
+    /// Every place in the lambda itself that starts with such a variable, as long as it
+    /// is written (`p.pos.x`): the variable, where it is written, the place.
+    places: Vec<(String, Span, Spanned<Expr>)>,
+    /// `b.onClick()` with the place `b` (by its number in `places`): `onClick` may be a field.
+    calls: Vec<(usize, Spanned<String>)>,
 }
 
 pub(super) fn free_vars(f: &Func) -> Vec<Spanned<String>> {
+    look_through(f).out
+}
+
+/// Whether `move` only copies a value of type `t`: a borrow for changing is given away.
+fn copied(t: Ty) -> bool {
+    if t.is_ref() { t.reference != RefKind::Mut } else { t.is_copy() }
+}
+
+fn look_through(f: &Func) -> FreeVars {
     let mut v = FreeVars::default();
     v.func(f);
-    v.out
+    v
 }
 
 impl FreeVars {
@@ -51,9 +86,31 @@ impl FreeVars {
     }
 
     fn func(&mut self, f: &Func) {
+        self.depth += 1;
         self.scopes.push(f.params.iter().map(|p| p.name.0.clone()).collect());
         self.block(&f.body);
         self.scopes.pop();
+        self.depth -= 1;
+    }
+
+    /// A place as far as it is written; the indexes in it are looked through too.
+    fn chain(&mut self, e: &Spanned<Expr>) -> bool {
+        let Some((name, at)) = place_root(e) else { return false };
+        self.uses(name, at);
+        if self.depth == 1 && !self.scopes.iter().any(|s| s.contains(name)) {
+            self.places.push((name.to_string(), at.clone(), e.clone()));
+        }
+        let mut e = e;
+        loop {
+            e = match &e.0 {
+                Expr::Index { base, index } => {
+                    self.expr(index);
+                    base
+                }
+                Expr::Field { base: x, .. } | Expr::Deref(x) => x,
+                _ => return true,
+            };
+        }
     }
 
     fn block(&mut self, b: &Block) {
@@ -63,12 +120,7 @@ impl FreeVars {
     }
 
     fn place(&mut self, p: &Place) {
-        self.uses(&p.root.0, &p.root.1);
-        for seg in &p.path {
-            if let Seg::Index(i, _) = seg {
-                self.expr(i);
-            }
-        }
+        self.chain(&p.to_expr());
     }
 
     fn stmt(&mut self, (s, _): &Spanned<Stmt>) {
@@ -150,6 +202,9 @@ impl FreeVars {
     }
 
     fn expr(&mut self, e: &Spanned<Expr>) {
+        if self.chain(e) {
+            return;
+        }
         match &e.0 {
             Expr::Var(n) | Expr::Spread(n) => self.uses(n, &e.1),
             Expr::MutRef(p) | Expr::IncDec { place: p, .. } => self.place(p),
@@ -174,9 +229,15 @@ impl FreeVars {
                 self.expr(value);
                 counts.iter().for_each(|x| self.expr(x));
             }
-            Expr::MethodCall { recv, args, path, .. } => {
+            Expr::MethodCall { recv, args, path, method } => {
                 if !path {
-                    self.expr(recv);
+                    let n = self.places.len();
+                    let place = self.chain(recv);
+                    if !place {
+                        self.expr(recv);
+                    } else if self.places.get(n).is_some_and(|p| p.2 .1 == recv.1) {
+                        self.calls.push((n, method.clone()));
+                    }
                 }
                 args.iter().for_each(|x| self.expr(x));
             }
@@ -198,8 +259,10 @@ impl Checker {
             return unknown();
         }
         // The variables of the function around it, by the order of their first use.
-        let used: Vec<(usize, Spanned<String>)> = free_vars(f)
-            .into_iter()
+        let mut free = look_through(f);
+        let used: Vec<(usize, Spanned<String>)> = free
+            .out
+            .drain(..)
             .filter_map(|n| self.lookup(&n.0).filter(|_| !self.global_ids.contains_key(&n.0)).map(|id| (id, n)))
             .collect();
         if ret.is_ref() && !params.iter().any(|p| p.is_ref()) && used.is_empty() {
@@ -265,14 +328,21 @@ impl Checker {
             // It uses nothing from outside: a plain function.
             return plain(t);
         }
-        self.closure_value(f, whole, t, &used, uses, lends)
+        // `b.onClick()` with a field `onClick` uses only that field, like `(b.onClick)()`.
+        for (n, method) in free.calls {
+            if self.field_calls.contains(&(method.1.start, method.1.end)) {
+                let place = &mut free.places[n].2;
+                *place = field_of(place, &method);
+            }
+        }
+        self.closure_value(f, whole, t, &used, &free.places, uses, lends)
     }
 
     /// Puts the variables from outside into the scope of the lambda's body.
     pub(super) fn enter_captures(&mut self) {
         for (v, state, outer) in std::mem::take(&mut self.outer_captures) {
             let id = self.vars.len();
-            self.captured.insert(id, CaptureUse { outer, used: None, changed: None, moved: None, returned: None });
+            self.captured.insert(id, CaptureUse::new(outer));
             if let Some(s) = self.scopes.last_mut() {
                 s.insert(v.name.clone(), id);
             }
@@ -286,92 +356,198 @@ impl Checker {
     }
 
     /// Notes what the body of a lambda does with a variable from outside.
-    pub(super) fn note_capture(&mut self, id: usize, kind: Access, span: &Span) {
+    pub(super) fn note_capture(&mut self, id: usize, part: &[String], kind: Access, span: &Span) {
         let Some(u) = self.captured.get_mut(&id) else { return };
         u.used.get_or_insert_with(|| span.clone());
         match kind {
             Access::Read | Access::Borrow | Access::Addr => {}
             Access::Write | Access::BorrowMut | Access::AddrMut => {
-                u.changed.get_or_insert_with(|| span.clone());
+                u.changed.push((part.to_vec(), span.clone()));
             }
             Access::Move => {
-                u.moved.get_or_insert_with(|| span.clone());
+                u.moved.push((part.to_vec(), span.clone()));
             }
         }
     }
 
+    /// What a lambda keeps of the variable `id`, like Rust 2021: every part it uses, by
+    /// itself. A part inside another one is kept with it.
+    fn kept_parts(&self, id: usize, by_move: bool, places: &[(String, Span, Spanned<Expr>)], u: &CaptureUse) -> Vec<(Vec<String>, Capture, Ty, Span)> {
+        let name = &self.vars[id].name;
+        let least = if by_move { Capture::Value } else { Capture::Ref };
+        let most = |a: Capture, b: Capture| match (a, b) {
+            (Capture::Value, _) | (_, Capture::Value) => Capture::Value,
+            (Capture::Mut, _) | (_, Capture::Mut) => Capture::Mut,
+            _ => Capture::Ref,
+        };
+        let mut uses: Vec<(Vec<String>, Capture, Span)> = places.iter().filter(|p| p.0 == *name).map(|(_, _, e)| (self.part_of(e), least, e.1.clone())).collect();
+        uses.extend(u.inner.iter().map(|(_, _, (part, at))| (part.clone(), least, at.clone())));
+        uses.extend(u.changed.iter().map(|(part, at)| (part.clone(), most(least, Capture::Mut), at.clone())));
+        uses.extend(u.moved.iter().map(|(part, at)| (part.clone(), Capture::Value, at.clone())));
+        for (part, mode, _) in &mut uses {
+            part.truncate(self.kept_len(id, part, *mode));
+        }
+        let mut order: Vec<usize> = (0..uses.len()).collect();
+        order.sort_by_key(|&i| uses[i].0.len());
+        let mut kept: Vec<(usize, Capture)> = Vec::new();
+        for i in order {
+            match kept.iter_mut().find(|(k, _)| path_prefix(&uses[*k].0, &uses[i].0)) {
+                Some((_, mode)) => *mode = most(*mode, uses[i].1),
+                None => kept.push((i, uses[i].1)),
+            }
+        }
+        kept.sort_by_key(|(i, _)| *i);
+        kept.into_iter()
+            .map(|(i, mode)| {
+                let (part, _, at) = &uses[i];
+                (part.clone(), mode, self.part_types(id, part).last().copied().unwrap_or(self.vars[id].ty), at.clone())
+            })
+            .collect()
+    }
+
+    /// The type after every step of a part of the variable `id`.
+    fn part_types(&self, id: usize, part: &[String]) -> Vec<Ty> {
+        let mut t = self.vars[id].ty;
+        let mut out = Vec::new();
+        for step in part {
+            let next = match step.as_str() {
+                "[]" => None,
+                "*" => t.base.amp().map(|(elem, _)| Ty::value(elem)),
+                f => self.member_of(t.base, &(f.to_string(), 0..0)),
+            };
+            let Some(next) = next else { break };
+            out.push(next);
+            t = next;
+        }
+        out
+    }
+
+    /// The part of the variable `id` as a place.
+    fn kept_place(&self, id: usize, part: &[String]) -> PlaceInfo {
+        let types = self.part_types(id, part);
+        let before = |i: usize| if i == 0 { self.vars[id].ty } else { types[i - 1] };
+        // Every borrow on the way, and whether it is only for reading.
+        let borrows: Vec<bool> = (0..types.len())
+            .filter_map(|i| match before(i).base.amp() {
+                Some((_, w)) if part[i] == "*" => Some(!w),
+                _ => types[i].is_ref().then_some(types[i].reference == RefKind::Shared),
+            })
+            .collect();
+        PlaceInfo { root: id, part: part.to_vec(), ty: types.last().copied().unwrap_or(self.vars[id].ty), via_borrow: !borrows.is_empty(), via_read: borrows.contains(&true), packed: None }
+    }
+
+    /// How many steps of a part a lambda can keep by itself.
+    fn kept_len(&self, id: usize, part: &[String], mode: Capture) -> usize {
+        let var = self.vars[id].ty;
+        let types = self.part_types(id, part);
+        let owned = mode == Capture::Value;
+        if owned && var.is_ref() {
+            return 0; // the borrow itself is given on
+        }
+        let mut n = types.len();
+        let before = |i: usize| if i == 0 { var } else { types[i - 1] };
+        for i in 0..types.len() {
+            let packed = matches!(before(i).base, Type::Struct(s) if crate::types::is_packed(s));
+            if packed || owned && part[i] == "*" {
+                n = i;
+                break;
+            }
+            if owned && types[i].is_ref() {
+                n = i + 1; // the borrow in the field (`'a Player p;`) is given on
+                break;
+            }
+        }
+        if owned && n > 0 && !copied(types[n - 1]) {
+            // Nothing is taken out of a value that cleans itself up.
+            n = (0..n).find(|&i| crate::types::implements(before(i).base, "std::core::Drop")).unwrap_or(n);
+        }
+        while n > 0 && part[n - 1] == "*" {
+            n -= 1;
+        }
+        n
+    }
+
     /// The closure itself: takes or borrows the variables its body uses, as if they
     /// were written where the lambda is.
-    fn closure_value(&mut self, f: &Func, whole: &Span, sig: Type, used: &[(usize, Spanned<String>)], uses: HashMap<usize, CaptureUse>, lends: Option<Span>) -> (Ty, Vec<Origin>) {
+    #[allow(clippy::too_many_arguments)]
+    fn closure_value(&mut self, f: &Func, whole: &Span, sig: Type, used: &[(usize, Spanned<String>)], places: &[(String, Span, Spanned<Expr>)], uses: HashMap<usize, CaptureUse>, lends: Option<Span>) -> (Ty, Vec<Origin>) {
         let by_outer: HashMap<usize, CaptureUse> = uses.into_values().map(|u| (u.outer, u)).collect();
         let mut origins = Vec::new();
         let mut captures = Vec::new();
         let (mut changes, mut gives) = (None, None);
+        let key = (whole.start, whole.end);
         for (id, (name, first)) in used {
             let id = *id;
-            let u = by_outer.get(&id).cloned().unwrap_or(CaptureUse { outer: id, used: None, changed: None, moved: None, returned: None });
-            let at = u.used.clone().unwrap_or(first.clone());
+            let u = by_outer.get(&id).cloned().unwrap_or(CaptureUse::new(id));
+            let first = u.used.clone().unwrap_or(first.clone());
             let ty = self.vars[id].ty;
             if ty.is_unknown() {
                 return unknown();
             }
             if self.vars[id].global.is_some() {
                 // A `const` of the function around it: only its value is read.
-                captures.push(Captured { name: name.clone(), ty, mode: Capture::Ref });
+                captures.push(Captured { name: name.clone(), key: name.clone(), ty, mode: Capture::Ref });
                 continue;
             }
-            if let Some(m) = &u.moved {
-                gives.get_or_insert((m.clone(), name.clone()));
+            if let Some((part, m)) = u.moved.first() {
+                gives.get_or_insert((m.clone(), part_text(name, part)));
             }
-            if let Some(c) = &u.changed {
-                changes.get_or_insert((c.clone(), name.clone()));
+            if let Some((part, c)) = u.changed.first() {
+                changes.get_or_insert((c.clone(), part_text(name, part)));
             }
-            if matches!(self.states[id], VarState::Unset(_) | VarState::MaybeUnset(_) | VarState::Moved(_) | VarState::MaybeMoved(_) | VarState::Dangling(..)) && !self.check_not_moved(id, &at) {
+            if matches!(self.states[id], VarState::Unset(_) | VarState::MaybeUnset(_) | VarState::Moved(_) | VarState::MaybeMoved(_) | VarState::Dangling(..)) && !self.check_not_moved(id, &first) {
                 return unknown();
             }
-            let mode = if f.by_move || u.moved.is_some() {
-                Capture::Value
-            } else if u.changed.is_some() {
-                Capture::Mut
-            } else {
-                Capture::Ref
-            };
-            let mode = if mode == Capture::Value {
-                if ty.reference == RefKind::Mut || matches!(ty.base.amp(), Some((_, true))) {
-                    // A borrow for changing is lent on to the closure.
-                    if ty.is_ref() {
-                        origins.extend(self.root_origins(id, true, &at));
-                    } else {
-                        self.access(id, Access::BorrowMut, &at);
-                        origins.extend(self.origins_of(id));
-                        origins.push(Origin::Local { target: id, mutable: true, span: at.clone(), reborrow: true });
-                    }
-                } else if ty.is_ref() || ty.is_copy() {
-                    self.access(id, Access::Read, &at);
-                    origins.extend(self.origins_of(id));
-                } else {
-                    if !self.check_not_moved(id, &at) {
-                        return unknown();
-                    }
-                    self.access(id, Access::Move, &at);
-                    origins.extend(self.origins_of(id));
-                    self.states[id] = VarState::Moved(at.clone());
-                }
-                Capture::Value
-            } else {
-                origins.extend(self.root_origins(id, mode == Capture::Mut, &at));
-                if carries_borrow(ty.base) {
-                    origins.extend(self.origins_of(id));
-                }
-                mode
-            };
-            // What the closure keeps itself ends with it, so it cannot be lent out.
-            if let (Some(r), Capture::Value, false) = (&u.returned, mode, ty.is_ref()) {
-                self.err(r, format!("a closure cannot return a borrow of `{name}`, which it keeps"))
-                    .label(format!("`{name}` was given away to the closure and ends with it"))
-                    .help("return a new value (`own ... fn(...)`), or let the closure only borrow the variable (without `move`)");
+            let parts = self.kept_parts(id, f.by_move, places, &u);
+            let covers = |part: &[String]| parts.iter().find(|p| path_prefix(&p.0, part)).map(|p| p.0.clone()).unwrap_or_default();
+            for (_, at, e) in places.iter().filter(|p| p.0 == *name) {
+                let part = covers(&self.part_of(e));
+                let at = (at.start, at.end);
+                if part.is_empty() { self.capture_uses.remove(&at) } else { self.capture_uses.insert(at, part) };
             }
-            captures.push(Captured { name: name.clone(), ty, mode });
+            // The lambdas inside take their parts from what this one keeps.
+            for (lambda, i, (part, _)) in &u.inner {
+                let kept = covers(part);
+                self.capture_from.insert((*lambda, *i), (part_name(name, &kept), part[kept.len()..].to_vec()));
+            }
+            for (part, mode, ty, place) in parts {
+                let name = part_text(name, &part);
+                let at = if part.is_empty() { first.clone() } else { place };
+                let i = captures.len();
+                self.capture_from.insert((key, i), (self.vars[id].name.clone(), part.clone()));
+                if let Some(outer) = self.captured.get_mut(&id) {
+                    outer.inner.push((key, i, (part.clone(), at.clone())));
+                }
+                let mode = if mode == Capture::Value {
+                    if copied(ty) {
+                        self.access_part(id, &part, Access::Read, &at);
+                        origins.extend(self.origins_of(id));
+                    } else {
+                        // A value, or a borrow for changing: only one can have it (like Rust).
+                        if !self.check_part_not_moved(id, &part, &at, false) {
+                            return unknown();
+                        }
+                        self.access_part(id, &part, Access::Move, &at);
+                        origins.extend(self.origins_of(id));
+                        self.part_given(id, part.clone(), &at);
+                    }
+                    Capture::Value
+                } else {
+                    let info = self.kept_place(id, &part);
+                    origins.extend(self.root_origins(&info, mode == Capture::Mut, &at));
+                    if carries_borrow(ty.base) {
+                        origins.extend(self.origins_of(id));
+                    }
+                    mode
+                };
+                // What the closure keeps itself ends with it, so it cannot be lent out.
+                if let (Some(r), Capture::Value, false) = (&u.returned, mode, ty.is_ref()) {
+                    self.err(r, format!("a closure cannot return a borrow of `{name}`, which it keeps"))
+                        .label(format!("`{name}` was given away to the closure and ends with it"))
+                        .help("return a new value (`own ... fn(...)`), or let the closure only borrow the variable (without `move`)");
+                }
+                captures.push(Captured { name, key: part_name(&self.vars[id].name, &part), ty, mode });
+            }
         }
         if let (Some(at), Some((c, name))) = (&lends, changes.as_ref().or(gives.as_ref())) {
             self.err(at, "a closure that changes or gives away what it uses cannot return a borrow of it")
@@ -379,7 +555,6 @@ impl Checker {
                 .help("return a new value (`own ... fn(...)`)");
         }
         let kind = if gives.is_some() { 2 } else if changes.is_some() { 1 } else { 0 };
-        let key = (whole.start, whole.end);
         let t = crate::types::intern_closure(key, Closure { sig, captures, kind, lends: lends.is_some() });
         self.closures.insert(key, t);
         self.call_carried.insert(key, origins.clone());

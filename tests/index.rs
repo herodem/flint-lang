@@ -148,11 +148,11 @@ void fn bump(mut Config c, string key) {
 }
 void fn main() {
     {
-        mut g := own CFG.lock();
+        mut g := own CFG.lock().unwrap();
         g.add("a", 1);
         (*g)["a"].value = 2;
     }
-    g := own CFG.lock();
+    g := own CFG.lock().unwrap();
     println("{0}", (*g)["a"].value);
     mut c := own Config { items = own List<Entry>::new() };
     c.add("b", 5);
@@ -254,14 +254,14 @@ fn indexer_through_a_wrapper() {
 use std::sync::Mutex;
 static Mutex<Counts> WORDS = own Mutex::new(own Counts { keys = own List<String>::new(), values = own List<i32>::new() });
 void fn count(string w) {
-    mut g := own WORDS.lock();
+    mut g := own WORDS.lock().unwrap();
     g[w] += 1;
 }
 void fn main() {
     count("x");
     count("y");
     count("x");
-    g := own WORDS.lock();
+    g := own WORDS.lock().unwrap();
     println("{0}", g["x"]);
     println("{0}", g["y"]);
     mut b := own Box::new(own newCounts());
@@ -315,7 +315,7 @@ void fn main() {
     mut b := own Box::new(5);
     inc(mut *b);
     println("{0}", *b);
-    mut g := own N.lock();
+    mut g := own N.lock().unwrap();
     inc(mut *g);
     println("{0}", *g);
     mut bp := own Box::new(own P { hp = 1 });

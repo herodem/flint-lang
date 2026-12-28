@@ -255,12 +255,13 @@ impl Interpreter<'_> {
 
     /// Cleans up the temporaries made since `mark` (the end of a statement).
     pub(super) fn drop_temps(&mut self, mark: usize) -> RResult<()> {
+        let mut r = Ok(());
         while self.temps.len() > mark {
             let s = self.temps.pop().unwrap();
             let v = std::mem::replace(&mut *s.borrow_mut(), Value::Void);
-            self.drop_value(v, &(0..0))?;
+            r = r.and(self.drop_value(v, &(0..0)));
         }
-        Ok(())
+        r
     }
 
     /// Cleans up the values of a scope's variables, the last one first.
@@ -269,17 +270,17 @@ impl Interpreter<'_> {
             return Ok(());
         }
         let propagating = self.propagating.take();
+        let mut r = Ok(());
         for s in scope.order.into_iter().rev() {
             if !self.needs_drop(&s.borrow()) {
                 continue;
             }
             let v = std::mem::replace(&mut *s.borrow_mut(), Value::Void);
-            if let Err(e) = self.drop_value(v, &(0..0)) {
-                return Err(e);
-            }
+            // (Also the others, when one of them panics.)
+            r = r.and(self.drop_value(v, &(0..0)));
         }
         self.propagating = propagating;
-        Ok(())
+        r
     }
 
     /// Cleans up an owned value: `drop` of structs with `impl Drop` (first the
@@ -289,6 +290,7 @@ impl Interpreter<'_> {
         if !self.needs_drop(&v) {
             return Ok(());
         }
+        let mut result = Ok(());
         match v {
             Value::Struct(name, fields) => {
                 let mut fields = fields;
@@ -301,28 +303,28 @@ impl Interpreter<'_> {
                     let saved = std::mem::take(&mut self.temps);
                     let r = self.call_func(f, Some(this), Vec::new(), span);
                     self.temps = saved;
-                    r?;
+                    result = r.map(|_| ());
                     let Value::Struct(_, fs) = std::mem::replace(&mut *s.borrow_mut(), Value::Void) else {
                         unreachable!("`drop` keeps the struct")
                     };
                     fields = fs;
                 }
                 if self.no_drop.contains(&*name) {
-                    return Ok(());
+                    return result;
                 }
                 for f in fields {
-                    self.drop_value(f, span)?;
+                    result = result.and(self.drop_value(f, span));
                 }
             }
             Value::Tuple(items) | Value::Array(items) | Value::Enum(_, _, items) => {
                 for i in items {
-                    self.drop_value(i, span)?;
+                    result = result.and(self.drop_value(i, span));
                 }
             }
-            Value::Result(_, v) => self.drop_value(*v, span)?,
+            Value::Result(_, v) => result = self.drop_value(*v, span),
             _ => {}
         }
-        Ok(())
+        result
     }
 
     /// `x.copy()`: a value of its own. Heap values get new heap memory.

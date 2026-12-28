@@ -28,6 +28,10 @@ pub struct Box<T> {
     *mut T data;
 }
 
+// A `Box` is the only one that has its pointer: it goes where its value may go.
+unsafe impl<T> Send for Box<T> where T : Send { }
+unsafe impl<T> Sync for Box<T> where T : Sync { }
+
 impl<T> Box<T> {
     /// Moves the value to the heap: `b := own Box::new(own big);`
     #[trackCaller]
@@ -134,6 +138,10 @@ pub struct List<T> {
     usize count;
     usize cap;
 }
+
+// The values belong to the list alone, like in a `Box`.
+unsafe impl<T> Send for List<T> where T : Send { }
+unsafe impl<T> Sync for List<T> where T : Sync { }
 
 impl<T> List<T> {
     /// An empty list (no heap memory until the first value comes).
@@ -298,6 +306,156 @@ impl<T> List<T> {
             unsafe { ptr::dropInPlace(this.data + len, rest); }
         }
     }
+
+    /// Makes room for `more` values after the ones there are.
+    #[trackCaller]
+    void fn roomFor(mut this, usize more) {
+        if (more <= this.cap - this.count) {
+            return;
+        }
+        need := this.count.checkedAdd(more);
+        if (need.isNone()) {
+            panic("out of memory");
+        }
+        // At least twice as much, so that many small additions stay fast.
+        twice := this.cap.saturatingMul(2);
+        want := need.or(0) > twice ? need.or(0) : twice;
+        if (!this.resize(want)) {
+            panic("out of memory");
+        }
+    }
+
+    /// Takes the values of a range out of the list, one by one, and moves the
+    /// rest together (like Rust's `drain`):
+    ///
+    ///     foreach (x in list.drain(0..<2)) { use(own x); }
+    ///
+    /// The list stays lent until the end of the iterator. The whole range is
+    /// removed then, also when the loop stopped earlier. A range outside the
+    /// list stops the program.
+    #[trackCaller]
+    pub own Drain<T> fn drain<R>(mut this, R range) where R : RangeBounds<usize> {
+        len := this.count;
+        mut usize from = 0;
+        match (range.startBound()) {
+            Bound::Included(a) => { from = a; }
+            Bound::Excluded(a) => { from = a + 1; }
+            Bound::Unbounded => { }
+        }
+        mut usize to = len;
+        match (range.endBound()) {
+            Bound::Included(b) => {
+                if (b >= len) {
+                    panic("List::drain: index {0} is out of bounds (length {1})", b, len);
+                }
+                to = b + 1;
+            }
+            Bound::Excluded(b) => { to = b; }
+            Bound::Unbounded => { }
+        }
+        if (from > to || to > len) {
+            panic("List::drain: the range {0}..<{1} is out of the list (length {2})", from, to, len);
+        }
+        // Without its drop the list would keep only what is before the range.
+        this.count = from;
+        return Drain<T> { list = mut this, at = from, to = to, len = len };
+    }
+}
+
+/// The values `List::drain` takes out.
+pub struct Drain<T> {
+    'a mut List<T> list;
+    /// The next value, the end of the range and the length the list had.
+    usize at;
+    usize to;
+    usize len;
+}
+
+impl<T> Iterator for Drain<T> {
+    type Item = T;
+    own Option<T> fn next(mut this) {
+        if (this.at == this.to) {
+            return None;
+        }
+        i := this.at;
+        this.at += 1;
+        unsafe { return Some(own ptr::read(this.list.data + i)); }
+    }
+    (usize, Option<usize>) fn sizeHint(this) {
+        return (this.to - this.at, Some(this.to - this.at));
+    }
+}
+
+impl<T> Drop for Drain<T> {
+    void fn drop(mut this) {
+        unsafe {
+            rest := this.to - this.at;
+            if (rest > 0) {
+                ptr::dropInPlace(this.list.data + this.at, rest);
+            }
+            tail := this.len - this.to;
+            from := this.list.count;
+            if (tail > 0 && from != this.to) {
+                ptr::copy(this.list.data + this.to, this.list.data + from, tail);
+            }
+            this.list.count = from + tail;
+        }
+    }
+}
+
+/// The values of a list that was given away (`own list.intoIter()`).
+pub struct IntoIter<T> {
+    /// Only the memory; its `count` stays 0, the values left are `at` to `to`.
+    List<T> list;
+    usize at;
+    usize to;
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+    own Option<T> fn next(mut this) {
+        if (this.at == this.to) {
+            return None;
+        }
+        i := this.at;
+        this.at += 1;
+        unsafe { return Some(own ptr::read(this.list.data + i)); }
+    }
+    (usize, Option<usize>) fn sizeHint(this) {
+        return (this.to - this.at, Some(this.to - this.at));
+    }
+}
+
+impl<T> Drop for IntoIter<T> {
+    void fn drop(mut this) {
+        if (this.at < this.to) {
+            unsafe { ptr::dropInPlace(this.list.data + this.at, this.to - this.at); }
+        }
+    }
+}
+
+impl<T> IntoIterator for List<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+    own IntoIter<T> fn intoIter(own this) {
+        mut list := own this;
+        to := list.count;
+        list.count = 0;
+        return IntoIter<T> { list = own list, at = 0, to = to };
+    }
+}
+
+/// Adds all values of an iterator, of a range or of another list (`own other`)
+/// at the end (like Rust's `Vec::extend`).
+impl<T> Extend<T> for List<T> {
+    #[trackCaller]
+    void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = T> {
+        it := own items.intoIter();
+        this.roomFor(it.sizeHint().0);
+        foreach (x in own it) {
+            this.push(own x);
+        }
+    }
 }
 
 impl<T> List<T> where T : Clone {
@@ -310,6 +468,18 @@ impl<T> List<T> where T : Clone {
             list.count += 1;
         }
         return list;
+    }
+}
+
+impl<T> List<T> where T : Clone {
+    /// Adds copies of the values at the end: `list.extendFromSlice([6, 7])`.
+    #[trackCaller]
+    pub void fn extendFromSlice(mut this, T[] values) {
+        this.roomFor(values.len);
+        foreach (v in values) {
+            unsafe { ptr::write(this.data + this.count, own v.copy()); }
+            this.count += 1;
+        }
     }
 }
 
@@ -355,19 +525,17 @@ impl<T> Printable for List<T> where T : Printable {
 }
 
 impl<T> Equatable for List<T> where T : Equatable {
-    bool fn equals(this, List<T> other) {
-        a := this.slice();
-        b := other.slice();
-        if (a.len != b.len) {
-            return false;
-        }
-        foreach (i in 0..<a.len) {
-            if (a[i] != b[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
+    bool fn equals(this, List<T> other) { return this.slice() == other.slice(); }
+}
+
+/// `list == slice`, also `list == [1, 2]`: an array is lent as a slice.
+impl<T> Equatable<T[]> for List<T> where T : Equatable {
+    bool fn equals(this, T[] other) { return this.slice() == other; }
+}
+
+/// `slice == list`.
+impl<T> Equatable<List<T>> for T[] where T : Equatable {
+    bool fn equals(this, List<T> other) { return this == other.slice(); }
 }
 
 /// Text that grows on the heap (like Rust's `String`). It can be passed where
@@ -491,6 +659,34 @@ impl String {
         unsafe {
             while (*(text + n) != 0) { n += 1; }
             return String::from(textFromBytes(text[0..<n]));
+        }
+    }
+}
+
+/// Adds characters, texts or `String`s of an iterator at the end.
+impl Extend<char> for String {
+    #[trackCaller]
+    void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = char> {
+        foreach (c in own items.intoIter()) {
+            this.append(c.toString());
+        }
+    }
+}
+
+impl Extend<string> for String {
+    #[trackCaller]
+    void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = string> {
+        foreach (t in own items.intoIter()) {
+            this.append(t);
+        }
+    }
+}
+
+impl Extend<String> for String {
+    #[trackCaller]
+    void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = String> {
+        foreach (t in own items.intoIter()) {
+            this.append(t);
         }
     }
 }
@@ -1381,6 +1577,26 @@ impl<T> Default for List<T> {
 
 impl<T> Default for Box<T> where T : Default {
     own Box<T> fn default() { return Box::new(own T::default()); }
+}
+
+/// Puts in all pairs of an iterator; a later value of a key replaces the earlier one.
+impl<K, V> Extend<(K, V)> for HashMap<K, V> where K : Hash, Equatable {
+    #[trackCaller]
+    void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = (K, V)> {
+        foreach (kv in own items.intoIter()) {
+            k, v := own kv;
+            this.insert(own k, own v);
+        }
+    }
+}
+
+impl<T> Extend<T> for HashSet<T> where T : Hash, Equatable {
+    #[trackCaller]
+    void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = T> {
+        foreach (x in own items.intoIter()) {
+            this.insert(own x);
+        }
+    }
 }
 
 impl<K, V> Default for HashMap<K, V> where K : Hash, Equatable {

@@ -502,13 +502,37 @@ fn generic_params() -> impl Parser<Token, Vec<GenericParam>, Error = PErr> + Clo
         .then(ident().or_not())
         .then(just(Token::Ellipsis).or_not())
         .map(|((first, second), dots)| match second {
-            Some(name) => GenericParam { name, const_ty: Some(first), pack: dots.is_some() },
-            None => GenericParam { name: first, const_ty: None, pack: dots.is_some() },
+            Some(name) => GenericParam { name, const_ty: Some(first), pack: dots.is_some(), default: None },
+            None => GenericParam { name: first, const_ty: None, pack: dots.is_some(), default: None },
         })
         .separated_by(just(Token::Comma))
         .at_least(1)
         .allow_trailing()
         .delimited_by(just(Token::Lt), just(Token::Gt))
+        .labelled("type parameters `<T>`")
+}
+
+/// `<T, U = Self>` after the name of a trait.
+fn trait_params() -> impl Parser<Token, Vec<GenericParam>, Error = PErr> + Clone {
+    ident()
+        .then(ident().or_not())
+        .then(just(Token::Eq).ignore_then(type_expr()).or_not())
+        .map(|((first, second), default)| match second {
+            Some(name) => GenericParam { name, const_ty: Some(first), pack: false, default },
+            None => GenericParam { name: first, const_ty: None, pack: false, default },
+        })
+        .separated_by(just(Token::Comma))
+        .at_least(1)
+        .allow_trailing()
+        .delimited_by(just(Token::Lt), just(Token::Gt))
+        .validate(|ps, _span, emit| {
+            for w in ps.windows(2) {
+                if let (Some(_), None) = (&w[0].default, &w[1].default) {
+                    emit(Simple::custom(w[1].name.1.clone(), "a parameter without a default cannot follow one with a default"));
+                }
+            }
+            ps
+        })
         .labelled("type parameters `<T>`")
 }
 
@@ -521,12 +545,68 @@ fn where_clauses() -> impl Parser<Token, Vec<WhereClause>, Error = PErr> + Clone
             None => (n, s),
         }))
         .then_ignore(just(Token::Colon))
-        .then(fn_bound().or(ident().then(type_args().or_not()).map(|(t, a)| (t, a.unwrap_or_default()))).separated_by(just(Token::Comma)).at_least(1))
-        .map(|(param, items)| {
-            let (traits, trait_args) = items.into_iter().unzip();
-            WhereClause { param, traits, trait_args }
-        })
+        .then(bounds())
+        .map(|(param, items)| where_clause(param, items))
         .repeated()
+}
+
+/// One trait of a bound: its name, type arguments and associated types.
+type Bound = (Spanned<String>, Vec<Spanned<TypeExpr>>, Vec<(Spanned<String>, Spanned<TypeExpr>)>);
+
+fn where_clause(param: Spanned<String>, items: Vec<Bound>) -> WhereClause {
+    let mut w = WhereClause { param, traits: Vec::new(), trait_args: Vec::new(), assoc: Vec::new() };
+    for (t, args, assoc) in items {
+        w.traits.push(t);
+        w.trait_args.push(args);
+        w.assoc.push(assoc);
+    }
+    w
+}
+
+/// `Printable, Borrow<Q>, Iterator<Item = T>, bool Fn(i32)` after the `:` of a bound.
+fn bounds() -> impl Parser<Token, Vec<Bound>, Error = PErr> + Clone {
+    let special = fn_bound().or(static_bound()).map(|(t, a)| (t, a, Vec::new()));
+    special.or(ident().then(bound_args().or_not()).map(|(t, a)| {
+        let (args, assoc) = a.unwrap_or_default();
+        (t, args, assoc)
+    }))
+    .separated_by(just(Token::Comma))
+    .at_least(1)
+}
+
+/// `<Q>`, `<Item = T>`: type arguments of a trait in a bound, then associated types.
+#[allow(clippy::type_complexity)]
+fn bound_args() -> impl Parser<Token, (Vec<Spanned<TypeExpr>>, Vec<(Spanned<String>, Spanned<TypeExpr>)>), Error = PErr> + Clone {
+    let number_arg = select! { Token::Int(v) => v.clone() }.map_with_span(|v, span| {
+        (TypeExpr::Named { name: v, mark: Mode::Read, legacy: None }, span)
+    });
+    let assoc = ident().then_ignore(just(Token::Eq)).then(type_expr()).map(Err);
+    assoc
+        .or(type_expr().or(number_arg).map(Ok))
+        .separated_by(just(Token::Comma))
+        .at_least(1)
+        .delimited_by(just(Token::Lt), just(Token::Gt))
+        .validate(|items, _span, emit| {
+            let (mut args, mut assoc) = (Vec::new(), Vec::new());
+            for it in items {
+                match it {
+                    Ok(a) if assoc.is_empty() => args.push(a),
+                    Ok((_, at)) => emit(Simple::custom(at, "type arguments are written before associated types: `Trait<T, Item = U>`")),
+                    Err(a) => assoc.push(a),
+                }
+            }
+            (args, assoc)
+        })
+}
+
+/// `where F : 'static`: the value borrows nothing that ends before the program does.
+fn static_bound() -> impl Parser<Token, (Spanned<String>, Vec<Spanned<TypeExpr>>), Error = PErr> + Clone {
+    select! { Token::Lifetime(n) => n }.validate(|n, span: Span, emit| {
+        if n != "static" {
+            emit(Simple::custom(span.clone(), format!("a type parameter can only be bound by `'static`, not by `'{n}`")));
+        }
+        ((crate::types::STATIC.to_string(), span), Vec::new())
+    })
 }
 
 /// `req i < a.len, a.len > 0 ens result >= 0` – the contract of a function, after
@@ -2322,8 +2402,11 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .map(|t| (t, None))
         .or(tuple_target)
         .then(type_args().or_not());
-    let impl_block = just(Token::Impl)
-        .ignore_then(generic_params().or_not())
+    let unsafe_kw = just(Token::Unsafe).map_with_span(|_, span: Span| span).or_not();
+    let impl_block = unsafe_kw
+        .clone()
+        .then_ignore(just(Token::Impl))
+        .then(generic_params().or_not())
         .then(
             ident()
                 .then(type_args().or_not())
@@ -2344,7 +2427,19 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
                 .repeated()
                 .delimited_by(just(Token::LBrace), just(Token::RBrace)),
         )
-        .validate(|(((generics, (trait_name, ((target, target_tuple), args))), wheres), items), _span, emit| {
+        .validate(|((((unsafe_at, generics), (trait_name, ((target, target_tuple), args))), wheres), items), _span, emit| {
+            // `impl MyTrait for Result<T, E>`: a type of the language, handled like a tuple.
+            let (mut target, mut target_tuple, mut args) = (target, target_tuple, args);
+            if target.0 == "Result" && target_tuple.is_none() {
+                if let Some(a) = args.take() {
+                    let t = TypeExpr::Generic { name: target.0.clone(), args: a, mark: Mode::Read };
+                    target.0 = type_expr_text(&t);
+                    target_tuple = Some((t, target.1.clone()));
+                }
+            }
+            if let (Some(at), None) = (&unsafe_at, &trait_name) {
+                emit(Simple::custom(at.clone(), "only an `impl` of a trait can be `unsafe` (`unsafe impl Send for ...`); mark the methods with `unsafe` instead"));
+            }
             let mut methods = Vec::new();
             let mut assoc = Vec::new();
             for it in items {
@@ -2380,6 +2475,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             wheres,
             methods,
             assoc,
+            unsafe_at,
         }});
 
     // `trait Name { ret fn name(this, Self other); ... }`
@@ -2425,29 +2521,35 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
             m
         });
-    let trait_decl = just(Token::Trait)
-        .ignore_then(ident())
-        .then(generic_params().or_not())
+    let trait_decl = unsafe_kw
+        .then_ignore(just(Token::Trait))
+        .then(ident())
+        .then(trait_params().or_not())
         .then(just(Token::Colon).ignore_then(ident().separated_by(just(Token::Comma)).at_least(1)).or_not())
         .then(
             just(Token::Type)
                 .ignore_then(ident())
+                .then(just(Token::Colon).ignore_then(bounds()).or_not())
                 .then_ignore(just(Token::Semi))
                 .map(Err)
                 .or(trait_method.map(Ok))
                 .repeated()
                 .delimited_by(just(Token::LBrace), just(Token::RBrace)),
         )
-        .map(|(((name, generics), supers), items)| {
+        .map(|((((unsafe_at, name), generics), supers), items)| {
             let mut methods = Vec::new();
             let mut assoc = Vec::new();
+            let mut assoc_bounds = Vec::new();
             for it in items {
                 match it {
                     Ok(m) => methods.push(m),
-                    Err(a) => assoc.push(a),
+                    Err((a, b)) => {
+                        assoc_bounds.extend(b.map(|b| where_clause(a.clone(), b)));
+                        assoc.push(a);
+                    }
                 }
             }
-            TraitDecl { name, generics: generics.unwrap_or_default(), assoc, supers: supers.unwrap_or_default(), methods }
+            TraitDecl { name, generics: generics.unwrap_or_default(), assoc, assoc_bounds, supers: supers.unwrap_or_default(), methods, is_unsafe: unsafe_at.is_some() }
         });
 
     // `type Name = Target;`
@@ -2718,7 +2820,7 @@ pub fn option_decl(param: &str) -> EnumDecl {
     let at = |n: &str| (n.to_string(), 0..0);
     EnumDecl {
         name: at("Option"),
-        generics: vec![GenericParam { name: at(param), const_ty: None, pack: false }],
+        generics: vec![GenericParam { name: at(param), const_ty: None, pack: false, default: None }],
         wheres: Vec::new(),
         copy: None,
         repr: None,

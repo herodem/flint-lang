@@ -807,6 +807,7 @@ fn inner_mut_rules() {
         r#"
 struct Counter { i32 n; }
 impl InnerMut for Counter { }
+unsafe impl Sync for Counter { }
 impl Counter {
     void fn bump(this) { unsafe { p := (*mut i32)&this.n; *p = *p + 1; } }
 }

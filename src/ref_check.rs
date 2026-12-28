@@ -157,7 +157,8 @@ impl Checker {
             return;
         }
         if let Some(root) = self.ref_root(&p.0) {
-            self.access(root, Access::Write, star);
+            let part = self.part_behind(p, star);
+            self.access_part(root, &part, Access::Write, star);
         }
     }
 
@@ -176,7 +177,8 @@ impl Checker {
         let root = self.ref_root(&e.0);
         if !mutable {
             if let Some(root) = root {
-                self.access(root, Access::Read, &e.1);
+                let part = self.part_of(e);
+                self.access_part(root, &part, Access::Read, &e.1);
             }
             return plain(t);
         }
@@ -188,8 +190,9 @@ impl Checker {
             return plain(t);
         }
         if let Some(root) = root {
-            self.access(root, if only_read { Access::Read } else { Access::BorrowMut }, &e.1);
-            self.lent_carried.insert(key, vec![Origin::Local { target: root, mutable: !only_read, span: e.1.clone(), reborrow: true }]);
+            let part = self.part_of(e);
+            self.access_part(root, &part, if only_read { Access::Read } else { Access::BorrowMut }, &e.1);
+            self.lent_carried.insert(key, vec![Origin::Local { target: root, part, mutable: !only_read, span: e.1.clone(), reborrow: true }]);
         }
         plain(if only_read { intern_ref(elem, false) } else { t })
     }
@@ -200,7 +203,8 @@ impl Checker {
         self.borrows.insert((e.1.start, e.1.end));
         let origins = match self.ref_root(&e.0) {
             Some(root) => {
-                self.access(root, if mutable { Access::BorrowMut } else { Access::Read }, span);
+                let part = self.part_of(e);
+                self.access_part(root, &part, if mutable { Access::BorrowMut } else { Access::Read }, span);
                 let v = &self.vars[root];
                 let mut o = if v.param.is_some() && v.ty.is_ref() && !mutable {
                     // What the parameter holds lives longer than the parameter.
@@ -210,7 +214,7 @@ impl Checker {
                 };
                 let copied = deref_root(&e.0).and_then(|p| self.inner_mut_place(&p.0, &mut false)).is_some_and(|t| matches!(t.amp(), Some((_, false))));
                 if !copied {
-                    o.push(Origin::Local { target: root, mutable, span: span.clone(), reborrow: true });
+                    o.push(Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: true });
                 }
                 o
             }
@@ -219,15 +223,33 @@ impl Checker {
         (Ty { base: t.base, reference: if mutable { RefKind::Mut } else { RefKind::Shared } }, origins)
     }
 
-    /// A borrow of the variable `root` (or of a part of it).
-    pub(super) fn root_origins(&mut self, root: usize, mutable: bool, span: &Span) -> Vec<Origin> {
-        self.access(root, if mutable { Access::BorrowMut } else { Access::Borrow }, span);
+    /// A borrow of a place behind a field that keeps a borrow (`r.p`, `r.p.score` with
+    /// `'a Player p;`) of a variable that is no borrow itself. Like in Rust it points to
+    /// what the variable borrows, not into the variable. When every borrow on the way is
+    /// for changing, the field also waits until the new borrow ends.
+    pub(super) fn field_borrow(&self, info: &PlaceInfo, mutable: bool, span: &Span) -> Vec<Origin> {
+        let mut o = self.origins_of(info.root);
+        if !info.via_read {
+            // (the clean-up of a variable with `Drop` uses the field at its end)
+            let reborrow = !self.drop_reads(self.vars[info.root].ty.base);
+            o.push(Origin::Local { target: info.root, part: info.part.clone(), mutable, span: span.clone(), reborrow });
+        }
+        o
+    }
+
+    /// A borrow of the place `info`: a variable or a part of it.
+    pub(super) fn root_origins(&mut self, info: &PlaceInfo, mutable: bool, span: &Span) -> Vec<Origin> {
+        let (root, part) = (info.root, info.part.clone());
+        self.access_part(root, &part, if mutable { Access::BorrowMut } else { Access::Borrow }, span);
+        if info.via_borrow && !self.vars[root].ty.is_ref() {
+            return self.field_borrow(info, mutable, span);
+        }
         if !self.vars[root].ty.is_ref() {
-            return vec![Origin::Local { target: root, mutable, span: span.clone(), reborrow: false }];
+            return vec![Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: false }];
         }
         let mut o = Self::with_mutability(self.origins_of(root), mutable);
         if self.vars[root].ty.reference == RefKind::Mut {
-            o.push(Origin::Local { target: root, mutable, span: span.clone(), reborrow: true });
+            o.push(Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: true });
         }
         o
     }
@@ -605,13 +627,21 @@ impl Checker {
             return None;
         }
         let quiet = std::mem::replace(&mut self.peek_quiet, true);
-        let t = self.peek_type_in(p, Ctx::Read).base;
+        let marker = self.marker_optional.replace((p.1.start, p.1.end));
+        let t = self.peek_type_in(p, Ctx::Bind);
+        self.marker_optional = marker;
         self.peek_quiet = quiet;
-        if t.amp().is_none() && t.ptr().is_none() {
+        let held = if t.base.amp().is_some() || t.base.ptr().is_some() {
+            op_traits::Held::Pointer
+        } else if !crate::types::has_impl(t.base, "std::core::DerefMut") {
             return None;
-        }
-        self.op_uses.insert((target.1.start, target.1.end), OpUse::Once);
-        Some(op_traits::assign_once(target, value))
+        } else if t.is_ref() {
+            op_traits::Held::Place
+        } else {
+            op_traits::Held::Value(t.is_copy())
+        };
+        self.op_uses.insert((target.1.start, target.1.end), OpUse::Once(held));
+        Some(op_traits::assign_once(target, value, held))
     }
 }
 

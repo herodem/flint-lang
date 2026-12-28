@@ -52,7 +52,7 @@ void fn main() {
     t := own thread::spawn(serve);
     ask("hello").unwrap();
     ask("ahoj").unwrap();
-    t.join();
+    t.join().unwrap();
     packets().unwrap();
 
     // Errors are io::Error with a kind.

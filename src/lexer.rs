@@ -107,7 +107,9 @@ pub enum Token {
     /// `'a`, `'src` – the name of a lifetime (written in front of a type).
     #[regex(r"'[A-Za-z_][A-Za-z0-9_]*", |lex| lex.slice()[1..].to_string())]
     Lifetime(String),
-    #[regex(r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9]+)?", |lex| lex.slice().to_string())]
+    /// `3.14`, `2.5e-3`, `1e9` – an exponent alone makes the number a float, like in Rust.
+    #[regex(r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?_*[0-9][0-9_]*)?", |lex| lex.slice().to_string())]
+    #[regex(r"[0-9][0-9_]*[eE][+-]?_*[0-9][0-9_]*", |lex| lex.slice().to_string())]
     Float(String),
     #[regex(r#""([^"\\\n]|\\.)*""#, |lex| unescape(lex.slice()))]
     Str(String),
