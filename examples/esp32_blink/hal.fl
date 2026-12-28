@@ -12,6 +12,65 @@ pub trait OutputPin {
     own Result<void, Error> fn setHigh(mut this);
 }
 
+/// A pin that is read: a button, a sensor... (`embedded_hal::digital::InputPin`)
+pub trait InputPin {
+    /// What can go wrong; `Infallible` when nothing can.
+    type Error;
+
+    own Result<bool, Error> fn isHigh(mut this);
+    own Result<bool, Error> fn isLow(mut this);
+}
+
+/// Where bytes are sent: a serial line, USB... (`embedded_io::Write`)
+pub trait Write {
+    /// What can go wrong; `Infallible` when nothing can.
+    type Error;
+
+    /// Sends some of `buf` and returns how many bytes were taken (at least one,
+    /// unless `buf` is empty).
+    own Result<usize, Error> fn write(mut this, u8[] buf);
+
+    /// Waits until everything has been sent.
+    own Result<void, Error> fn flush(mut this);
+
+    /// Sends the whole `buf`.
+    own Result<void, Error> fn writeAll(mut this, u8[] buf) {
+        mut usize done = 0;
+        while (done < buf.len) {
+            n := try this.write(buf[done..<buf.len]);
+            if (n == 0) { panic("write() took no bytes"); }
+            done += n;
+        }
+        return Ok();
+    }
+
+    // Not in `embedded_io`: Rust has `write!(out, "{} ms", n)` for these two.
+
+    /// Sends a text.
+    own Result<void, Error> fn writeText(mut this, string text) {
+        return this.writeAll(text.bytes());
+    }
+
+    /// Sends a number as decimal text.
+    own Result<void, Error> fn writeNumber(mut this, u32 number) {
+        mut u8[10] digits = [0; 10];              // u32 has at most 10 digits
+        mut usize first = digits.len;
+        mut u32 rest = number;
+        do {
+            first--;
+            digits[first] = b'0' + (u8)(rest % 10);
+            rest = rest / 10;
+        } while (rest > 0);
+        return this.writeAll(digits[first..<digits.len]);
+    }
+}
+
+/// Measuring time (not in `embedded-hal` 1.0; `esp-hal` has `Instant::now()`).
+pub trait Clock {
+    /// Microseconds since the board started. Never goes back.
+    u64 fn nowUs(mut this);
+}
+
 /// Waiting by spinning the CPU (`embedded_hal::delay::DelayNs`).
 pub trait DelayNs {
     /// Waits at least `ns` nanoseconds.

@@ -171,7 +171,7 @@ impl Split<'_> {
             }
         }
         match &mut e.0 {
-            Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Own(i)
             | Expr::MutOf(i)
             | Expr::Unary(_, i)

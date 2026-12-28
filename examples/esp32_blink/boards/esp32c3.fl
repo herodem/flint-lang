@@ -2,12 +2,15 @@
 // Board: ESP32-C3 (RISC-V), LED on GPIO8 (e.g. "ESP32-C3 SuperMini": blue
 // LED that lights at LOW). On ESP32-C3-DevKitM-1, GPIO8 is an RGB LED with
 // its own protocol, so connect a normal LED (with a resistor) to another pin.
+// Button BOOT on GPIO9, text through the chip's own USB port (USB Serial/JTAG;
+// boards with a USB-UART chip instead, like DevKitM-1, need UART0 here).
 // Registers from the ESP32-C3 Technical Reference Manual (Rust PAC `esp32c3` 0.31).
 
-use hal::{OutputPin, DelayNs};
-use boards::espidf;
+use hal::{OutputPin, InputPin, Write, Clock, DelayNs};
+use espidf;
 
 const u32 LED_PIN = 8;
+const u32 BUTTON_PIN = 9;
 
 // Watchdogs: RTC, super watchdog (SWD), TIMG0, TIMG1
 const *mut u32 RTC_WDT_CONFIG0 = (*mut u32)0x60008090;
@@ -28,13 +31,27 @@ const *mut u32 GPIO_OUT_W1TC = (*mut u32)0x6000400C;
 const *mut u32 GPIO_ENABLE_W1TS = (*mut u32)0x60004024;
 const *mut u32 GPIO_FUNC8_OUT_SEL = (*mut u32)0x60004574; // 0x554 + 4 * pin
 const *mut u32 IO_MUX_GPIO8 = (*mut u32)0x60009024;      // 0x04 + 4 * pin
+const *mut u32 GPIO_ENABLE_W1TC = (*mut u32)0x60004028;
+const *mut u32 GPIO_IN = (*mut u32)0x6000403C;
+const *mut u32 IO_MUX_GPIO9 = (*mut u32)0x60009028;
 const u32 SIG_GPIO_OUT = 0x80;
 const u32 MCU_SEL_GPIO = 1;
 
 // System timer: 16 MHz, counts from reset
 const *mut u32 SYSTIMER_UNIT0_OP = (*mut u32)0x60023004;
+const *mut u32 SYSTIMER_UNIT0_HI = (*mut u32)0x60023040;
 const *mut u32 SYSTIMER_UNIT0_LO = (*mut u32)0x60023044;
 const u32 TIMER_MHZ = 16;
+
+// USB Serial/JTAG
+const *mut u32 USB_EP1 = (*mut u32)0x60043000;            // a byte to send
+const *mut u32 USB_EP1_CONF = (*mut u32)0x60043004;
+const u32 USB_WR_DONE = 1 << 0;               // write 1: send what was written
+const u32 USB_FREE = 1 << 1;                  // there is room for a byte
+const u32 USB_WAIT_TICKS = 50000 * TIMER_MHZ; // 50 ms
+
+/// The level on the LED pin that lights the LED.
+pub const bool LED_LIGHTS_HIGH = false;
 
 /// The LED pin.
 pub struct Led { u32 mask; }
@@ -51,6 +68,71 @@ impl OutputPin for Led {
     }
 }
 
+/// The BOOT button: the pin is low while it is pressed.
+pub struct Button { u32 mask; }
+
+impl InputPin for Button {
+    type Error = Infallible;
+    Result<bool, Infallible> fn isHigh(mut this) {
+        unsafe { return Ok((GPIO_IN.readVolatile() & this.mask) != 0); }
+    }
+    Result<bool, Infallible> fn isLow(mut this) {
+        unsafe { return Ok((GPIO_IN.readVolatile() & this.mask) == 0); }
+    }
+}
+
+/// Text to the computer over the USB cable (`espflash monitor` shows it).
+/// When nobody reads it there, it is thrown away after a short wait.
+pub struct Serial { bool nobodyReads; }
+
+bool fn usbHasRoom() {
+    unsafe { return (USB_EP1_CONF.readVolatile() & USB_FREE) != 0; }
+}
+
+impl Serial {
+    /// Waits for room for a byte, but only once when nobody reads.
+    bool fn waitForRoom(mut this) {
+        u32 start = ticks();
+        while (!usbHasRoom()) {
+            if (this.nobodyReads || since(start) > USB_WAIT_TICKS) {
+                this.nobodyReads = true;
+                return false;
+            }
+        }
+        this.nobodyReads = false;
+        return true;
+    }
+}
+
+impl Write for Serial {
+    type Error = Infallible;
+    Result<usize, Infallible> fn write(mut this, u8[] buf) {
+        if (buf.len == 0) { return Ok(0); }
+        if (!this.waitForRoom()) { return Ok(buf.len); }
+        unsafe {
+            USB_EP1.writeVolatile((u32)buf[0]);
+            // send at the end of a line, so that it is seen at once
+            if (buf[0] == b'\n') { USB_EP1_CONF.writeVolatile(USB_WR_DONE); }
+        }
+        return Ok(1);
+    }
+    Result<void, Infallible> fn flush(mut this) {
+        unsafe { USB_EP1_CONF.writeVolatile(USB_WR_DONE); }
+        this.waitForRoom();
+        return Ok();
+    }
+}
+
+/// The time since the chip started, from the system timer.
+pub struct Timer { }
+
+impl Clock for Timer {
+    u64 fn nowUs(mut this) {
+        u32 low = ticks();                    // also takes the snapshot for HI
+        unsafe { return ((u64)SYSTIMER_UNIT0_HI.readVolatile() << 32 | (u64)low) >> 4; }   // / 16
+    }
+}
+
 /// Waiting by watching the system timer.
 pub struct Delay { }
 
@@ -62,18 +144,25 @@ u32 fn ticks() {
     }
 }
 
+/// Ticks since `start`; the counter's low 32 bits wrap around after 2^32 ticks.
+u32 fn since(u32 start) {
+    return (u32)((u64)ticks() + 0x100000000 - (u64)start);
+}
+
 impl DelayNs for Delay {
     void fn delayNs(mut this, u32 ns) {
         u32 wait = ns / 1000 * TIMER_MHZ + ns % 1000 * TIMER_MHZ / 1000;
         u32 start = ticks();
-        // the counter's low 32 bits wrap around after 2^32 ticks
-        while ((u32)((u64)ticks() + 0x100000000 - (u64)start) < wait) { }
+        while (since(start) < wait) { }
     }
 }
 
 /// Everything on the board that a program uses.
 pub struct Board {
     pub Led led;
+    pub Button button;
+    pub Serial serial;
+    pub Timer clock;
     pub Delay delay;
 }
 
@@ -85,7 +174,13 @@ void fn disableWatchdog(*mut u32 config, *mut u32 protect) {
     }
 }
 
-/// Stops the watchdogs, sets the LED pin as an output and gives the board.
+/// The serial line once more, for a panic handler, which has no `Board`.
+/// `unsafe`: the program may be in the middle of using its own.
+pub unsafe own Serial fn stealSerial() {
+    return Serial { nobodyReads = false };
+}
+
+/// Stops the watchdogs, sets up the pins and gives the board.
 pub own Board fn init() {
     disableWatchdog(RTC_WDT_CONFIG0, RTC_WDT_PROTECT);
     disableWatchdog(TIMG0_WDT_CONFIG0, TIMG0_WDT_PROTECT);
@@ -100,6 +195,17 @@ pub own Board fn init() {
         // MCU_SEL (bits 12-14) = GPIO, FUN_IE (bit 9) = 0: no input
         IO_MUX_GPIO8.writeVolatile(pad & !(0x7 << 12) & !(1 << 9) | MCU_SEL_GPIO << 12);
         GPIO_ENABLE_W1TS.writeVolatile(1 << LED_PIN);
+
+        // The button: an input (FUN_IE, bit 9) with the pull-up (FUN_WPU, bit 8)
+        GPIO_ENABLE_W1TC.writeVolatile(1 << BUTTON_PIN);
+        u32 buttonPad = IO_MUX_GPIO9.readVolatile();
+        IO_MUX_GPIO9.writeVolatile(buttonPad & !(0x7 << 12) | 1 << 9 | 1 << 8 | MCU_SEL_GPIO << 12);
     }
-    return Board { led = Led { mask = 1 << LED_PIN }, delay = Delay { } };
+    return Board {
+        led = Led { mask = 1 << LED_PIN },
+        button = Button { mask = 1 << BUTTON_PIN },
+        serial = Serial { nobodyReads = false },
+        clock = Timer { },
+        delay = Delay { },
+    };
 }

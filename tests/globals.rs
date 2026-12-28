@@ -424,7 +424,7 @@ fn declaration_errors() {
     check_err("const mut i32 Z = 1;\nvoid fn main() {}", &["a `const` cannot be `mut`", "static mut i32 Z"]);
     check_err("const i32 X = 1;\nstatic i32 X = 2;\nvoid fn main() {}", &["global `X` is already declared"]);
     check_err("const i32 main = 1;\nvoid fn main() {}", &["`main` is already the name of a function"]);
-    check_err("static i32[] S = [1];\nvoid fn main() {}", &["a global cannot be a slice"]);
+    check_err("static mut i32[] S = [1];\nvoid fn main() {}", &["a `static mut` cannot be a slice"]);
     check_err("const i32 X = 1;\nvoid fn main() { X := 3; }", &["`X` is already the name of a global variable"]);
     check_err("static i32 X = 1;\nvoid fn f(i32 X) {}\nvoid fn main() {}", &["`X` is already the name of a global variable"]);
 }

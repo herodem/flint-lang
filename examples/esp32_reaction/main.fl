@@ -1,0 +1,108 @@
+#![noStd]
+#![noMain]
+// How fast are you? The LED lights after a random time; press the BOOT button
+// as soon as you see it. The board sends the result over the USB cable:
+//
+//     espflash flash --monitor esp32_reaction.elf
+//
+// The game only uses the traits of `hal`, so it is the same for every board.
+
+use hal::{OutputPin, InputPin, Write, Clock, DelayNs};
+use board;
+
+const u32 DEBOUNCE_MS = 30;                   // a button's contacts bounce for a while
+const u64 TOO_SLOW_US = 3000000;              // 3 s
+
+#[panicHandler]
+void fn onPanic(PanicInfo info) {
+    unsafe {
+        mut out := own board::stealSerial();
+        out.writeText("\r\npanic: ").unwrap();
+        out.writeText(info.message).unwrap();
+        out.writeText("\r\n").unwrap();
+    }
+    while (true) { }
+}
+
+/// How one round ended.
+enum Round {
+    TooSoon,
+    TooSlow,
+    /// The time in milliseconds.
+    Time(u32),
+}
+
+bool fn isPressed(mut board::Board b) {
+    return b.button.isLow().unwrap();         // the button connects the pin to ground
+}
+
+void fn setLed(mut board::Board b, bool lit) {
+    if (lit == board::LED_LIGHTS_HIGH) { b.led.setHigh().unwrap(); }
+    else { b.led.setLow().unwrap(); }
+}
+
+void fn say(mut board::Board b, string text) {
+    b.serial.writeText(text).unwrap();
+}
+
+/// Waits until the button is pressed and let go.
+void fn waitForClick(mut board::Board b) {
+    while (!isPressed(mut b)) { }
+    b.delay.delayMs(DEBOUNCE_MS);
+    waitForRelease(mut b);
+}
+
+void fn waitForRelease(mut board::Board b) {
+    while (isPressed(mut b)) { }
+    b.delay.delayMs(DEBOUNCE_MS);
+}
+
+own Round fn play(mut board::Board b) {
+    // Nobody presses the button at the same microsecond twice, so the clock
+    // is random enough: 1.5 to 5.7 seconds.
+    u64 pause = 1500000 + (b.clock.nowUs() & 0x3FFFFF);
+    u64 begin = b.clock.nowUs();
+    while (b.clock.nowUs() - begin < pause) {
+        if (isPressed(mut b)) { return Round::TooSoon; }
+    }
+
+    setLed(mut b, true);
+    u64 lit = b.clock.nowUs();
+    while (!isPressed(mut b)) {
+        if (b.clock.nowUs() - lit > TOO_SLOW_US) { return Round::TooSlow; }
+    }
+    return Round::Time((u32)(b.clock.nowUs() - lit) / 1000);
+}
+
+// The second-stage bootloader (added by espflash) jumps here.
+#[unsafe(export)]
+extern "C" void fn app_main() {
+    mut b := own board::init();
+    setLed(mut b, false);
+    say(mut b, "\r\n=== Reaction time ===\r\n");
+    say(mut b, "When the LED lights, press the BOOT button.\r\n");
+
+    mut u32 best = 0xFFFFFFFF;                // no time yet
+    while (true) {
+        say(mut b, "\r\nPress BOOT to start.\r\n");
+        waitForClick(mut b);
+        say(mut b, "Wait for the LED...\r\n");
+
+        round := own play(mut b);
+        setLed(mut b, false);
+        match (round) {
+            Round::TooSoon => { say(mut b, "Too soon!\r\n"); }
+            Round::TooSlow => { say(mut b, "Too slow!\r\n"); }
+            Round::Time(ms) => {
+                b.serial.writeNumber(ms).unwrap();
+                say(mut b, " ms");
+                if (ms < best) {
+                    best = ms;
+                    say(mut b, " - your best time!");
+                }
+                say(mut b, "\r\n");
+            }
+        }
+        waitForRelease(mut b);
+    }
+}

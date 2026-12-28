@@ -247,7 +247,7 @@ impl FreeVars {
                 VariantArgs::Tuple(xs, _) => xs.iter().for_each(|x| self.expr(x)),
                 VariantArgs::Named(xs) => xs.iter().for_each(|(_, x)| self.expr(x)),
             },
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
         }
     }
 }

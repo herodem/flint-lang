@@ -145,7 +145,7 @@ fn only_reads(e: &Spanned<Expr>, out: &mut Vec<Diag>) {
     }
     let mut all = |es: &[&Spanned<Expr>]| es.iter().for_each(|x| only_reads(x, out));
     match &e.0 {
-        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined => {}
+        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined => {}
         Expr::Path { .. } | Expr::GenericFn { .. } | Expr::IncDec { .. } | Expr::MutRef(_) => {}
         // Its variables are its own, and those from outside can only be read here.
         Expr::Lambda(_) => {}

@@ -762,6 +762,8 @@ where
         Token::Int(v) => Expr::Int(v.clone()),
         Token::Float(v) => Expr::Float(v.clone()),
         Token::Str(v) => Expr::Str(v.clone()),
+        // `includeBytes("logo.png")` borrows an array: `&[...]` (spans are set below).
+        Token::Bytes(b) => Expr::AddrOf { mutable: false, raw: false, inner: Box::new((Expr::Bytes(b.clone()), 0..0)) },
         Token::Char(c) => Expr::Char(c),
         // `b'A'` is the number 65 of type `u8` (spans are set below).
         Token::Byte(b) => Expr::Cast { ty: ("u8".to_string(), 0..0), inner: Box::new((Expr::Int(b.to_string()), 0..0)) },
@@ -1047,6 +1049,13 @@ where
             if matches!(&e, Expr::Var(n) if n == crate::ast::USING_DOT) {
                 let at = span.start;
                 return (e, at..at + 1);
+            }
+            if let Expr::AddrOf { mutable: false, raw: false, inner } = &e {
+                if let Expr::Bytes(_) = &inner.0 {
+                    // (the checker keeps facts by span, so the array needs its own)
+                    let array = Box::new((inner.0.clone(), span.start..span.end - 1));
+                    return (Expr::AddrOf { mutable: false, raw: false, inner: array }, span);
+                }
             }
             if let Expr::Cast { ty, inner } = e {
                 if ty.1 == (0..0) {

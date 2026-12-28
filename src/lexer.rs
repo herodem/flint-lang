@@ -1,6 +1,7 @@
 //! Lexer (tokenizer) built with `logos`.
 
 use std::fmt;
+use std::sync::Arc;
 
 use logos::{FilterResult, Logos};
 
@@ -75,6 +76,14 @@ pub enum Token {
     Extern,
     #[token("asm")]
     Asm,
+    /// `includeStr("map.txt")`, `includeBytes("logo.png")` – the loader puts the
+    /// content of the file in their place (see `modules::take_includes`).
+    #[token("includeStr")]
+    IncludeStr,
+    #[token("includeBytes")]
+    IncludeBytes,
+    /// The content of a file named by `includeBytes` (made by the loader, never by the lexer).
+    Bytes(Arc<[u8]>),
     #[token("undefined")]
     Undefined,
     #[token("trait")]
@@ -352,6 +361,8 @@ impl fmt::Display for Token {
             Token::Using => "`using`",
             Token::Extern => "`extern`",
             Token::Asm => "`asm`",
+            Token::IncludeStr => "`includeStr`",
+            Token::IncludeBytes | Token::Bytes(_) => "`includeBytes`",
             Token::Undefined => "`undefined`",
             Token::Trait => "`trait`",
             Token::Where => "`where`",

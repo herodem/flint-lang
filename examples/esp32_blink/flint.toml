@@ -12,6 +12,7 @@ main = "main.fl"
 # the board module the program uses as `board` (Cargo-like rename)
 board = "boards/esp32.fl"                  # ESP32 (Xtensa), LED on GPIO2
 # board = "boards/esp32c3.fl"             # ESP32-C3 (RISC-V), LED on GPIO8
+espidf = "boards/espidf.fl"                # what the boards need for the bootloader
 
 [target]
 # ESP32: Espressif's clang (FLINT_CLANG), which knows Xtensa

@@ -429,7 +429,15 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         let g = &program.globals[i];
         let value = g.value.as_ref().expect("checker orders only globals with a value");
         it.scopes = vec![Scope::default()];
-        let v = deref(it.eval(value)?);
+        let v = it.eval(value)?;
+        // (a slice of an array that is a global itself)
+        let v = match (&g.ty, v) {
+            (Some((TypeExpr::Array { len: None, .. }, _)), Value::Ref(s, path)) => {
+                let (s, path, start, len) = window((s, path));
+                Value::Slice(s, path, start, len)
+            }
+            (_, v) => deref(v),
+        };
         it.scopes.clear();
         it.globals.insert(g.name.0.clone(), slot(v));
     }
@@ -2418,6 +2426,7 @@ impl<'a> Interpreter<'a> {
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Char(c) => Ok(Value::Char(*c)),
             Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::Bytes(b) => Ok(Value::Array(b.iter().map(|x| Value::UInt(*x as u128, Type::U8)).collect())),
             Expr::Var(_) if self.info.const_uses.contains_key(&(span.start, span.end)) => {
                 let (name, t) = &self.info.const_uses[&(span.start, span.end)];
                 let v = self.genv.last().and_then(|e| e.get(name)).copied().unwrap_or(0);

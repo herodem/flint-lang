@@ -102,7 +102,7 @@ struct Work<T, F> {
 extern "C" void fn threadStart(*mut void arg) {
     unsafe {
         p := (*mut Start)arg;
-        s := *p;
+        s := own ptr::read(p);
         alloc::dealloc(p, 1);
         s.run(s.data);
     }

@@ -287,13 +287,13 @@ impl Checker {
     /// as the program (Rust's constant promotion). Any other
     /// value lives for the statement.
     fn promotes(&mut self, e: &Spanned<Expr>, t: Type) -> bool {
-        self.const_ctx.is_none() && !crate::types::needs_own_place(t) && self.is_constant(e) && crate::types::type_expr(t, &e.1).is_some()
+        !crate::types::needs_own_place(t) && self.is_constant(e) && crate::types::type_expr(t, &e.1).is_some()
     }
 
     /// Whether the value of `e` is known while compiling and nothing runs to get it.
     fn is_constant(&mut self, e: &Spanned<Expr>) -> bool {
         match &e.0 {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => true,
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) => true,
             Expr::Unary(UnOp::Neg, x) => matches!(x.0, Expr::Int(_) | Expr::Float(_)) || (self.const_int_expr(&e.0).is_some() && self.const_names(e, &mut Vec::new())),
             Expr::Binary(..) => self.const_int_expr(&e.0).is_some() && self.const_names(e, &mut Vec::new()),
             Expr::Var(n) => self.lookup(n).is_some_and(|id| self.vars[id].global == Some(GlobalKind::Const)) && self.const_names(e, &mut Vec::new()),
@@ -327,11 +327,24 @@ impl Checker {
         self.const_names(value, &mut used).then_some(used)
     }
 
+    /// Whether the new array `value` of a `const` or a `static` slice can be stored in
+    /// a hidden global; the `const`s of the function it uses are kept too.
+    pub(super) fn keep_for_ever(&mut self, value: &Spanned<Expr>, t: Type, local: bool) -> bool {
+        if crate::types::needs_own_place(t) || crate::types::type_expr(t, &value.1).is_none() {
+            return false;
+        }
+        if local && !self.const_names(value, &mut Vec::new()) {
+            return false;
+        }
+        self.keep_consts(value);
+        true
+    }
+
     /// Collects the `const`s of the function used in `e`; `false` when `e` cannot
     /// stand outside of the function.
     fn const_names(&self, e: &Spanned<Expr>, used: &mut Vec<usize>) -> bool {
         match &e.0 {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => true,
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) => true,
             Expr::Var(n) => match self.lookup(n) {
                 Some(id) if self.scopes[0].get(n) != Some(&id) => {
                     used.push(id);
@@ -427,12 +440,18 @@ impl Checker {
             self.temp_slice = matches!(inner.0, Expr::Slice { .. }).then_some(elem);
             let r = self.temp_receiver(inner, mutable);
             self.temp_slice = None;
+            if self.global_value && !mutable && !r.0.is_ref() && !r.0.is_unknown() && !matches!(inner.0, Expr::Slice { .. }) && self.keep_for_ever(inner, r.0.base, true) {
+                // `const &i32 A = &two();`
+                self.op_uses.insert((inner.1.start, inner.1.end), OpUse::Promote(r.0.base));
+                return self.new_ref(r.0.base, false, span, Vec::new());
+            }
             r
         } else {
             let want = expected.and_then(|t| t.amp()).map(|(e, _)| Ty::value(e));
             let t = self.check_expr(inner, want, Ctx::Read);
             self.take_origins();
-            let fixed = !mutable && self.promotes(inner, t.base);
+            // (the borrow in the value of a `const` or a `static` lives as long as it)
+            let fixed = !mutable && (self.promotes(inner, t.base) || (self.global_value && self.keep_for_ever(inner, t.base, true)));
             if let Some(place) = expr_to_place(inner).filter(|_| mutable) {
                 self.const_copy(&place, inner, span);
             }

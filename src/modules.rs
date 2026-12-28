@@ -351,7 +351,7 @@ impl Loader<'_> {
         let tokens: Vec<(Token, Span)> = tokens.into_iter().map(|(t, s)| (t, s.start + base..s.end + base)).collect();
         let tokens = self.take_inner_attrs(i, tokens);
         let (tokens, uses) = self.take_uses(tokens);
-        self.mods[i].tokens = tokens;
+        self.mods[i].tokens = self.take_includes(i, tokens);
         for u in uses {
             self.resolve_use(i, &u);
             self.mods[i].uses.push(u);
@@ -381,6 +381,100 @@ impl Loader<'_> {
                 // compiles what a file reaches through its links).
                 let base = self.files[self.mods[i].file].base;
                 self.links.push((i, base..base, target));
+            }
+        }
+    }
+
+    /// Puts the content of the file in the place of `includeStr("map.txt")` (a text, as if it
+    /// were written there) and `includeBytes("logo.png")`, like Rust's `include_str!` and
+    /// `include_bytes!`. The path starts at the folder of the source file and must be
+    /// written out: the file is read before anything else is known about the program.
+    fn take_includes(&mut self, i: usize, tokens: Vec<(Token, Span)>) -> Vec<(Token, Span)> {
+        let dir = self.files[self.mods[i].file].path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut k = 0;
+        while k < tokens.len() {
+            let (token, at) = &tokens[k];
+            let (text, empty) = match token {
+                Token::IncludeStr => (true, Token::Str(String::new())),
+                Token::IncludeBytes => (false, Token::Bytes(Vec::new().into())),
+                _ => {
+                    out.push(tokens[k].clone());
+                    k += 1;
+                    continue;
+                }
+            };
+            let word = if text { "includeStr" } else { "includeBytes" };
+            let example = if text { "includeStr(\"map.txt\")" } else { "includeBytes(\"logo.png\")" };
+            if !matches!(tokens.get(k + 1), Some((Token::LParen, _))) {
+                let mut d = Diag::new(at.clone(), format!("`{word}` needs the path of a file: `{example}`"));
+                d.help(format!("`{word}` is a word of the language, so nothing else can have this name"));
+                self.errors.push(d);
+                out.push((empty, at.clone()));
+                k += 1;
+                continue;
+            }
+            // The `)` that belongs to the `(`.
+            let mut depth = 0;
+            let close = (k + 1..tokens.len()).find(|&j| {
+                match tokens[j].0 {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            let Some(close) = close else {
+                // (the parser reports the missing `)`)
+                out.push((empty, at.clone()));
+                k += 1;
+                continue;
+            };
+            let span = at.start..tokens[close].1.end;
+            let path = match &tokens[k + 2..close] {
+                [(Token::Str(p), s)] | [(Token::Str(p), s), (Token::Comma, _)] => Some((p, s)),
+                _ => None,
+            };
+            let value = match path {
+                Some((p, s)) => self.included(&dir.join(p), p, s, text),
+                None => {
+                    let inside = if close > k + 2 { tokens[k + 2].1.start..tokens[close - 1].1.end } else { span.clone() };
+                    let mut d = Diag::new(inside, format!("`{word}` needs one path written out in quotes: `{example}`"));
+                    d.label("not a text literal");
+                    d.help("the file is read while the program is compiled, before variables and constants have values");
+                    self.errors.push(d);
+                    None
+                }
+            };
+            out.push((value.unwrap_or(empty), span));
+            k = close + 1;
+        }
+        out
+    }
+
+    /// The content of an included file; an error at `span` when it cannot be read.
+    fn included(&mut self, path: &Path, written: &str, span: &Span, text: bool) -> Option<Token> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                let mut d = Diag::new(span.clone(), format!("cannot read the file `{written}`: {e}"));
+                d.label(format!("looked for `{}`", path.display()));
+                d.help("the path starts at the folder of this source file");
+                self.errors.push(d);
+                return None;
+            }
+        };
+        if !text {
+            return Some(Token::Bytes(bytes.into()));
+        }
+        match String::from_utf8(bytes) {
+            Ok(s) => Some(Token::Str(s)),
+            Err(e) => {
+                let mut d = Diag::new(span.clone(), format!("the file `{written}` is not a UTF-8 text"));
+                d.label(format!("the byte at position {} does not belong there", e.utf8_error().valid_up_to()));
+                d.help("save the file as UTF-8, or take its bytes with `includeBytes`");
+                self.errors.push(d);
+                None
             }
         }
     }
@@ -1855,7 +1949,7 @@ impl Renamer<'_> {
         let span = e.1.clone();
         match &mut e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined => {}
             Expr::Var(n) => self.name(n, &span),
             Expr::Own(x) | Expr::MutOf(x) | Expr::Unary(_, x) | Expr::Try(x) | Expr::Deref(x) => self.expr(x),
             Expr::Legacy { inner, .. } => self.expr(inner),

@@ -62,8 +62,14 @@ pub type KeptConsts = HashMap<(usize, usize), Type>;
 
 /// The hidden `static` of a value lent with `&5`.
 fn promoted(value: Spanned<Expr>, ty: Type) -> GlobalDecl {
+    let moved = !ty.is_copy();
     let ty = crate::types::type_expr(ty, &value.1);
     let name = (format!("__p{}_{}", value.1.start, value.1.end), value.1.clone());
+    // `const &P A = &make();`: the hidden global keeps the new value.
+    let value = match value {
+        (e @ (Expr::Call(..) | Expr::MethodCall { .. }), at) if moved => (Expr::Own(Box::new((e, at.clone()))), at),
+        v => v,
+    };
     GlobalDecl { kind: GlobalKind::Static, ty, name, value: Some(value), bad: None, export: false, section: None }
 }
 
@@ -1030,6 +1036,14 @@ impl Lower<'_> {
                 Expr::Own(i) => *i,
                 other => (other, inner.1),
             };
+            // `&[1, 2]` lent as a slice: `*&x` is `x` itself.
+            let mut n = n;
+            if let Expr::AddrOf { inner, raw: false, .. } = &x.0 {
+                if !mutable && matches!(inner.0, Expr::Var(_)) {
+                    n -= 1;
+                    x = (inner.0.clone(), span.clone());
+                }
+            }
             // Each `*` gets its own span (the checker keeps facts by span).
             for k in 1..=n {
                 x = (Expr::Deref(Box::new(x)), span.start..span.end + k);
@@ -1140,7 +1154,7 @@ impl Lower<'_> {
     fn sub(&mut self, e: &mut Spanned<Expr>) {
         match &mut e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Own(i)
             | Expr::MutOf(i)
             | Expr::Unary(_, i)

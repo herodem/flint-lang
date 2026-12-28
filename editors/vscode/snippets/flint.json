@@ -674,6 +674,16 @@
     ],
     "description": "Put the next function or static into a linker section"
   },
+  "include text": {
+    "prefix": "includestr",
+    "body": ["const string ${1:TEXT} = includeStr(\"${2:file.txt}\");"],
+    "description": "The text of a file, put into the program when it is compiled"
+  },
+  "include bytes": {
+    "prefix": "includebytes",
+    "body": ["const u8[] ${1:DATA} = includeBytes(\"${2:file.bin}\");"],
+    "description": "The bytes of a file, put into the program when it is compiled"
+  },
   "asm": {
     "prefix": "asm",
     "body": [

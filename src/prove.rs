@@ -935,6 +935,12 @@ impl<'p> Prover<'p> {
                 }
                 r
             }
+            Expr::Bytes(b) => {
+                let t = self.type_of(e);
+                let r = self.fresh(t);
+                self.assume(&format!("(= (len {}) {})", r.t, b.len()));
+                r
+            }
             Expr::Array(xs) => {
                 let vals = self.eval_all(xs);
                 let t = self.type_of(e);
@@ -2454,7 +2460,7 @@ fn children(e: &Expr) -> Vec<&Spanned<Expr>> {
         p.path.iter().filter_map(|s| if let Seg::Index(i, _) = s { Some(&**i) } else { None }).collect()
     }
     match e {
-        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } | Expr::Lambda(_) => Vec::new(),
+        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } | Expr::Lambda(_) => Vec::new(),
         Expr::MutRef(p) | Expr::IncDec { place: p, .. } => place(p),
         Expr::Own(x) | Expr::MutOf(x) | Expr::Try(x) | Expr::Deref(x) | Expr::Unary(_, x) => vec![x],
         Expr::Legacy { inner: x, .. } | Expr::Cast { inner: x, .. } | Expr::PtrCast { inner: x, .. } | Expr::AddrOf { inner: x, .. } | Expr::DerefIncDec { target: x, .. } | Expr::Field { base: x, .. } => vec![x],

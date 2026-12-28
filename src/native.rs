@@ -34,7 +34,7 @@ use unwind_native::{Cleanup, Unwind};
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-79";
+const CODEGEN_VERSION: &str = "flint-native-81";
 
 pub struct Options {
     /// Where the executable goes.
@@ -1009,16 +1009,20 @@ fn mark_of(t: &TypeExpr) -> Mode {
 
 /// `"a\nb"` as an LLVM constant (`c"a\0Ab\00"`) and its length with the final 0.
 fn llvm_string(text: &str) -> (String, usize) {
+    (format!("{}\\00", llvm_bytes(text.as_bytes())), text.len() + 1)
+}
+
+/// Bytes as they are written inside `c"..."`.
+fn llvm_bytes(bytes: &[u8]) -> String {
     let mut out = String::new();
-    for b in text.bytes() {
+    for &b in bytes {
         if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
             out.push(b as char);
         } else {
             let _ = write!(out, "\\{b:02X}");
         }
     }
-    out.push_str("\\00");
-    (out, text.len() + 1)
+    out
 }
 
 /// What one module needs besides its functions.
@@ -1041,6 +1045,15 @@ struct ModState {
 impl ModState {
     fn string(&mut self, text: &str) -> String {
         let (lit, len) = llvm_string(text);
+        self.data(&lit, len)
+    }
+
+    /// The bytes of a file stored in the program.
+    fn bytes(&mut self, b: &[u8]) -> String {
+        self.data(&llvm_bytes(b), b.len())
+    }
+
+    fn data(&mut self, lit: &str, len: usize) -> String {
         let name = format!("@.str.{}", self.n_str);
         self.n_str += 1;
         let _ = writeln!(self.strings, "{name} = private unnamed_addr constant [{len} x i8] c\"{lit}\"");
@@ -1693,8 +1706,30 @@ impl<'a> Gen<'a> {
         if depth > 64 {
             return None;
         }
+        if let (Ty::Array(..), Expr::Bytes(b)) = (t, &e.0) {
+            return Some((self.ll(t), format!("c\"{}\"", llvm_bytes(b))));
+        }
+        if let Expr::Deref(p) = &e.0 {
+            // The value behind a borrow that is a global: `*LOGO`.
+            let Expr::Var(n) = &p.0 else { return None };
+            let Expr::AddrOf { inner, .. } = &const_field(decls.get(n.as_str())?.value.as_ref()?, decls, 0)?.0 else { return None };
+            return self.const_value(inner, t, decls, depth + 1);
+        }
+        if let (Ty::Ptr(to), Expr::AddrOf { inner, .. }) = (t, &e.0) {
+            // `&x`: the address of another global.
+            let Expr::Var(n) = &inner.0 else { return None };
+            return match (&**to, self.ctx.globals.get(n)) {
+                (Ty::Slice(_), _) => self.const_value(inner, to, decls, depth + 1),
+                (_, Some((g, _))) if *g == **to => Some((self.ll(t), symbol(n))),
+                _ => None,
+            };
+        }
         if let Expr::Var(n) = &e.0 {
             let d = *decls.get(n.as_str())?;
+            if let (Ty::Slice(_), Some((Ty::Array(_, len), _))) = (t, self.ctx.globals.get(n)) {
+                // A slice of an array that is a global: its address and length.
+                return Some((self.ll(t), format!("{{ ptr {}, i64 {len} }}", symbol(n))));
+            }
             return self.const_value(d.value.as_ref()?, t, decls, depth + 1);
         }
         if let Expr::Field { .. } = &e.0 {
@@ -4275,6 +4310,10 @@ impl<'a> Gen<'a> {
         let (a, ft, kept) = self.field_gep(base, t, name)?;
         // A field that keeps a borrow (`'a Player p;`): the borrowed value.
         if let (true, Ty::Ptr(inner)) = (kept, &ft) {
+            if let Ty::Slice(_) = **inner {
+                // (a slice is kept in the field itself)
+                return Ok((a, (**inner).clone()));
+            }
             let p = self.tmp();
             self.emit(&format!("{p} = load ptr, ptr {a}"));
             return Ok((p, (**inner).clone()));
@@ -4852,6 +4891,17 @@ impl<'a> Gen<'a> {
                             Expr::MutOf(x) => (**x).clone(),
                             _ => v.clone(),
                         };
+                        // `Image { data = s }` with `'a u8[] data;`: the slice itself.
+                        let slice = match &ft {
+                            Some(Ty::Slice(_)) => ft.clone(),
+                            Some(Ty::Ptr(t)) if matches!(**t, Ty::Slice(_)) => Some((**t).clone()),
+                            _ => None,
+                        };
+                        if let Some(t) = slice {
+                            let s = self.slice_value(&place, &t)?;
+                            vals.push((f.0.clone(), (s, ft.unwrap_or(t))));
+                            continue;
+                        }
                         let (a, t) = self.addr_of(&place)?;
                         vals.push((f.0.clone(), (a, Ty::Ptr(Box::new(t)))));
                         continue;
@@ -4955,6 +5005,10 @@ impl<'a> Gen<'a> {
             }
             Expr::Call(callee, args) => self.call(callee, args, span, hint),
             Expr::Str(text) => Ok((self.str_const(text), Ty::Str)),
+            Expr::Bytes(b) => {
+                let t = Ty::Array(Box::new(Ty::Int(8, Sg::U)), b.len() as u64);
+                Ok((self.st.bytes(b), t))
+            }
             Expr::Lambda(f) if self.info.closures.contains_key(&(span.start, span.end)) => self.closure_lit(f, span),
             Expr::Lambda(f) => {
                 let name = self.lambda_name("lambda", span);
@@ -5316,6 +5370,7 @@ impl<'a> Gen<'a> {
             Expr::Unary(UnOp::Neg, i) => self.static_ty(i),
             Expr::Cast { ty, .. } => Ty::prim(&ty.0).or_else(|| self.named_ty(&ty.0)),
             Expr::Str(_) => Some(Ty::Str),
+            Expr::Bytes(b) => Some(Ty::Array(Box::new(Ty::Int(8, Sg::U)), b.len() as u64)),
             Expr::Binary(a, op, _) => match op {
                 BinOp::Add if self.static_ty(a).is_some_and(|t| self.is_text(&t)) => Some(self.string_ty()),
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => self.static_ty(a),
@@ -6971,7 +7026,9 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
             }
             let (t, _) = ctx.globals[&decl.name.0].clone();
             let mark = g.temps.len();
-            if let Ok((v, _)) = g.expr_with(decl.value.as_ref().unwrap(), Some(t.clone())) {
+            let value = decl.value.as_ref().unwrap();
+            let v = if let Ty::Slice(_) = t { g.slice_value(value, &t) } else { g.expr_with(value, Some(t.clone())).map(|v| v.0) };
+            if let Ok(v) = v {
                 g.store(&symbol(&decl.name.0), &v, &t);
             }
             g.end_temps(mark);
@@ -7550,6 +7607,8 @@ const RUNTIME_C: &str = r#"#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -8444,7 +8503,13 @@ static int64_t fl_err(void) { DWORD e = GetLastError(); return -(int64_t)(e ? e 
 int32_t flint_os_windows(void) { return 1; }
 /* ---- std::env ---- The answers are UTF-8 bytes; the result is their number,
    also when `cap` is too small (then nothing is written), or -1: there is none. */
-void flint_env_start(int32_t argc, char **argv) { (void)argc; (void)argv; }
+/* The start of the program. What is written goes out as it is, as in Rust:
+   without this, C would write every `\n` as `\r\n`. */
+void flint_env_start(int32_t argc, char **argv) {
+    (void)argc; (void)argv;
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+}
 /* What is not valid UTF-16 gives the byte 0xFF, which is not valid UTF-8 either. */
 static int64_t fl_env_out(const wchar_t *w, int64_t n, uint8_t *buf, int64_t cap) {
     if (n == 0) return 0;

@@ -123,6 +123,7 @@ The [examples](examples) folder has a small program for each part of the languag
 | [threads.fl](examples/threads.fl), [sync.fl](examples/sync.fl) | threads, channels, `Arc`, `Mutex`, `Atomic` |
 | [c_import](examples/c_import), [native_c](examples/native_c) | calling C code |
 | [esp32_blink](examples/esp32_blink) | bare-metal LED blink on ESP32 / ESP32-C3, no SDK |
+| [esp32_reaction](examples/esp32_reaction) | reaction time game on the same boards: button, text over USB, clock |
 
 ### ESP32 blink
 
@@ -136,6 +137,10 @@ cd examples/esp32_blink
 flint build                              # -> esp32_blink.elf
 espflash flash --monitor esp32_blink.elf
 ```
+
+[examples/esp32_reaction](examples/esp32_reaction) is a game for the same boards: press the BOOT
+button when the LED lights and the board sends your time to the computer. Build it the same way in
+its folder; it uses the board modules of `esp32_blink`.
 
 ESP32-C3 (RISC-V) works with a normal clang. The classic ESP32 (Xtensa) needs Espressif's clang
 (set `FLINT_CLANG` to it).

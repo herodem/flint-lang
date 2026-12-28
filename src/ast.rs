@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 
 
@@ -926,6 +927,8 @@ pub enum Expr {
     Float(String),
     Bool(bool),
     Str(String),
+    /// `includeBytes("logo.png")` – the bytes of a file, a `u8[]` that lives as long as the program.
+    Bytes(Arc<[u8]>),
     /// `'A'` – a `char`.
     Char(char),
     /// Use of a variable (or of a named function as a value).
@@ -1226,7 +1229,7 @@ fn using_expr(e: &mut Spanned<Expr>, name: &str) {
                 *n = name.to_string();
             }
         }
-        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
         Expr::Own(i)
         | Expr::MutOf(i)
         | Expr::Unary(_, i)

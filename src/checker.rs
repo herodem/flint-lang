@@ -913,6 +913,8 @@ struct Checker {
     /// Set while checking code that runs when compiling (a `const fn`, the value
     /// of a `const` or a `static`); says what it is, for messages.
     const_ctx: Option<&'static str>,
+    /// Inside the value of a `const` or a `static`.
+    global_value: bool,
     /// `const fn` functions and methods (keys like `effects`).
     const_fns: HashSet<String>,
     /// Integer values of `const`s declared inside the function being checked, by variable id.
@@ -1043,6 +1045,8 @@ struct Checker {
     /// global: by variable id, the span of the name, the type and the other such
     /// `const`s in the value.
     local_consts: HashMap<usize, ((usize, usize), Type, Vec<usize>)>,
+    /// `const u8[] A = ...;` in this function whose array lives as long as the program.
+    lasting_consts: HashSet<usize>,
     coercions: HashMap<(usize, usize), (usize, bool)>,
     /// First pass: places with operator traits act through them (the uses are recorded).
     op_sugar: bool,
@@ -1330,6 +1334,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         mut_methods: HashSet::new(),
         call_effects: None,
         const_ctx: None,
+        global_value: false,
         const_fns: HashSet::new(),
         local_const_ints: HashMap::new(),
         counts: HashMap::new(),
@@ -1397,6 +1402,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         op_uses: HashMap::new(),
         kept_consts: Default::default(),
         local_consts: HashMap::new(),
+        lasting_consts: HashSet::new(),
         coercions: HashMap::new(),
         op_sugar: sugar,
         one_access: Vec::new(),
@@ -1659,7 +1665,7 @@ fn expr_uses(e: &Expr, live: &mut Live) {
         }
         Expr::Lambda(f) => live.extend(closures::free_vars(f).into_iter().map(|n| n.0)),
         Expr::Path { .. } | Expr::GenericFn { .. } => {}
-        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => {}
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) => {}
     }
 }
 
@@ -3297,7 +3303,7 @@ impl Checker {
 
     fn is_const_arg(&self, a: &Spanned<Expr>) -> bool {
         match &a.0 {
-            Expr::Str(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) => true,
+            Expr::Str(_) | Expr::Bytes(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) => true,
             Expr::Unary(UnOp::Neg, i) => matches!(i.0, Expr::Int(_) | Expr::Float(_)),
             Expr::Var(n) => match self.lookup(n) {
                 Some(id) => self.vars[id].global == Some(GlobalKind::Const) || self.const_param_vars.contains(&id),
@@ -4268,7 +4274,7 @@ impl Checker {
         }
         match &e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined => {}
             Expr::Lambda(_) | Expr::Path { .. } | Expr::GenericFn { .. } | Expr::Cast { .. } | Expr::PtrCast { .. } => {}
             Expr::IncDec { .. } | Expr::DerefIncDec { .. } | Expr::AddrOf { .. } => {}
             Expr::Var(n) => {
@@ -7896,9 +7902,11 @@ impl Checker {
         // `string t = p.name;`, `return p.name;` with a `String` field: a
         // `string` is a borrow, so the field is lent (deref coercion), not moved.
         let mut ctx = ctx;
-        if matches!(ctx, Ctx::Own | Ctx::Return) && matches!(expected.base, Type::Str | Type::Slice(_)) && matches!(e.0, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. }) {
+        if matches!(ctx, Ctx::Own | Ctx::Return) && matches!(expected.base, Type::Str | Type::Slice(_)) && matches!(e.0, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_) | Expr::AddrOf { raw: false, .. }) {
             let pt = self.peek_type(e);
-            if !pt.is_unknown() && !pt.base.fits_into(expected.base) && self.deref_coercion(pt.base, expected.base, false).is_some() {
+            // (`return r;` with a `&u8[3] r` in a `u8[] fn`, in the second pass `return *r;`)
+            let array = matches!(e.0, Expr::Deref(_)) && matches!(pt.base, Type::Array(_)) && self.view_elem(pt.base) == expected.base.elem() && self.behind_ref(&e.0);
+            if !pt.is_unknown() && !pt.base.fits_into(expected.base) && (array || self.deref_coercion(pt.base, expected.base, false).is_some()) {
                 ctx = Ctx::Bind;
             }
         }
@@ -7907,10 +7915,16 @@ impl Checker {
         let str_arg = std::mem::take(&mut self.str_arg);
         let ret_mut = std::mem::take(&mut self.ret_mut);
         let to_slice = matches!(expected.base, Type::Slice(_)) && ctx == Ctx::Bind;
-        if to_slice && (expr_to_place(e).is_some() || self.behind_ref(&e.0)) {
+        // (what a `&u8[3] r` borrows is lent, not the variable `r`)
+        if to_slice && (expr_to_place(e).is_some() || self.behind_ref(&e.0)) && self.peek_type(e).base.amp().is_none() {
             self.borrow_copy_at = Some((e.1.start, e.1.end));
         }
-        let mut found = self.check_expr(e, Some(expected), ctx);
+        // `show(&[1, 2, 3])` for a `u8[]`: the numbers get their type from the slice.
+        let hint = match (&e.0, expected.base) {
+            (Expr::AddrOf { raw: false, .. }, Type::Slice(_)) => Ty::value(crate::types::intern_ref(expected.base, false)),
+            _ => expected,
+        };
+        let mut found = self.check_expr(e, Some(hint), ctx);
         self.borrow_copy_at = None;
         if let (Type::Slice(_), Type::Array(_) | Type::Struct(_)) = (expected.base, found.base) {
             if expected.base.elem() == self.view_elem(found.base) {
@@ -8127,6 +8141,7 @@ impl Checker {
             Expr::Bool(_) => plain(Type::Bool),
             Expr::Char(_) => plain(Type::Char),
             Expr::Str(_) => plain(Type::Str),
+            Expr::Bytes(b) => plain(intern_array(Type::U8, b.len())),
             Expr::Var(name) if self.is_pack_var(name) => {
                 self.err(span, format!("`{name}` holds any number of values of different types, so it cannot be used as one value"))
                     .help(format!("go through them with `foreach (a in {name}) {{ ... }}`, count them with `{name}.len`, or give them on with `f({name}...)`"));
@@ -9067,8 +9082,10 @@ impl Checker {
                 return unknown();
             }
         }
-        // (A global of the main file is not seen in other modules: `N` in std is their own.)
-        let Some(id) = self.lookup(name).filter(|&v| self.vars[v].global.is_none() || !self.main_fn_hidden(name, span)) else {
+        // (A global of the main file is not seen in other modules: `N` in std is their own.
+        // The hidden global of `&5` is in the module that uses it.)
+        let own = |c: &Checker, v: usize| c.vis.module_at(c.vars[v].decl.start) == c.vis.module_at(span.start);
+        let Some(id) = self.lookup(name).filter(|&v| self.vars[v].global.is_none() || !self.main_fn_hidden(name, span) || own(self, v)) else {
             if let Some(GScope::Const(c)) = self.find_gscope(name) {
                 return self.use_const_param(c, name, span);
             }
@@ -9101,6 +9118,10 @@ impl Checker {
         }
         self.const_global_use(id, span);
         if let Some(kind) = self.vars[id].global {
+            if ctx != Ctx::Read && matches!(ty.base, Type::Slice(_)) && self.lasting(id) {
+                // The array it borrows lives as long as the program (Rust's `&'static [T]`).
+                return (Ty { base: ty.base, reference: RefKind::Shared }, Vec::new());
+            }
             if kind == GlobalKind::Const && ctx != Ctx::Read {
                 // The value is put in here: every use is a new value.
                 return (base, Vec::new());
@@ -11098,7 +11119,7 @@ impl Checker {
             _ => a.clone(),
         };
         // A slice borrows by itself: `Some(this[1..3])`, `Some(list.slice())`.
-        let slice = matches!(inner, Type::Slice(_)) && matches!(inner_e.0, Expr::Slice { .. } | Expr::Call(..) | Expr::MethodCall { .. });
+        let slice = matches!(inner, Type::Slice(_)) && matches!(inner_e.0, Expr::Slice { .. } | Expr::Call(..) | Expr::MethodCall { .. } | Expr::Deref(_) | Expr::AddrOf { mutable: false, raw: false, .. });
         if expr_to_place(&inner_e).is_none() && !slice {
             self.check_expr(a, None, Ctx::Read);
             self.take_origins();
@@ -11115,7 +11136,10 @@ impl Checker {
             return Vec::new();
         }
         self.kept_borrows.insert((a.1.start, a.1.end));
-        self.borrow_copy_at = Some((inner_e.1.start, inner_e.1.end));
+        // (what a `&u8[3] r` borrows is kept in a slice field, not the variable `r`)
+        if !matches!(inner, Type::Slice(_)) || self.peek_type(&inner_e).base.amp().is_none() {
+            self.borrow_copy_at = Some((inner_e.1.start, inner_e.1.end));
+        }
         self.check_expr_expect(a, Ty { base: inner, reference }, Ctx::Bind);
         self.borrow_copy_at = None;
         let origins = self.take_origins();
@@ -12088,7 +12112,7 @@ impl EffectNames<'_> {
     fn expr(&self, e: &Expr, eff: &mut Effects) {
         match e {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Var(n) => self.global(n, eff, false),
             Expr::Own(i) | Expr::MutOf(i) | Expr::Unary(_, i) | Expr::Try(i) => self.expr(&i.0, eff),
             Expr::Legacy { inner, .. } | Expr::Cast { inner, .. } => self.expr(&inner.0, eff),
@@ -12218,6 +12242,7 @@ impl Checker {
     fn enter_globals(&mut self) {
         self.scopes = vec![HashMap::new()];
         self.vars.clear();
+        self.lasting_consts.clear();
         self.states.clear();
         self.loans.clear();
         for g in &self.globals {
@@ -12274,8 +12299,8 @@ impl Checker {
                 }
                 Some(t) => match self.resolve_type(t, false, false) {
                     None => Ty::unknown(),
-                    Some(ty) if matches!(ty.base, Type::Slice(_)) => {
-                        self.err(&t.1, format!("a global cannot be a slice `{}`", ty.base))
+                    Some(ty) if matches!(ty.base, Type::Slice(_)) && g.kind == GlobalKind::Mut => {
+                        self.err(&t.1, format!("a `static mut` cannot be a slice `{}` (yet)", ty.base))
                             .label("a slice only borrows an array")
                             .help("give the array a length, e.g. `i32[4]`");
                         Ty::unknown()
@@ -12482,7 +12507,7 @@ impl Checker {
         let prev = self.const_ctx.replace("the value of a `const`");
         match t {
             Some(t) => {
-                self.check_expr_expect(value, Ty::value(t.base), Ctx::Own);
+                self.check_const_expr(value, t.base);
             }
             None => {
                 self.check_expr(value, None, Ctx::Read);
@@ -12490,6 +12515,7 @@ impl Checker {
         }
         self.const_ctx = prev;
         self.take_origins();
+        let lasting = t.is_some_and(|t| matches!(t.base, Type::Slice(_)) && self.lend_for_ever(value, t.base, true));
         let mut deps = Vec::new();
         let mut problem = None;
         self.const_walk(value, &mut deps, &mut problem);
@@ -12512,6 +12538,9 @@ impl Checker {
         let used = t.and_then(|t| self.keepable_const(value, t.base).map(|used| (t.base, used)));
         let id = self.declare(name, t.map(|t| Ty::value(t.base)).unwrap_or(Ty::unknown()), false);
         self.vars[id].global = Some(GlobalKind::Const);
+        if lasting {
+            self.lasting_consts.insert(id);
+        }
         if let Some((t, used)) = used {
             self.local_consts.insert(id, ((name.1.start, name.1.end), t, used));
         }
@@ -12539,10 +12568,14 @@ impl Checker {
             if ty.is_unknown() {
                 self.check_expr(value, None, Ctx::Read);
             } else {
-                self.check_expr_expect(value, Ty::value(ty.base), Ctx::Own);
+                self.check_const_expr(value, ty.base);
             }
             self.const_ctx = None;
             self.take_origins();
+            if !self.lend_for_ever(value, ty.base, false) {
+                self.err(&value.1, format!("the global slice `{}` cannot borrow this new value (yet)", g.name.0))
+                    .help("declare the array as a `static` with a length and use its name here");
+            }
             deps[i] = self.compile_time_value(g, value);
             if let (Some(t), Some(v)) = (self.globals[i].ty.base.is_int().then_some(self.globals[i].ty.base), self.const_value(&g.name.0)) {
                 if !fits(v, t) {
@@ -12586,6 +12619,69 @@ impl Checker {
         order
     }
 
+    /// The value of a `const` or a `static` of type `t`: its own, but a slice only borrows.
+    fn check_const_expr(&mut self, value: &Spanned<Expr>, t: Type) {
+        let outer = std::mem::replace(&mut self.global_value, true);
+        match t {
+            Type::Slice(_) => self.check_expr_expect(value, Ty { base: t, reference: RefKind::Shared }, Ctx::Bind),
+            _ => self.check_expr_expect(value, Ty::value(t), Ctx::Own),
+        };
+        self.global_value = outer;
+        let origins = self.take_origins();
+        if let Some(Origin::Temp(at)) = origins.into_iter().chain(self.carried(value)).find(|o| matches!(o, Origin::Temp(_))) {
+            self.err(&value.1, "the value of a global cannot borrow this new value (yet)")
+                .note(at, "it ends before the program does")
+                .help("declare the value as a `static` and borrow that: `&NAME`");
+        }
+    }
+
+    /// Whether the slice in the global or `const` `id` borrows something that lives as
+    /// long as the program.
+    fn lasting(&self, id: usize) -> bool {
+        self.is_top_level(id) || self.lasting_consts.contains(&id)
+    }
+
+    fn is_top_level(&self, id: usize) -> bool {
+        self.vars[id].global.is_some() && self.scopes[0].get(&self.vars[id].name) == Some(&id)
+    }
+
+    /// `const u8[] A = [1, 2, 3];`: the slice of a `const` or a `static` borrows an array,
+    /// so a new array is stored once for the whole program (Rust's constant promotion),
+    /// put in by `lower`. An array that is a global already is borrowed as it is.
+    /// The answer is whether the slice lives as long as the program.
+    fn lend_for_ever(&mut self, value: &Spanned<Expr>, t: Type, local: bool) -> bool {
+        let Type::Slice(id) = t else { return true };
+        if let Some(p) = expr_to_place(value) {
+            let Some(root) = self.lookup(&p.root.0) else { return true };
+            if self.is_top_level(root) || self.lasting_consts.contains(&root) {
+                return true;
+            }
+        }
+        match &value.0 {
+            // (`&[1, 2]` is stored for the whole program by `amp_temp`)
+            Expr::AddrOf { inner, .. } | Expr::Deref(inner) if expr_to_place(inner).is_some() => return self.lend_for_ever(inner, t, local),
+            Expr::AddrOf { inner, .. } => return matches!(self.op_uses.get(&(inner.1.start, inner.1.end)), Some(OpUse::Promote(_))),
+            Expr::Ternary(_, a, b) => return self.lend_for_ever(a, t, local) & self.lend_for_ever(b, t, local),
+            Expr::Slice { base, .. } => return expr_to_place(base).and_then(|p| self.lookup(&p.root.0)).is_some_and(|id| self.is_top_level(id)),
+            _ => {}
+        }
+        let quiet = std::mem::replace(&mut self.peek_quiet, true);
+        let found = self.peek_type_in(value, Ctx::Read).base;
+        self.peek_quiet = quiet;
+        let len = match (&value.0, found) {
+            (Expr::Array(items), _) => items.len(),
+            (_, Type::Array(a)) => array_info(a).1,
+            // What a function gives back may be a new array it was called with.
+            _ => return false,
+        };
+        let array = intern_array(crate::types::slice_elem(id), len);
+        if !self.keep_for_ever(value, array, local) {
+            return false;
+        }
+        self.op_uses.insert((value.1.start, value.1.end), OpUse::Promote(array));
+        true
+    }
+
     /// Checks that the value of a `const`, a `static` or a `static mut`
     /// global can be computed while compiling. Returns the globals it needs.
     fn compile_time_value(&mut self, g: &GlobalDecl, value: &Spanned<Expr>) -> Vec<usize> {
@@ -12626,7 +12722,7 @@ impl Checker {
         };
         match &e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Dollar | Expr::Undefined | Expr::Legacy { .. } | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Legacy { .. } | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Var(n) => match self.global_ids.get(n) {
                 Some(&j) => match self.globals[j].kind {
                     GlobalKind::Static | GlobalKind::Const => deps.push(j),
@@ -12744,7 +12840,8 @@ impl Checker {
             Expr::Lambda(_) => *problem = mk("a lambda cannot be the value of a global (yet)".to_string(), "write a named function and use its name"),
             Expr::Try(_) => *problem = mk("`try` can only be used inside a function".to_string(), "handle the `Result` with `.or(default)`"),
             Expr::MutRef(_) | Expr::MutOf(_) | Expr::IncDec { .. } => *problem = mk("nothing can be changed or lent here".to_string(), ""),
-            Expr::AddrOf { .. } | Expr::Deref(_) | Expr::DerefIncDec { .. } => {
+            Expr::AddrOf { mutable: false, raw: false, inner } | Expr::Deref(inner) => self.const_walk(inner, deps, problem),
+            Expr::AddrOf { .. } | Expr::DerefIncDec { .. } => {
                 *problem = mk("pointers to variables cannot be global values (yet)".to_string(), "set the pointer inside a function")
             }
             Expr::PtrCast { inner, .. } => self.const_walk(inner, deps, problem),

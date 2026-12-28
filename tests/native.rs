@@ -1283,7 +1283,7 @@ fn blink_example_builds_for_esp32c3() {
     }
     std::fs::write(
         dir.join("flint.toml"),
-        "[project]\nmain = \"main.fl\"\n[modules]\nboard = \"boards/esp32c3.fl\"\n[target]\ntriple = \"riscv32-unknown-none-elf\"\n\
+        "[project]\nmain = \"main.fl\"\n[modules]\nboard = \"boards/esp32c3.fl\"\nespidf = \"boards/espidf.fl\"\n[target]\ntriple = \"riscv32-unknown-none-elf\"\n\
          flags = [\"-march=rv32imc\", \"-mabi=ilp32\", \"-fno-zero-initialized-in-bss\"]\nlinkerScript = \"boards/esp32c3.ld\"\n",
     )
     .unwrap();
@@ -1299,6 +1299,58 @@ fn blink_example_builds_for_esp32c3() {
     std::fs::write(dir.join("flint.toml"), std::fs::read_to_string(dir.join("flint.toml")).unwrap().replace(", \"-fno-zero-initialized-in-bss\"", "")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("build").current_dir(&dir).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("the bootloader does not clear"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A default method of a trait from another module may use the trait's
+/// associated type (`Error`) and the parameters of a generic trait.
+#[test]
+fn default_methods_of_a_trait_in_another_module() {
+    if !have_clang() {
+        return;
+    }
+    let dir = project(&[
+        ("out.fl", "pub trait Sink {\n type Error;\n own Result<usize, Error> fn put(mut this, i32 x);\n\
+          own Result<void, Error> fn twice(mut this, i32 x) { try this.put(x); try this.put(x); return Ok(); }\n}\n\
+          pub trait Scale<K> {\n K fn by(this, K k);\n K fn again(this, K k) { return this.by(this.by(k)); }\n}\n"),
+        ("main.fl", "use out::{Sink, Scale};\nstruct S { i32 sum; }\n\
+          impl Sink for S {\n type Error = string;\n Result<usize, string> fn put(mut this, i32 x) { if (x < 0) { return Err(\"negative\"); } this.sum += x; return Ok(1); }\n}\n\
+          impl Scale<i64> for S { i64 fn by(this, i64 k) { return k * 3; } }\n\
+          void fn main() {\n mut s := own S { sum = 0 };\n s.twice(4).unwrap();\n println(\"{0}\", s.sum);\n\
+          match (s.twice(-1)) { Ok(v) => { println(\"ok\"); } Err(e) => { println(\"{0}\", e); } }\n println(\"{0}\", s.again(5));\n}\n"),
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_flint")).args(["build", "main.fl", "-o", "prog"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(dir.join("prog")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r", ""), "8\nnegative\n45\n");
+}
+
+/// examples/esp32_reaction uses the board modules of ../esp32_blink ([modules]
+/// in flint.toml): a button, text to the computer and the clock.
+#[test]
+fn reaction_example_builds_for_esp32c3() {
+    let riscv = Command::new("clang").args(["--print-targets"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("riscv32")).unwrap_or(false);
+    if !riscv || Command::new("ld.lld").arg("--version").output().is_err() {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let dir = project(&[]);
+    std::fs::create_dir_all(dir.join("esp32_blink").join("boards")).unwrap();
+    std::fs::create_dir_all(dir.join("esp32_reaction")).unwrap();
+    for f in ["esp32_reaction/main.fl", "esp32_blink/hal.fl", "esp32_blink/boards/esp32c3.fl", "esp32_blink/boards/espidf.fl", "esp32_blink/boards/esp32c3.ld"] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let game = dir.join("esp32_reaction");
+    std::fs::write(
+        game.join("flint.toml"),
+        "[project]\nname = \"esp32_reaction\"\nmain = \"main.fl\"\n[modules]\nhal = \"../esp32_blink/hal.fl\"\nboard = \"../esp32_blink/boards/esp32c3.fl\"\n\
+         espidf = \"../esp32_blink/boards/espidf.fl\"\n[target]\ntriple = \"riscv32-unknown-none-elf\"\n\
+         flags = [\"-march=rv32imc\", \"-mabi=ilp32\", \"-fno-zero-initialized-in-bss\"]\nlinkerScript = \"../esp32_blink/boards/esp32c3.ld\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("build").current_dir(&game).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let elf = std::fs::read(game.join("esp32_reaction.elf")).unwrap();
+    assert!(elf.windows(10).any(|w| w == b"Too soon!\r"));
 }
 
 /// Unused functions and their data are left out of the program (sections +
@@ -1324,4 +1376,21 @@ fn unused_code_is_left_out() {
     let has = |n: u32| bin.windows(4).any(|w| w == n.to_le_bytes());
     assert!(!has(0x51A7E003));
     assert!(has(0x6B9E7003));
+}
+
+/// Line ends are written as they are, on Windows too (like in Rust).
+#[test]
+fn line_ends_are_not_changed() {
+    if !have_clang() {
+        return;
+    }
+    let dir = project(&[("main.fl", "void fn main() { println(\"a\\r\\nb\"); print(\"{0}\\n\", 5); eprintln(\"e\"); }")]);
+    let (code, out, err) = build(&dir);
+    assert_eq!(code, 0, "{out}{err}");
+    let native = Command::new(dir.join("app.exe")).output().unwrap();
+    let interp = Command::new(env!("CARGO_BIN_EXE_flint")).args(["run", "--interp"]).arg(dir.join("main.fl")).output().unwrap();
+    for (how, out) in [("native", native), ("interpreter", interp)] {
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a\r\nb\n5\n", "{how}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "e\n", "{how}");
+    }
 }

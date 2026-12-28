@@ -202,6 +202,7 @@
         { "name": "constant.language.boolean.flint", "match": "\\b(true|false)\\b" },
         { "name": "meta.attribute.flint", "match": "#\\[[^\\]]*\\]" },
         { "name": "keyword.other.unsafe.flint", "match": "\\b(unsafe|extern|asm)\\b" },
+        { "name": "keyword.other.include.flint", "match": "\\b(includeStr|includeBytes)\\b" },
         { "name": "invalid.deprecated.flint", "match": "\\bref\\b" }
       ]
     },
