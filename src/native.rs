@@ -34,7 +34,7 @@ use unwind_native::{Cleanup, Unwind};
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-82";
+const CODEGEN_VERSION: &str = "flint-native-83";
 
 pub struct Options {
     /// Where the executable goes.
@@ -58,6 +58,8 @@ pub struct Options {
     pub target_flags: Vec<String>,
     /// `[windows] console = false` in flint.toml: a Windows program without a console window.
     pub no_console: bool,
+    /// `[windows] icon` in flint.toml: the `.ico` file with the icon of a Windows program.
+    pub icon: Option<PathBuf>,
 }
 
 impl Options {
@@ -257,7 +259,7 @@ fn type_text(t: &Ty) -> String {
 
 /// `Shape::make` of a call `Shape::make(x)`, where `make` is a function, not a variant.
 fn enum_fn_path(ty: &Spanned<String>, targs: &[Spanned<TypeExpr>], name: &Spanned<String>, span: &Span) -> Spanned<Expr> {
-    (Expr::Path { ty: ty.clone(), targs: targs.to_vec(), name: name.clone() }, span.clone())
+    (Expr::Path { ty: ty.clone(), targs: targs.to_vec(), name: name.clone(), fn_targs: Vec::new() }, span.clone())
 }
 
 /// The text of a type in the form both `type_text` and the checker's text have: without
@@ -2654,6 +2656,12 @@ impl<'a> Gen<'a> {
     }
 
     /// `Color::Red`, `Shape::Circle(2.0)`, `Shape::Rect { w = 1.0, h = 2.0 }`, `Some(x)`, `None`.
+    /// The type the checker found for `None` or another variant of a generic enum
+    /// written without its type.
+    fn variant_ty(&self, span: &Span) -> Option<Ty> {
+        self.info.variant_types.get(&(span.start, span.end)).and_then(|t| self.ty_of(t))
+    }
+
     fn variant_expr(&mut self, ty: &Spanned<String>, targs: &[Spanned<TypeExpr>], variant: &Spanned<String>, args: &VariantArgs, hint: Option<Ty>, span: &Span) -> R<(String, Ty)> {
         if self.info.enum_statics.contains_key(&(span.start, span.end)) {
             let VariantArgs::Tuple(a, _) = args else { return self.fail(span, "this function of an enum") };
@@ -2713,7 +2721,7 @@ impl<'a> Gen<'a> {
                 None => return self.fail(span, "this type argument"),
             }
         } else {
-            hint.filter(|h| matches!(h, Ty::Enum(n, _) if *n == ty.0))
+            hint.filter(|h| matches!(h, Ty::Enum(n, _) if *n == ty.0)).or_else(|| self.variant_ty(span))
         };
         // The data in the order of the declaration.
         let data: Vec<&Spanned<Expr>> = match (args, &vdecl.data) {
@@ -4795,7 +4803,12 @@ impl<'a> Gen<'a> {
                         None => return self.fail(&c.1, "this count"),
                     }
                 }
-                let (v, el) = self.expr(value)?;
+                // (the type of the value: one level of the array less for each count)
+                let h = ns.iter().fold(hint, |h, _| match h {
+                    Some(Ty::Array(el, _)) => Some(*el),
+                    _ => None,
+                });
+                let (v, el) = self.expr_with(value, h)?;
                 let t = ns.iter().rev().fold(el.clone(), |t, n| Ty::Array(Box::new(t), *n));
                 let total: u64 = ns.iter().product();
                 let a = self.alloca(&t, "array");
@@ -4958,7 +4971,7 @@ impl<'a> Gen<'a> {
                 self.temp(&a, &t);
                 Ok((a, t))
             }
-            Expr::Variant { ty, targs, variant, args } => {
+            Expr::Variant { ty, targs, variant, args, .. } => {
                 let (a, t) = self.variant_expr(ty, targs, variant, args, hint, span)?;
                 if t.is_mem() {
                     self.temp(&a, &t);
@@ -5030,7 +5043,7 @@ impl<'a> Gen<'a> {
                 self.st.lambdas.entry(name.clone()).or_insert(((**f).clone(), self.env.clone(), None));
                 Ok((symbol(&name), Self::fn_ty(&sig)))
             }
-            Expr::MethodCall { recv, method, args, path } => self.method_call(recv, method, args, *path, span),
+            Expr::MethodCall { recv, method, args, path, .. } => self.method_call(recv, method, args, *path, span),
             _ => self.fail(span, "this expression"),
         }
     }
@@ -5127,7 +5140,7 @@ impl<'a> Gen<'a> {
                 let env = g.params.iter().zip(targs).map(|(p, t)| Some((p.clone(), self.ty_of(&t.0)?))).collect::<Option<Vec<_>>>()?;
                 (name.0.clone(), env)
             }
-            Expr::Path { ty, targs, name } => {
+            Expr::Path { ty, targs, name, .. } => {
                 let owner = if targs.is_empty() {
                     // `string::format`: a built-in type with functions from an `impl`.
                     self.named_ty(&ty.0).or_else(|| Ty::prim(&ty.0))?
@@ -5347,7 +5360,7 @@ impl<'a> Gen<'a> {
             Expr::MethodCall { recv, method, args, .. } if self.info.builtin_statics.contains_key(&(e.1.start, e.1.end)) => {
                 // `string::format(...)`: a function from an `impl` for a built-in type.
                 let Expr::Var(tn) = &recv.0 else { return None };
-                let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
+                let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone(), fn_targs: Vec::new() }, recv.1.start..method.1.end);
                 self.call_target(&callee, args, &e.1)?
             }
             Expr::MethodCall { method, args, .. } if self.info.trait_statics.contains_key(&(e.1.start, e.1.end)) => {
@@ -5356,7 +5369,7 @@ impl<'a> Gen<'a> {
                 let (key, env) = self.method_target(&self.env.iter().find(|(n, _)| n == param)?.1, &method.0)?;
                 self.method_args_env(key, env, args, Some(&e.1))
             }
-            Expr::MethodCall { recv, method, path, args } => match self.method_target_of(recv, method, *path, args, &e.1) {
+            Expr::MethodCall { recv, method, path, args, .. } => match self.method_target_of(recv, method, *path, args, &e.1) {
                 Some(t) => t,
                 None if !path => {
                     // A field holding a function.
@@ -5460,14 +5473,14 @@ impl<'a> Gen<'a> {
             }
             Expr::StructLit { name, .. } => Some(Ty::Struct(name.0.clone())),
             // `Color::parse(text)` – a function of the enum, not a variant.
-            Expr::Variant { ty, targs, variant, args } if self.ctx.enums.get(&ty.0).is_some_and(|(d, ..)| d.variants.iter().all(|v| v.name.0 != variant.0)) => {
+            Expr::Variant { ty, targs, variant, args, .. } if self.ctx.enums.get(&ty.0).is_some_and(|(d, ..)| d.variants.iter().all(|v| v.name.0 != variant.0)) => {
                 if let Some(s) = self.ctx.fns.get(&format!("{}::{}", ty.0, variant.0)) {
                     return Some(s.ret.clone());
                 }
                 let VariantArgs::Tuple(a, _) = args else { return None };
                 self.static_ty(&(Expr::Call(Box::new(enum_fn_path(ty, targs, variant, &e.1)), a.clone()), e.1.clone()))
             }
-            Expr::Variant { ty, targs, .. } if targs.is_empty() => self.named_ty(&ty.0),
+            Expr::Variant { ty, targs, .. } if targs.is_empty() => self.named_ty(&ty.0).or_else(|| self.variant_ty(&e.1)),
             Expr::Variant { ty, targs, .. } => self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read }),
             Expr::MethodCall { recv, method, path, .. } if self.info.builtins.contains(&(e.1.start, e.1.end)) => match method.0.as_str() {
                 "toString" | "format" if !path || matches!(&recv.0, Expr::Var(n) if n == "string") => Some(self.string_ty()),
@@ -5489,9 +5502,10 @@ impl<'a> Gen<'a> {
                 _ => None,
             },
             Expr::Call(callee, args) if self.call_sig(e).is_none() => match &callee.0 {
-                Expr::Path { ty, targs, name } => {
+                Expr::Path { ty, targs, name, .. } => {
                     let owner = self.path_owner(&ty.0, targs, &name.0, args, None)?;
                     let (key, env) = self.method_target(&owner, &name.0)?;
+                    let (key, env) = self.method_args_env(key, env, args, Some(&e.1));
                     self.peek_sig(&key, &env).map(|s| s.ret)
                 }
                 _ => None,
@@ -5540,11 +5554,12 @@ impl<'a> Gen<'a> {
         if matches!(&callee.0, Expr::Var(n) if n == "panic") && self.var("panic").is_none() {
             return self.panic_call(args, span);
         }
-        if let Expr::Path { ty, targs, name } = &callee.0 {
+        if let Expr::Path { ty, targs, name, .. } = &callee.0 {
             if let Some(owner) = self.path_owner(&ty.0, targs, &name.0, args, hint.as_ref()) {
                 match self.method_target(&owner, &name.0) {
                     Some((key, env)) if targs.is_empty() && self.named_ty(&ty.0).is_none() => {
                         // A function of a generic struct; its type arguments come from the place the result goes to.
+                        let (key, env) = self.method_args_env(key, env, args, Some(span));
                         let Some((fname, sig)) = self.resolve(&key, env) else { return self.fail(span, "this call") };
                         let mut vals = Vec::new();
                         for (a, (m, t)) in args.iter().zip(&sig.params) {
@@ -5617,7 +5632,7 @@ impl<'a> Gen<'a> {
         }
         if let (Some(_), Expr::Var(tn)) = (self.info.builtin_statics.get(&(span.start, span.end)), &recv.0) {
             // `string::format(...)`: a function from an `impl` for a built-in type.
-            let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
+            let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone(), fn_targs: Vec::new() }, recv.1.start..method.1.end);
             return self.call(&callee, args, span, None);
         }
         if method.0 == "copy" && !path && args.is_empty() && !self.info.builtins.contains(&(span.start, span.end)) {
@@ -5801,7 +5816,7 @@ impl<'a> Gen<'a> {
 
     /// One argument of a call, as `type value`.
     fn arg(&mut self, a: &Spanned<Expr>, m: Mode, t: &Ty) -> R<String> {
-        if let Ty::Slice(_) = t {
+        if let Ty::Slice(el) = t {
             // An array is lent as a slice of all its elements.
             let (v, vt) = match &a.0 {
                 Expr::MutRef(p) => {
@@ -5809,6 +5824,8 @@ impl<'a> Gen<'a> {
                     let v = self.load(&addr, &pt);
                     (v, pt)
                 }
+                // The values of a literal take their type from the parameter.
+                Expr::Array(_) | Expr::ArrayRepeat { .. } => self.expr_with(a, Some(Ty::Array(el.clone(), 0)))?,
                 _ => self.expr(a)?,
             };
             return match vt {
@@ -9642,6 +9659,16 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
     }
     std::fs::write(&cache_path, cache).map_err(|e| tool(e, &cache_path))?;
 
+    // The icon, only in a program for Windows.
+    let windows = opts.target.as_deref().map_or(cfg!(windows), |t| t.contains("windows"));
+    if let (Some(ico), true, false) = (&opts.icon, windows, opts.no_std) {
+        let bad = |e: String| Failure::Tool(format!("cannot use the icon `{}`: {e}", ico.display()));
+        let data = std::fs::read(ico).map_err(|e| bad(e.to_string()))?;
+        let res = opts.build_dir.join("_icon.res");
+        std::fs::write(&res, crate::win_icon::resource(&data).map_err(bad)?).map_err(|e| tool(e, &res))?;
+        objects.push(res.to_string_lossy().to_string());
+    }
+
     let mut args: Vec<&str> = objects.iter().map(String::as_str).collect();
     args.extend(opts.link.iter().map(String::as_str));
     let target_flag = opts.target.as_ref().map(|t| format!("--target={t}"));
@@ -9663,7 +9690,6 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
         }
     } else {
         // Threads of the runtime (`flint_thread_spawn`) use pthreads outside of Windows.
-        let windows = opts.target.as_deref().map_or(cfg!(windows), |t| t.contains("windows"));
         if !windows {
             args.push("-pthread");
         } else {
@@ -9682,7 +9708,7 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
         // Like Rust's `#![windows_subsystem = "windows"]`; the program still starts in `main`.
         if msvc {
             args.extend(["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/ENTRY:mainCRTStartup"]);
-        } else if opts.target.as_deref().map_or(cfg!(windows), |t| t.contains("windows")) {
+        } else if windows {
             args.push("-Wl,--subsystem,windows");
         }
     }

@@ -559,3 +559,99 @@ void fn main() { u8 u = 1; g := own G<A> { v = A { x = 2 } }; u.mix(g); need(u);
         &["does not have the trait `Copy`, which `T` of method `mix` needs", "but `S` of `need` needs `Mix<G<A>>`"],
     );
 }
+
+/// `wire.next<A>()`: the type arguments of a method, as Rust's `next::<A>()`.
+#[test]
+fn type_arguments_of_methods() {
+    let common = r##"
+use std::heap::List;
+trait Make { own Self fn make(i32 n); string fn name(); }
+struct A { i32 v; }
+struct B { i32 v; }
+impl Make for A { own A fn make(i32 n) { return A { v = n }; } string fn name() { return "A"; } }
+impl Make for B { own B fn make(i32 n) { return B { v = n * 2 }; } string fn name() { return "B"; } }
+struct Wire { i32 n; }
+impl Wire {
+    own Option<T> fn next<T>(mut this) where T : Make { this.n += 1; return Some(own T::make(this.n)); }
+    string fn who<T>(this) where T : Make { return T::name(); }
+    string fn two<T, U>(this) where T : Make where U : Make { return U::name(); }
+    i32 fn plain(this) { return this.n; }
+    own T fn build<T>(i32 n) where T : Make { return T::make(n); }
+    i32 fn size<usize N>(this) { return (i32)N; }
+    T fn same<T>(this, T x) where T : Copy { return x; }
+}
+struct Bag<T> { T item; }
+impl<T> Bag<T> { string fn of<U>(T x) where U : Make { return U::name(); } string fn alike<U>(this) where U : Make { return U::name(); } }
+enum Shape { Dot, Line(i32) }
+impl Shape { string fn kind<T>() where T : Make { return T::name(); } string fn me<T>(this) where T : Make { return T::name(); } }
+trait Source { own T fn get<T>(this) where T : Make; own T fn stat<T>(i32 n) where T : Make; }
+impl Source for Wire { own T fn get<T>(this) where T : Make { return T::make(this.n); } own T fn stat<T>(i32 n) where T : Make { return T::make(n); } }
+own T fn deep<S, T>(S s) where S : Source where T : Make { return s.get<T>(); }
+i32 fn useIt<S>(S s) where S : Source { a := own s.get<A>(); b := own S::stat<B>(5); return a.v + b.v; }
+i32 fn thru<usize K>(Wire w) { return w.size<K>() + w.size<1>(); }
+struct Cmp { i32 a; i32 size; }
+void fn pair(bool a, bool b) { println("{0} {1}", a, b); }
+"##;
+    both(
+        &format!(
+            "{common}{}",
+            r##"void fn main() {
+    mut w := own Wire { n = 1 };
+    m := own w.next<A>().unwrap();
+    k := own w.next<B>().unwrap();
+    println("{0} {1}", m.v, k.v);
+    println("{0} {1} {2}", w.who<A>(), w.who<B>(), w.two<A, B>());
+    println("{0} {1}", w.same<u8>(5), w.same<i64>(7));
+    println("{0} {1} {2}", Wire::build<B>(4).v, w.size<7>(), thru<4>(w));
+    b := own Bag<i32> { item = 3 };
+    println("{0} {1} {2}", b.alike<A>(), Bag<i32>::of<A>(3), Bag::of<B>(3));
+    println("{0} {1}", Shape::kind<A>(), (Shape::Dot).me<B>());
+    println("{0} {1} {2}", useIt(w), deep<Wire, B>(w).v, Source::get<A>(w).v);
+    if (w.who<A>() == "A") { println("yes"); }
+    // Comparisons stay comparisons.
+    c := own Cmp { a = 1, size = 2 };
+    d := 5;
+    pair(c.a < c.size, d > (c.a));
+    pair(c.size < c.a, d > (c.a));
+    println("{0} {1}", c.size < 3, c.a < 8 >> (1));
+}
+"##
+        ),
+        "2 6\nA B B\n5 7\n8 7 5\nA A B\nA B\n13 6 3\nyes\ntrue true\nfalse true\ntrue true\n",
+    );
+    let bad = |line: &str, wanted: &str| errors(&format!("{common}void fn main() {{ mut w := own Wire {{ n = 1 }}; {line} }}"), &[wanted]);
+    bad("w.plain<A>();", "method `plain` has no type parameters");
+    bad("w.n.toString<A>();", "method `toString` has no type parameters");
+    bad("println(\"{0}\", w.two<A>());", "method `two` takes 2 type argument(s), but 1 were given");
+    bad("println(\"{0}\", w.who<string>());", "`string` does not have the trait `Make`, which `T` of method `who` needs");
+    bad("println(\"{0}\", w.same<u8>(\"a\"));", "mismatched types");
+    bad("s := own Shape::Line<i32>(3);", "`Shape::Line` has no type parameters");
+}
+
+/// The type of an array is found from all its values, also when the first is `None`.
+#[test]
+fn arrays_that_start_with_none() {
+    both(
+        r##"
+use std::heap::List;
+void fn show(Option<i32>[] v) { foreach (x in v) { match (x) { Some(n) => { print("{0} ", n); } None => { print("- "); } } } println("."); }
+usize fn count(i32[] v) { return v.len; }
+struct Noisy { i32 n; }
+impl Drop for Noisy { void fn drop(mut this) { println("drop {0}", this.n); } }
+void fn main() {
+    a := [None, Some(3)];
+    show(a);
+    show([None, None, Some(4)]);
+    show([None, None]);
+    show([None; 3]);
+    show([]);
+    l := own List<Option<i32>>::of([None, Some(3)]);
+    println("{0} {1}", l.len(), count([]));
+    o := own [None, Some(Noisy { n = 7 })];
+    println("{0} {1}", o[0].isNone(), o[1].isSome());
+}
+"##,
+        "- 3 .\n- - 4 .\n- - .\n- - - .\n.\n2 0\ntrue true\ndrop 7\n",
+    );
+    errors("void fn main() { a := [None, None]; }", &["cannot tell what `T` is"]);
+}

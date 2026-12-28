@@ -799,7 +799,7 @@ fn windows_program_without_a_console() {
         String::from_utf8_lossy(&out.stderr).to_string()
     };
     assert!(error("[windows]\nconsole = \"no\"\n").contains("line 2: `console` must be `true` or `false`"));
-    assert!(error("[windows]\nkonsole = false\n").contains("line 2: unknown key `konsole` in [windows] (known: console)"));
+    assert!(error("[windows]\nkonsole = false\n").contains("line 2: unknown key `konsole` in [windows] (known: console, icon)"));
     if !have_clang() {
         return;
     }
@@ -815,6 +815,41 @@ fn windows_program_without_a_console() {
         // `flint run` keeps the console, so what the program prints is seen.
         assert_eq!(String::from_utf8_lossy(&flint("run").stdout).trim(), "hi");
     }
+}
+
+/// `[windows] icon = "app.ico"`: the icon goes into the `.exe`; other systems ignore it.
+#[test]
+fn windows_program_with_an_icon() {
+    // One picture; its bytes are not looked at.
+    let picture = b"the bytes of the picture";
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+    ico.extend((picture.len() as u32).to_le_bytes());
+    ico.extend(22u32.to_le_bytes());
+    ico.extend(picture);
+    let toml = |icon: &str| format!("[project]\nname = \"app\"\n[windows]\nicon = {icon}\n");
+    let dir = project(&[("main.fl", "void fn main() { println(\"hi\"); }\n"), ("flint.toml", &toml("3"))]);
+    std::fs::write(dir.join("app.ico"), &ico).unwrap();
+    std::fs::write(dir.join("cut.ico"), &ico[..30]).unwrap();
+    let flint = |arg: &str| Command::new(env!("CARGO_BIN_EXE_flint")).arg(arg).current_dir(&dir).output().unwrap();
+    assert!(String::from_utf8_lossy(&flint("build").stderr).contains("line 4: `icon` must be a text in quotes"));
+    if !have_clang() {
+        return;
+    }
+    std::fs::write(dir.join("flint.toml"), toml("\"app.ico\"")).unwrap();
+    let out = flint("build");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    if cfg!(windows) {
+        let exe = std::fs::read(dir.join("app.exe")).unwrap();
+        assert!(exe.windows(picture.len()).any(|w| w == picture));
+        for (file, wanted) in [("main.fl", "it is not an `.ico` file"), ("cut.ico", "the file is damaged: picture 1 of 1"), ("none.ico", "cannot use the icon")] {
+            std::fs::write(dir.join("flint.toml"), toml(&format!("\"{file}\""))).unwrap();
+            let out = flint("build");
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(wanted), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    // `flint run` does not need the icon.
+    assert_eq!(String::from_utf8_lossy(&flint("run").stdout).trim(), "hi");
 }
 
 #[test]

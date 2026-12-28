@@ -1677,6 +1677,12 @@ pub fn type_expr(t: Type, span: &crate::ast::Span) -> Option<crate::ast::Spanned
     written(t, span, false)
 }
 
+/// A length as the argument of a number parameter: `16`, or `N` in generic code.
+pub fn len_expr(n: usize) -> crate::ast::TypeExpr {
+    let name = len_param(n).map_or(n.to_string(), |c| const_param(c).0);
+    crate::ast::TypeExpr::Named { name, mark: crate::ast::Mode::Read, legacy: None }
+}
+
 /// The type as it would be written in generic code: also type parameters (`T`, `A::Error`)
 /// and types that borrow. `None` for types without a name (closures).
 pub fn type_expr_in_generics(t: Type, span: &crate::ast::Span) -> Option<crate::ast::Spanned<crate::ast::TypeExpr>> {

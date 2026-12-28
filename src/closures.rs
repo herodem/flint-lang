@@ -229,7 +229,7 @@ impl FreeVars {
                 self.expr(value);
                 counts.iter().for_each(|x| self.expr(x));
             }
-            Expr::MethodCall { recv, args, path, method } => {
+            Expr::MethodCall { recv, args, path, method, .. } => {
                 if !path {
                     let n = self.places.len();
                     let place = self.chain(recv);

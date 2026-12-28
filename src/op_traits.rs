@@ -168,7 +168,7 @@ pub fn iter_loop(var: &Spanned<String>, iter: &Spanned<Expr>, body: &Block, via_
     }
     if via_iter {
         value = (
-            Expr::MethodCall { recv: Box::new(value), method: ("iter".to_string(), at(11)), args: Vec::new(), path: false },
+            Expr::MethodCall { recv: Box::new(value), method: ("iter".to_string(), at(11)), args: Vec::new(), targs: Vec::new(), path: false },
             iter.1.start..e + 11,
         );
     }
@@ -178,7 +178,7 @@ pub fn iter_loop(var: &Spanned<String>, iter: &Spanned<Expr>, body: &Block, via_
         value = (Expr::Own(Box::new(value)), iter.1.start..e + 12);
     }
     let next = (
-        Expr::MethodCall { recv: Box::new((Expr::Var(name.clone()), at(4))), method: ("next".to_string(), at(5)), args: Vec::new(), path: false },
+        Expr::MethodCall { recv: Box::new((Expr::Var(name.clone()), at(4))), method: ("next".to_string(), at(5)), args: Vec::new(), targs: Vec::new(), path: false },
         at(3),
     );
     let arms = vec![
@@ -806,6 +806,7 @@ fn call(recv: Spanned<Expr>, method: &str, name_span: Span, args: Vec<Spanned<Ex
         Expr::MethodCall {
             recv: recv_of(recv),
             method: (method.to_string(), name_span),
+            targs: Vec::new(),
             args,
             path: false,
         },
@@ -1105,7 +1106,7 @@ impl Lower<'_> {
                     }
                     // `own` needs a span of its own: the call gets the operator's.
                     let at = if own { name.clone() } else { span.clone() };
-                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], path: false }, at);
+                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], targs: Vec::new(), path: false }, at);
                     *e = if own { (Expr::Own(Box::new(c)), span) } else { c };
                     return;
                 }
@@ -1119,7 +1120,7 @@ impl Lower<'_> {
                     let name = l.1.end..r.1.start;
                     // (`!` needs a span of its own, see `Binary`)
                     let at = if differ { name.clone() } else { span.clone() };
-                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], path: false }, at);
+                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], targs: Vec::new(), path: false }, at);
                     *e = if differ { (Expr::Unary(UnOp::Not, Box::new(c)), span) } else { c };
                     return;
                 }
@@ -1132,7 +1133,7 @@ impl Lower<'_> {
                     let name = span.start..inner.1.start;
                     // `own` needs a span of its own: the call gets the operator's.
                     let at = if own { name.clone() } else { span.clone() };
-                    let c = (Expr::MethodCall { recv: inner, method: (m, name), args: Vec::new(), path: false }, at);
+                    let c = (Expr::MethodCall { recv: inner, method: (m, name), args: Vec::new(), targs: Vec::new(), path: false }, at);
                     *e = if own { (Expr::Own(Box::new(c)), span) } else { c };
                     return;
                 }
@@ -1205,7 +1206,7 @@ impl Lower<'_> {
                 let to_end = *inclusive && matches!(hi.0, Expr::Dollar);
                 if to_end {
                     let d = hi.1.clone();
-                    hi.0 = Expr::MethodCall { recv: Box::new((**base).clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), path: false };
+                    hi.0 = Expr::MethodCall { recv: Box::new((**base).clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), targs: Vec::new(), path: false };
                 }
                 let inclusive = *inclusive && !to_end;
                 put_len(lo, base);
@@ -1234,7 +1235,7 @@ impl Lower<'_> {
             }
             Expr::StructLit { fields, .. } => fields.iter_mut().for_each(|(_, v)| self.expr(v)),
             Expr::Field { base, .. } => self.expr(base),
-            Expr::MethodCall { recv, args, method, path } => {
+            Expr::MethodCall { recv, args, method, path, .. } => {
                 match self.op(&method.1) {
                     Some(OpUse::Rename(n)) => method.0 = n,
                     Some(OpUse::OfTrait(n)) => {
@@ -1267,7 +1268,7 @@ fn put_len(e: &mut Spanned<Expr>, base: &Spanned<Expr>) {
         Expr::Dollar => {
             let d = e.1.clone();
             let call = (
-                Expr::MethodCall { recv: Box::new(base.clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), path: false },
+                Expr::MethodCall { recv: Box::new(base.clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), targs: Vec::new(), path: false },
                 d.clone(),
             );
             let one = (Expr::Int("1".to_string()), d.end..d.end);

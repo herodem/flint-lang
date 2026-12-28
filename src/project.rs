@@ -14,6 +14,7 @@
 //!
 //! [windows]
 //! console = false        # `flint build` makes a program without a console window
+//! icon = "game.ico"      # the icon of the program
 //! ```
 //!
 //! Paths are relative to the folder of `flint.toml`. Only this small part of
@@ -42,6 +43,8 @@ pub struct Config {
     pub target_flags: Vec<String>,
     /// `[windows] console = false` – a Windows program that opens no console window.
     pub no_console: bool,
+    /// `[windows] icon = "game.ico"` – the icon of a Windows program.
+    pub icon: Option<PathBuf>,
     /// `[modules] board = "boards/esp32.fl"` – module names that stand for files.
     pub modules: Vec<(String, PathBuf)>,
 }
@@ -96,6 +99,7 @@ impl Config {
                     Value::Bool(b) => c.no_console = !b,
                     _ => return Err(at(format!("`{key}` must be `true` or `false`"))),
                 },
+                ("windows", "icon") => c.icon = Some(path(&text()?)),
                 ("modules", name) => {
                     if name == "std" || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') || name.starts_with(|ch: char| ch.is_ascii_digit()) {
                         return Err(at(format!("`{name}` cannot be a module name")));
@@ -106,7 +110,7 @@ impl Config {
                     let known = match section.as_str() {
                         "project" => "name, main",
                         "c" => "include, defines, link, libs, libDirs",
-                        "windows" => "console",
+                        "windows" => "console, icon",
                         _ => "triple, linkerScript, flags",
                     };
                     return Err(at(format!("unknown key `{key}` in [{section}] (known: {known})")));

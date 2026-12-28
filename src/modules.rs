@@ -973,6 +973,7 @@ impl Loader<'_> {
         }
         for i in (0..self.mods.len()).filter(|i| live.contains(i)) {
             let mut extra = ExtraNames::default();
+            extra.methods.extend(decl_names.iter().flat_map(|x| x.generics.iter().cloned()));
             for (j, x) in decl_names.iter().enumerate() {
                 let module = &self.files[self.mods[j].file].module;
                 if module.is_empty() {
@@ -2104,15 +2105,16 @@ impl Renamer<'_> {
                 fields.iter_mut().for_each(|f| self.expr(&mut f.1));
             }
             Expr::Field { base, .. } => self.expr(base),
-            Expr::MethodCall { recv, args, .. } => {
+            Expr::MethodCall { recv, targs, args, .. } => {
                 self.expr(recv);
+                targs.iter_mut().for_each(|t| self.ty(t));
                 args.iter_mut().for_each(|x| self.expr(x));
             }
             Expr::IncDec { place, .. } => self.place(place),
-            Expr::Variant { ty, targs, args, .. } => {
+            Expr::Variant { ty, targs, fn_targs, args, .. } => {
                 let s = ty.1.clone();
                 self.name(&mut ty.0, &s);
-                targs.iter_mut().for_each(|t| self.ty(t));
+                targs.iter_mut().chain(fn_targs).for_each(|t| self.ty(t));
                 match args {
                     VariantArgs::None => {}
                     VariantArgs::Tuple(xs, _) => xs.iter_mut().for_each(|x| self.expr(x)),
@@ -2125,10 +2127,10 @@ impl Renamer<'_> {
                 self.expr(inner);
             }
             Expr::DerefIncDec { target, .. } => self.expr(target),
-            Expr::Path { ty, targs, .. } => {
+            Expr::Path { ty, targs, fn_targs, .. } => {
                 let s = ty.1.clone();
                 self.name(&mut ty.0, &s);
-                targs.iter_mut().for_each(|t| self.ty(t));
+                targs.iter_mut().chain(fn_targs).for_each(|t| self.ty(t));
             }
             Expr::GenericFn { name, targs } => {
                 let s = name.1.clone();

@@ -967,7 +967,7 @@ impl<'p> Prover<'p> {
                 r
             }
             Expr::Call(callee, args) => self.eval_call(e, callee, args),
-            Expr::MethodCall { recv, method, args, path } => self.eval_method(e, recv, method, args, *path),
+            Expr::MethodCall { recv, method, args, path, .. } => self.eval_method(e, recv, method, args, *path),
             Expr::Variant { args: VariantArgs::Tuple(args, _), .. } => {
                 match self.callee_of(e) {
                     Some(k) => self.call(e, Some(k), None, args),

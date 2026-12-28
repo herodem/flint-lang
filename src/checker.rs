@@ -198,6 +198,9 @@ pub struct Info {
     /// Calls of generic code → its type parameters with the types found for them
     /// (`x := try seq.next()` cannot tell them from the arguments alone).
     pub call_types: HashMap<(usize, usize), Vec<(String, TypeExpr)>>,
+    /// Variants of generic enums written without their type (`None`, `Tree::Leaf`), by
+    /// the span: the type found for them.
+    pub variant_types: HashMap<(usize, usize), TypeExpr>,
     /// Uses of a constant parameter `N` as a value, by span: its name and type.
     pub const_uses: HashMap<(usize, usize), (String, Type)>,
     /// `[value; N]` with a constant parameter as the count, by the span of the count.
@@ -827,6 +830,11 @@ struct Checker {
     field_calls: HashSet<(usize, usize)>,
     /// The type arguments of the `impl` of the method called now, for its bounds.
     outer_env: Option<generics::Env>,
+    /// The type arguments written in the call that is checked next (`next<ToHost>()`),
+    /// for `infer_generic_env`; it finds the rest.
+    given_env: Option<generics::Env>,
+    /// Calls `x.name<...>(...)` (by the span of the name) whose type arguments were used.
+    targs_used: HashSet<(usize, usize)>,
     scopes: Vec<HashMap<String, usize>>,
     vars: Vec<Var>,
     /// Ownership state of every variable, indexed like `vars`.
@@ -1043,6 +1051,7 @@ struct Checker {
     blanket_methods: HashMap<String, (String, String)>,
     generic_args: HashMap<(usize, usize), Vec<(String, ConstArg)>>,
     call_types: HashMap<(usize, usize), Vec<(String, TypeExpr)>>,
+    variant_types: HashMap<(usize, usize), TypeExpr>,
     pack_types: HashMap<(usize, usize), Type>,
     const_uses: HashMap<(usize, usize), (String, Type)>,
     param_counts: HashMap<(usize, usize), String>,
@@ -1247,7 +1256,7 @@ fn add_main_exit(program: &mut Program) {
     if matches!(&main.ret.0, TypeExpr::Named { mark: Mode::Own, .. } | TypeExpr::Generic { mark: Mode::Own, .. } | TypeExpr::Tuple { mark: Mode::Own, .. } | TypeExpr::Array { mark: Mode::Own, .. }) {
         value = (Expr::Own(Box::new(value)), at(0, 3));
     }
-    let report = Expr::MethodCall { recv: Box::new(value), method: ("report".to_string(), at(1, 2)), args: Vec::new(), path: false };
+    let report = Expr::MethodCall { recv: Box::new(value), method: ("report".to_string(), at(1, 2)), args: Vec::new(), targs: Vec::new(), path: false };
     let mut exit = main.clone();
     exit.name = (MAIN_EXIT.to_string(), at(2, 3));
     exit.ret = (TypeExpr::Named { name: "i32".to_string(), mark: Mode::Read, legacy: None }, at(2, 4));
@@ -1320,6 +1329,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         capture_uses: HashMap::new(),
         field_calls: HashSet::new(),
         outer_env: None,
+        given_env: None,
+        targs_used: HashSet::new(),
         scopes: Vec::new(),
         vars: Vec::new(),
         states: Vec::new(),
@@ -1432,6 +1443,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         generic_args: HashMap::new(),
         pack_types: HashMap::new(),
             call_types: HashMap::new(),
+            variant_types: HashMap::new(),
         const_uses: HashMap::new(),
         param_counts: HashMap::new(),
         method_consts: HashMap::new(),
@@ -1575,6 +1587,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             generic_args: c.generic_args,
             pack_types: c.pack_types,
             call_types: c.call_types,
+            variant_types: c.variant_types,
             const_uses: c.const_uses,
             param_counts: c.param_counts,
             method_consts: c.method_consts,
@@ -7144,7 +7157,15 @@ impl Checker {
         if self.generic_enums.contains_key(&ename) {
             if self.enums[&eid].variants.iter().any(|v| v.name == variant.0) {
                 match self.variant_enum(ty, targs, variant, args, span, expected) {
-                    Some(id) => eid = id,
+                    Some(id) => {
+                        eid = id;
+                        if targs.is_empty() {
+                            match crate::types::type_expr_in_generics(Type::Enum(id), span) {
+                                Some(t) => self.variant_types.insert((span.start, span.end), t.0),
+                                None => self.variant_types.remove(&(span.start, span.end)),
+                            };
+                        }
+                    }
                     None => {
                         read_args(self);
                         return unknown();
@@ -8637,8 +8658,17 @@ impl Checker {
                 }
                 self.check_call(e, ctx, None)
             }
-            Expr::Variant { ty, targs, variant, args } => self.variant_expr(ty, targs, variant, args, span, expected, ctx),
-            Expr::Path { ty, targs, name } => self.path(ty, targs, name),
+            Expr::Variant { ty, targs, variant, fn_targs, args } => {
+                if let Some(a) = fn_targs.first() {
+                    if self.generic_enums.contains_key(&ty.0) {
+                        self.err(&a.1, format!("the type arguments go after the enum: `{}<...>::{}`", ty.0, variant.0));
+                    } else {
+                        self.no_targs(&a.1, &format!("`{}::{}`", ty.0, variant.0), &variant.0);
+                    }
+                }
+                self.variant_expr(ty, targs, variant, args, span, expected, ctx)
+            }
+            Expr::Path { ty, targs, name, .. } => self.path(ty, targs, name),
             Expr::GenericFn { name, .. } => {
                 self.err(span, format!("`{}` with type arguments can only be called", name.0))
                     .help(format!("write `{}<...>(arguments)`; a generic function cannot be stored as a value (yet)", name.0));
@@ -8805,12 +8835,17 @@ impl Checker {
                 }
             };
         }
-        // Without a hint, a value that is not a bare literal decides the type: `[1, x]`.
+        // Without a hint, a value that is not a bare literal decides the type: `[1, x]`,
+        // `[None, Some(3)]`.
         let mut failed = false;
         let elem = match hint {
             Some(e) => e,
             None => {
-                let first = items.iter().position(|i| !is_untyped_literal(&i.0)).unwrap_or(0);
+                let first = items
+                    .iter()
+                    .position(|i| !is_untyped_literal(&i.0) && !self.needs_context(&i.0))
+                    .or_else(|| items.iter().position(|i| !self.needs_context(&i.0)))
+                    .unwrap_or(0);
                 let t = self.check_expr(&items[first], None, ectx);
                 self.take_origins();
                 if t.base == Type::Void {
@@ -9479,10 +9514,10 @@ impl Checker {
     /// A call, with its marker: `own f(...)` keeps a new value, `mut f(...)` keeps
     /// a borrow for changing. The marker must match how the function returns.
     fn check_call(&mut self, e: &Spanned<Expr>, ctx: Ctx, marker: Option<Mode>) -> (Ty, Vec<Origin>) {
-        if let Expr::Variant { ty, targs, variant, args } = &e.0 {
+        if let Expr::Variant { ty, targs, variant, fn_targs, args } = &e.0 {
             let owner = self.enum_ids.get(&ty.0).filter(|_| self.is_enum_fn(ty, variant)).map(|&id| Type::Enum(id));
             if let Some(named) = owner.and_then(|t| self.pick_same(t, variant, false)) {
-                let call = Expr::Variant { ty: ty.clone(), targs: targs.clone(), variant: named, args: args.clone() };
+                let call = Expr::Variant { ty: ty.clone(), targs: targs.clone(), variant: named, fn_targs: fn_targs.clone(), args: args.clone() };
                 return self.check_call(&(call, e.1.clone()), ctx, marker);
             }
         }
@@ -9494,16 +9529,21 @@ impl Checker {
         let wants_ref = std::mem::take(&mut self.mut_wants_ref);
         let (t, o) = match &e.0 {
             Expr::Call(callee, args) => self.call(callee, args, &e.1),
-            Expr::MethodCall { recv, method, args, path } => {
+            Expr::MethodCall { recv, method, targs, args, path } => {
                 let expected = self.call_expected.take();
-                self.method_call(recv, method, args, *path, &e.1, expected)
+                let out = self.method_call(recv, method, targs, args, *path, &e.1, expected);
+                // (after another error the call has no type)
+                if let (Some(a), false) = (targs.first(), out.0.is_unknown() || self.targs_used.contains(&(method.1.start, method.1.end))) {
+                    self.no_targs(&a.1, &format!("method `{}`", crate::ast::base_method_name(&method.0)), &method.0);
+                }
+                out
             }
             Expr::Variant { ty, args, variant, .. } if variant.0 == "from" => self.enum_from(ty, args, &e.1),
-            Expr::Variant { ty, targs, variant, args } => {
+            Expr::Variant { ty, targs, variant, fn_targs, args } => {
                 let expected = self.call_expected.take();
                 self.check_method_vis(&ty.0, variant);
                 match args {
-                    VariantArgs::Tuple(a, _) => self.enum_static_call(ty, targs, variant, a, &e.1, expected),
+                    VariantArgs::Tuple(a, _) => self.enum_static_call(ty, targs, variant, fn_targs, a, &e.1, expected),
                     _ => self.enum_fn_value(ty, targs, variant),
                 }
             }
@@ -10485,7 +10525,8 @@ impl Checker {
 
     /// `Pilot::fly(h)`: the method of the trait `Pilot`, whatever other methods of
     /// that name the value has (like in Rust).
-    fn trait_method_call(&mut self, tr: &str, recv: &Spanned<Expr>, method: &Spanned<String>, args: &[Spanned<Expr>], span: &Span, expected: Option<Ty>) -> (Ty, Vec<Origin>) {
+    #[allow(clippy::too_many_arguments)]
+    fn trait_method_call(&mut self, tr: &str, recv: &Spanned<Expr>, method: &Spanned<String>, targs: &[Spanned<TypeExpr>], args: &[Spanned<Expr>], span: &Span, expected: Option<Ty>) -> (Ty, Vec<Origin>) {
         let name = self.same_names.get(&method.0).and_then(|l| l.iter().find(|(_, t)| t == tr)).map(|(n, _)| n.clone()).unwrap_or(method.0.clone());
         let Some(sig) = self.traits.get(tr).and_then(|t| t.methods.iter().find(|(n, _)| *n == name)).map(|m| m.1.clone()) else {
             self.err(&method.1, format!("trait `{tr}` has no method `{}`", method.0));
@@ -10549,7 +10590,7 @@ impl Checker {
             };
             self.err(&this.1, format!("`{shown}::{}` takes `{takes}`", method.0)).help(format!("write `{want}`"));
         }
-        let result = self.method_call(&value, &(name.clone(), method.1.clone()), rest, false, span, expected);
+        let result = self.method_call(&value, &(name.clone(), method.1.clone()), targs, rest, false, span, expected);
         if self.op_sugar {
             // (the call may have chosen one impl of a generic trait: `convert[f64]`)
             let at = (method.1.start, method.1.end);
@@ -10562,10 +10603,12 @@ impl Checker {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn method_call(
         &mut self,
         recv: &Spanned<Expr>,
         method: &Spanned<String>,
+        targs: &[Spanned<TypeExpr>],
         args: &[Spanned<Expr>],
         path: bool,
         span: &Span,
@@ -10575,7 +10618,7 @@ impl Checker {
             if let Expr::Var(tn) = &recv.0 {
                 if self.lookup(tn).is_none() {
                     if self.traits.contains_key(tn) && self.find_gscope(tn).is_none() {
-                        return self.trait_method_call(tn, recv, method, args, span, expected);
+                        return self.trait_method_call(tn, recv, method, targs, args, span, expected);
                     }
                     let t = match Type::from_name(tn) {
                         Some(t) => Some(t),
@@ -10583,7 +10626,7 @@ impl Checker {
                         None => None,
                     };
                     if let Some(named) = t.and_then(|t| self.pick_same(t, method, false)) {
-                        return self.method_call(recv, &named, args, path, span, expected);
+                        return self.method_call(recv, &named, targs, args, path, span, expected);
                     }
                 }
             }
@@ -10690,7 +10733,8 @@ impl Checker {
                                 .help(format!("write `{tn}::{}(...)`", method.0));
                         }
                         self.builtin_statics.insert((span.start, span.end), format!("{tn}::{}", method.0));
-                        let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
+                        self.targs_used.insert((method.1.start, method.1.end));
+                        let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone(), fn_targs: targs.to_vec() }, recv.1.start..method.1.end);
                         self.call_expected = expected;
                         return self.call(&callee, args, span);
                     }
@@ -10712,6 +10756,11 @@ impl Checker {
                         // `T::read(mut d)` with type parameters of its own (`own Self fn read<D>(mut D d)`):
                         // they come from the arguments, like in a call of a method.
                         if let Some(gp) = self.param_method_generics(p, &method.0) {
+                            self.targs_used.insert((method.1.start, method.1.end));
+                            if !self.give_targs(&gp, targs, span, &what) {
+                                self.check_args_read(args);
+                                return unknown();
+                            }
                             self.outer_env = Some(self.trait_method_env(p, &method.0));
                             let Some(env) = self.infer_generic_env(&gp, &sig.params, sig.ret, args, span, expected, &what, &method.0) else {
                                 self.check_args_read(args);
@@ -10758,7 +10807,7 @@ impl Checker {
         self.prefill_derefs(&recv.0);
         if let Some(open) = self.open_expr(recv) {
             // `r.name.append("x")` through a borrow: `(*r).name.append("x")`.
-            return self.method_call(&open, method, args, path, span, expected);
+            return self.method_call(&open, method, targs, args, path, span, expected);
         }
         // `(*b).m()` goes through `deref_place_type`, which records the `*`.
         let mut place = if is_deref_place(&recv.0) { None } else { self.expr_place(&recv.0) };
@@ -10780,7 +10829,7 @@ impl Checker {
         if let Some(n) = Self::ref_depth(recv_ty.base) {
             // `r.len()` through a borrow: `(*r).len()`.
             let open = self.open_ref(recv, n);
-            return self.method_call(&open, method, args, path, span, expected);
+            return self.method_call(&open, method, targs, args, path, span, expected);
         }
         let behind_ref = self.behind_ref(&recv.0);
         if place.is_some() {
@@ -10789,7 +10838,7 @@ impl Checker {
         let mut recv_ty = recv_ty;
         let mut b = recv_ty.base;
         if let Some(named) = self.pick_same(b, method, true) {
-            return self.method_call(recv, &named, args, path, span, expected);
+            return self.method_call(recv, &named, targs, args, path, span, expected);
         }
         // A method of the program's own (`impl`) wins over a built-in one.
         // (also a method of a generic trait, named after the impl's arguments: `asRef[u8[]]`)
@@ -11023,7 +11072,9 @@ impl Checker {
             self.const_calls.push(ConstCall { caller: self.cur_fn.clone(), callee: key.clone(), args: args.to_vec(), span: span.clone() });
             let scope = sid.and_then(|t| self.method_key(t, &method.0)).and_then(|k| self.method_generics.get(&(k, method.0.clone()))).map(|g| g.1.clone()).unwrap_or_default();
             let g = GenericFn { params: gp.clone(), scope, sig: sig.params.clone(), ret: sig.ret };
-            let Some((params, ret, call_args)) = self.variadic_sig(&g, pi, None, args, span, None, &what, &key) else {
+            self.targs_used.insert((method.1.start, method.1.end));
+            let explicit = if targs.is_empty() { None } else { Some(targs) };
+            let Some((params, ret, call_args)) = self.variadic_sig(&g, pi, explicit, args, span, None, &what, &key) else {
                 return unknown();
             };
             sig = MethodSig { receiver: sig.receiver, params, ret };
@@ -11036,6 +11087,11 @@ impl Checker {
         let own_gp = if packed.is_some() { None } else { own_gp };
         if let Some(gp) = own_gp {
             let what = format!("method `{}`", crate::ast::base_method_name(&method.0));
+            self.targs_used.insert((method.1.start, method.1.end));
+            if !self.give_targs(&gp, targs, span, &what) {
+                self.check_args_read(args);
+                return unknown();
+            }
             if let Some((key, targs)) = sid.and_then(|t| self.method_at(t, &method.0)) {
                 let info = self.method_impl.get(&(key, method.0.clone())).and_then(|&i| self.impl_infos.get(i).cloned().flatten());
                 self.outer_env = info.map(|i| Self::env_of(&i.params, &targs));
@@ -12008,10 +12064,10 @@ impl Checker {
     }
 
     fn call(&mut self, callee: &Spanned<Expr>, args: &[Spanned<Expr>], span: &Span) -> (Ty, Vec<Origin>) {
-        if let Expr::Path { ty, targs, name } = &callee.0 {
+        if let Expr::Path { ty, targs, name, fn_targs } = &callee.0 {
             let owner = self.path_owner(&ty.0).map(|_| self.struct_ids.get(&ty.0).map(|&sid| Type::Struct(sid)).or_else(|| Type::from_name(&ty.0)));
             if let Some(named) = owner.flatten().and_then(|t| self.pick_same(t, name, false)) {
-                let callee = (Expr::Path { ty: ty.clone(), targs: targs.clone(), name: named }, callee.1.clone());
+                let callee = (Expr::Path { ty: ty.clone(), targs: targs.clone(), name: named, fn_targs: fn_targs.clone() }, callee.1.clone());
                 return self.call(&callee, args, span);
             }
         }
@@ -12064,11 +12120,11 @@ impl Checker {
                 };
                 return self.generic_call(&g, Some(targs), args, span, expected, format!("`{}`", name.0), name.0.clone());
             }
-            Expr::Path { ty, targs, name } if self.generic_structs.contains_key(&ty.0) => {
+            Expr::Path { ty, targs, name, fn_targs } if self.generic_structs.contains_key(&ty.0) => {
                 self.check_method_vis(&ty.0, name);
-                return self.generic_static_call(ty, targs, name, args, span, expected);
+                return self.generic_static_call(ty, targs, name, fn_targs, args, span, expected);
             }
-            Expr::Path { ty, name, .. } if self.path_owner(&ty.0).is_some_and(|sid| self.method_generics.contains_key(&(sid, name.0.clone()))) => {
+            Expr::Path { ty, name, fn_targs, .. } if self.path_owner(&ty.0).is_some_and(|sid| self.method_generics.contains_key(&(sid, name.0.clone()))) => {
                 self.check_method_vis(&ty.0, name);
                 let sid = self.path_owner(&ty.0).unwrap_or_default();
                 let key = (sid, name.0.clone());
@@ -12081,7 +12137,12 @@ impl Checker {
                     return unknown();
                 }
                 let g = GenericFn { params: gp, scope, sig: sig.params, ret: sig.ret };
-                return self.generic_call(&g, None, args, span, expected, format!("`{}::{}`", ty.0, name.0), format!("{}::{}", ty.0, name.0));
+                return self.own_generic_call(&g, fn_targs, args, span, expected, format!("`{}::{}`", ty.0, name.0), format!("{}::{}", ty.0, name.0));
+            }
+            Expr::Path { ty, name, fn_targs, .. } if !fn_targs.is_empty() => {
+                self.no_targs(&fn_targs[0].1, &format!("`{}::{}`", ty.0, name.0), &name.0);
+                self.check_args_read(args);
+                return unknown();
             }
             _ => {}
         }
@@ -13456,6 +13517,7 @@ impl Checker {
                 let eff = self.expr_effects(&Expr::MethodCall {
                     recv: Box::new((Expr::Int("0".to_string()), recv.1.clone())),
                     method: method.clone(),
+                    targs: Vec::new(),
                     args: Vec::new(),
                     path: false,
                 });

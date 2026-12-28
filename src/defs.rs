@@ -532,7 +532,8 @@ impl Walker<'_> {
                 }
             }
             Expr::Field { base, .. } => self.expr(base),
-            Expr::MethodCall { recv, method, args, path } => {
+            Expr::MethodCall { recv, method, targs, args, path } => {
+                targs.iter().for_each(|t| self.ty(t));
                 match &recv.0 {
                     Expr::Var(tn) if *path && self.local(tn).is_none() => {
                         let d = self.type_name(tn);
@@ -543,10 +544,10 @@ impl Walker<'_> {
                 }
                 args.iter().for_each(|a| self.expr(a));
             }
-            Expr::Variant { ty, targs, variant, args } => {
+            Expr::Variant { ty, targs, variant, fn_targs, args } => {
                 let d = self.type_name(&ty.0);
                 self.link(&ty.1, d);
-                targs.iter().for_each(|t| self.ty(t));
+                targs.iter().chain(fn_targs).for_each(|t| self.ty(t));
                 self.type_member(&ty.0, variant);
                 match args {
                     VariantArgs::None => {}
@@ -565,10 +566,10 @@ impl Walker<'_> {
                 self.expr(inner);
             }
             Expr::DerefIncDec { target, .. } => self.expr(target),
-            Expr::Path { ty, targs, name } => {
+            Expr::Path { ty, targs, name, fn_targs } => {
                 let d = self.type_name(&ty.0);
                 self.link(&ty.1, d);
-                targs.iter().for_each(|t| self.ty(t));
+                targs.iter().chain(fn_targs).for_each(|t| self.ty(t));
                 self.type_member(&ty.0, name);
             }
             Expr::GenericFn { name, targs } => {

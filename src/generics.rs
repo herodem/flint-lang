@@ -1392,6 +1392,52 @@ impl Checker {
             .unwrap_or_else(|| self.structs.get(&sid).map(|s| s.name.clone()).unwrap_or_default())
     }
 
+    /// `x.len<i32>()` of a function without type parameters.
+    pub(super) fn no_targs(&mut self, at: &Span, what: &str, name: &str) {
+        self.err(at, format!("{what} has no type parameters"))
+            .help(format!("remove the `<...>`: `{}(...)`", crate::ast::base_method_name(name)));
+    }
+
+    /// `wire.next<ToHost>()`: the type arguments written for a method (or a function of a
+    /// type), kept for `infer_generic_env`. The parameters that the method has from its
+    /// `impl` (`Q` of `impl<K, Q> Index<Q> for ...`) are not written, like in Rust.
+    /// `false` after an error.
+    pub(super) fn give_targs(&mut self, params: &[(String, GP)], targs: &[Spanned<TypeExpr>], span: &Span, what: &str) -> bool {
+        self.given_env = None;
+        let Some(first) = targs.first() else { return true };
+        let own: Vec<(String, GP)> = params.iter().filter(|p| !self.impl_extras.contains(&garg_of(p.1))).cloned().collect();
+        if own.is_empty() {
+            self.no_targs(&first.1, what, what.trim_start_matches("method ").trim_matches('`'));
+            return false;
+        }
+        let Some(gargs) = self.resolve_targs(&own, targs, span, what, false) else { return false };
+        self.given_env = Some(Self::env_of(&own, &gargs));
+        true
+    }
+
+    /// `generic_call` of a function of a type with the type arguments `targs` (maybe none).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn own_generic_call(
+        &mut self,
+        g: &GenericFn,
+        targs: &[Spanned<TypeExpr>],
+        args: &[Spanned<Expr>],
+        span: &Span,
+        expected: Option<Ty>,
+        what: String,
+        key: String,
+    ) -> (Ty, Vec<Origin>) {
+        if self.fn_packs.contains_key(&key) {
+            let explicit = if targs.is_empty() { None } else { Some(targs) };
+            return self.generic_call(g, explicit, args, span, expected, what, key);
+        }
+        if !self.give_targs(&g.params, targs, span, &what) {
+            self.check_args_read(args);
+            return unknown();
+        }
+        self.generic_call(g, None, args, span, expected, what, key)
+    }
+
     /// Resolves written arguments `<i32, 16>` for these parameters and checks
     /// their traits.
     pub(super) fn resolve_gargs(
@@ -1404,6 +1450,13 @@ impl Checker {
         // Rust's `Option<&[T]>`): in enums.
         slices: bool,
     ) -> Option<Vec<GArg>> {
+        let out = self.resolve_targs(params, args, span, owner, slices)?;
+        let env = Self::env_of(params, &out);
+        self.check_bounds(params, &env, span, owner).then_some(out)
+    }
+
+    /// `resolve_gargs` without the traits.
+    fn resolve_targs(&mut self, params: &[(String, GP)], args: &[Spanned<TypeExpr>], span: &Span, owner: &str, slices: bool) -> Option<Vec<GArg>> {
         if args.len() != params.len() {
             self.err(span, format!("{owner} takes {} type argument(s), but {} were given", params.len(), args.len()))
                 .help(format!("its parameters are `{}`", params_text(params)));
@@ -1463,14 +1516,7 @@ impl Checker {
                 }
             }
         }
-        if !ok {
-            return None;
-        }
-        let env = Self::env_of(params, &out);
-        if !self.check_bounds(params, &env, span, owner) {
-            return None;
-        }
-        Some(out)
+        ok.then_some(out)
     }
 
     /// `Pair<i32, string>` written as a type.
@@ -3541,7 +3587,7 @@ impl Checker {
             .iter()
             .filter_map(|(n, gp)| match gp {
                 GP::Type(p) => Some((n.clone(), crate::types::type_expr_in_generics(*env.types.get(p)?, span)?.0)),
-                GP::Const(_) => None,
+                GP::Const(c) => Some((n.clone(), crate::types::len_expr(*env.lens.get(c)?))),
             })
             .collect();
         self.call_types.insert((span.start, span.end), types);
@@ -3576,7 +3622,9 @@ impl Checker {
         let vars: Vec<GP> = g.params.iter().map(|p| p.1).collect();
         // The type parameters of the `impl` in a call of a method.
         let outer = self.outer_env.take().unwrap_or_default();
-                let mut env = Env::default();
+        // The type arguments written in the call.
+        let given = self.given_env.take().unwrap_or_default();
+                let mut env = given.clone();
                 let complete = |env: &Env| vars.iter().all(|v| match v {
                     GP::Type(p) => env.types.contains_key(p),
                     GP::Const(c) => env.lens.contains_key(c),
@@ -3627,8 +3675,10 @@ impl Checker {
                         .help(format!("write the types after the name, e.g. `{}<{}>(...)`", crate::ast::base_method_name(key.split("::").last().unwrap_or(&key)), names.join(", ")));
                     return None;
                 }
-                self.literals_in_tuples(args, &g.sig, &mut env);
-                self.literals_in_structs(args, &g.sig, &mut env, &outer);
+                // (a type written in the call stays)
+                let open: Vec<Ty> = g.sig.iter().map(|p| if matches!(p.base, Type::Param(q) if given.types.contains_key(&q)) { Ty::unknown() } else { *p }).collect();
+                self.literals_in_tuples(args, &open, &mut env);
+                self.literals_in_structs(args, &open, &mut env, &outer);
                 self.outer_env = Some(outer);
                 if !self.check_bounds(&g.params, &env, span, &what) {
                     return None;
@@ -3770,6 +3820,7 @@ impl Checker {
         ty: &Spanned<String>,
         targs: &[Spanned<TypeExpr>],
         name: &Spanned<String>,
+        fn_targs: &[Spanned<TypeExpr>],
         args: &[Spanned<Expr>],
         span: &Span,
         expected: Option<Ty>,
@@ -3793,7 +3844,7 @@ impl Checker {
         };
         let g = GenericFn { params: info.params.clone(), scope: info.scope.clone(), sig: sig.params, ret: sig.ret };
         let explicit = if targs.is_empty() { None } else { Some(targs) };
-        self.static_call_of(template, g, explicit, ty, name, args, span, expected)
+        self.static_call_of(template, g, explicit, ty, name, fn_targs, args, span, expected)
     }
 
     /// The call of a function `name` of the generic type `ty` (a struct or an
@@ -3806,6 +3857,7 @@ impl Checker {
         explicit: Option<&[Spanned<TypeExpr>]>,
         ty: &Spanned<String>,
         name: &Spanned<String>,
+        fn_targs: &[Spanned<TypeExpr>],
         args: &[Spanned<Expr>],
         span: &Span,
         expected: Option<Ty>,
@@ -3815,10 +3867,22 @@ impl Checker {
         // type parameters of its own, besides those of the type.
         let own_gp = self.method_generics.get(&(owner, name.0.clone())).cloned();
         let key = format!("{}::{}", ty.0, name.0);
+        if let (None, Some(a)) = (&own_gp, fn_targs.first()) {
+            self.no_targs(&a.1, &what, &name.0);
+            self.check_args_read(args);
+            return unknown();
+        }
         if let (Some((gp, scope)), false) = (own_gp, self.fn_packs.contains_key(&key)) {
+            if !self.give_targs(&gp, fn_targs, span, &what) {
+                self.check_args_read(args);
+                return unknown();
+            }
+            // (kept until the type arguments of the type itself are checked)
+            let given = self.given_env.take();
             let Some(targs) = explicit else {
                 let params = g.params.iter().cloned().chain(gp).collect();
                 let g = GenericFn { params, scope, sig: g.sig, ret: g.ret };
+                self.given_env = given;
                 return self.generic_call(&g, None, args, span, expected, what, key);
             };
             let Some(gargs) = self.resolve_gargs(&g.params, targs, span, &what, false) else {
@@ -3829,6 +3893,7 @@ impl Checker {
             let sig = g.sig.iter().map(|t| self.subst_ty(*t, &env)).collect();
             let ret = self.subst_ty(g.ret, &env);
             self.outer_env = Some(env.clone());
+            self.given_env = given;
             let out = self.generic_call(&GenericFn { params: gp, scope, sig, ret }, None, args, span, expected, what, key);
             let outer = self.const_args(&g.params, &env);
             if !outer.is_empty() {
@@ -3836,6 +3901,8 @@ impl Checker {
             }
             return out;
         }
+        // (a variadic function finds its types from the values)
+        let explicit = if fn_targs.is_empty() { explicit } else { Some(fn_targs) };
         self.generic_call(&g, explicit, args, span, expected, what, key)
     }
 
@@ -3933,9 +4000,12 @@ impl Checker {
 
     /// `None`, `Tree::Empty` – a variant of a generic enum without data: its
     /// type comes only from where it goes, so it cannot help to find type arguments.
+    /// So does an array of nothing else (`[None, None]`).
     pub(super) fn needs_context(&self, e: &Expr) -> bool {
         let e = match e {
             Expr::Own(i) => &i.0,
+            Expr::Array(items) => return !items.is_empty() && items.iter().all(|i| self.needs_context(&i.0)),
+            Expr::ArrayRepeat { value, .. } => return self.needs_context(&value.0),
             e => e,
         };
         matches!(e, Expr::Variant { ty, targs, args: VariantArgs::None, .. } if targs.is_empty() && self.generic_enums.contains_key(&ty.0))
@@ -4147,6 +4217,7 @@ impl Checker {
         ty: &Spanned<String>,
         targs: &[Spanned<TypeExpr>],
         name: &Spanned<String>,
+        fn_targs: &[Spanned<TypeExpr>],
         args: &[Spanned<Expr>],
         span: &Span,
         expected: Option<Ty>,
@@ -4171,7 +4242,12 @@ impl Checker {
             }
             if let Some((gp, scope)) = self.method_generics.get(&key).cloned() {
                 let g = GenericFn { params: gp, scope, sig: sig.params, ret: sig.ret };
-                return self.generic_call(&g, None, args, span, expected, what, fkey);
+                return self.own_generic_call(&g, fn_targs, args, span, expected, what, fkey);
+            }
+            if let Some(a) = fn_targs.first() {
+                self.no_targs(&a.1, &what, &name.0);
+                self.check_args_read(args);
+                return unknown();
             }
             let ft = Ty::value(intern_fn(sig.params, sig.ret));
             self.const_call(Some(&fkey), span, &what);
@@ -4188,6 +4264,6 @@ impl Checker {
         };
         let g = GenericFn { params: info.params.clone(), scope: info.scope.clone(), sig: sig.params, ret: sig.ret };
         let explicit = if targs.is_empty() { None } else { Some(targs) };
-        self.static_call_of(key.0, g, explicit, ty, name, args, span, expected)
+        self.static_call_of(key.0, g, explicit, ty, name, fn_targs, args, span, expected)
     }
 }

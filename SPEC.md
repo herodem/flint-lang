@@ -171,7 +171,7 @@ i32[3] c;                    // no value yet: `c = [...]` later (§5.1); there a
 ```
 
 - Commas list the values; `[value; count]` repeats one value. The count must be known when compiling: a number or an integer constant (`[0; MAX]`, §5.2), and the value must be a copy type: structs and strings are listed with commas.
-- The type can be written (`i32[3] a = ...;`, like any typed declaration with `=`) or inferred (`a := [1, 2, 3];`). An empty array needs its type: `i32[0] e = [];`.
+- The type can be written (`i32[3] a = ...;`, like any typed declaration with `=`) or inferred (`a := [1, 2, 3];`). The type is found from all the values, so `[None, Some(3)]` is an array of `Option<i32>`. An empty array needs its type, from a declaration (`i32[0] e = [];`) or a parameter (`count([])`).
 - **Indexes start at 0.** `a[i]` is checked at run time: an index outside the array stops the program with an error. A constant index that is out of range (`a[3]` on `i32[3]`) is a compile error. **An index is a `usize`, like in Rust**: no other integer type is converted on its own (`a[(usize)i]` for an `i32` that may be negative elsewhere, e.g. a coordinate); a literal or a variable from a literal fits.
 - `a.len` is the number of elements (`usize`, like every length and index, as in Rust), a property without `( )` like the other facts of an array. It cannot be changed. (Until 2026-12 it was called `.length`; the old name gives an error with a hint.)
 - **`$` inside `[ ]` is the index of the last element**: `a[$]` is the last element, `a[$ - 1]` the one before. In nested brackets `$` belongs to the innermost array. On any other type `$` means `x.len() - 1` and needs the trait `Len` (`usize fn len(this)`, std::core), so a user type with `Len` gets it too. `a[1..$]` runs to the end and is empty when `a` has one element or none: `..$` means `..<len`, so no `len - 1` is computed for an empty value. A computed `n - 1` below 0 stops the program (an overflow, like Rust); `n.checkedSub(1)` gives `None` instead and `n.saturatingSub(1)` gives 0 (traits `CheckedSub` / `SaturatingSub` of std::core, for every integer type; more in §14.4).
@@ -1681,7 +1681,7 @@ println("{0}", max<f64>(1.5, 2.0)); // T written out
 ```
 
 - Type parameters are written in `<...>` right after the name. Usual names are single capitals (`T`, `K`, `V`); they cannot be names of types or traits.
-- **Type arguments are found** from the arguments of the call (values that are not bare literals decide first: `max(x, 1)` with a `u8` x gives `T = u8`), and then from the expected type (`i32[4] a = fill(0);`). When they cannot be found, write them: `max<i32>(...)`. Only names of generic functions and structs take `<...>` in expressions, so `a < b` stays a comparison.
+- **Type arguments are found** from the arguments of the call (values that are not bare literals decide first: `max(x, 1)` with a `u8` x gives `T = u8`), and then from the expected type (`i32[4] a = fill(0);`). When they cannot be found, write them: `max<i32>(...)`. Only names of generic functions and structs take `<...>` in expressions, so `a < b` stays a comparison. A method or a function of a type takes them after its name: `wire.next<Move>()`, `Wire::read<Move>(data)`, `List<i32>::make<f64>(x)` (Rust's `next::<Move>()`); all of the function's own type parameters are written, in their order. There `<...>` must be followed by `(`: `p.x < n` is a comparison. Where both would be possible, as in `f(p.next < b, c > (d))` when some function `next<...>` exists, it is a call with type arguments; parentheses `(p.next < b)` make it a comparison.
 - A generic function cannot be used as a value (`f := max;` is an error).
 
 ### 16.2 Constraints: `where`
@@ -3072,6 +3072,7 @@ linkerScript = "esp32c3.ld"   # where code and data go on the chip (-T)
 
 [windows]
 console = false               # `flint build`: a program without a console window (default: true)
+icon = "game.ico"              # `flint build`: the icon of the program
 
 [modules]                     # module names that stand for files
 board = "boards/esp32.fl"     # `use board;` means this file
@@ -3080,6 +3081,7 @@ board = "boards/esp32.fl"     # `use board;` means this file
 - `[modules]`: `use board;` / `use board::Led;` load the file given for `board` (like renaming a dependency in Cargo.toml), so the same program is built for another board by changing one line. The name is the module's name in the program (`board::Led`). It names one file (no modules inside); `std` cannot be renamed.
 - `[target] flags` go to every clang call, compiling and linking. A `#![noStd]` program links with `ld.lld`; a flag `-fuse-ld=...` in `flags` picks another linker instead (e.g. `-fuse-ld=bfd` for the GNU linker of a GCC toolchain).
 - `[windows] console = false` is for programs with windows of their own (Rust's `#![windows_subsystem = "windows"]`): Windows opens no console for them. What such a program prints is then not seen, neither is the message of a panic. It changes only `flint build` for Windows; `flint run` keeps the console, so while developing everything is seen, and on other systems it does nothing.
+- `[windows] icon = "game.ico"` is the icon of the `.exe`, which Explorer and the taskbar show; the path starts at `flint.toml`. It must be an `.ico` file (it may hold more sizes). It changes only `flint build` for Windows; elsewhere it does nothing.
 - Paths are relative to the folder of `flint.toml`. Flags on the command line are added to the values of the file.
 - Only this part of TOML is read: `[section]`, `key = "text"`, lists `["a", "b"]` (also over several lines), `#` comments. An unknown section or key is an error with its line, so a typo is not silently ignored.
 - Without `flint.toml` everything works as before (the project folder is the nearest folder with `main.fl`).

@@ -171,7 +171,7 @@ i32[3] c;                    // zatím bez hodnoty: `c = [...]` později (§5.1)
 ```
 
 - Čárky vyjmenovávají hodnoty; `[hodnota; počet]` jednu hodnotu opakuje. Počet musí být známý při překladu: číslo nebo celočíselná konstanta (`[0; MAX]`, §5.2) a hodnota musí být kopírovací typ: struktury a texty se vypisují čárkami.
-- Typ lze napsat (`i32[3] a = ...;`, jako každá deklarace s typem a `=`), nebo odvodit (`a := [1, 2, 3];`). Prázdné pole potřebuje typ: `i32[0] e = [];`.
+- Typ lze napsat (`i32[3] a = ...;`, jako každá deklarace s typem a `=`), nebo odvodit (`a := [1, 2, 3];`). Typ se hledá ve všech hodnotách, takže `[None, Some(3)]` je pole `Option<i32>`. Prázdné pole potřebuje typ, z deklarace (`i32[0] e = [];`) nebo z parametru (`count([])`).
 - **Indexy začínají od 0.** `a[i]` se kontroluje za běhu: index mimo pole zastaví program chybou. Konstantní index mimo rozsah (`a[3]` u `i32[3]`) je chyba při překladu. **Index je `usize`, jako v Rustu**: jiný celočíselný typ se sám nepřevede (`a[(usize)i]` u `i32`, které jinde může být záporné, např. souřadnice); literál nebo proměnná z literálu se přizpůsobí.
 - `a.len` je počet prvků (`usize`, jako každá délka a index, stejně jako v Rustu), vlastnost bez `( )` jako ostatní údaje pole. Nedá se změnit. (Do 2026-12 se jmenovala `.length`; starý název dá chybu s nápovědou.)
 - **`$` uvnitř `[ ]` je index posledního prvku**: `a[$]` je poslední prvek, `a[$ - 1]` předposlední. Ve vnořených závorkách patří `$` nejvnitřnějšímu poli. U jiných typů znamená `$` `x.len() - 1` a potřebuje trait `Len` (`usize fn len(this)`, std::core), takže ho dostane i vlastní typ s `Len`. `a[1..$]` jde do konce a je prázdné, když má `a` jeden prvek nebo žádný: `..$` znamená `..<len`, takže se u prázdné hodnoty nepočítá `len - 1`. Spočítané `n - 1` pod nulou zastaví program (přetečení, jako v Rustu); `n.checkedSub(1)` místo toho dá `None` a `n.saturatingSub(1)` dá 0 (traity `CheckedSub` / `SaturatingSub` ze std::core, pro všechny celočíselné typy; další v §14.4).
@@ -1681,7 +1681,7 @@ println("{0}", max<f64>(1.5, 2.0)); // T napsané ručně
 ```
 
 - Typové parametry se píšou do `<...>` hned za jméno. Obvyklá jména jsou velká písmena (`T`, `K`, `V`); nesmí to být jména typů ani traitů.
-- **Typové argumenty se zjistí** z argumentů volání (nejdřív rozhodují hodnoty, které nejsou holé literály: `max(x, 1)` s `x` typu `u8` dá `T = u8`), potom z očekávaného typu (`i32[4] a = fill(0);`). Když je zjistit nejde, napíšou se: `max<i32>(...)`. Ve výrazech berou `<...>` jen jména generických funkcí a struktur, takže `a < b` zůstává porovnání.
+- **Typové argumenty se zjistí** z argumentů volání (nejdřív rozhodují hodnoty, které nejsou holé literály: `max(x, 1)` s `x` typu `u8` dá `T = u8`), potom z očekávaného typu (`i32[4] a = fill(0);`). Když je zjistit nejde, napíšou se: `max<i32>(...)`. Ve výrazech berou `<...>` jen jména generických funkcí a struktur, takže `a < b` zůstává porovnání. Metoda nebo funkce typu je má za svým jménem: `wire.next<Move>()`, `Wire::read<Move>(data)`, `List<i32>::make<f64>(x)` (v Rustu `next::<Move>()`); píšou se všechny vlastní typové parametry té funkce v jejich pořadí. Za `<...>` tu musí být `(`: `p.x < n` je porovnání. Kde by šlo obojí, jako `f(p.next < b, c > (d))`, když existuje nějaká funkce `next<...>`, je to volání s typovými argumenty; závorky `(p.next < b)` z toho udělají porovnání.
 - Generickou funkci nejde použít jako hodnotu (`f := max;` je chyba).
 
 ### 16.2 Omezení: `where`
@@ -3072,6 +3072,7 @@ linkerScript = "esp32c3.ld"   # kam na čipu jde kód a data (-T)
 
 [windows]
 console = false               # `flint build`: program bez okna konzole (jinak true)
+icon = "game.ico"              # `flint build`: ikona programu
 
 [modules]                     # jména modulů, která znamenají soubory
 board = "boards/esp32.fl"     # `use board;` znamená tento soubor
@@ -3080,6 +3081,7 @@ board = "boards/esp32.fl"     # `use board;` znamená tento soubor
 - `[modules]`: `use board;` / `use board::Led;` načte soubor uvedený u `board` (jako přejmenování závislosti v Cargo.toml), takže stejný program se pro jinou desku sestaví změnou jednoho řádku. Jméno je jménem modulu v programu (`board::Led`). Znamená jeden soubor (bez modulů uvnitř); `std` přejmenovat nejde.
 - `[target] flags` dostane každé volání clangu, překlad i linkování. Program `#![noStd]` se linkuje přes `ld.lld`; příznak `-fuse-ld=...` ve `flags` místo něj vybere jiný linker (např. `-fuse-ld=bfd` pro GNU linker z toolchainu GCC).
 - `[windows] console = false` je pro programy s vlastními okny (v Rustu `#![windows_subsystem = "windows"]`): Windows jim neotevře konzoli. Co takový program vypíše, pak není vidět, ani hláška při panice. Mění jen `flint build` pro Windows; `flint run` konzoli nechává, takže při vývoji je všechno vidět, a na jiných systémech nedělá nic.
+- `[windows] icon = "game.ico"` je ikona souboru `.exe`, kterou ukazuje Průzkumník a hlavní panel; cesta začíná u `flint.toml`. Musí to být soubor `.ico` (může mít víc velikostí). Mění jen `flint build` pro Windows; jinde nedělá nic.
 - Cesty jsou relativní ke složce s `flint.toml`. Přepínače na příkazové řádce se k hodnotám ze souboru přidají.
 - Čte se jen tato část TOML: `[sekce]`, `klíč = "text"`, seznamy `["a", "b"]` (i přes více řádků), komentáře `#`. Neznámá sekce nebo klíč je chyba s číslem řádku, aby se překlep tiše neignoroval.
 - Bez `flint.toml` vše funguje jako dřív (složka projektu je nejbližší složka s `main.fl`).

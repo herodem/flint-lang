@@ -164,7 +164,7 @@ impl Split<'_> {
                 return;
             }
         }
-        if let Expr::MethodCall { recv, method, args, path: false } = &mut e.0 {
+        if let Expr::MethodCall { recv, method, args, path: false, .. } = &mut e.0 {
             // `button.onClick()` with a field `onClick` is `(button.onClick)()`.
             if self.field_calls.contains(&(method.1.start, method.1.end)) {
                 e.0 = Expr::Call(Box::new(field_of(recv, method)), std::mem::take(args));

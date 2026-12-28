@@ -697,11 +697,12 @@ enum Suffix {
     /// `[i]`, `[lo..hi]`, `[lo..<hi]` with the span of the brackets.
     Bracket(Spanned<Expr>, Option<(bool, Spanned<Expr>)>, Span),
     /// `.name` / `.name(args)`; the flag marks the old `->`.
-    Member(Spanned<String>, bool, Option<(Vec<Spanned<Expr>>, Span)>),
+    /// (the type arguments of `.name<T>(args)` are apart)
+    Member(Spanned<String>, bool, Vec<Spanned<TypeExpr>>, Option<(Vec<Spanned<Expr>>, Span)>),
     /// `.0`, `.0.1`
     TupleIndex(Vec<Spanned<String>>),
     /// `::name` / `::name(args)` – a function or variant of a type.
-    Path(Spanned<String>, Option<(Vec<Spanned<Expr>>, Span)>),
+    Path(Spanned<String>, Vec<Spanned<TypeExpr>>, Option<(Vec<Spanned<Expr>>, Span)>),
 }
 
 /// A lambda whose return type has no `own` / `mut` yet.
@@ -751,7 +752,7 @@ fn bin(lhs: Spanned<Expr>, (op, rhs): (BinOp, Spanned<Expr>)) -> Spanned<Expr> {
 /// `tail` is the expression at the open end of another one (`c ? a : tail`, `=> tail`).
 /// With `braces` false, `Name { x = 1 }` is not a value outside of `( )` and `[ ]`: a
 /// condition of a contract stands right before the `{` of the body (like `if` in Rust).
-fn expr_parser<E, T, B>(expr: E, tail: T, braces: bool, block: B, enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Parser<Token, Spanned<Expr>, Error = PErr> + Clone
+fn expr_parser<E, T, B>(expr: E, tail: T, braces: bool, block: B, enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: EnumNames) -> impl Parser<Token, Spanned<Expr>, Error = PErr> + Clone
 where
     E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
     T: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
@@ -860,17 +861,18 @@ where
             generic_fields
                 .clone()
                 .map(Ok)
-                .or(just(Token::ColonColon).to(false).or(just(Token::Dot).to(true)).then(ident()).then(generic_fields.or_not()).map(Err))
+                .or(just(Token::ColonColon).to(false).or(just(Token::Dot).to(true)).then(ident().then(type_args().then_ignore(just(Token::LParen).rewind()).or_not())).then(generic_fields.or_not()).map(Err))
                 .or_not(),
         )
         .map_with_span(move |((name, targs), rest), span: Span| match rest {
             // `Option<i32>::None`, `Tree<i32>::Node { ... }` – a variant of a generic enum.
-            Some(Err(((old, variant), fields))) if enums_ref.contains(&name.0) => {
+            Some(Err(((old, (variant, fn_targs)), fields))) if enums_ref.contains(&name.0) => {
                 let help = format!("write `{}<...>::{}`", name.0, variant.0);
                 let e = Expr::Variant {
                     ty: name,
                     targs,
                     variant,
+                    fn_targs: fn_targs.unwrap_or_default(),
                     args: match fields {
                         Some(f) => VariantArgs::Named(f),
                         None => VariantArgs::None,
@@ -882,11 +884,11 @@ where
                     e
                 }
             }
-            Some(Err(((_, fname), Some(_)))) => Expr::Path { ty: name, targs, name: fname },
+            Some(Err(((_, (fname, _)), Some(_)))) => Expr::Path { ty: name, targs, name: fname, fn_targs: Vec::new() },
             Some(Ok(fields)) => Expr::StructLit { name, targs, fields },
-            Some(Err(((old, fname), None))) => {
+            Some(Err(((old, (fname, fn_targs)), None))) => {
                 let help = format!("write `{}<...>::{}`", name.0, fname.0);
-                let e = Expr::Path { ty: name, targs, name: fname };
+                let e = Expr::Path { ty: name, targs, name: fname, fn_targs: fn_targs.unwrap_or_default() };
                 if old {
                     legacy(TYPE_DOT_MSG, help, (e, span))
                 } else {
@@ -923,6 +925,7 @@ where
                 ty,
                 targs: Vec::new(),
                 variant,
+                fn_targs: Vec::new(),
                 args: VariantArgs::Named(fields),
             };
             if old {
@@ -935,7 +938,7 @@ where
     // `None` is the empty case of the built-in `Option`.
     let var = name().map(|(name, span)| {
         if name == "None" {
-            Expr::Variant { ty: ("Option".to_string(), span.clone()), targs: Vec::new(), variant: (name, span), args: VariantArgs::None }
+            Expr::Variant { ty: ("Option".to_string(), span.clone()), targs: Vec::new(), variant: (name, span), fn_targs: Vec::new(), args: VariantArgs::None }
         } else {
             Expr::Var(name)
         }
@@ -1103,18 +1106,31 @@ where
     // `.name`, `.name(args)` (and the old `->`)
     // `copy` is a keyword (`copy struct`) and also the built-in method `x.copy()`.
     let member_name = ident().or(just(Token::Copy).map_with_span(|_, span| ("copy".to_string(), span)));
+    // `.next<ToHost>(args)`: the type arguments of a method. Like for functions, only names
+    // that some `fn name<...>` declares take them, so `f(a.x < b, c > (d))` stays two
+    // comparisons. `a.x < b > (c)` could compare only a `bool`, so it is always read as a call.
+    let typed_call = member_name
+        .clone()
+        .then(type_args())
+        .then(args.clone())
+        .try_map(move |((name, targs), call), span: Span| {
+            if targs.len() == 1 || methods.contains(&name.0) {
+                Ok((name, targs, Some(call)))
+            } else {
+                Err(Simple::expected_input_found(span, None, None))
+            }
+        });
+    let named_call = typed_call.or(member_name.then(args.clone().or_not()).map(|(name, call)| (name, Vec::new(), call)));
     let member = just(Token::Dot)
         .to(false)
         .or(just(Token::Arrow).to(true))
-        .then(member_name.clone())
-        .then(args.clone().or_not())
-        .map(|((arrow, name), call)| Suffix::Member(name, arrow, call));
+        .then(named_call.clone())
+        .map(|(arrow, (name, targs, call))| Suffix::Member(name, arrow, targs, call));
     let index = just(Token::Dot).ignore_then(tuple_index()).map(Suffix::TupleIndex);
     // `::name`, `::name(args)`
     let type_member = just(Token::ColonColon)
-        .ignore_then(member_name.clone())
-        .then(args.clone().or_not())
-        .map(|(name, call)| Suffix::Path(name, call));
+        .ignore_then(named_call)
+        .map(|(name, targs, call)| Suffix::Path(name, targs, call));
     // `[i]`, `[lo..hi]`, `[lo..<hi]`
     let range_op = just(Token::DotDot).to(true).or(just(Token::DotDotLt).to(false));
     let bracket = expr
@@ -1143,6 +1159,7 @@ where
                             ty: ("Option".to_string(), base.1.clone()),
                             targs: Vec::new(),
                             variant: (n.clone(), base.1.clone()),
+                            fn_targs: Vec::new(),
                             args: VariantArgs::Tuple(a.clone(), span.clone()),
                         },
                         start..span.end,
@@ -1163,15 +1180,15 @@ where
             // `i32::parse(s)` – things of a type, not of a value. The old forms with `.`
             // (`Color.Red`, `Point.origin()`) are parsed only to explain them.
             let of_type = match (&base.0, &suffix) {
-                (Expr::Var(n), Suffix::Path(name, call)) => Some((n.clone(), name.clone(), call.clone(), false)),
-                (Expr::Var(n), Suffix::Member(name, false, call))
+                (Expr::Var(n), Suffix::Path(name, fn_targs, call)) => Some((n.clone(), name.clone(), fn_targs.clone(), call.clone(), false)),
+                (Expr::Var(n), Suffix::Member(name, false, fn_targs, call))
                     if enums_post.contains(n) || structs_post.contains(n) || crate::types::Type::from_name(n).is_some() =>
                 {
-                    Some((n.clone(), name.clone(), call.clone(), true))
+                    Some((n.clone(), name.clone(), fn_targs.clone(), call.clone(), true))
                 }
                 _ => None,
             };
-            if let Some((n, name, call, old)) = of_type {
+            if let Some((n, name, fn_targs, call, old)) = of_type {
                 let end = call.as_ref().map(|c| c.1.end).unwrap_or(name.1.end);
                 let ty = (n.clone(), base.1.clone());
                 let e = if enums_post.contains(&n) {
@@ -1179,13 +1196,14 @@ where
                         ty,
                         targs: Vec::new(),
                         variant: name.clone(),
+                        fn_targs,
                         args: match &call {
                             None => VariantArgs::None,
                             Some((a, span)) => VariantArgs::Tuple(a.clone(), span.clone()),
                         },
                     }
                 } else if structs_post.contains(&n) {
-                    let path = (Expr::Path { ty, targs: Vec::new(), name: name.clone() }, start..name.1.end);
+                    let path = (Expr::Path { ty, targs: Vec::new(), name: name.clone(), fn_targs }, start..name.1.end);
                     match &call {
                         None => path.0,
                         Some((a, _)) => Expr::Call(Box::new(path), a.clone()),
@@ -1194,8 +1212,8 @@ where
                     // A built-in type (`i32::parse`), a type parameter (`E::count()`),
                     // or a name that is no type – the checker explains that.
                     match &call {
-                        None => Expr::Path { ty, targs: Vec::new(), name: name.clone() },
-                        Some((a, _)) => Expr::MethodCall { recv: Box::new(base.clone()), method: name.clone(), args: a.clone(), path: true },
+                        None => Expr::Path { ty, targs: Vec::new(), name: name.clone(), fn_targs: Vec::new() },
+                        Some((a, _)) => Expr::MethodCall { recv: Box::new(base.clone()), method: name.clone(), targs: fn_targs, args: a.clone(), path: true },
                     }
                 };
                 if old {
@@ -1205,19 +1223,19 @@ where
                 return (e, start..end);
             }
             // `S::Error::custom("...")`: a function of an associated type of a type parameter.
-            if let (Suffix::Path(name, Some((a, end))), Expr::Path { ty, targs, name: of }) = (&suffix, &base.0) {
+            if let (Suffix::Path(name, fn_targs, Some((a, end))), Expr::Path { ty, targs, name: of, .. }) = (&suffix, &base.0) {
                 if targs.is_empty() {
                     let recv = (Expr::Var(format!("{}::{}", ty.0, of.0)), base.1.clone());
-                    return (Expr::MethodCall { recv: Box::new(recv), method: name.clone(), args: a.clone(), path: true }, start..end.end);
+                    return (Expr::MethodCall { recv: Box::new(recv), method: name.clone(), targs: fn_targs.clone(), args: a.clone(), path: true }, start..end.end);
                 }
             }
             // `p.pos::x` – `::` only follows the name of a type or a module.
-            if let Suffix::Path(name, call) = &suffix {
+            if let Suffix::Path(name, fn_targs, call) = &suffix {
                 let end = call.as_ref().map(|c| c.1.end).unwrap_or(name.1.end);
                 let help = format!("for a value write `.{}`", name.0);
                 let e = match call {
                     None => Expr::Field { base: Box::new(base), field: name.clone() },
-                    Some((a, _)) => Expr::MethodCall { recv: Box::new(base), method: name.clone(), args: a.clone(), path: false },
+                    Some((a, _)) => Expr::MethodCall { recv: Box::new(base), method: name.clone(), targs: fn_targs.clone(), args: a.clone(), path: false },
                 };
                 return (legacy("`::` goes only after the name of a type or a module", help, (e, start..end)), start..end);
             }
@@ -1273,7 +1291,7 @@ where
                     return (Expr::Call(Box::new(base), args), start..span.end)
                 }
                 Suffix::Path(..) => unreachable!("handled above"),
-                Suffix::Member(name, arrow, None) => {
+                Suffix::Member(name, arrow, _, None) => {
                     let end = name.1.end;
                     let help = format!("write `.{}`", name.0);
                     let e = (
@@ -1288,12 +1306,13 @@ where
                     }
                     (legacy("Flint has no `->` any more", help, e), start..end)
                 }
-                Suffix::Member(name, arrow, Some((args, span))) => {
+                Suffix::Member(name, arrow, targs, Some((args, span))) => {
                     let help = format!("write `.{}(...)`", name.0);
                     let e = (
                         Expr::MethodCall {
                             recv: Box::new(base),
                             method: name,
+                            targs,
                             args,
                             path: false,
                         },
@@ -2048,7 +2067,7 @@ where
     .boxed()
 }
 
-fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Parser<Token, Program, Error = PErr> {
+fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: EnumNames) -> impl Parser<Token, Program, Error = PErr> {
     let mut expr: Recursive<'_, Token, Spanned<Expr>, PErr> = Recursive::declare();
     let mut stmt: Recursive<'_, Token, Spanned<Stmt>, PErr> = Recursive::declare();
 
@@ -2059,12 +2078,12 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .labelled("block `{ ... }`");
 
     let mut cond: Recursive<'_, Token, Spanned<Expr>, PErr> = Recursive::declare();
-    cond.define(expr_parser(expr.clone(), cond.clone(), false, block.clone(), enums.clone(), generics.clone(), structs.clone()));
+    cond.define(expr_parser(expr.clone(), cond.clone(), false, block.clone(), enums.clone(), generics.clone(), structs.clone(), methods.clone()));
     let contracts = contracts(cond);
     let no_contracts = |what: &'static str| {
         contracts.clone().validate(move |mut c, _span, emit| refuse_contracts(&mut c, what, emit))
     };
-    expr.define(expr_parser(expr.clone(), expr.clone(), true, block.clone(), enums, generics, structs));
+    expr.define(expr_parser(expr.clone(), expr.clone(), true, block.clone(), enums, generics, structs, methods));
     stmt.define(stmt_parser(stmt.clone(), expr.clone(), block.clone()));
 
     // `ret fn name<T>(params) where T : Trait { body }`
@@ -2794,6 +2813,9 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
 /// Names declared in other modules that the parser must know about (see `parse`).
 #[derive(Default, Clone)]
 pub struct ExtraNames {
+    /// Names (without the module) of everything declared with `<...>`, for the type
+    /// arguments of methods (`x.next<T>()`): the type of `x` is not known yet.
+    pub methods: HashSet<String>,
     pub enums: HashSet<String>,
     pub generics: HashSet<String>,
     pub structs: HashSet<String>,
@@ -2841,8 +2863,9 @@ pub fn parse_module(tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) 
         })
         .chain(extra.structs.iter().cloned())
         .collect();
+    let methods: HashSet<String> = generics.iter().chain(&extra.methods).cloned().collect();
     let stream = Stream::from_iter(end..end + 1, tokens.into_iter());
-    program(Rc::new(enums), Rc::new(generics), Rc::new(structs))
+    program(Rc::new(enums), Rc::new(generics), Rc::new(structs), Rc::new(methods))
         .parse(stream)
         .map_err(|errors| errors.into_iter().map(to_diag).collect())
 }

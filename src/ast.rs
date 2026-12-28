@@ -1009,6 +1009,8 @@ pub enum Expr {
     MethodCall {
         recv: Box<Spanned<Expr>>,
         method: Spanned<String>,
+        /// `wire.next<ToHost>()`: the method's own type arguments, written out.
+        targs: Vec<Spanned<TypeExpr>>,
         args: Vec<Spanned<Expr>>,
         /// Written `Type::name(args)` (`i32::parse(s)`, `E::count()`), not `value.name(args)`.
         path: bool,
@@ -1028,6 +1030,8 @@ pub enum Expr {
         targs: Vec<Spanned<TypeExpr>>,
         variant: Spanned<String>,
         args: VariantArgs,
+        /// `Shape::read<Header>(...)`: the type arguments of a function of the enum itself.
+        fn_targs: Vec<Spanned<TypeExpr>>,
     },
     /// `&x`, `&mut x`, `&a[i]`, `&p.pos` – the address of a place (a raw pointer).
     /// `raw`: `&raw const x`, `&raw mut x` – also for a `static mut`, `*p` and
@@ -1056,6 +1060,8 @@ pub enum Expr {
         ty: Spanned<String>,
         targs: Vec<Spanned<TypeExpr>>,
         name: Spanned<String>,
+        /// `File::read<Header>(...)`: the function's own type arguments (only in a call).
+        fn_targs: Vec<Spanned<TypeExpr>>,
     },
     /// `max<i32>` – a generic function with its type arguments written out
     /// (only as the function of a call: `max<i32>(a, b)`).
