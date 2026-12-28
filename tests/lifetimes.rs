@@ -650,3 +650,49 @@ void fn main() {
     );
     assert_eq!(out, "12 12 12 !\n");
 }
+
+/// `'a this`: the result borrows the value the method is called on, also through a trait.
+#[test]
+fn lifetime_of_this() {
+    let out = run_both(r#"use std::heap::{String, List};
+struct Bag { List<String> v; }
+struct BagIter { &Bag bag; usize i; }
+impl Iterable for Bag { type Iter = BagIter; own BagIter fn iter(this) { return BagIter { bag = &this, i = 0 }; } }
+impl Iterator for BagIter { type Item = usize; Option<usize> fn next(mut this) { if (this.i >= this.bag.v.len()) { return None; } this.i++; return Some(this.bag.v[this.i - 1].len()); } }
+void fn own2<T>(T t) where T : Iterable { it := own t.iter(); }
+trait Lend { 'a string fn text('a this, string other); }
+impl Lend for Bag { string fn text(this, string other) { return this.v[0]; } }
+struct Two { String a; }
+impl Two { 'a string fn pick('a this, string other) { return this.a; } }
+void fn main() {
+    b := own Bag { v = own List<String>::of([own String::from("abc"), own String::from("x")]) };
+    foreach (x in b) { println("{0}", x); }
+    own2(b);
+    mut string s = "";
+    { o := own String::from("tmp"); s = b.text(o); }
+    println("{0}", s);
+    t := own Two { a = own String::from("two") };
+    { o := own String::from("tmp"); s = t.pick(o); }
+    println("{0}", s);
+}
+"#);
+    assert_eq!(out, "3\n1\nabc\ntwo\n");
+    check_err(r#"own T::Iter fn leak<T>(own T t) where T : Iterable { return t.iter(); }
+void fn main() { }
+"#, &["cannot return a borrow of the local variable `t`"]);
+    check_err(r#"use std::heap::String;
+trait Lend { 'a string fn text('a this, string other); }
+struct A { String x; }
+impl Lend for A { string fn text(this, string other) { return other; } }
+void fn main() { }
+"#, &["the result of this function cannot borrow from `other`"]);
+    check_err(r#"struct A { i32 x; }
+impl A { i32 fn f('a this) { return 1; } void fn g() { } }
+void fn main() { }
+"#, &["the lifetime `'a` is used only once in this signature"]);
+    check_err(r#"use std::heap::String;
+struct A { String x; }
+impl A { 'a string fn f('a this, string o) { return this.x; } }
+void fn main() { mut string s = ""; { a := own A { x = own String::from("q") }; s = a.f("z"); } println("{0}", s); }
+"#, &["`s` borrows `a`, which no longer exists"]);
+}

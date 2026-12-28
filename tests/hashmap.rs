@@ -460,10 +460,14 @@ void fn main() {
 fn blanket_impl_needs_a_trait() {
     check_err("impl<T> T { void fn hi(this) {} }\nvoid fn main() {}", &["only a trait can be given this way"]);
     // A second blanket impl with a method of the same name (`std::core` has `Borrow`'s `borrow[T]`).
-    check_err(
-        "trait Look<B> { B fn borrow(this); }\nimpl<T> Look<T> for T { T fn borrow(this) { return this; } }\nvoid fn main() {}",
-        &["already has a method `borrow[T]`", "two blanket impls cannot have a method of the same name yet"],
-    );
+    // `HashMap` calls the one of its bound `K : Borrow<Q>`.
+    let out = run_both(r#"
+use std::heap::{HashMap, String};
+trait Look<B> { B fn borrow(this); }
+impl<T> Look<T> for T where T : Copy { T fn borrow(this) { return this; } }
+void fn main() { mut m := own HashMap<i32, i32>::new(); m.insert(1, 2); println("{0}", m.get(1).unwrap()); println("{0}", Look::borrow(5)); }
+"#);
+    assert_eq!(out, "2\n5\n");
 }
 
 /// A method may require a trait of a parameter of its `impl` (`where K : Borrow<Q>`), checked at the call.

@@ -1,5 +1,6 @@
 //! Built-in types of Flint.
 
+use std::collections::HashMap;
 use std::cell::RefCell;
 use std::fmt;
 
@@ -1367,6 +1368,50 @@ thread_local! {
     static AUTO_OPEN: RefCell<Vec<(Type, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The traits whose methods say with a lifetime that a value of a type parameter may
+    /// borrow: `own 'a Result<Self, i32> fn read('a string text);`.
+    static LENDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// `V::Value` → `V`, the trait and the name.
+    static PROJECTED_FROM: RefCell<HashMap<usize, (usize, String, String)>> = RefCell::new(HashMap::new());
+    /// The types of a trait whose values borrow the value they were made from: `Iter` of
+    /// `own 'a Iter fn iter('a this);`.
+    static LENT_PARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn set_projected_from(p: usize, base: usize, tr: &str, name: &str) {
+    PROJECTED_FROM.with(|t| t.borrow_mut().insert(p, (base, tr.to_string(), name.to_string())));
+}
+
+pub fn set_lent_parts(parts: Vec<(String, String)>) {
+    LENT_PARTS.with(|t| *t.borrow_mut() = parts)
+}
+
+pub fn set_lending_traits(names: Vec<String>) {
+    LENDING.with(|t| *t.borrow_mut() = names)
+}
+
+/// Whether values that the trait gives may hold borrows.
+pub fn is_lending(tr: &str) -> bool {
+    LENDING.with(|t| t.borrow().iter().any(|x| x == tr))
+}
+
+/// Whether a value of the type parameter may hold a borrow that a trait gave it
+/// (like Rust's `T : Read<'a>`); not with `T : 'static`.
+pub fn param_lends(p: usize) -> bool {
+    if let Some((base, tr, name)) = PROJECTED_FROM.with(|t| t.borrow().get(&p).cloned()) {
+        let lent = || LENT_PARTS.with(|t| t.borrow().iter().any(|(t, n)| *t == tr && *n == name));
+        return !param_bounds(p).iter().any(|b| b == STATIC) && (lent() || param_lends(base));
+    }
+    LENDING.with(|t| {
+        let t = t.borrow();
+        !t.is_empty() && {
+            let bounds = param_bounds(p);
+            bounds.iter().any(|b| t.contains(b)) && !bounds.iter().any(|b| b == STATIC)
+        }
+    })
+}
+
 /// `where F : 'static`, kept among the traits a type parameter needs.
 pub const STATIC: &str = "'static";
 /// A value of the type may be given to another thread.
@@ -1629,11 +1674,31 @@ pub fn needs_own_place(t: Type) -> bool {
 /// The type as it would be written in a program; `None` for types that a
 /// constant value cannot have or that depend on a type parameter.
 pub fn type_expr(t: Type, span: &crate::ast::Span) -> Option<crate::ast::Spanned<crate::ast::TypeExpr>> {
+    written(t, span, false)
+}
+
+/// The type as it would be written in generic code: also type parameters (`T`, `A::Error`)
+/// and types that borrow. `None` for types without a name (closures).
+pub fn type_expr_in_generics(t: Type, span: &crate::ast::Span) -> Option<crate::ast::Spanned<crate::ast::TypeExpr>> {
+    written(t, span, true)
+}
+
+fn written(t: Type, span: &crate::ast::Span, all: bool) -> Option<crate::ast::Spanned<crate::ast::TypeExpr>> {
     use crate::ast::{Mode, TypeExpr};
     let mark = Mode::Read;
     let named = |name: String| TypeExpr::Named { name, mark, legacy: None };
+    let len = |n: usize| match len_param(n) {
+        Some(c) => all.then(|| const_param(c).0),
+        None => Some(n.to_string()),
+    };
     let args = |args: Vec<GArg>| -> Option<Vec<crate::ast::Spanned<TypeExpr>>> {
-        args.into_iter().map(|a| match a { GArg::Type(t) => type_expr(t, span), GArg::Len(_) => None }).collect()
+        args.into_iter()
+            .map(|a| match a {
+                GArg::Type(t) => written(t, span, all),
+                GArg::Len(n) if all => Some((named(len(n)?), span.clone())),
+                GArg::Len(_) => None,
+            })
+            .collect()
     };
     let te = match t {
         Type::Str | Type::Bool | Type::Char | Type::F32 | Type::F64 => named(t.to_string()),
@@ -1646,13 +1711,23 @@ pub fn type_expr(t: Type, span: &crate::ast::Span) -> Option<crate::ast::Spanned
             Some((_, a)) => TypeExpr::Generic { name: enum_name(id).split('<').next()?.to_string(), args: args(a)?, mark },
             None => named(enum_name(id)),
         },
-        Type::Tuple(id) => TypeExpr::Tuple { elems: tuple_elems(id).into_iter().map(|e| type_expr(e, span)).collect::<Option<_>>()?, mark },
+        Type::Tuple(id) => TypeExpr::Tuple { elems: tuple_elems(id).into_iter().map(|e| written(e, span, all)).collect::<Option<_>>()?, mark },
         Type::Array(id) => {
             let (e, n) = array_info(id);
-            if len_param(n).is_some() {
-                return None;
-            }
-            TypeExpr::Array { elem: Box::new(type_expr(e, span)?), len: Some((n.to_string(), span.clone())), mark }
+            TypeExpr::Array { elem: Box::new(written(e, span, all)?), len: Some((len(n)?, span.clone())), mark }
+        }
+        _ if !all => return None,
+        Type::Void | Type::Writer => named(t.to_string()),
+        Type::Param(p) => named(param_name(p)),
+        Type::Result(id) => {
+            let (ok, err) = result_types(id);
+            TypeExpr::Generic { name: "Result".to_string(), args: vec![written(ok, span, all)?, written(err, span, all)?], mark }
+        }
+        Type::Slice(id) => TypeExpr::Array { elem: Box::new(written(slice_elem(id), span, all)?), len: None, mark },
+        Type::Ptr(id) | Type::Ref(id) => {
+            let amp = matches!(t, Type::Ref(_));
+            let (e, writable) = if amp { ref_info(id) } else { ptr_info(id) };
+            TypeExpr::Ptr { elem: Box::new(written(e, span, all)?), writable, amp, mark, old: None }
         }
         _ => return None,
     };

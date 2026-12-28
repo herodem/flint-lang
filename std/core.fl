@@ -95,10 +95,11 @@ pub trait Sliceable {
 }
 
 /// `foreach (v in x)` over what `iter` gives: an array, a slice, a value
-/// with `Sliceable`, or an `Iterator` (like Rust's `IntoIterator`).
+/// with `Sliceable`, or an `Iterator` (like Rust's `IntoIterator`). It may borrow
+/// the value it goes over.
 pub trait Iterable {
     type Iter;
-    own Iter fn iter(this);
+    own 'a Iter fn iter('a this);
 }
 
 /// Gives values one by one (like Rust's `Iterator`): `next()` returns the

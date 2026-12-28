@@ -264,6 +264,8 @@ struct Interpreter<'a> {
     /// `extern` methods (built into the interpreter), by the address of their declaration.
     /// Methods that take `own this`.
     own_receivers: HashSet<*const Func>,
+    /// The type parameters of a method that the trait calls otherwise: `(here, in the trait)`.
+    trait_params: HashMap<*const Func, Vec<(String, String)>>,
     depth: usize,
     /// The `Err` passed on by `try`, on its way out of the current function.
     propagating: Option<Value>,
@@ -317,6 +319,32 @@ pub fn run(program: &Program, info: &Info, options: HeapOptions, report: &dyn Fn
     Ok(code)
 }
 
+/// Generators of `#[derive(...)]` are running: what they print goes to the standard
+/// error, so that it does not mix with what the compiler prints (`check --json`).
+static GENERATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Runs functions `own Writer fn name()` and gives the texts they made, or the number
+/// of the one that failed.
+pub fn run_generators(program: &Program, info: &Info, names: &[String]) -> Result<Vec<String>, (usize, Diag)> {
+    let mut it = interpreter(program, info, HeapOptions::default()).map_err(|d| (0, d))?;
+    let before = GENERATING.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let mut run = || {
+        let mut out = Vec::new();
+        for (k, name) in names.iter().enumerate() {
+            let f = it.funcs[name.as_str()];
+            match it.call_func(f, None, Vec::new(), &f.name.1).map(deref) {
+                Ok(Value::Str(s)) => out.push(s),
+                Ok(_) => out.push(String::new()),
+                Err(d) => return Err((k, d)),
+            }
+        }
+        Ok(out)
+    };
+    let result = run();
+    GENERATING.store(before, std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
 /// An interpreter for the program, with its globals set.
 fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -> Result<Interpreter<'a>, Diag> {
     let mut funcs: HashMap<String, &Func> = program
@@ -329,6 +357,17 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
     let mut no_drop: HashSet<String> = program.structs.iter().filter(|s| s.union).map(|s| s.name.0.clone()).collect();
     let mut clone_types = HashSet::new();
     let mut own_receivers = HashSet::new();
+    let mut trait_params = HashMap::new();
+    for imp in &program.impls {
+        let Some(t) = imp.trait_name.as_ref().and_then(|t| program.traits.iter().find(|x| x.name.0 == t.0)) else { continue };
+        for m in imp.methods.iter().filter(|m| !m.func.generics.is_empty()) {
+            let Some(of) = t.methods.iter().find(|x| x.func.name.0 == crate::ast::base_method_name(&m.func.name.0)) else { continue };
+            let names: Vec<(String, String)> = m.func.generics.iter().zip(&of.func.generics).map(|(a, b)| (a.name.0.clone(), b.name.0.clone())).collect();
+            if names.iter().any(|(a, b)| a != b) {
+                trait_params.insert(&m.func as *const Func, names);
+            }
+        }
+    }
     for imp in &program.impls {
         if imp.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::NoDrop") {
             no_drop.insert(imp.target.0.clone());
@@ -398,6 +437,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         no_drop,
         clone_types,
         own_receivers,
+        trait_params,
         depth: 0,
         propagating: None,
         ended: false,
@@ -411,7 +451,9 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
             .iter()
             .map(|(m, d)| {
                 let args = crate::trait_defaults::default_body_args(program, m, d);
-                let this = args.first().map(|(_, imp, _)| ("Self".to_string(), crate::ast::type_expr_text(&imp.target_type())));
+                // `Self::make()` in a default body.
+                let of = crate::ast::split_method(m).map(|p| p.0).filter(|t| !info.type_params.contains_key(*t)).map(str::to_string);
+                let this = args.first().map(|(_, imp, _)| crate::ast::type_expr_text(&imp.target_type())).or(of).map(|t| ("Self".to_string(), t));
                 let args = args.into_iter().map(|(n, _, t)| (n, crate::ast::type_expr_text(&t)));
                 (m.clone(), this.into_iter().chain(args).collect::<Vec<_>>())
             })
@@ -989,13 +1031,20 @@ impl<'a> Interpreter<'a> {
         // found by the checker), or from the lengths of `this` (methods).
         let mut env = self.next_env.take().unwrap_or_default();
         let captures = std::mem::take(&mut self.next_captures);
+        let of_trait = self.trait_params.get(&(f as *const Func)).filter(|_| self.info.trait_calls.contains(&(call_span.start, call_span.end)));
         if let Some(list) = self.info.generic_args.get(&(call_span.start, call_span.end)) {
             for (n, a) in list {
                 if !self.knows_arg(a) {
                     continue;
                 }
                 let v = self.const_value(a);
-                env.entry(n.clone()).or_insert(v);
+                // `visitMap<A>` of the trait is `visitMap<M>` in this impl (also `A::Error`).
+                let (name, rest) = n.split_at(n.find("::").unwrap_or(n.len()));
+                let n = match of_trait.and_then(|names| names.iter().find(|(_, t)| t == name)) {
+                    Some((here, _)) => format!("{here}{rest}"),
+                    None => n.clone(),
+                };
+                env.entry(n).or_insert(v);
             }
         }
         self.genv.push(env);
@@ -3096,7 +3145,23 @@ impl<'a> Interpreter<'a> {
             closure => return self.call_closure(closure, args, span),
         };
         let f = self.func_of(&target);
+        // (the arguments may call functions too)
+        let mut env = self.next_env.take();
         let values = self.eval_args(f, args)?;
+        if let Some(of) = match &target {
+            FnRef::Named(n) => self.default_env.get(n),
+            _ => None,
+        } {
+            let known = env.get_or_insert_with(HashMap::new);
+            for (n, t) in of {
+                known.entry(n.clone()).or_insert(self.rt_number(t));
+            }
+        }
+        // (what `inner(args...)` gave on: the types of the values)
+        if let Some(given) = self.next_env.take() {
+            env.get_or_insert_with(HashMap::new).extend(given);
+        }
+        self.next_env = env;
         self.call_func(f, this, values, span)
     }
 
@@ -3305,9 +3370,7 @@ impl<'a> Interpreter<'a> {
                 if let Some((key, p, n)) = found {
                     let mut env = HashMap::new();
                     env.insert(n, len.parse::<i128>().unwrap_or(0));
-                    if let Some(i) = self.info.rt_enums.iter().position(|x| x == elem) {
-                        env.insert(p, i as i128);
-                    }
+                    env.insert(p, self.rt_number(elem));
                     self.next_env = Some(env);
                     return self.call_value(Value::Func(FnRef::Named(key)), None, args, span);
                 }
@@ -3315,8 +3378,10 @@ impl<'a> Interpreter<'a> {
             // A generic struct (`List<i32>`): its functions are named without the
             // type arguments, which the call gets in its environment.
             let base = tname.split('<').next().unwrap_or(&tname).to_string();
+            // (`Self` in the default body of the trait)
+            self.next_env = Some(HashMap::from([("Self".to_string(), id)]));
             if let (Some(inner), Some(params)) = (tname.strip_suffix('>').and_then(|t| t.split_once('<')).map(|x| x.1), self.info.type_params.get(&base)) {
-                let mut env = HashMap::new();
+                let mut env = HashMap::from([("Self".to_string(), id)]);
                 for (p, a) in params.iter().zip(split_top(inner)) {
                     let v = match a.parse::<i128>() {
                         Ok(n) => n,
@@ -4212,7 +4277,7 @@ impl Interpreter<'_> {
             "writerPrint" | "writerPrintErr" => {
                 let newline = matches!(args.next().map(deref), Some(Value::Bool(true)));
                 let t = text(&out);
-                match (name == "writerPrintErr", newline) {
+                match (name == "writerPrintErr" || GENERATING.load(std::sync::atomic::Ordering::Relaxed), newline) {
                     (false, true) => println!("{t}"),
                     (false, false) => print!("{t}"),
                     (true, true) => eprintln!("{t}"),

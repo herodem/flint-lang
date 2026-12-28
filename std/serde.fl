@@ -1,0 +1,20 @@
+// std::serde – values of a program's types written to a format and read from it
+// (like Rust's `serde`): JSON (`std::json`), XML (`std::xml`) or a format of one's own.
+//
+//     use std::json;
+//     use std::serde::{Serialize, Deserialize};
+//
+//     #[derive(Serialize, Deserialize)]
+//     struct Player { String name; i32 health; }
+//
+//     text := own json::toString(player).unwrap();
+//     p := own json::fromString<Player>(text).unwrap();
+//
+// A type says what it is made of (`Serialize`, std::serde::ser), and asks for it when it
+// is read (`Deserialize`, std::serde::de). A format has a `Serializer` and a
+// `Deserializer`. Neither knows the other, so every type works with every format.
+// What `derive` writes and which attributes it reads is in std::serde::derive.
+
+pub use std::serde::ser::{Serialize, Serializer};
+pub use std::serde::de::{Deserialize, Deserializer};
+pub use std::serde::derive::{Serialize, Deserialize};

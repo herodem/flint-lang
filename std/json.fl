@@ -10,12 +10,24 @@
 //     println(v["missing"].isNull());         // true: a missing key or index gives `null`
 //     println(v.toStringPretty());
 //
+// Structs and enums of the program (see std::serde):
+//
+//     #[derive(Serialize, Deserialize)]
+//     struct Player { String name; i32 age; }
+//
+//     String text = own json::toString(p).unwrap();          // {"name":"Bob","age":42}
+//     Player q = own json::fromString(text).unwrap();
+//
 // An object keeps its keys in a `HashMap<String, Value>` (`Map`); writing it
 // goes through the keys in the order they were inserted (like serde_json with
 // `preserve_order`).
 
 use std::heap::{List, String, HashMap};
 use std::mem;
+use std::serde::ser;
+use std::serde::de;
+use std::serde::ser::Serialize;
+use std::serde::de::{Deserialize, Visitor, DeserializeSeed, Unexpected};
 
 /// The keys and values of a JSON object.
 pub type Map = HashMap<String, Value>;
@@ -504,8 +516,8 @@ void fn writeValue(Value v, mut String out, bool pretty, usize depth) {
 
 // ---------------------------------------------------------------- reading
 
-/// An error of `parse`: what is wrong and where (line and column from 1,
-/// the column counts bytes like serde_json).
+/// An error of `parse` and `fromString`: what is wrong and where (line and column from 1,
+/// the column counts bytes like serde_json). An error of `toString` has no place: line 0.
 pub struct Error {
     String text;
     usize ln;
@@ -524,8 +536,17 @@ impl Error {
 /// `expected value at line 1 column 5` (like serde_json).
 impl Printable for Error {
     void fn write(this, mut Writer out) {
+        if (this.ln == 0) { out.write(this.text); return; }
         out.format("{0} at line {1} column {2}", this.text, this.ln, this.col);
     }
+}
+
+impl ser::Error for Error {
+    own Self fn custom<T>(T message) where T : Printable { return Error { text = own string::format("{0}", message), ln = 0, col = 0 }; }
+}
+
+impl de::Error for Error {
+    own Self fn custom<T>(T message) where T : Printable { return Error { text = own string::format("{0}", message), ln = 0, col = 0 }; }
 }
 
 /// Reads JSON text into a value (like `serde_json::from_str`). Only white
@@ -827,4 +848,683 @@ void fn appendUtf8(mut String out, u32 code) {
     }
     s := own String::fromUtf8(buf[0..<n]).unwrap();
     out.append(s);
+}
+
+// ---------------------------------------------------------------- std::serde: writing
+
+/// The value as compact JSON text (like `serde_json::to_string`).
+pub own Result<String, Error> fn toString<T>(T value) where T : Serialize {
+    mut out := own String::new();
+    try value.serialize(own Serializer { out = mut out, pretty = false, depth = 0 });
+    return Ok(own out);
+}
+
+/// The value as JSON text with new lines and two spaces of indentation (like
+/// `serde_json::to_string_pretty`).
+pub own Result<String, Error> fn toStringPretty<T>(T value) where T : Serialize {
+    mut out := own String::new();
+    try value.serialize(own Serializer { out = mut out, pretty = true, depth = 0 });
+    return Ok(own out);
+}
+
+/// The value as a `Value` (like `serde_json::to_value`).
+pub own Result<Value, Error> fn toValue<T>(T value) where T : Serialize {
+    text := try toString(value);
+    return parse(text);
+}
+
+/// Writes one value at the end of `out`.
+pub struct Serializer {
+    'a mut String out;
+    bool pretty;
+    usize depth;
+}
+
+impl Serializer {
+    /// Writes into `out`: `value.serialize(own json::Serializer::new(mut text))`.
+    pub own Serializer fn new(mut String out) { return Serializer { out = mut out, pretty = false, depth = 0 }; }
+    /// The same with new lines and indentation.
+    pub own Serializer fn newPretty(mut String out) { return Serializer { out = mut out, pretty = true, depth = 0 }; }
+
+    own Result<void, Error> fn number(own this, string text) {
+        this.out.append(text);
+        return Ok();
+    }
+
+    /// `[` or `{`; what is inside is written through the result.
+    own Parts fn open(own this, string bracket, u8 end) {
+        this.out.append(bracket);
+        return Parts { out = mut this.out, pretty = this.pretty, depth = this.depth, end = end, empty = true, wrapped = false };
+    }
+
+    /// `{"Rect":[` or `{"Rect":{`: the data of a variant.
+    own Parts fn openVariant(own this, string variant, string bracket, u8 end) {
+        this.out.append("{");
+        newline(mut this.out, this.pretty, this.depth + 1);
+        writeText(variant, mut this.out);
+        this.out.append(this.pretty ? ": " : ":");
+        this.out.append(bracket);
+        return Parts { out = mut this.out, pretty = this.pretty, depth = this.depth + 1, end = end, empty = true, wrapped = true };
+    }
+}
+
+impl ser::Serializer for Serializer {
+    type Ok = void;
+    type Error = Error;
+    type SerializeSeq = Parts;
+    type SerializeTuple = Parts;
+    type SerializeTupleVariant = Parts;
+    type SerializeMap = Parts;
+    type SerializeStruct = Parts;
+    type SerializeStructVariant = Parts;
+
+    own Result<void, Error> fn serializeBool(own this, bool v) { return this.number(v ? "true" : "false"); }
+    own Result<void, Error> fn serializeI8(own this, i8 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeI16(own this, i16 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeI32(own this, i32 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeI64(own this, i64 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeI128(own this, i128 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeU8(own this, u8 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeU16(own this, u16 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeU32(own this, u32 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeU64(own this, u64 v) { t := own v.toString(); return this.number(t); }
+    own Result<void, Error> fn serializeU128(own this, u128 v) { t := own v.toString(); return this.number(t); }
+    /// JSON has no NaN or infinity: those give `null`.
+    own Result<void, Error> fn serializeF32(own this, f32 v) {
+        if (v - v != 0.0) { return this.number("null"); }
+        mut t := own v.toString();
+        if (!t.contains(".")) { t.append(".0"); }
+        return this.number(t);
+    }
+    own Result<void, Error> fn serializeF64(own this, f64 v) {
+        if (v - v != 0.0) { return this.number("null"); }
+        t := own Number::Float(v).toString();
+        return this.number(t);
+    }
+    own Result<void, Error> fn serializeChar(own this, char v) { t := own v.toString(); return this.serializeStr(t); }
+    own Result<void, Error> fn serializeStr(own this, string v) {
+        writeText(v, mut this.out);
+        return Ok();
+    }
+    own Result<void, Error> fn serializeBytes(own this, u8[] v) {
+        mut p := own this.open("[", b']');
+        foreach (b in v) { try p.item(b); }
+        return p.close();
+    }
+    own Result<void, Error> fn serializeNone(own this) { return this.number("null"); }
+    own Result<void, Error> fn serializeSome<T>(own this, T value) where T : Serialize { return value.serialize(own this); }
+    own Result<void, Error> fn serializeUnit(own this) { return this.number("null"); }
+    own Result<void, Error> fn serializeUnitVariant(own this, string name, u32 index, string variant) { return this.serializeStr(variant); }
+    own Result<void, Error> fn serializeNewtypeVariant<T>(own this, string name, u32 index, string variant, T value) where T : Serialize {
+        mut p := own this.open("{", b'}');
+        try p.field(variant, value);
+        return p.close();
+    }
+    own Result<Parts, Error> fn serializeSeq(own this, Option<usize> len) { return Ok(own this.open("[", b']')); }
+    own Result<Parts, Error> fn serializeTuple(own this, usize len) { return Ok(own this.open("[", b']')); }
+    own Result<Parts, Error> fn serializeTupleVariant(own this, string name, u32 index, string variant, usize len) { return Ok(own this.openVariant(variant, "[", b']')); }
+    own Result<Parts, Error> fn serializeMap(own this, Option<usize> len) { return Ok(own this.open("{", b'}')); }
+    own Result<Parts, Error> fn serializeStruct(own this, string name, usize len) { return Ok(own this.open("{", b'}')); }
+    own Result<Parts, Error> fn serializeStructVariant(own this, string name, u32 index, string variant, usize len) { return Ok(own this.openVariant(variant, "{", b'}')); }
+}
+
+/// The values of an array or an object being written.
+pub struct Parts {
+    'a mut String out;
+    bool pretty;
+    usize depth;
+    u8 end;
+    bool empty;
+    /// The data of a variant: `{"Rect": ...}` around it ends too.
+    bool wrapped;
+}
+
+impl Parts {
+    /// The comma and the new line before a value.
+    void fn next(mut this) {
+        if (!this.empty) { this.out.append(","); }
+        this.empty = false;
+        newline(mut this.out, this.pretty, this.depth + 1);
+    }
+
+    own Result<void, Error> fn item<T>(mut this, T value) where T : Serialize {
+        this.next();
+        return value.serialize(own Serializer { out = mut this.out, pretty = this.pretty, depth = this.depth + 1 });
+    }
+
+    own Result<void, Error> fn field<T>(mut this, string key, T value) where T : Serialize {
+        this.next();
+        writeText(key, mut this.out);
+        this.out.append(this.pretty ? ": " : ":");
+        return value.serialize(own Serializer { out = mut this.out, pretty = this.pretty, depth = this.depth + 1 });
+    }
+
+    own Result<void, Error> fn close(own this) {
+        if (!this.empty) { newline(mut this.out, this.pretty, this.depth); }
+        this.out.append(this.end == b']' ? "]" : "}");
+        if (this.wrapped) {
+            newline(mut this.out, this.pretty, this.depth - 1);
+            this.out.append("}");
+        }
+        return Ok();
+    }
+}
+
+impl ser::SerializeSeq for Parts {
+    type Ok = void;
+    type Error = Error;
+    own Result<void, Error> fn serializeElement<T>(mut this, T value) where T : Serialize { return this.item(value); }
+    own Result<void, Error> fn end(own this) { return this.close(); }
+}
+
+impl ser::SerializeTuple for Parts {
+    type Ok = void;
+    type Error = Error;
+    own Result<void, Error> fn serializeElement<T>(mut this, T value) where T : Serialize { return this.item(value); }
+    own Result<void, Error> fn end(own this) { return this.close(); }
+}
+
+impl ser::SerializeTupleVariant for Parts {
+    type Ok = void;
+    type Error = Error;
+    own Result<void, Error> fn serializeField<T>(mut this, T value) where T : Serialize { return this.item(value); }
+    own Result<void, Error> fn end(own this) { return this.close(); }
+}
+
+impl ser::SerializeMap for Parts {
+    type Ok = void;
+    type Error = Error;
+    own Result<void, Error> fn serializeKey<T>(mut this, T key) where T : Serialize {
+        this.next();
+        return key.serialize(own KeySerializer { out = mut this.out });
+    }
+    own Result<void, Error> fn serializeValue<T>(mut this, T value) where T : Serialize {
+        this.out.append(this.pretty ? ": " : ":");
+        return value.serialize(own Serializer { out = mut this.out, pretty = this.pretty, depth = this.depth + 1 });
+    }
+    own Result<void, Error> fn end(own this) { return this.close(); }
+}
+
+impl ser::SerializeStruct for Parts {
+    type Ok = void;
+    type Error = Error;
+    own Result<void, Error> fn serializeField<T>(mut this, string key, T value) where T : Serialize { return this.field(key, value); }
+    own Result<void, Error> fn end(own this) { return this.close(); }
+}
+
+impl ser::SerializeStructVariant for Parts {
+    type Ok = void;
+    type Error = Error;
+    own Result<void, Error> fn serializeField<T>(mut this, string key, T value) where T : Serialize { return this.field(key, value); }
+    own Result<void, Error> fn end(own this) { return this.close(); }
+}
+
+/// Writes the key of a map: JSON has only text there, so numbers go into quotes.
+struct KeySerializer { 'a mut String out; }
+
+impl KeySerializer {
+    own Result<void, Error> fn quoted(own this, string text) {
+        writeText(text, mut this.out);
+        return Ok();
+    }
+}
+
+/// The key of a map is a list, a struct...
+own Error fn badKey() { return Error { text = own String::from("key must be a string"), ln = 0, col = 0 }; }
+
+impl ser::Serializer for KeySerializer {
+    type Ok = void;
+    type Error = Error;
+    type SerializeSeq = Parts;
+    type SerializeTuple = Parts;
+    type SerializeTupleVariant = Parts;
+    type SerializeMap = Parts;
+    type SerializeStruct = Parts;
+    type SerializeStructVariant = Parts;
+
+    own Result<void, Error> fn serializeBool(own this, bool v) { return this.quoted(v ? "true" : "false"); }
+    own Result<void, Error> fn serializeI8(own this, i8 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeI16(own this, i16 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeI32(own this, i32 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeI64(own this, i64 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeI128(own this, i128 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeU8(own this, u8 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeU16(own this, u16 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeU32(own this, u32 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeU64(own this, u64 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeU128(own this, u128 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeF32(own this, f32 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeF64(own this, f64 v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeChar(own this, char v) { t := own v.toString(); return this.quoted(t); }
+    own Result<void, Error> fn serializeStr(own this, string v) { return this.quoted(v); }
+    own Result<void, Error> fn serializeBytes(own this, u8[] v) { return Err(own badKey()); }
+    own Result<void, Error> fn serializeNone(own this) { return Err(own badKey()); }
+    own Result<void, Error> fn serializeSome<T>(own this, T value) where T : Serialize { return value.serialize(own this); }
+    own Result<void, Error> fn serializeUnit(own this) { return Err(own badKey()); }
+    own Result<void, Error> fn serializeUnitVariant(own this, string name, u32 index, string variant) { return this.quoted(variant); }
+    own Result<void, Error> fn serializeNewtypeVariant<T>(own this, string name, u32 index, string variant, T value) where T : Serialize { return Err(own badKey()); }
+    own Result<Parts, Error> fn serializeSeq(own this, Option<usize> len) { return Err(own badKey()); }
+    own Result<Parts, Error> fn serializeTuple(own this, usize len) { return Err(own badKey()); }
+    own Result<Parts, Error> fn serializeTupleVariant(own this, string name, u32 index, string variant, usize len) { return Err(own badKey()); }
+    own Result<Parts, Error> fn serializeMap(own this, Option<usize> len) { return Err(own badKey()); }
+    own Result<Parts, Error> fn serializeStruct(own this, string name, usize len) { return Err(own badKey()); }
+    own Result<Parts, Error> fn serializeStructVariant(own this, string name, u32 index, string variant, usize len) { return Err(own badKey()); }
+}
+
+// ---------------------------------------------------------------- std::serde: reading
+
+/// Reads JSON text into a value (like `serde_json::from_str`): `Player p = try json::fromString(text);`.
+/// Fields of type `string` borrow from `text`.
+pub own Result<T, Error> fn fromString<T>(string text) where T : Deserialize {
+    mut parser := own Parser { text = text, at = 0, line = 1, lineStart = 0 };
+    Result<T, Error> r = own T::deserialize(own Reader { text = text, parser = &raw mut parser, depth = 0 });
+    match (own r) {
+        Ok(v) => {
+            parser.skipSpace();
+            if (!parser.atEnd()) { return Err(own parser.error("trailing characters")); }
+            return Ok(own v);
+        }
+        Err(e) => {
+            // An error of a type (`invalid type: ...`) does not know the place.
+            if (e.ln == 0) { return Err(own parser.error(e.text)); }
+            return Err(own e);
+        }
+    }
+}
+
+/// Makes a value of a program's type from a `Value` (like `serde_json::from_value`).
+pub own Result<T, Error> fn fromValue<T>(Value value) where T : Deserialize, 'static {
+    text := own value.toJson();
+    return fromString(text);
+}
+
+/// Reads one value. What the value borrows is in `text`; the place where the reading is
+/// (`parser`, a variable of `fromString`) goes on through all the values.
+struct Reader {
+    string text;
+    *mut Parser parser;
+    usize depth;
+}
+
+/// A reader of the next value. (Not a method: its text is a part of the input, not of a reader.)
+own 'de Reader fn reader('de string text, *mut Parser parser, usize depth) { return Reader { text = text, parser = parser, depth = depth }; }
+
+/// The text from a quote to the quote, when it has no escapes: a part of the input.
+'de Option<string> fn plainText('de string text, *mut Parser parser) {
+    b := text.bytes();
+    unsafe {
+        start := (*parser).at + 1;
+        mut i := start;
+        while (i < b.len) {
+            if (b[i] == b'"') {
+                (*parser).at = i + 1;
+                return Some(text[start..<i]);
+            }
+            if (b[i] == b'\\' || b[i] < 32) { return None; }
+            i++;
+        }
+    }
+    return None;
+}
+
+impl Reader {
+    /// The first byte of the value.
+    own Result<u8, Error> fn first(this) {
+        unsafe {
+            (*this.parser).skipSpace();
+            if ((*this.parser).atEnd()) { return Err(own (*this.parser).error("EOF while parsing a value")); }
+            return Ok((*this.parser).peek());
+        }
+    }
+
+    own Result<String, Error> fn escapedText(this) { unsafe { return (*this.parser).quoted(); } }
+    own Result<Value, Error> fn numberValue(this) { unsafe { return (*this.parser).number(); } }
+    own Result<void, Error> fn word(this, string w) { unsafe { return (*this.parser).word(w); } }
+    own Error fn error(this, string message) { unsafe { return (*this.parser).error(message); } }
+
+    /// Goes into an array or an object.
+    own Result<void, Error> fn enter(this) {
+        if (this.depth >= MAX_DEPTH) { return Err(own this.error("recursion limit exceeded")); }
+        unsafe { (*this.parser).at += 1; }
+        return Ok();
+    }
+
+    /// The next byte after white space, which is read too when it is `want`.
+    bool fn eat(this, u8 want) {
+        unsafe {
+            (*this.parser).skipSpace();
+            if ((*this.parser).atEnd() || (*this.parser).peek() != want) { return false; }
+            (*this.parser).at += 1;
+        }
+        return true;
+    }
+
+    bool fn atEnd(this) { unsafe { (*this.parser).skipSpace(); return (*this.parser).atEnd(); } }
+
+    /// Before the next value of an array or an object that ends with `end`: whether there is one.
+    own Result<bool, Error> fn more(this, bool first, u8 end, string eof, string expected) {
+        if (this.atEnd()) { return Err(own this.error(eof)); }
+        unsafe {
+            if ((*this.parser).peek() == end) { return Ok(false); }
+        }
+        if (first) { return Ok(true); }
+        if (!this.eat(b',')) { return Err(own this.error(expected)); }
+        if (this.atEnd()) { return Err(own this.error("EOF while parsing a value")); }
+        unsafe {
+            if ((*this.parser).peek() == end) { return Err(own this.error("trailing comma")); }
+        }
+        return Ok(true);
+    }
+
+    /// The `]` or `}` after the values; there may be some that the type did not read.
+    own Result<void, Error> fn leave(this, u8 end, string eof) {
+        if (this.eat(end)) { return Ok(); }
+        if (this.atEnd()) { return Err(own this.error(eof)); }
+        return Err(own this.error("trailing characters"));
+    }
+}
+
+impl de::Deserializer for Reader {
+    type Error = Error;
+
+    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor {
+        c := try this.first();
+        if (c == b'"') {
+            match (plainText(this.text, this.parser)) {
+                Some(s) => { return visitor.visitBorrowedStr(s); }
+                None => {}
+            }
+            s := try this.escapedText();
+            return visitor.visitString(own s);
+        }
+        if (c == b'-' || (c >= b'0' && c <= b'9')) {
+            v := try this.numberValue();
+            match (v) {
+                Number(n) => {
+                    match (n) {
+                        PosInt(x) => { return visitor.visitU64(x); }
+                        NegInt(x) => { return visitor.visitI64(x); }
+                        Float(x) => { return visitor.visitF64(x); }
+                    }
+                }
+                _ => { return Err(own this.error("invalid number")); }
+            }
+        }
+        if (c == b'n') { try this.word("null"); return visitor.visitUnit(); }
+        if (c == b't') { try this.word("true"); return visitor.visitBool(true); }
+        if (c == b'f') { try this.word("false"); return visitor.visitBool(false); }
+        if (c == b'[') {
+            try this.enter();
+            v := try visitor.visitSeq(own Items { reader = own reader(this.text, this.parser, this.depth + 1), first = true });
+            try this.leave(b']', "EOF while parsing a list");
+            return Ok(own v);
+        }
+        if (c == b'{') {
+            try this.enter();
+            v := try visitor.visitMap(own Entries { reader = own reader(this.text, this.parser, this.depth + 1), first = true });
+            try this.leave(b'}', "EOF while parsing an object");
+            return Ok(own v);
+        }
+        return Err(own this.error("expected value"));
+    }
+
+    own Result<V::Value, Error> fn deserializeOption<V>(own this, own V visitor) where V : Visitor {
+        if ((try this.first()) == b'n') {
+            try this.word("null");
+            return visitor.visitNone();
+        }
+        return visitor.visitSome(own this);
+    }
+
+    own Result<V::Value, Error> fn deserializeEnum<V>(own this, string name, string[] variants, own V visitor) where V : Visitor {
+        c := try this.first();
+        if (c == b'"') { return visitor.visitEnum(own Variant { reader = own reader(this.text, this.parser, this.depth), wrapped = false }); }
+        if (c != b'{') { return Err(own this.error("expected value")); }
+        try this.enter();
+        if (this.atEnd()) { return Err(own this.error("EOF while parsing a value")); }
+        v := try visitor.visitEnum(own Variant { reader = own reader(this.text, this.parser, this.depth + 1), wrapped = true });
+        try this.leave(b'}', "EOF while parsing an object");
+        return Ok(own v);
+    }
+
+    own Result<V::Value, Error> fn deserializeBool<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeI8<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeI16<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeI32<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeI64<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeI128<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeU8<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeU16<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeU32<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeU64<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeU128<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeF32<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeF64<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeChar<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeStr<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeString<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeBytes<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeUnit<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeSeq<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeTuple<V>(own this, usize len, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeMap<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeIdentifier<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeIgnoredAny<V>(own this, own V visitor) where V : Visitor { return this.deserializeAny(own visitor); }
+}
+
+/// The values of an array.
+struct Items { Reader reader; bool first; }
+
+impl de::SeqAccess for Items {
+    type Error = Error;
+    own Result<Option<T::Value>, Error> fn nextElementSeed<T>(mut this, own T seed) where T : DeserializeSeed {
+        if (!(try this.reader.more(this.first, b']', "EOF while parsing a list", "expected `,` or `]`"))) { return Ok(None); }
+        this.first = false;
+        v := try seed.deserialize(own reader(this.reader.text, this.reader.parser, this.reader.depth));
+        return Ok(Some(own v));
+    }
+}
+
+/// The keys and values of an object.
+struct Entries { Reader reader; bool first; }
+
+impl de::MapAccess for Entries {
+    type Error = Error;
+    own Result<Option<K::Value>, Error> fn nextKeySeed<K>(mut this, own K seed) where K : DeserializeSeed {
+        if (!(try this.reader.more(this.first, b'}', "EOF while parsing an object", "expected `,` or `}`"))) { return Ok(None); }
+        this.first = false;
+        if ((try this.reader.first()) != b'"') { return Err(own this.reader.error("key must be a string")); }
+        k := try seed.deserialize(own KeyReader { reader = own reader(this.reader.text, this.reader.parser, this.reader.depth) });
+        return Ok(Some(own k));
+    }
+    own Result<V::Value, Error> fn nextValueSeed<V>(mut this, own V seed) where V : DeserializeSeed {
+        if (this.reader.atEnd()) { return Err(own this.reader.error("EOF while parsing an object")); }
+        if (!this.reader.eat(b':')) { return Err(own this.reader.error("expected `:`")); }
+        return seed.deserialize(own reader(this.reader.text, this.reader.parser, this.reader.depth));
+    }
+}
+
+/// `"Empty"` or the inside of `{"Circle": 2.5}`.
+struct Variant { Reader reader; bool wrapped; }
+
+impl de::EnumAccess for Variant {
+    type Error = Error;
+    type Variant = Variant;
+    own Result<(V::Value, Variant), Error> fn variantSeed<V>(own this, own V seed) where V : DeserializeSeed {
+        v := try seed.deserialize(own reader(this.reader.text, this.reader.parser, this.reader.depth));
+        if (this.wrapped && !this.reader.eat(b':')) { return Err(own this.reader.error("expected `:`")); }
+        return Ok((own v, own this));
+    }
+}
+
+impl de::VariantAccess for Variant {
+    type Error = Error;
+    own Result<void, Error> fn unitVariant(own this) {
+        if (!this.wrapped) { return Ok(); }
+        c := try this.reader.first();
+        if (c == b'n') { return this.reader.word("null"); }
+        return Err(own Error::invalidType(Unexpected::Other(own String::from("a value")), "unit variant"));
+    }
+    own Result<T::Value, Error> fn newtypeVariantSeed<T>(own this, own T seed) where T : DeserializeSeed {
+        if (!this.wrapped) { return Err(own Error::invalidType(Unexpected::UnitVariant, "newtype variant")); }
+        return seed.deserialize(own reader(this.reader.text, this.reader.parser, this.reader.depth));
+    }
+    own Result<V::Value, Error> fn tupleVariant<V>(own this, usize len, own V visitor) where V : Visitor {
+        if (!this.wrapped) { return Err(own Error::invalidType(Unexpected::UnitVariant, "tuple variant")); }
+        return reader(this.reader.text, this.reader.parser, this.reader.depth).deserializeTuple(len, own visitor);
+    }
+    own Result<V::Value, Error> fn structVariant<V>(own this, string[] fields, own V visitor) where V : Visitor {
+        if (!this.wrapped) { return Err(own Error::invalidType(Unexpected::UnitVariant, "struct variant")); }
+        return reader(this.reader.text, this.reader.parser, this.reader.depth).deserializeStruct("", fields, own visitor);
+    }
+}
+
+/// The key of an object: always text in JSON, so a number is read from inside the quotes.
+struct KeyReader { Reader reader; }
+
+impl KeyReader {
+    /// The text of the key when it is read as a number or a `bool`.
+    own Result<String, Error> fn text(own this) { return this.reader.escapedText(); }
+}
+
+impl de::Deserializer for KeyReader {
+    type Error = Error;
+
+    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeBool<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        if (t == "true") { return visitor.visitBool(true); }
+        if (t == "false") { return visitor.visitBool(false); }
+        return visitor.visitString(own t);
+    }
+    own Result<V::Value, Error> fn deserializeOption<V>(own this, own V visitor) where V : Visitor { return visitor.visitSome(own this); }
+    own Result<V::Value, Error> fn deserializeEnum<V>(own this, string name, string[] variants, own V visitor) where V : Visitor {
+        return this.reader.deserializeEnum(name, variants, own visitor);
+    }
+    own Result<V::Value, Error> fn deserializeI8<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (i64::parse(t)) { Ok(v) => { return visitor.visitI64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeI16<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (i64::parse(t)) { Ok(v) => { return visitor.visitI64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeI32<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (i64::parse(t)) { Ok(v) => { return visitor.visitI64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeI64<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (i64::parse(t)) { Ok(v) => { return visitor.visitI64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeI128<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (i128::parse(t)) { Ok(v) => { return visitor.visitI128(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeU8<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (u64::parse(t)) { Ok(v) => { return visitor.visitU64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeU16<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (u64::parse(t)) { Ok(v) => { return visitor.visitU64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeU32<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (u64::parse(t)) { Ok(v) => { return visitor.visitU64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeU64<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (u64::parse(t)) { Ok(v) => { return visitor.visitU64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeU128<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (u128::parse(t)) { Ok(v) => { return visitor.visitU128(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeF32<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (f64::parse(t)) { Ok(v) => { return visitor.visitF64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeF64<V>(own this, own V visitor) where V : Visitor {
+        t := try this.text();
+        match (f64::parse(t)) { Ok(v) => { return visitor.visitF64(v); } Err(e) => { return visitor.visitString(own t); } }
+    }
+    own Result<V::Value, Error> fn deserializeChar<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeStr<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeString<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeBytes<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeUnit<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeSeq<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeTuple<V>(own this, usize len, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeMap<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeIdentifier<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+    own Result<V::Value, Error> fn deserializeIgnoredAny<V>(own this, own V visitor) where V : Visitor { return this.reader.deserializeAny(own visitor); }
+}
+
+// ---------------------------------------------------------------- `Value` itself
+
+impl Serialize for Value {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : ser::Serializer {
+        match (this) {
+            Null => { return serializer.serializeUnit(); }
+            Bool(b) => { return serializer.serializeBool(b); }
+            Number(n) => {
+                match (n) {
+                    PosInt(x) => { return serializer.serializeU64(x); }
+                    NegInt(x) => { return serializer.serializeI64(x); }
+                    Float(x) => { return serializer.serializeF64(x); }
+                }
+            }
+            String(s) => { return serializer.serializeStr(s); }
+            Array(items) => { return items.serialize(own serializer); }
+            Object(map) => { return map.serialize(own serializer); }
+        }
+    }
+}
+
+struct ValueVisitor { }
+
+impl Visitor for ValueVisitor {
+    type Value = Value;
+    void fn expecting(this, mut Writer out) { out.write("any valid JSON value"); }
+    own Result<Value, E> fn visitBool<E>(own this, bool v) where E : de::Error { return Ok(Value::Bool(v)); }
+    own Result<Value, E> fn visitI64<E>(own this, i64 v) where E : de::Error { return Ok(own Value::int(v)); }
+    own Result<Value, E> fn visitU64<E>(own this, u64 v) where E : de::Error { return Ok(own Value::uint(v)); }
+    own Result<Value, E> fn visitF64<E>(own this, f64 v) where E : de::Error { return Ok(own Value::float(v)); }
+    own Result<Value, E> fn visitStr<E>(own this, string v) where E : de::Error { return Ok(own Value::text(v)); }
+    own Result<Value, E> fn visitString<E>(own this, own String v) where E : de::Error { return Ok(Value::String(own v)); }
+    own Result<Value, E> fn visitNone<E>(own this) where E : de::Error { return Ok(Value::Null); }
+    own Result<Value, E> fn visitUnit<E>(own this) where E : de::Error { return Ok(Value::Null); }
+    own Result<Value, D::Error> fn visitSome<D>(own this, own D deserializer) where D : de::Deserializer { v := try Value::deserialize(own deserializer); return Ok(own v); }
+    own Result<Value, A::Error> fn visitSeq<A>(own this, own A seq) where A : de::SeqAccess {
+        mut items := own List<Value>::new();
+        while (true) {
+            Option<Value> next = try seq.nextElement();
+            match (own next) {
+                Some(v) => { items.push(own v); }
+                None => { break; }
+            }
+        }
+        return Ok(Value::Array(own items));
+    }
+    own Result<Value, A::Error> fn visitMap<A>(own this, own A map) where A : de::MapAccess {
+        mut items := own HashMap<String, Value>::new();
+        while (true) {
+            Option<String> next = try map.nextKey();
+            match (own next) {
+                Some(k) => {
+                    Value v = try map.nextValue();
+                    items.insert(own k, own v);
+                }
+                None => { break; }
+            }
+        }
+        return Ok(Value::Object(own items));
+    }
+}
+
+impl Deserialize for Value {
+    own Result<Value, D::Error> fn deserialize<D>(own D deserializer) where D : de::Deserializer { return deserializer.deserializeAny(own ValueVisitor { }); }
 }

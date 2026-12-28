@@ -19,6 +19,9 @@ use crate::error::Diag;
 use crate::lexer::{self, Token};
 use crate::parser::{self, ExtraNames};
 
+#[path = "derive.rs"]
+mod derive;
+
 /// One file of the program.
 pub struct SourceFile {
     /// Name for messages: as given for the main file, otherwise relative to
@@ -30,6 +33,8 @@ pub struct SourceFile {
     pub src: String,
     /// Offset of the file's first byte in the shared range of all files.
     pub base: usize,
+    /// Code made by a `#[derive(...)]`: where it comes from.
+    pub origin: Option<derive::Origin>,
 }
 
 /// All files of a program and the `use` declarations that connect them.
@@ -42,14 +47,12 @@ pub struct Project {
 impl Project {
     /// The file a (shared) byte offset belongs to.
     pub fn file_at(&self, offset: usize) -> usize {
-        self.files
-            .iter()
-            .rposition(|f| f.base <= offset)
-            .unwrap_or(0)
+        self.files.iter().enumerate().filter(|(_, f)| f.base <= offset).max_by_key(|(_, f)| f.base).map_or(0, |(i, _)| i)
     }
 
     /// `file:line:column` of an offset.
     pub fn place(&self, offset: usize) -> String {
+        let offset = self.origin_at(offset).map_or(offset, |o| o.offset(offset));
         let f = &self.files[self.file_at(offset)];
         let off = offset.saturating_sub(f.base).min(f.src.len());
         let before = &f.src[..off];
@@ -184,6 +187,10 @@ struct Module {
     globs: Vec<String>,
     /// `#![noStd]` at its start: the module needs nothing beyond `std::core` and other `#![noStd]` modules.
     no_std: bool,
+    /// Its functions with `#[deriveMacro(...)]`.
+    generators: Vec<derive::Generator>,
+    /// The generators that `use` brings: `Serialize` → `std::serde::Serialize`.
+    generator_imports: HashMap<String, String>,
 }
 
 struct Loader<'a> {
@@ -202,6 +209,21 @@ struct Loader<'a> {
     reexports: HashMap<String, String>,
     /// `pub use std::core::*;` in module `M`: `M` → `[std::core]`.
     glob_exports: HashMap<String, Vec<String>>,
+    /// The same as `reexports` for generators.
+    generator_reexports: HashMap<String, String>,
+    /// Names that a file brings twice: the file, the second name, its full name and the message
+    /// when neither of the two is a generator.
+    clashes: Vec<(usize, Spanned<String>, String, Diag)>,
+    /// The second of two `pub use` of one name: a trait and its generator (`split_generators`).
+    pub_clashes: Vec<(String, String)>,
+    /// How many of `mods` were scanned.
+    scanned: usize,
+    /// The code made by generators, with the module it belongs to (`None`: a file only for messages).
+    generated: Vec<(SourceFile, Option<usize>)>,
+    /// The modules whose generators are to run with this program (when it is one for generators).
+    active: Vec<String>,
+    /// One of them is needed for a `#[derive(...)]` in this program.
+    cycle: bool,
 }
 
 /// The item a name stands for, through `pub use` (`std::prelude::String` → `std::heap::String`).
@@ -259,6 +281,23 @@ pub fn load(
     read: &dyn Fn(&Path) -> std::io::Result<String>,
     check_only: bool,
 ) -> (Project, Result<Program, Vec<Diag>>) {
+    let (project, result, _) = load_with(entry, entry_name, src, root, std_dir, read, check_only, Vec::new());
+    (project, result)
+}
+
+/// `load` of a program with the generators of the modules `active` (see `derive.rs`); also
+/// tells whether the program needs one of them itself.
+#[allow(clippy::too_many_arguments)]
+fn load_with(
+    entry: &Path,
+    entry_name: &str,
+    src: String,
+    root: &Path,
+    std_dir: Option<PathBuf>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    check_only: bool,
+    active: Vec<String>,
+) -> (Project, Result<Program, Vec<Diag>>, bool) {
     NO_STD.store(false, std::sync::atomic::Ordering::Relaxed);
     NO_MAIN.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut l = Loader {
@@ -274,6 +313,13 @@ pub fn load(
         reexports: HashMap::new(),
         glob_exports: HashMap::new(),
         no_std_modules: HashSet::new(),
+        generator_reexports: HashMap::new(),
+        clashes: Vec::new(),
+        pub_clashes: Vec::new(),
+        scanned: 0,
+        generated: Vec::new(),
+        active,
+        cycle: false,
     };
     // A file inside the standard library checked on its own is that module.
     let entry_module = l
@@ -288,11 +334,8 @@ pub fn load(
         })
         .unwrap_or_default();
     l.add_file(entry.to_path_buf(), entry_name.to_string(), entry_module, src);
-    let mut i = 0;
-    while i < l.mods.len() {
-        l.scan(i);
-        i += 1;
-    }
+    l.scan_new();
+    l.expand_derives();
     // A `#![noStd]` module may only use other `#![noStd]` modules.
     for (from, span, to) in l.links.clone() {
         if l.mods.get(from).is_some_and(|m| m.no_std) && l.mods.get(to).is_some_and(|m| !m.no_std) {
@@ -305,13 +348,17 @@ pub fn load(
     let no_std_modules: HashSet<String> = l.mods.iter().filter(|m| m.no_std).map(|m| l.files[m.file].module.clone()).collect();
     l.no_std_modules = no_std_modules;
     let result = l.finish(check_only);
-    (
-        Project {
-            files: l.files,
-            links: l.links,
-        },
-        result,
-    )
+    let mut project = Project { files: l.files, links: l.links };
+    for (file, host) in l.generated {
+        if let Some(host) = host {
+            // Like a module that the file uses, and that uses the file.
+            let made = project.files.len();
+            project.links.push((host, file.base..file.base, made));
+            project.links.push((made, file.base..file.base, host));
+        }
+        project.files.push(file);
+    }
+    (project, result, l.cycle)
 }
 
 impl Loader<'_> {
@@ -320,7 +367,7 @@ impl Loader<'_> {
         self.next_base += src.len() + 1;
         let idx = self.files.len();
         self.by_module.insert(module.clone(), idx);
-        self.files.push(SourceFile { name, path, module, src, base });
+        self.files.push(SourceFile { name, path, module, src, base, origin: None });
         self.mods.push(Module {
             file: idx,
             tokens: Vec::new(),
@@ -331,8 +378,35 @@ impl Loader<'_> {
             program: None,
             globs: Vec::new(),
             no_std: false,
+            generators: Vec::new(),
+            generator_imports: HashMap::new(),
         });
         idx
+    }
+
+    /// Scans the files that are not yet, also those they load.
+    fn scan_new(&mut self) {
+        while self.scanned < self.mods.len() {
+            self.scanned += 1;
+            self.scan(self.scanned - 1);
+        }
+    }
+
+    /// Tokens of the code of file `i`: the file itself, or code a generator made for it.
+    fn add_tokens(&mut self, i: usize, tokens: Vec<(Token, Span)>) {
+        let mut errors = Vec::new();
+        let tokens = derive::lower_quotes(tokens, &|s| self.token_source(s), &mut errors);
+        let tokens = derive::take_compile_errors(tokens, &mut errors);
+        self.errors.extend(errors);
+        let (tokens, uses) = self.take_uses(tokens);
+        let tokens = self.take_generators(i, tokens);
+        let tokens = self.root_paths(i, tokens);
+        let tokens = self.take_includes(i, tokens);
+        self.mods[i].tokens.extend(tokens);
+        for u in uses {
+            self.resolve_use(i, &u);
+            self.mods[i].uses.push(u);
+        }
     }
 
     /// Lexes file `i`, reads its `use` declarations and loads the files they name.
@@ -350,12 +424,7 @@ impl Loader<'_> {
         };
         let tokens: Vec<(Token, Span)> = tokens.into_iter().map(|(t, s)| (t, s.start + base..s.end + base)).collect();
         let tokens = self.take_inner_attrs(i, tokens);
-        let (tokens, uses) = self.take_uses(tokens);
-        self.mods[i].tokens = self.take_includes(i, tokens);
-        for u in uses {
-            self.resolve_use(i, &u);
-            self.mods[i].uses.push(u);
-        }
+        self.add_tokens(i, tokens);
         // The prelude: every file sees the `pub` names of `std::prelude` (`String`,
         // `drop`...) as if it had `use std::prelude::*;` (with `--no-heap`: `std::preludeNoHeap`,
         // in a `#![noStd]` module: `std::core`).
@@ -600,6 +669,11 @@ impl Loader<'_> {
 
     /// Finds the file a `use` names, loads it, and records the names it brings in.
     fn resolve_use(&mut self, i: usize, u: &UseDecl) {
+        self.resolve_use_as(i, u, true);
+    }
+
+    /// `named`: the `use` gives names to the file. Without it only the module is loaded.
+    fn resolve_use_as(&mut self, i: usize, u: &UseDecl, named: bool) {
         if let Some(h) = &u.c_header {
             return self.resolve_c_use(i, u, h);
         }
@@ -709,6 +783,9 @@ impl Loader<'_> {
         if !self.mods[i].deps.contains(&target) {
             self.mods[i].deps.push(target);
         }
+        if !named {
+            return;
+        }
         let here = self.files[self.mods[i].file].module.clone();
         if u.glob {
             if u.alias.is_some() || item.is_some() {
@@ -734,13 +811,22 @@ impl Loader<'_> {
         let is_pub = u.is_pub;
         let bring = |l: &mut Self, local: Spanned<String>, full: Option<String>| {
             if let (true, Some(full)) = (is_pub, &full) {
-                l.reexports.insert(qualify(&here, &local.0), full.clone());
+                let key = qualify(&here, &local.0);
+                if l.reexports.contains_key(&key) {
+                    l.pub_clashes.push((key, full.clone()));
+                } else {
+                    l.reexports.insert(key, full.clone());
+                }
             }
             if let Some(prev) = l.mods[i].aliases.get(&local.0).map(|a| a.1.clone()).or_else(|| l.mods[i].imports.get(&local.0).map(|a| a.1.clone())) {
                 let mut d = Diag::new(local.1.clone(), format!("`{}` is already used by another `use`", local.0));
                 d.note(prev, "first used here");
                 d.help(format!("give one of them another name with `as`, e.g. `as {}2`", local.0));
-                l.errors.push(d);
+                match full {
+                    // A generator and an item may have the same name (`split_generators`).
+                    Some(full) if l.mods[i].imports.contains_key(&local.0) => l.clashes.push((i, local, full, d)),
+                    _ => l.errors.push(d),
+                }
                 return;
             }
             match full {
@@ -854,6 +940,7 @@ impl Loader<'_> {
     fn finish(&mut self, check_only: bool) -> Result<Program, Vec<Diag>> {
         // Names that the parser of each file must know: structs, enums and
         // generics declared in every module (with the module in front).
+        let live = self.live();
         let mut decl_names: Vec<ExtraNames> = Vec::new();
         for m in &self.mods {
             let mut x = ExtraNames::default();
@@ -884,7 +971,7 @@ impl Loader<'_> {
             }
             decl_names.push(x);
         }
-        for i in 0..self.mods.len() {
+        for i in (0..self.mods.len()).filter(|i| live.contains(i)) {
             let mut extra = ExtraNames::default();
             for (j, x) in decl_names.iter().enumerate() {
                 let module = &self.files[self.mods[j].file].module;
@@ -942,7 +1029,9 @@ impl Loader<'_> {
             }
             let tokens = merge_paths(std::mem::take(&mut self.mods[i].tokens), &self.mods[i].aliases, &mut self.errors);
             let f = &self.files[self.mods[i].file];
-            match parser::parse_module(tokens, f.base + f.src.len(), &extra) {
+            // (generated code comes after the end of the file)
+            let end = tokens.last().map_or(0, |t| t.1.end).max(f.base + f.src.len());
+            match parser::parse_module(tokens, end, &extra) {
                 Ok(p) => self.mods[i].program = Some(p),
                 Err(diags) => self.errors.extend(diags),
             }
@@ -955,7 +1044,7 @@ impl Loader<'_> {
         let mut table: HashMap<String, ItemInfo> = HashMap::new();
         for m in &self.mods {
             let module = self.files[m.file].module.clone();
-            let p = m.program.as_ref().unwrap();
+            let Some(p) = &m.program else { continue };
             for (name, kind) in item_names(p) {
                 let full = qualify(&module, &name);
                 table.insert(
@@ -971,7 +1060,7 @@ impl Loader<'_> {
 
         // Check what each `use` brings in, then rename.
         let main_items: HashMap<String, bool> = self.mods[0].program.iter().flat_map(item_names).map(|(n, k)| (n, !matches!(k, Kind::Func | Kind::Global))).collect();
-        for i in 0..self.mods.len() {
+        for i in (0..self.mods.len()).filter(|i| live.contains(i)) {
             let module = self.files[self.mods[i].file].module.clone();
             let own: HashSet<String> = item_names(self.mods[i].program.as_ref().unwrap()).into_iter().map(|x| x.0).collect();
             let mut imports: Vec<(String, (String, Span))> = self.mods[i].imports.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
@@ -1060,6 +1149,7 @@ impl Loader<'_> {
         visit(0, &self.mods, &mut seen, &mut order);
 
         let mut out = Program {
+            same_names: Default::default(),
             aliases: Vec::new(),
             structs: Vec::new(),
             enums: vec![parser::option_decl(if main_items.contains_key("T") { "Tʹ" } else { "T" })],
@@ -1073,6 +1163,13 @@ impl Loader<'_> {
         };
         for f in &self.files {
             out.vis.files.push((f.base..f.base + f.src.len(), f.module.clone(), f.name.clone()));
+        }
+        // Generated code belongs to the file with the `derive`.
+        for (f, host) in &self.generated {
+            if let Some(host) = host {
+                let host = &self.files[self.mods[*host].file];
+                out.vis.files.push((f.base..f.base + f.src.len(), host.module.clone(), host.name.clone()));
+            }
         }
         for (full, info) in &table {
             out.vis.item_module.insert(full.clone(), info.module.clone());
@@ -1136,6 +1233,7 @@ impl Loader<'_> {
             return Err(std::mem::take(&mut self.errors));
         }
         crate::trait_defaults::apply(&mut out);
+        out.same_names = crate::same_names::apply(&mut out);
         // `#[trackCaller]` on a method of a trait holds for every impl of it (as in Rust).
         let tracked: HashSet<(String, String)> = out.traits.iter().flat_map(|t| t.methods.iter().filter(|m| m.func.track_caller).map(|m| (t.name.0.clone(), m.func.name.0.clone()))).collect();
         for imp in &mut out.impls {
@@ -1549,6 +1647,13 @@ impl Renamer<'_> {
         }
     }
 
+    /// The associated types of a trait hide the names of the file inside it.
+    fn assoc_names(&mut self, assoc: &[Spanned<String>]) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.extend(assoc.iter().map(|a| (a.0.clone(), a.0.clone())));
+        }
+    }
+
     fn wheres(&mut self, w: &mut [WhereClause]) {
         for c in w {
             // `T`, `T::Item`
@@ -1556,9 +1661,12 @@ impl Renamer<'_> {
             if let Some(l) = self.local(first) {
                 c.param.0 = format!("{l}{rest}");
             }
+            // (a trait is never a type parameter: `type Error : Error;`)
+            let scopes = std::mem::take(&mut self.scopes);
             for t in c.traits.iter_mut().filter(|t| t.0 != crate::types::STATIC) {
                 self.name(&mut t.0, &t.1);
             }
+            self.scopes = scopes;
             for args in &mut c.trait_args {
                 args.iter_mut().for_each(|a| self.ty(a));
             }
@@ -1624,6 +1732,7 @@ impl Renamer<'_> {
                     s.insert(g.name.0, name);
                 }
             }
+            self.assoc_names(&t.assoc);
             self.wheres(&mut t.assoc_bounds);
             for m in &mut t.methods {
                 self.func(&mut m.func, false);
@@ -1650,6 +1759,7 @@ impl Renamer<'_> {
                     self.ty(d);
                 }
             }
+            self.assoc_names(&t.assoc);
             self.wheres(&mut t.assoc_bounds);
             for m in &mut t.methods {
                 self.func(&mut m.func, false);

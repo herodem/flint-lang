@@ -800,6 +800,7 @@ where
         .or(lambda.map(|l| (false, l)))
         .map_with_span(|(by_move, ((ret, params), body)), span| {
             Expr::Lambda(Box::new(Func {
+                this_lt: None,
                 is_const: false,
                 by_move,
                 is_unsafe: false,
@@ -1202,6 +1203,13 @@ where
                     return (legacy(TYPE_DOT_MSG, help, (e, start..end)), start..end);
                 }
                 return (e, start..end);
+            }
+            // `S::Error::custom("...")`: a function of an associated type of a type parameter.
+            if let (Suffix::Path(name, Some((a, end))), Expr::Path { ty, targs, name: of }) = (&suffix, &base.0) {
+                if targs.is_empty() {
+                    let recv = (Expr::Var(format!("{}::{}", ty.0, of.0)), base.1.clone());
+                    return (Expr::MethodCall { recv: Box::new(recv), method: name.clone(), args: a.clone(), path: true }, start..end.end);
+                }
             }
             // `p.pos::x` – `::` only follows the name of a type or a module.
             if let Suffix::Path(name, call) = &suffix {
@@ -2073,6 +2081,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(contracts.clone())
         .then(block.clone().labelled("function body"))
         .map(|((((((((c, u), ret), name), generics), params), wheres), contracts), body)| Func {
+            this_lt: None,
             is_const: c.is_some(),
             by_move: false,
             is_unsafe: u.is_some(),
@@ -2136,6 +2145,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
             (((((u, ret), name), (params, variadic)), contracts), body)
         })
         .map(|(((((u, ret), name), (params, variadic)), contracts), body)| Func {
+            this_lt: None,
             is_const: false,
             by_move: false,
             is_unsafe: u.is_some(),
@@ -2166,6 +2176,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(contracts.clone())
         .then_ignore(just(Token::Semi).labelled("`;` (functions in `extern \"C\" { }` have no body)"))
         .map(|(((ret, name), (params, variadic)), contracts)| Func {
+            this_lt: None,
             is_const: false,
             by_move: false,
             is_unsafe: false,
@@ -2204,6 +2215,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then_ignore(no_contracts("an `extern` function"))
         .then_ignore(just(Token::Semi).labelled("`;` (an `extern` function has no body)"))
         .map(|((((((c, u), ret), name), generics), params), wheres)| Func {
+            this_lt: None,
             is_const: c.is_some(),
             by_move: false,
             is_unsafe: u.is_some(),
@@ -2312,14 +2324,23 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         });
 
     // methods: `ret fn name([mut | own] this, params) { body }` or without `this`
-    let receiver = mode()
+    let receiver = select! { Token::Lifetime(n) => n }
+        .map_with_span(|n, span: Span| (n, span))
+        .or_not()
+        .then(mode())
         .then_ignore(just(Token::This))
-        .map_with_span(|m, span| (m.map(|m| m.0).unwrap_or(Mode::Read), span));
+        .validate(|(lt, m), span: Span, emit| {
+            let mode = m.map(|m| m.0).unwrap_or(Mode::Read);
+            if let (Some((n, at)), Mode::Own) = (&lt, mode) {
+                emit(Simple::custom(at.clone(), format!("the lifetime `'{n}` stands on `own this`, which borrows nothing")));
+            }
+            ((mode, span), lt)
+        });
     let method_params = receiver
-        .map(Some)
+        .map(|(r, lt)| (Some(r), lt))
         .then(just(Token::Comma).ignore_then(param()).repeated())
         .then_ignore(just(Token::Comma).or_not())
-        .or(params_inner().map(|ps| (None, ps)))
+        .or(params_inner().map(|ps| ((None, None), ps)))
         .delimited_by(just(Token::LParen), just(Token::RParen))
         .labelled("parameters");
     let method_head = type_expr()
@@ -2355,12 +2376,13 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(just(Token::Extern).or_not())
         .then(method_head.clone())
         .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
-        .map(|((((((attrs, pub_span), c), u), ext), (((((ret, name), generics), (receiver, params)), wheres), contracts)), body)| (attrs, Method {
+        .map(|((((((attrs, pub_span), c), u), ext), (((((ret, name), generics), ((receiver, this_lt), params)), wheres), contracts)), body)| (attrs, Method {
             receiver,
             has_body: body.is_some(),
             is_extern: ext.is_some(),
             pub_span,
             func: Func {
+                this_lt,
                 is_const: c.is_some(),
                 by_move: false,
                 is_unsafe: u.is_some(),
@@ -2495,13 +2517,14 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
         .then(just(Token::Unsafe).or_not())
         .then(method_head)
         .then(just(Token::Semi).to(None).or(block.clone().labelled("method body").map(Some)))
-        .map(|(((attrs, u), (((((ret, name), generics), (receiver, params)), wheres), contracts)), body)| {
+        .map(|(((attrs, u), (((((ret, name), generics), ((receiver, this_lt), params)), wheres), contracts)), body)| {
             (attrs, Method {
                 receiver,
                 has_body: body.is_some(),
                 is_extern: false,
                 pub_span: None,
                 func: Func {
+                    this_lt,
                     is_const: false,
                     by_move: false,
                     is_unsafe: u.is_some(),
@@ -2726,6 +2749,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames) -> impl Pa
     .then_ignore(end())
     .map(|items| {
         let mut program = Program {
+            same_names: Default::default(),
             aliases: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
@@ -2943,13 +2967,16 @@ fn trusted(a: &Attr, f: &mut Func, emit: &mut dyn FnMut(Span, String)) {
     }
 }
 
+/// The attributes of the language (`derive` and `deriveMacro` are gone before parsing).
+pub const ATTRIBUTES: [&str; 7] = ["export", "section", "panicHandler", "packed", "align", "trackCaller", "proof"];
+
 /// Puts the attributes on the function or static they stand before, and reports
 /// the ones that do not fit.
 fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, String)) -> Item {
     let mut seen: Vec<String> = Vec::new();
     for a in attrs {
         let name = a.name.0.as_str();
-        if !matches!(name, "export" | "section" | "panicHandler" | "packed" | "align" | "trackCaller" | "proof") {
+        if !ATTRIBUTES.contains(&name) {
             emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]`, `#[trackCaller]`, `#[proof(trusted)]`, `#[packed]` and `#[align(16)]`"));
             continue;
         }

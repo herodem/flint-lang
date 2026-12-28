@@ -120,6 +120,7 @@ The [examples](examples) folder has a small program for each part of the languag
 | [results.fl](examples/results.fl) | error handling with `Result` and `try` |
 | [enums.fl](examples/enums.fl), [generics.fl](examples/generics.fl) | enums with data, generics and traits |
 | [modules](examples/modules) | a program made of several files |
+| [serde.fl](examples/serde.fl) | `#[derive(Serialize, Deserialize)]`: your own types as JSON and XML |
 | [threads.fl](examples/threads.fl), [sync.fl](examples/sync.fl) | threads, channels, `Arc`, `Mutex`, `Atomic` |
 | [c_import](examples/c_import), [native_c](examples/native_c) | calling C code |
 | [esp32_blink](examples/esp32_blink) | bare-metal LED blink on ESP32 / ESP32-C3, no SDK |

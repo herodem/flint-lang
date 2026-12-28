@@ -1,0 +1,417 @@
+// std::serde::derive – the generators of `#[derive(Serialize, Deserialize)]`
+// (like Rust's `serde_derive`). They are brought in with the traits:
+//
+//     use std::serde::{Serialize, Deserialize};
+//
+//     #[derive(Serialize, Deserialize)]
+//     struct Player {
+//         String name;
+//         #[serde(rename = "hp")] i32 health;
+//         #[serde(default)] List<String> items;
+//         #[serde(skip)] i32 cached;
+//     }
+//
+// `rename` (also of the struct, the enum and a variant) is the name in the
+// format. `default` is for a missing field: `T::default()`, or `f()` with
+// `default = "f"`. A field or a variant with `skip` is neither written nor read;
+// the field gets its default.
+
+use std::heap::{List, String};
+use std::procMacro::{TokenStream, Error, Item, Field, Fields, Attribute, Ident, Span, Generics, StructDef, EnumDef, Variant, parseItem};
+
+#[deriveMacro(Serialize, attributes(serde))]
+pub own TokenStream fn deriveSerialize(TokenStream input) {
+    match (serializeItem(input)) {
+        Ok(t) => { return t; }
+        Err(e) => { return e.toCompileError(); }
+    }
+}
+
+#[deriveMacro(Deserialize, attributes(serde))]
+pub own TokenStream fn deriveDeserialize(TokenStream input) {
+    match (deserializeItem(input)) {
+        Ok(t) => { return t; }
+        Err(e) => { return e.toCompileError(); }
+    }
+}
+
+// ----- attributes --------------------------------------------------------------
+
+/// What the `#[serde(...)]` attributes of one thing say.
+struct Settings {
+    /// The name in the format.
+    String name;
+    bool skip;
+    /// How a missing value is made: `T::default()` (`true`) or the function `make`.
+    bool hasDefault;
+    Option<TokenStream> make;
+}
+
+own Result<Settings, Error> fn settings(List<Attribute> attributes, Ident name, bool isField, bool canSkip) {
+    mut out := own Settings { name = own String::from(name.asStr()), skip = false, hasDefault = false, make = None };
+    foreach (a in attributes) {
+        if (a.name != "serde") { continue; }
+        foreach (m in try a.metas()) {
+            if (m.name == "rename") { out.name = try m.text(); }
+            else if (m.name == "skip" && canSkip) { try m.plain(); out.skip = true; }
+            else if (m.name == "default" && isField) {
+                out.hasDefault = true;
+                if (m.value.isSome()) { out.make = own Some(own path(try m.text(), m.name)); }
+                else { try m.plain(); }
+            }
+            else {
+                known := isField ? "`rename`, `default` and `skip`" : canSkip ? "`rename` and `skip`" : "`rename`";
+                return Err(own Error::new(m.name.span(), own string::format("unknown serde attribute `{0}`; here it can be {1}", m.name.asStr(), known)));
+            }
+        }
+    }
+    return Ok(own out);
+}
+
+/// `game::newItems` from the text of `default = "game::newItems"`.
+own TokenStream fn path(string text, Ident at) {
+    mut out := own TokenStream::new();
+    b := text.bytes();
+    mut usize start = 0;
+    for (mut usize i = 0; i <= b.len; i++) {
+        if (i < b.len && b[i] != b':') { continue; }
+        if (i > start) { out.add(own Ident::new(text[start..<i], at.span())); }
+        if (i + 1 < b.len && b[i] == b':' && b[i + 1] == b':') { out.add(quote { :: }); i++; }
+        start = i + 1;
+    }
+    return out;
+}
+
+/// One field of what is read or written: of a struct, or of the data of a variant.
+struct Part {
+    /// `name` in `P { name = ... }`; empty for the data of `Circle(f64)`.
+    Option<Ident> field;
+    TokenStream ty;
+    Settings set;
+}
+
+own Result<List<Part>, Error> fn namedParts(List<Field> fields) {
+    mut out := own List<Part>::new();
+    foreach (f in fields) {
+        set := try settings(f.attributes, f.name, true, true);
+        foreach (p in out) {
+            if (!set.skip && !p.set.skip && p.set.name == set.name) {
+                return Err(own Error::new(f.name.span(), own string::format("two fields have the name `{0}`", set.name)));
+            }
+        }
+        out.push(own Part { field = Some(own f.name.copy()), ty = own f.ty.copy(), set = own set });
+    }
+    return Ok(own out);
+}
+
+own List<Part> fn tupleParts(List<TokenStream> types) {
+    mut out := own List<Part>::new();
+    foreach (t in types) {
+        set := own Settings { name = own String::new(), skip = false, hasDefault = false, make = None };
+        out.push(own Part { field = None, ty = own t.copy(), set = own set });
+    }
+    return out;
+}
+
+/// `__f0`, `__f1`...
+own Ident fn slot(usize index) { return Ident::new(own string::format("__f{0}", index), Span::callSite()); }
+
+/// The same for a field, so a message about its type points to the field.
+own Ident fn slotOf(usize index, Part p) {
+    match (p.field) {
+        Some(f) => { return Ident::new(own string::format("__f{0}", index), f.span()); }
+        None => { return slot(index); }
+    }
+}
+
+usize fn written(List<Part> parts) {
+    mut usize n = 0;
+    foreach (p in parts) { if (!p.set.skip) { n++; } }
+    return n;
+}
+
+/// `string[2] __names = ["name", "hp"];` with the names in the format.
+own TokenStream fn namesOf(List<String> names) { return listOf("__names", names); }
+
+own TokenStream fn listOf(string variable, List<String> names) {
+    x := own Ident::new(variable, Span::callSite());
+    count := names.len();
+    if (count == 0) { return quote { &string[] #(x) = &[]; }; }
+    mut list := own TokenStream::new();
+    foreach (n in names) { list.add(quote { #(n), }); }
+    return quote { string[#(count)] #(x) = [#(list)]; };
+}
+
+own List<String> fn partNames(List<Part> parts) {
+    mut out := own List<String>::new();
+    foreach (p in parts) { if (!p.set.skip) { out.push(own p.set.name.copy()); } }
+    return out;
+}
+
+// ----- Serialize ---------------------------------------------------------------
+
+own Result<TokenStream, Error> fn serializeItem(TokenStream input) {
+    item := try parseItem(input);
+    mut generics := own item.generics().copy();
+    generics.addBound(quote { ::std::serde::ser::Serialize });
+    mut body := own TokenStream::new();
+    match (item) {
+        Struct(s) => { body = try serializeStruct(s); }
+        Enum(e) => { body = try serializeEnum(e); }
+    }
+    return Ok(own quote {
+        impl #(generics.params()) ::std::serde::ser::Serialize for #(item.name()) #(generics.args()) #(generics.wheres()) {
+            own Result<__S::Ok, __S::Error> fn serialize<__S>(this, own __S __serializer) where __S : ::std::serde::ser::Serializer {
+                #(body)
+            }
+        }
+    });
+}
+
+own Result<TokenStream, Error> fn serializeStruct(StructDef s) {
+    set := try settings(s.attributes, s.name, false, false);
+    parts := try namedParts(s.fields);
+    mut out := own quote { mut __s := try __serializer.serializeStruct(#(set.name), #(written(parts))); };
+    foreach (p in parts) {
+        match (p.field) {
+            Some(f) => { if (!p.set.skip) { out.add(quote { try __s.serializeField(#(p.set.name), this.#(f)); }); } }
+            None => {}
+        }
+    }
+    out.add(quote { return __s.end(); });
+    return Ok(own out);
+}
+
+own Result<TokenStream, Error> fn serializeEnum(EnumDef e) {
+    set := try settings(e.attributes, e.name, false, false);
+    mut arms := own TokenStream::new();
+    mut usize index = 0;
+    foreach (v in e.variants) {
+        own_ := try settings(v.attributes, v.name, false, true);
+        if (own_.skip) {
+            text := own string::format("the enum variant {0}::{1} cannot be serialized", e.name.asStr(), v.name.asStr());
+            arms.add(quote { #(e.name)::#(v.name) => { return Err(own __S::Error::custom(#(text))); } });
+            continue;
+        }
+        mut start := own quote { #(set.name), #(index), #(own_.name) };
+        index++;
+        match (v.fields) {
+            Unit => { arms.add(quote { #(e.name)::#(v.name) => { return __serializer.serializeUnitVariant(#(start)); } }); }
+            Tuple(types) => {
+                if (types.len() == 1) {
+                    arms.add(quote { #(e.name)::#(v.name)(__f0) => { return __serializer.serializeNewtypeVariant(#(start), __f0); } });
+                    continue;
+                }
+                mut names := own TokenStream::new();
+                mut writes := own TokenStream::new();
+                for (mut usize i = 0; i < types.len(); i++) {
+                    if (i > 0) { names.add(quote { , }); }
+                    names.add(slot(i));
+                    writes.add(quote { try __s.serializeField(#(slot(i))); });
+                }
+                arms.add(quote {
+                    #(e.name)::#(v.name)(#(names)) => {
+                        mut __s := try __serializer.serializeTupleVariant(#(start), #(types.len()));
+                        #(writes)
+                        return __s.end();
+                    }
+                });
+            }
+            Named(fields) => {
+                parts := try namedParts(fields);
+                mut names := own TokenStream::new();
+                mut writes := own TokenStream::new();
+                foreach (p in parts) {
+                    match (p.field) {
+                        Some(f) => {
+                            if (p.set.skip) { continue; }
+                            if (!names.isEmpty()) { names.add(quote { , }); }
+                            names.add(f);
+                            writes.add(quote { try __s.serializeField(#(p.set.name), #(f)); });
+                        }
+                        None => {}
+                    }
+                }
+                if (!names.isEmpty()) { names = own quote { { #(names) } }; }
+                arms.add(quote {
+                    #(e.name)::#(v.name) #(names) => {
+                        mut __s := try __serializer.serializeStructVariant(#(start), #(written(parts)));
+                        #(writes)
+                        return __s.end();
+                    }
+                });
+            }
+        }
+    }
+    return Ok(own quote { match (this) { #(arms) } });
+}
+
+// ----- Deserialize -------------------------------------------------------------
+
+own Result<TokenStream, Error> fn deserializeItem(TokenStream input) {
+    item := try parseItem(input);
+    mut generics := own item.generics().copy();
+    generics.addBound(quote { ::std::serde::de::Deserialize });
+    name := own item.name().copy();
+    visitor := own Ident::new(own string::format("__{0}Visitor", name.asStr()), Span::callSite());
+    mut before := own TokenStream::new();
+    mut body := own TokenStream::new();
+    match (item) {
+        Struct(s) => {
+            set := try settings(s.attributes, s.name, false, false);
+            parts := try namedParts(s.fields);
+            shown := own string::format("struct {0}", s.name.asStr());
+            before = own visitorOf(visitor, name, generics, quote { #(name) }, parts, true, shown);
+            body = own quote {
+                #(namesOf(partNames(parts)))
+                return __deserializer.deserializeStruct(#(set.name), __names, own #(visitor) #(generics.args()) { });
+            };
+        }
+        Enum(e) => {
+            set := try settings(e.attributes, e.name, false, false);
+            mut names := own List<String>::new();
+            mut arms := own TokenStream::new();
+            foreach (v in e.variants) {
+                own_ := try settings(v.attributes, v.name, false, true);
+                if (own_.skip) { continue; }
+                index := names.len();
+                foreach (x in names) {
+                    if (x == own_.name) { return Err(own Error::new(v.name.span(), own string::format("two variants have the name `{0}`", x))); }
+                }
+                names.push(own own_.name.copy());
+                make := own quote { #(name)::#(v.name) };
+                shown := own string::format("{2} variant {0}::{1}", name.asStr(), v.name.asStr(), kindOf(v.fields));
+                inner := own Ident::new(own string::format("__{0}{1}Visitor", name.asStr(), v.name.asStr()), Span::callSite());
+                mut arm := own TokenStream::new();
+                match (v.fields) {
+                    Unit => { arm = own quote { try __data.unitVariant(); return Ok(#(make)); }; }
+                    Tuple(types) => {
+                        if (types.len() == 1) { arm = own quote { return Ok(#(make)(try __data.newtypeVariant())); }; }
+                        else {
+                            before.add(visitorOf(inner, name, generics, make, tupleParts(types), false, shown));
+                            arm = own quote { return __data.tupleVariant(#(types.len()), own #(inner) #(generics.args()) { }); };
+                        }
+                    }
+                    Named(fields) => {
+                        parts := try namedParts(fields);
+                        before.add(visitorOf(inner, name, generics, make, parts, true, shown));
+                        arm = own quote {
+                            #(listOf("__fields", partNames(parts)))
+                            return __data.structVariant(__fields, own #(inner) #(generics.args()) { });
+                        };
+                    }
+                }
+                arms.add(quote { if (__index == #(index)) { #(arm) } });
+            }
+            expecting := own string::format("enum {0}", name.asStr());
+            before.add(quote {
+                struct #(visitor) #(generics.params()) { }
+                impl #(generics.params()) ::std::serde::de::Visitor for #(visitor) #(generics.args()) #(generics.wheres()) {
+                    type Value = #(name) #(generics.args());
+                    void fn expecting(this, mut Writer __out) { __out.write(#(expecting)); }
+                    own Result<#(name) #(generics.args()), __A::Error> fn visitEnum<__A>(own this, own __A __access) where __A : ::std::serde::de::EnumAccess {
+                        #(namesOf(names))
+                        __index, __data := try __access.variantSeed(own ::std::serde::de::VariantIndex::new(__names));
+                        #(arms)
+                        panic("no such variant");
+                    }
+                }
+            });
+            body = own quote {
+                #(namesOf(names))
+                return __deserializer.deserializeEnum(#(set.name), __names, own #(visitor) #(generics.args()) { });
+            };
+        }
+    }
+    return Ok(own quote {
+        #(before)
+        impl #(generics.params()) ::std::serde::de::Deserialize for #(name) #(generics.args()) #(generics.wheres()) {
+            own Result<#(name) #(generics.args()), __D::Error> fn deserialize<__D>(own __D __deserializer) where __D : ::std::serde::de::Deserializer {
+                #(body)
+            }
+        }
+    });
+}
+
+/// The visitor that reads `parts` and makes `make { ... }` (or `make(...)`) of them.
+own TokenStream fn visitorOf(Ident visitor, Ident name, Generics generics, TokenStream make, List<Part> parts, bool named, string shown) {
+    mut slots := own TokenStream::new();
+    mut reads := own TokenStream::new();
+    mut arms := own TokenStream::new();
+    mut fromSeq := own TokenStream::new();
+    mut fromMap := own TokenStream::new();
+    mut usize index = 0;
+    expected := own string::format("{0} with {1} element{2}", shown, written(parts), written(parts) == 1 ? "" : "s");
+    for (mut usize i = 0; i < parts.len(); i++) {
+        p := parts[i];
+        x := own slotOf(i, p);
+        slots.add(quote { mut Option<#(p.ty)> #(x) = None; });
+        // How the value is taken when the format may not have it.
+        mut other := own quote { ::std::serde::de::takeOrDefault(mut #(x)) };
+        match (p.set.make) {
+            Some(f) => { other = own quote { ::std::serde::de::takeOr(mut #(x), #(f)) }; }
+            None => {}
+        }
+        optional := p.set.skip || p.set.hasDefault;
+        mut seq := own other.copy();
+        mut map := own other;
+        if (!optional) {
+            seq = own quote { ::std::serde::de::takeElement(mut #(x), #(index), #(expected)) };
+            map = own quote { ::std::serde::de::takeField(mut #(x), #(p.set.name)) };
+        }
+        match (p.field) {
+            Some(f) => {
+                fromSeq.add(quote { #(f) = try #(seq), });
+                fromMap.add(quote { #(f) = try #(map), });
+            }
+            None => { fromSeq.add(quote { try #(seq), }); }
+        }
+        if (p.set.skip) { continue; }
+        reads.add(quote { #(x) = try __seq.nextElement(); });
+        arms.add(quote { if (__i == #(index)) { #(x) = try ::std::serde::de::readField(#(x).isSome(), #(p.set.name), mut __map); continue; } });
+        index++;
+    }
+    mut readMap := own TokenStream::new();
+    if (named) {
+        readMap = own quote {
+            own Result<#(name) #(generics.args()), __A::Error> fn visitMap<__A>(own this, own __A __access) where __A : ::std::serde::de::MapAccess {
+                mut __map := own __access;
+                #(namesOf(partNames(parts)))
+                #(slots)
+                while (true) {
+                    Option<usize> __key = try __map.nextKeySeed(own ::std::serde::de::NameIndex::new(__names));
+                    if (__key.isNone()) { break; }
+                    __i := __key.unwrap();
+                    #(arms)
+                    try ::std::serde::de::skipValue(mut __map);
+                }
+                return Ok(#(make) { #(fromMap) });
+            }
+        };
+        fromSeq = own quote { #(make) { #(fromSeq) } };
+    } else {
+        fromSeq = own quote { #(make)(#(fromSeq)) };
+    }
+    return quote {
+        struct #(visitor) #(generics.params()) { }
+        impl #(generics.params()) ::std::serde::de::Visitor for #(visitor) #(generics.args()) #(generics.wheres()) {
+            type Value = #(name) #(generics.args());
+            void fn expecting(this, mut Writer __out) { __out.write(#(shown)); }
+            own Result<#(name) #(generics.args()), __A::Error> fn visitSeq<__A>(own this, own __A __access) where __A : ::std::serde::de::SeqAccess {
+                mut __seq := own __access;
+                #(slots)
+                #(reads)
+                return Ok(#(fromSeq));
+            }
+            #(readMap)
+        }
+    };
+}
+
+string fn kindOf(Fields fields) {
+    match (fields) {
+        Unit => { return "unit"; }
+        Tuple(t) => { return "tuple"; }
+        Named(f) => { return "struct"; }
+    }
+}

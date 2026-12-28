@@ -665,6 +665,7 @@ impl Lexer {
 - The order is read like Rust's `&'a mut T`: `'a mut Player p` (a borrow for changing with lifetime `'a`), `own 'a Token t` (an owned value that borrows `'a`). `mut 'a Player p` and `'a own T` are errors with the fixed form. On a variable `mut` comes first as usual: `mut 'a string s = t;`.
 - With a lifetime on the result, the result borrows only from the parameters with the same name; returning anything else is an error. A lifetime of the struct's fields (`'src`) ties the result of its method to what `this` holds, so the method can be called again while the result is used (`a := lx.next(); b := lx.next();`).
 - A name used only once in a signature is an error (it ties nothing; it catches typos), unless it is a lifetime of the struct. A lifetime on a parameter or result that borrows nothing (`'a i32`) is an error; on a field it makes the field a borrow (§7.10).
+- `this` may have a lifetime too, `'a this` and `'a mut this` (Rust's `&'a self`): the result with the same name borrows the value the method is called on. It is needed where the result alone would not say it: next to other borrowed parameters (`'a string fn pick('a this, string other)`), and in a trait whose result is a type of the implementation (`own 'a Iter fn iter('a this);` in `Iterable`), so that generic code knows that `t.iter()` cannot outlive `t`. An `impl` need not repeat it.
 - `'static` is text that lives for the whole program (a literal, `const`, `static`): `Result<i32, 'static string> fn parse2(string a, string b)` may return only such text. The same goes for a borrow of a `static` (not `static mut`), like Rust's `&'static T`: `'static Config fn defaults() { return DEFAULTS; }`; a function with parameters may return it too (`return NULL;` in an indexer that has nothing to give).
 - On a local variable a lifetime is allowed but adds nothing yet; the compiler infers it.
 
@@ -1807,7 +1808,22 @@ impl Named for Dog {
 }
 ```
 
-The default body is checked once, in the trait, as generic code: `this` (and a `Self` parameter) can use only the trait's own methods. When a type already has a method with that name from a plain `impl`, adding the default is an error.
+The default body is checked once, in the trait, as generic code: `this` (and a `Self` parameter) can use only the trait's own methods. A type with a method of that name in a plain `impl` keeps both (see below).
+
+**Methods of the same name.** A type may have a method of the same name from several traits, or from a trait and its own `impl`, like Rust:
+
+```
+trait Pilot  { void fn fly(this); }
+trait Wizard { void fn fly(this); }
+impl Pilot  for Human { void fn fly(this) { println("plane"); } }
+impl Wizard for Human { void fn fly(this) { println("broom"); } }
+
+Pilot::fly(h);      // plane
+Wizard::fly(h);     // broom
+h.fly();            // error: `Human` has a method `fly` from several traits
+```
+
+`Trait::method(x, ...)` calls the method of that trait; `mut this` is given as `Pilot::up(mut h, 3)`. It works for every trait and type, also where nothing is unclear. `x.method()` takes the method of the type's own `impl` first. In generic code the bounds decide: with `where T : Pilot` the call `t.fly()` is the pilot's, with both traits it must be written out. A trait function without `this` can be called only on a type that has one function of that name, or through a type parameter (`T::make()` with `where T : Pilot`); Rust's `<Human as Pilot>::make()` does not exist yet.
 
 **Generic traits.** A trait may have type parameters: `trait Convert<T> { ... }`. An impl names the arguments (`impl Convert<f64> for Celsius`), a bound too (`where X : Convert<f64>`); a call checks that the type's impl has the same arguments (*"`Wrap<i32>` has `Convert<i32>`, but `X` of `twice` needs `Convert<f64>`"*). A type may have a generic trait once for each list of arguments, like Rust (`Convert<f64>` and `Convert<i32>` together, `Vec2 * f64` and `Vec2 * Vec2`): a call `x.convert()` or an operator picks the impl whose parameters fit the arguments (an exact type wins over a literal that fits several; when none or more than one fits, it is an error). A type parameter needs the trait with one set of arguments.
 
@@ -1884,7 +1900,7 @@ Known exceptions (to be revised): `Copy` and `Enum` are given by the compiler (`
 | `Extend<T>` | `void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = T>` | nothing in the language: `list.extend(own other)`, `list.extend(0..<5)` | `List<T>`, `String` (`char`, `string`, `String`), `HashMap<K, V>` (pairs `(K, V)`), `HashSet<T>` |
 | `RangeBounds<T>` | `Bound<T> fn startBound(this)`, `endBound(this)` | nothing in the language: functions take any range (`list.drain(1..)`) | all ranges; `..` only for `usize` |
 | `AsRef<T>` | `T fn asRef(this)` (a cheap borrow as `T`) | nothing in the language: functions take `P path where P : AsRef<Path>` or `C data where C : AsRef<u8[]>` (like Rust) | `string` and `u8[]` as `u8[]`, every array `T[N]` as `T[]`, `string` as `string`; in std also `String`, `List<T>` (as `T[]`), `Path`, `PathBuf` |
-| `Default` | `own Self fn default()` | nothing in the language: generic code calls `T::default()`, `entry(k).orDefault()` | numbers (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), arrays `T[N]` of them; in std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (empty). Own types write it by hand (no `derive` yet). Differences from Rust: `Option` has none (it is built in and cannot get an `impl` yet), and `i32::default()` cannot be called directly on a built-in type yet (`T::default()` with `T = i32` works) |
+| `Default` | `own Self fn default()` | nothing in the language: generic code calls `T::default()`, `entry(k).orDefault()` | numbers (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), arrays `T[N]` of them; in std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (empty). Own types write it by hand (there is no `derive` of it yet). Differences from Rust: `Option` has none (it is built in and cannot get an `impl` yet), and `i32::default()` cannot be called directly on a built-in type yet (`T::default()` with `T = i32` works) |
 | `Enum` | `usize fn index(this)` (`E::count()` is `usize` too), and `E::count()`, `E::fromIndex(i)` | position of a variant (§9.4) | every enum without data; never with `impl`. Includes `Copy`, `Equatable`, `Printable` |
 | `Clone` | `own Self fn copy(this)` | `own x.copy()` | every type without `Drop` whose parts all have it (numbers, `bool`, pointers, tuples, arrays, enums, structs); in std also `Box`, `List`, `String`, `heapless::List` |
 | `Fn`, `FnMut`, `FnOnce` | written `bool Fn(i32)` in `where` | calling: `f(x)` with `where F : bool Fn(i32)` (§8.4) | functions and lambdas; never with `impl` |
@@ -2137,6 +2153,61 @@ pub void fn println<Args...>(const string fmt, Args... args) where Args : Printa
 ```
 
 ---
+
+### 16.10 Generated code: `#[derive(...)]`
+
+`#[derive(Name, ...)]` before a struct or an enum adds code written by a **generator**, like Rust's derive macros. A generator is an ordinary Flint function, and everybody can write one; std has `Serialize` and `Deserialize` (§17.16).
+
+```
+// describe.fl
+pub trait Describe { own String fn describe(this); }
+
+// gen.fl
+use std::procMacro::{TokenStream, Error, parseStruct};
+
+#[deriveMacro(Describe, attributes(describe))]
+pub own TokenStream fn deriveDescribe(TokenStream input) {
+    match (expand(input)) {
+        Ok(code) => { return code; }
+        Err(e) => { return e.toCompileError(); }
+    }
+}
+
+own Result<TokenStream, Error> fn expand(TokenStream input) {
+    s := try parseStruct(input);
+    mut body := own TokenStream::new();
+    foreach (f in s.fields) {
+        body.add(quote { out.append(#(f.name.asStr())); out.append(" "); });
+    }
+    return Ok(own quote {
+        impl ::describe::Describe for #(s.name) {
+            own String fn describe(this) {
+                mut out := own String::new();
+                #(body)
+                return out;
+            }
+        }
+    });
+}
+
+// main.fl
+use describe::Describe;
+use gen::Describe;
+
+#[derive(Describe)]
+struct Point { i32 x; i32 y; }
+
+void fn main() { println("{0}", Point { x = 1, y = 2 }.describe()); }    // x y
+```
+
+- `#[deriveMacro(Name)]` stands before `pub own TokenStream fn f(TokenStream input)`. The program that uses it brings in `Name` with `use`; a trait of the same name can be brought in beside it. The generator gets the tokens of the struct or enum and gives the code to add behind it. It can only add code, it does not change the type.
+- It runs in the interpreter while the program is compiled, and may do everything a program can (as in Rust); what it prints goes to stderr. It must be in another file than its uses (an ordinary module is enough, Rust needs a separate crate). A panic in it is an error at the `derive`.
+- `attributes(describe)` names the attributes it reads: `#[describe(...)]` on the type, its fields and variants. Another attribute is an error (*"unknown attribute `descibe`"*).
+- `std::procMacro` has the tokens (`TokenStream`, `TokenTree`, `Ident`, `Literal`, `Punct`, `Group`, `Span`), `parseStruct`, `parseEnum`, `parseItem` for reading a type (`StructDef`, `EnumDef`, `Field`, `Variant`, `Generics`, `Attribute` with `metas()`), and `Parser` for syntax of one's own. In Rust these are the crates `proc_macro`, `syn` and `quote`.
+- `quote { ... }` is a `TokenStream` with the code in the braces. `#(value)` puts in a value: any type with the trait `ToTokens` (tokens, names, texts and numbers as literals, `Option`, `List`). `#` followed by a parenthesis is the only thing with a meaning of its own.
+- Names in the added code mean what they mean in the file with the `derive`. For everything else write the path from the start, `::describe::Describe`, `::std::heap::List`; such whole paths work in any code and need no `use`.
+- `compileError("text");` in the added code (what `Error.toCompileError()` makes) is an error with that text. Its place, and the place of every other error in the added code, is the place of the token it came from: a field whose type has not the trait is reported at the field.
+- There is no `derive` for the traits of `std::core` yet (`Default`, `Hash`, ...).
 
 ## 17. Modules and the standard library
 
@@ -2721,7 +2792,7 @@ Arguments are written after `--`: `flint run main.fl -- --host 7777`. `main` sti
 
 Like Rust's `std::hash`: `trait Hash { void fn hash<H>(this, mut H state) where H : Hasher; }` – a type feeds its data to a `Hasher`; `trait Hasher` has `finish()` → `u64`, `write(u8[])` and default methods `writeU8` ... `writeU64`, `writeUsize`, `writeI8` ... `writeIsize`, `writeLengthPrefix(n)`, `writeStr(s)`. `DefaultHasher` is SipHash-1-3 like Rust's: `DefaultHasher::new()` (keys 0, 0) gives the same numbers as Rust's `DefaultHasher::new()`, `DefaultHasher::withKeys(k0, k1)`.
 
-`Hash` exists for all integers, `bool`, `char`, `string`, `String` (the same as its text), and fixed arrays of hashable values. A struct gets it by hand (there is no `derive` yet): feed every field that `==` compares.
+`Hash` exists for all integers, `bool`, `char`, `string`, `String` (the same as its text), and fixed arrays of hashable values. A struct gets it by hand (there is no `derive` of it yet): feed every field that `==` compares.
 
 ```
 impl Hash for Point {
@@ -2758,7 +2829,7 @@ println("{0}", v.toStringPretty());             // two spaces of indentation
 - Writing: `println("{0}", v)`, `v.toString()` and `v.toJson()` give compact JSON, `v.toStringPretty()` indented JSON. An object writes its keys in the order they were inserted (like serde_json with `preserve_order`; `remove` moves the last key into the gap). A float is written like serde_json: plain digits with `.0` when it has no fraction (`2.0`, `1000000000000000.0`, `0.00001`), with an exponent when it is very big or small (`1.8446744073709552e19`, `1e-6`).
 - `take()` gives the value away and leaves `null` in its place.
 - `==` compares values (objects regardless of the order of keys); `Value::default()` is `null`.
-- Mapping to your own structs (Rust's `#[derive(Serialize, Deserialize)]`) does not exist yet.
+- Your own types: `json::toString(v)`, `json::toStringPretty(v)`, `json::fromString<T>(text)` for every type with `Serialize` / `Deserialize` (`#[derive(Serialize, Deserialize)]`, §17.16); `json::toValue(v)` and `json::fromValue<T>(own value)` go through a `Value`, which has both traits too.
 
 ### 17.15 Network: `std::net`
 
@@ -2795,11 +2866,70 @@ foreach (item in l.incoming()) {
 - After a timeout `read` gives the kind `WouldBlock` (on Windows `TimedOut`), like in Rust.
 - **Differences from Rust**, because the language does not have the feature yet: `Ipv4Addr::parse(text)` instead of `text.parse()` (no `FromStr`, like `i32::parse`), `Ipv4Addr::localhost()` instead of the constant `Ipv4Addr::LOCALHOST` (no constants in `impl`), and `toSocketAddrs` always gives the type `SocketAddrs` (Rust: any iterator, `type Iter`).
 
+### 17.16 Values to formats and back: `std::serde`
+
+Like Rust's crate `serde`: a type says what it is made of (`Serialize`) or asks for it when it is read (`Deserialize`), a format has a `Serializer` and a `Deserializer`. Neither knows the other, so every type works with every format. All of it is ordinary Flint code.
+
+```
+use std::json;
+use std::xml;
+use std::heap::{List, String};
+use std::serde::{Serialize, Deserialize};
+
+#[derive(Serialize, Deserialize)]
+struct Player {
+    #[serde(rename = "@id")] u32 id;
+    String name;
+    Option<i32> age;
+    #[serde(default)] List<String> item;
+    #[serde(skip)] i32 cached;
+}
+
+p := own xml::fromString<Player>("<Player id='7'><name>Jan</name><item>map</item></Player>").unwrap();
+println("{0}", own json::toString(p).unwrap());    // {"@id":7,"name":"Jan","age":null,"item":["map"]}
+```
+
+Attributes, all in `#[serde(...)]` (an unknown one is an error):
+
+| Attribute | Where | Meaning |
+|---|---|---|
+| `rename = "x"` | field, variant, struct, enum | the name in the format |
+| `default` | field | a missing one is `T::default()` |
+| `default = "f"` | field | a missing one is `f()` (a path from this file) |
+| `skip` | field, variant | neither written nor read; the field gets its default |
+
+- A missing `Option` field is `None`; another missing field is an error (*"missing field `hp`"*). Fields the struct does not have are ignored, as in serde.
+- Enums are "externally tagged", as in serde: in JSON `"Empty"`, `{"Circle": 2.5}`, `{"Line": [1, 2]}`, `{"Rect": {"w": 2.0, "h": 3.0}}`.
+- The traits are there for numbers, `bool`, `char`, `String`, `string`, `Option`, `List`, `HashMap`, `HashSet`, `Box`, arrays, tuples and `()`. A field of type `string` borrows from the text that is read, so the value cannot outlive the text; where the text has escapes in it, reading it into a `string` is an error (use `String`), as in serde.
+- By hand: `impl Serialize for T` calls one method of the `Serializer` (`serializer.serializeStr(...)`, `serializeStruct(...)` and then `serializeField`, `end`). `impl Deserialize for T` gives a `Visitor` to the `Deserializer`, which calls the `visit...` method of what it finds. The traits, their methods and the data model are those of serde (in camelCase), in `std::serde::ser` and `std::serde::de`.
+- Each format has its own type of error, with `ser::Error` and `de::Error` (`S::Error::custom("...")`).
+- `where T : Deserialize, 'static` is Rust's `DeserializeOwned`: a value that borrows nothing from the text.
+- Different from serde: `rename_all`, `flatten`, `tag`, `untagged` and `with` are missing. A format that lends text and keeps its place in a separate `mut` value cannot say Rust's two lifetimes, so `std::json` keeps a raw pointer there.
+
+### 17.17 XML: `std::xml`
+
+The second format over `std::serde`, like Rust's `quick-xml`; plain Flint code in `std/xml.fl`.
+
+```
+#[derive(Serialize, Deserialize)]
+struct Link { #[serde(rename = "@href")] String href; #[serde(rename = "$text")] String text; }
+
+l := own Link { href = own String::from("flint.dev"), text = own String::from("Flint") };
+println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Flint</Link>
+```
+
+- `xml::toString(v)`, `xml::toStringPretty(v)` (elements on lines of their own), `xml::toStringWithRoot("name", v)`, `xml::fromString<T>(text)`; all give a `Result` with `xml::Error` (`line()`, `column()`, printed as `missing field \`name\` at line 2 column 4`).
+- The top element is called as the struct (or its `rename`, or the variant of an enum). A number, a text or a map has no name of its own and needs `toStringWithRoot`. When reading, the name of the top element does not matter (for an enum it is the variant).
+- A field is an element, `<name>Jan</name>`. A name starting with `@` is an attribute, `$text` is the text of the element itself.
+- A list is its element repeated, `<item>a</item><item>b</item>`; an empty one leaves nothing, so it needs `#[serde(default)]` to be read again. A list directly in a list is an error. `None` is left out.
+- An enum in a field: `<shape><Circle>2.5</Circle></shape>`, without data `<shape>Empty</shape>` (`<shape><Empty/></shape>` is read too). A map has its keys as names of elements.
+- Reading knows comments, CDATA, `<?xml ...?>`, `&lt;` `&gt;` `&amp;` `&quot;` `&apos;` and `&#...;`; a `<!DOCTYPE>` is skipped and its entities are not known. Elements may be 128 deep. Numbers and `bool` may have white space around them, a text is kept as it is. Namespaces are not interpreted: `a:b` is a name like any other.
+
 ## 18. Implementation
 
 - The compiler is written in Rust and uses the libraries `logos` (lexer), `chumsky` (parser), `ariadne` (error messages) and `clap` (command line).
 - Phases: lexer → module loader (reads the files named by `use`, gives names their module) → parser → checker (names, types, mutability, moves, borrows) → interpreter.
-- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
+- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), methods of the same name from several traits (`tests/same_names.rs`), `#[derive]` and generators (`tests/derive.rs`), `std::serde` and JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
 - `flint run` compiles the program to a native executable (like `cargo run`, see 18.1) and runs it; `flint run --interp` runs it in the **tree-walking interpreter**. When clang or the linker is missing, the build fails, or the program uses something the native compiler cannot do yet, `flint run` prints a note on stderr and runs the program in the interpreter. The heap options `--heap-stats`/`--heap-limit` always use the interpreter.
 
 ```

@@ -665,6 +665,7 @@ impl Lexer {
 - Pořadí se čte jako `&'a mut T` v Rustu: `'a mut Player p` (výpůjčka ke změně s lifetimem `'a`), `own 'a Token t` (vlastněná hodnota, která si půjčuje `'a`). `mut 'a Player p` a `'a own T` jsou chyby s opraveným tvarem. U proměnné je `mut` jako obvykle první: `mut 'a string s = t;`.
 - S lifetimem na výsledku si výsledek půjčuje jen z parametrů se stejným jménem; vrátit cokoli jiného je chyba. Lifetime polí struktury (`'src`) váže výsledek její metody na to, co `this` drží, takže metodu jde volat znovu, zatímco se výsledek používá (`a := lx.next(); b := lx.next();`).
 - Jméno použité v podpisu jen jednou je chyba (nic nesvazuje; zachytí překlepy), pokud to není lifetime struktury. Lifetime na parametru nebo výsledku, který si nic nepůjčuje (`'a i32`), je chyba; na poli z pole udělá výpůjčku (§7.10).
+- Lifetime smí mít i `this`, `'a this` a `'a mut this` (v Rustu `&'a self`): výsledek se stejným jménem si půjčuje hodnotu, na které se metoda volá. Je potřeba tam, kde by to výsledek sám neřekl: vedle jiných půjčených parametrů (`'a string fn pick('a this, string other)`) a v traitu, jehož výsledek je typ implementace (`own 'a Iter fn iter('a this);` v `Iterable`), aby generický kód věděl, že `t.iter()` nemůže přežít `t`. V `impl` se to opakovat nemusí.
 - `'static` je text, který žije po celý běh programu (literál, `const`, `static`): `Result<i32, 'static string> fn parse2(string a, string b)` smí vrátit jen takový text. Totéž platí pro výpůjčku `static` (ne `static mut`), jako `&'static T` v Rustu: `'static Config fn defaults() { return DEFAULTS; }`; vrátit ji smí i funkce s parametry (`return NULL;` v indexeru, který nemá co dát).
 - U lokální proměnné je lifetime povolený, ale zatím nic nepřidává; překladač ho odvodí.
 
@@ -1807,7 +1808,22 @@ impl Named for Dog {
 }
 ```
 
-Výchozí tělo se kontroluje jednou, v traitu, jako generický kód: `this` (a parametr typu `Self`) smí používat jen metody samotného traitu. Když už typ metodu toho jména má z obyčejného `impl`, je přidání výchozího těla chyba.
+Výchozí tělo se kontroluje jednou, v traitu, jako generický kód: `this` (a parametr typu `Self`) smí používat jen metody samotného traitu. Typ, který metodu toho jména má v obyčejném `impl`, má obě (viz níže).
+
+**Metody stejného jména.** Typ může mít metodu stejného jména z více traitů, nebo z traitu a z vlastního `impl`, jako v Rustu:
+
+```
+trait Pilot  { void fn fly(this); }
+trait Wizard { void fn fly(this); }
+impl Pilot  for Human { void fn fly(this) { println("plane"); } }
+impl Wizard for Human { void fn fly(this) { println("broom"); } }
+
+Pilot::fly(h);      // plane
+Wizard::fly(h);     // broom
+h.fly();            // chyba: `Human` má metodu `fly` z více traitů
+```
+
+`Trait::metoda(x, ...)` volá metodu toho traitu; `mut this` se předává jako `Pilot::up(mut h, 3)`. Funguje to pro každý trait a typ, i když nic není nejasné. `x.metoda()` bere nejdřív metodu z vlastního `impl` typu. V generickém kódu rozhodují meze: s `where T : Pilot` je `t.fly()` ta pilotova, s oběma traity se musí vypsat. Funkci traitu bez `this` jde volat jen na typu, který má jednu funkci toho jména, nebo přes typový parametr (`T::make()` s `where T : Pilot`); rustovské `<Human as Pilot>::make()` zatím není.
 
 **Generické traity.** Trait smí mít typové parametry: `trait Convert<T> { ... }`. Impl uvede argumenty (`impl Convert<f64> for Celsius`), stejně tak požadavek (`where X : Convert<f64>`); volání zkontroluje, že impl typu má stejné argumenty (*"`Wrap<i32>` has `Convert<i32>`, but `X` of `twice` needs `Convert<f64>`"*). Typ smí mít generický trait jednou pro každou sadu argumentů, jako v Rustu (`Convert<f64>` a `Convert<i32>` zároveň, `Vec2 * f64` i `Vec2 * Vec2`): volání `x.convert()` nebo operátor vybere impl, jehož parametry sedí na argumenty (přesný typ vyhraje nad literálem, který sedí na víc; když nesedí žádný nebo víc než jeden, je to chyba). Typový parametr ho vyžaduje s jednou sadou argumentů.
 
@@ -2137,6 +2153,61 @@ pub void fn println<Args...>(const string fmt, Args... args) where Args : Printa
 ```
 
 ---
+
+### 16.10 Generovaný kód: `#[derive(...)]`
+
+`#[derive(Jmeno, ...)]` před structem nebo enumem přidá kód, který napíše **generátor**, jako derive makra v Rustu. Generátor je obyčejná funkce ve Flintu a napsat ho může každý; std má `Serialize` a `Deserialize` (§17.16).
+
+```
+// describe.fl
+pub trait Describe { own String fn describe(this); }
+
+// gen.fl
+use std::procMacro::{TokenStream, Error, parseStruct};
+
+#[deriveMacro(Describe, attributes(describe))]
+pub own TokenStream fn deriveDescribe(TokenStream input) {
+    match (expand(input)) {
+        Ok(code) => { return code; }
+        Err(e) => { return e.toCompileError(); }
+    }
+}
+
+own Result<TokenStream, Error> fn expand(TokenStream input) {
+    s := try parseStruct(input);
+    mut body := own TokenStream::new();
+    foreach (f in s.fields) {
+        body.add(quote { out.append(#(f.name.asStr())); out.append(" "); });
+    }
+    return Ok(own quote {
+        impl ::describe::Describe for #(s.name) {
+            own String fn describe(this) {
+                mut out := own String::new();
+                #(body)
+                return out;
+            }
+        }
+    });
+}
+
+// main.fl
+use describe::Describe;
+use gen::Describe;
+
+#[derive(Describe)]
+struct Point { i32 x; i32 y; }
+
+void fn main() { println("{0}", Point { x = 1, y = 2 }.describe()); }    // x y
+```
+
+- `#[deriveMacro(Jmeno)]` stojí před `pub own TokenStream fn f(TokenStream input)`. Program, který generátor používá, si `Jmeno` přinese přes `use`; trait stejného jména může být přinesený vedle něj. Generátor dostane tokeny structu nebo enumu a vrátí kód, který se přidá za něj. Umí jen přidat kód, typ nezmění.
+- Běží v interpretu během překladu programu a smí všechno, co program (jako v Rustu); co vypíše, jde na stderr. Musí být v jiném souboru než jeho použití (stačí obyčejný modul, Rust chce zvláštní crate). Panika v něm je chyba u `derive`.
+- `attributes(describe)` vyjmenuje atributy, které čte: `#[describe(...)]` na typu, jeho polích a variantách. Jiný atribut je chyba (*"unknown attribute `descibe`"*).
+- `std::procMacro` má tokeny (`TokenStream`, `TokenTree`, `Ident`, `Literal`, `Punct`, `Group`, `Span`), `parseStruct`, `parseEnum`, `parseItem` pro čtení typu (`StructDef`, `EnumDef`, `Field`, `Variant`, `Generics`, `Attribute` s `metas()`) a `Parser` pro vlastní syntaxi. V Rustu jsou to crates `proc_macro`, `syn` a `quote`.
+- `quote { ... }` je `TokenStream` s kódem ve složených závorkách. `#(hodnota)` do něj vloží hodnotu: jakýkoli typ s traitem `ToTokens` (tokeny, jména, texty a čísla jako literály, `Option`, `List`). Vlastní význam má jen `#` s kulatou závorkou.
+- Jména v přidaném kódu znamenají to, co znamenají v souboru s `derive`. Pro všechno ostatní pište cestu od začátku, `::describe::Describe`, `::std::heap::List`; takové celé cesty fungují v každém kódu a nepotřebují `use`.
+- `compileError("text");` v přidaném kódu (to vyrábí `Error.toCompileError()`) je chyba s tímto textem. Její místo, i místo každé jiné chyby v přidaném kódu, je místo tokenu, ze kterého vznikla: pole, jehož typ nemá trait, se hlásí u toho pole.
+- Pro traity z `std::core` (`Default`, `Hash`, ...) `derive` zatím není.
 
 ## 17. Moduly a standardní knihovna
 
@@ -2721,7 +2792,7 @@ Argumenty se píšou za `--`: `flint run main.fl -- --host 7777`. `main` zůstá
 
 Jako Rustí `std::hash`: `trait Hash { void fn hash<H>(this, mut H state) where H : Hasher; }` – typ předá svá data `Hasher`u; `trait Hasher` má `finish()` → `u64`, `write(u8[])` a výchozí metody `writeU8` ... `writeU64`, `writeUsize`, `writeI8` ... `writeIsize`, `writeLengthPrefix(n)`, `writeStr(s)`. `DefaultHasher` je SipHash-1-3 jako v Rustu: `DefaultHasher::new()` (klíče 0, 0) dává stejná čísla jako Rustí `DefaultHasher::new()`, `DefaultHasher::withKeys(k0, k1)`.
 
-`Hash` mají všechna celá čísla, `bool`, `char`, `string`, `String` (stejně jako jeho text) a pevná pole hashovatelných hodnot. Struktura ho dostane ručně (`derive` zatím není): předá každé pole, které porovnává `==`.
+`Hash` mají všechna celá čísla, `bool`, `char`, `string`, `String` (stejně jako jeho text) a pevná pole hashovatelných hodnot. Struktura ho dostane ručně (`derive` pro něj zatím není): předá každé pole, které porovnává `==`.
 
 ```
 impl Hash for Point {
@@ -2758,7 +2829,7 @@ println("{0}", v.toStringPretty());             // odsazení dvěma mezerami
 - Výpis: `println("{0}", v)`, `v.toString()` a `v.toJson()` dají kompaktní JSON, `v.toStringPretty()` odsazený. Objekt vypíše klíče v pořadí vložení (jako serde_json s `preserve_order`; `remove` přesune poslední klíč na uvolněné místo). Float se vypíše jako v serde_json: číslice s `.0`, když nemá desetinnou část (`2.0`, `1000000000000000.0`, `0.00001`), s exponentem, když je hodně velký nebo malý (`1.8446744073709552e19`, `1e-6`).
 - `take()` hodnotu vydá a na jejím místě nechá `null`.
 - `==` porovná hodnoty (objekty bez ohledu na pořadí klíčů); `Value::default()` je `null`.
-- Mapování na vlastní struktury (v Rustu `#[derive(Serialize, Deserialize)]`) zatím neexistuje.
+- Vlastní typy: `json::toString(v)`, `json::toStringPretty(v)`, `json::fromString<T>(text)` pro každý typ se `Serialize` / `Deserialize` (`#[derive(Serialize, Deserialize)]`, §17.16); `json::toValue(v)` a `json::fromValue<T>(own value)` jdou přes `Value`, která má oba traity také.
 
 ### 17.15 Síť: `std::net`
 
@@ -2795,11 +2866,70 @@ foreach (item in l.incoming()) {
 - Po vypršení času dá `read` druh chyby `WouldBlock` (na Windows `TimedOut`), jako v Rustu.
 - **Rozdíly proti Rustu**, protože jazyk danou věc zatím nemá: `Ipv4Addr::parse(text)` místo `text.parse()` (není `FromStr`, stejně jako `i32::parse`), `Ipv4Addr::localhost()` místo konstanty `Ipv4Addr::LOCALHOST` (v `impl` nejsou konstanty) a `toSocketAddrs` dává vždy typ `SocketAddrs` (v Rustu libovolný iterátor, `type Iter`).
 
+### 17.16 Hodnoty do formátů a zpět: `std::serde`
+
+Jako crate `serde` v Rustu: typ říká, z čeho se skládá (`Serialize`), nebo si o to řekne při čtení (`Deserialize`), formát má `Serializer` a `Deserializer`. Jeden o druhém nevědí, takže každý typ funguje s každým formátem. Všechno je obyčejný kód ve Flintu.
+
+```
+use std::json;
+use std::xml;
+use std::heap::{List, String};
+use std::serde::{Serialize, Deserialize};
+
+#[derive(Serialize, Deserialize)]
+struct Player {
+    #[serde(rename = "@id")] u32 id;
+    String name;
+    Option<i32> age;
+    #[serde(default)] List<String> item;
+    #[serde(skip)] i32 cached;
+}
+
+p := own xml::fromString<Player>("<Player id='7'><name>Jan</name><item>map</item></Player>").unwrap();
+println("{0}", own json::toString(p).unwrap());    // {"@id":7,"name":"Jan","age":null,"item":["map"]}
+```
+
+Atributy, všechny v `#[serde(...)]` (neznámý je chyba):
+
+| Atribut | Kde | Význam |
+|---|---|---|
+| `rename = "x"` | pole, varianta, struct, enum | jméno ve formátu |
+| `default` | pole | chybějící je `T::default()` |
+| `default = "f"` | pole | chybějící je `f()` (cesta z tohoto souboru) |
+| `skip` | pole, varianta | nezapisuje se ani nečte; pole dostane výchozí hodnotu |
+
+- Chybějící pole `Option` je `None`; jiné chybějící pole je chyba (*"missing field `hp`"*). Pole, která struct nemá, se přeskočí, jako v serde.
+- Enumy jsou "externally tagged" jako v serde: v JSON `"Empty"`, `{"Circle": 2.5}`, `{"Line": [1, 2]}`, `{"Rect": {"w": 2.0, "h": 3.0}}`.
+- Traity mají čísla, `bool`, `char`, `String`, `string`, `Option`, `List`, `HashMap`, `HashSet`, `Box`, pole, tuply a `()`. Pole typu `string` si půjčuje z čteného textu, takže hodnota nemůže text přežít; když jsou v textu escape sekvence, je čtení do `string` chyba (použijte `String`), jako v serde.
+- Ručně: `impl Serialize for T` zavolá jednu metodu `Serializer` (`serializer.serializeStr(...)`, `serializeStruct(...)` a pak `serializeField`, `end`). `impl Deserialize for T` dá `Visitor` objektu `Deserializer`, který zavolá metodu `visit...` podle toho, co našel. Traity, jejich metody i datový model jsou ty ze serde (v camelCase), v `std::serde::ser` a `std::serde::de`.
+- Každý formát má vlastní typ chyby s `ser::Error` a `de::Error` (`S::Error::custom("...")`).
+- `where T : Deserialize, 'static` je rustovské `DeserializeOwned`: hodnota, která si z textu nic nepůjčuje.
+- Rozdíly proti serde: chybí `rename_all`, `flatten`, `tag`, `untagged` a `with`. Formát, který půjčuje text a pozici drží ve zvláštní `mut` hodnotě, neumí vyjádřit dvě rustovské lifetimes, proto tam `std::json` drží raw pointer.
+
+### 17.17 XML: `std::xml`
+
+Druhý formát nad `std::serde`, jako rustovské `quick-xml`; obyčejný kód ve Flintu v `std/xml.fl`.
+
+```
+#[derive(Serialize, Deserialize)]
+struct Link { #[serde(rename = "@href")] String href; #[serde(rename = "$text")] String text; }
+
+l := own Link { href = own String::from("flint.dev"), text = own String::from("Flint") };
+println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Flint</Link>
+```
+
+- `xml::toString(v)`, `xml::toStringPretty(v)` (elementy na vlastních řádcích), `xml::toStringWithRoot("jmeno", v)`, `xml::fromString<T>(text)`; všechny vracejí `Result` s `xml::Error` (`line()`, `column()`, vypíše se jako `missing field \`name\` at line 2 column 4`).
+- Vrchní element se jmenuje jako struct (nebo jeho `rename`, nebo varianta enumu). Číslo, text ani mapa vlastní jméno nemají a potřebují `toStringWithRoot`. Při čtení na jménu vrchního elementu nezáleží (u enumu je to varianta).
+- Pole je element, `<name>Jan</name>`. Jméno začínající `@` je atribut, `$text` je text samotného elementu.
+- Seznam je opakovaný element, `<item>a</item><item>b</item>`; prázdný po sobě nic nenechá, takže k opětovnému přečtení potřebuje `#[serde(default)]`. Seznam přímo v seznamu je chyba. `None` se vynechá.
+- Enum v poli: `<shape><Circle>2.5</Circle></shape>`, bez dat `<shape>Empty</shape>` (čte se i `<shape><Empty/></shape>`). Mapa má klíče jako jména elementů.
+- Čtení zná komentáře, CDATA, `<?xml ...?>`, `&lt;` `&gt;` `&amp;` `&quot;` `&apos;` a `&#...;`; `<!DOCTYPE>` se přeskočí a jeho entity nejsou známé. Elementy smí být 128 úrovní hluboko. Čísla a `bool` smí mít kolem sebe mezery, text se nechává, jak je. Jmenné prostory se nevykládají: `a:b` je jméno jako každé jiné.
+
 ## 18. Implementace
 
 - Kompilátor je napsaný v Rustu a používá knihovny `logos` (lexer), `chumsky` (parser), `ariadne` (chybové hlášky) a `clap` (příkazová řádka).
 - Fáze: lexer → načtení modulů (přečte soubory z `use`, dá jménům jejich modul) → parser → checker (jména, typy, měnitelnost, přesuny, výpůjčky) → interpret.
-- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
+- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), metody stejného jména z více traitů (`tests/same_names.rs`), `#[derive]` a generátory (`tests/derive.rs`), `std::serde` a JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
 - `flint run` přeloží program do nativního spustitelného souboru (jako `cargo run`, viz 18.1) a spustí ho; `flint run --interp` ho spustí v **interpretu procházejícím strom**. Když chybí clang nebo linker, překlad selže, nebo program používá něco, co nativní překladač ještě neumí, `flint run` vypíše poznámku na stderr a spustí program v interpretu. Přepínače haldy `--heap-stats`/`--heap-limit` vždy používají interpret.
 
 ```

@@ -1,0 +1,58 @@
+// Values of your own types as JSON and XML: `#[derive(Serialize, Deserialize)]`.
+// flint run examples/serde.fl
+
+use std::json;
+use std::xml;
+use std::heap::{List, String};
+use std::serde::{Serialize, Deserialize};
+
+#[derive(Serialize, Deserialize)]
+enum Weapon {
+    Fists,
+    Sword(i32),
+    Bow { i32 range, i32 arrows },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Player {
+    // An attribute in XML; in JSON it is a key like any other.
+    #[serde(rename = "@id")] u32 id;
+    String name;
+    Option<i32> age;
+    #[serde(default)] List<Weapon> weapon;
+    // Neither written nor read.
+    #[serde(skip)] i32 cached;
+}
+
+void fn main() {
+    p := own Player {
+        id = 7,
+        name = own String::from("Jan & Eva"),
+        age = None,
+        weapon = own List<Weapon>::of([Weapon::Fists, Weapon::Sword(12), Weapon::Bow { range = 40, arrows = 3 }]),
+        cached = 5
+    };
+
+    // The same type in two formats.
+    asJson := own json::toString(p).unwrap();
+    println("{0}\n", asJson);
+    asXml := own xml::toStringPretty(p).unwrap();
+    println("{0}\n", asXml);
+
+    fromJson := own json::fromString<Player>(asJson).unwrap();
+    fromXml := own xml::fromString<Player>(asXml).unwrap();
+    println("{0}, {1} weapons, cached {2}", fromJson.name, fromJson.weapon.len(), fromJson.cached);
+    println("{0}, {1} weapons, cached {2}", fromXml.name, fromXml.weapon.len(), fromXml.cached);
+
+    // A mistake says what was expected and where.
+    foreach (text in ["{\"@id\": 7}", "{\"@id\": \"x\"}"]) {
+        match (json::fromString<Player>(text)) {
+            Ok(v) => { println("{0}", v.name); }
+            Err(e) => { println("json: {0}", e); }
+        }
+    }
+    match (xml::fromString<Player>("<Player id='7'>\n  <name>Jan</nam>\n</Player>")) {
+        Ok(v) => { println("{0}", v.name); }
+        Err(e) => { println("xml: {0}", e); }
+    }
+}

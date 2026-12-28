@@ -30,6 +30,8 @@ pub struct Program {
     /// type. The types themselves are plain: the lifetimes are taken off them
     /// when the modules are joined, so only the checker needs to know them.
     pub lifetimes: HashMap<(usize, usize), Spanned<String>>,
+    /// Methods of one name that a type has from several traits (see same_names.rs).
+    pub same_names: crate::same_names::SameNames,
 }
 
 /// How an operand of `asm(...)` is used (Rust's `asm!` operands).
@@ -535,6 +537,8 @@ pub struct Func {
     pub panic_handler: bool,
     pub ret: Spanned<TypeExpr>,
     pub name: Spanned<String>,
+    /// `'a this`, `'a mut this`: the lifetime of the borrow of `this` (Rust's `&'a self`).
+    pub this_lt: Option<Spanned<String>>,
     /// `<T, i32 N>` after the name (a generic function).
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,

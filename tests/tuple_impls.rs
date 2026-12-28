@@ -309,7 +309,7 @@ fn errors_in_headers() {
         (r#"trait D { void fn d(this); } impl D for (i32, i32) { void fn d(this) { } } impl<A> D for (A, i32) { void fn d(this) { } }"#, "fit the same tuple"),
         (r#"trait D { void fn d(this); } impl<A> D for (A, i32) { void fn d(this) { } } impl<B> D for (string, B) { void fn d(this) { } }"#, "fit the same tuple"),
         (r#"trait D { void fn d(this); } impl D for (i32, i32) { void fn d(this) { } } impl D for (i32, i32) { void fn d(this) { } }"#, "`(i32, i32)` already has `impl D`"),
-        (r#"trait D { void fn d(this); } trait E { void fn d(this); } impl<A, B> D for (A, B) { void fn d(this) { } } impl E for (i32, i32) { void fn d(this) { } }"#, "already has a method `d`"),
+        (r#"trait D { void fn d(this); } trait E { void fn d(this); } impl<A, B> D for (A, B) { void fn d(this) { } } impl E for (i32, i32) { void fn d(this) { } } void fn f() { (1, 2).d(); }"#, "`(i32, i32)` has a method `d` from several traits: `D`, `E`"),
         (r#"struct P { i32 x; } impl Printable for (P, i32) { void fn write(this, mut Writer out) { } }"#, "only the standard library may write this impl"),
         (r#"trait D { void fn d(this); } impl<A, B> D for (A, i32) { void fn d(this) { } }"#, "`B` is not used by the type `(A, i32)`"),
         (r#"trait D { void fn d(this); } impl D for (i32, i32) { }"#, "is missing the method `d`"),

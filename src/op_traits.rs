@@ -36,6 +36,8 @@ pub enum OpUse {
     /// `v.scale(2.0)` where the type has several impls of a generic trait:
     /// the method of the chosen impl (`scale[f64]`).
     Rename(String),
+    /// `Pilot::fly(h)`: `h.fly()` with the method (by its name) of the trait `Pilot`.
+    OfTrait(String),
     /// `text[a..b]` on a type with `impl Index<Range>`: `text[Range { start = a, end = b + 1 }]`.
     RangeIndex,
     /// `$` inside `x[...]` of a type with an indexer: `x.len() - 1`.
@@ -1154,7 +1156,12 @@ impl Lower<'_> {
     fn sub(&mut self, e: &mut Spanned<Expr>) {
         match &mut e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::GenericFn { .. } => {}
+            Expr::Path { name, .. } => {
+                if let Some(OpUse::Rename(n)) = self.op(&name.1) {
+                    name.0 = n;
+                }
+            }
             Expr::Own(i)
             | Expr::MutOf(i)
             | Expr::Unary(_, i)
@@ -1227,18 +1234,29 @@ impl Lower<'_> {
             }
             Expr::StructLit { fields, .. } => fields.iter_mut().for_each(|(_, v)| self.expr(v)),
             Expr::Field { base, .. } => self.expr(base),
-            Expr::MethodCall { recv, args, method, .. } => {
-                if let Some(OpUse::Rename(n)) = self.op(&method.1) {
-                    method.0 = n;
+            Expr::MethodCall { recv, args, method, path } => {
+                match self.op(&method.1) {
+                    Some(OpUse::Rename(n)) => method.0 = n,
+                    Some(OpUse::OfTrait(n)) => {
+                        method.0 = n;
+                        **recv = super::strip_marker(&args.remove(0));
+                        *path = false;
+                    }
+                    _ => {}
                 }
                 self.expr(recv);
                 args.iter_mut().for_each(|a| self.expr(a));
             }
-            Expr::Variant { args, .. } => match args {
+            Expr::Variant { args, variant, .. } => {
+                if let Some(OpUse::Rename(n)) = self.op(&variant.1) {
+                    variant.0 = n;
+                }
+                match args {
                 VariantArgs::None => {}
                 VariantArgs::Tuple(a, _) => a.iter_mut().for_each(|x| self.expr(x)),
                 VariantArgs::Named(fs) => fs.iter_mut().for_each(|(_, v)| self.expr(v)),
-            },
+                }
+            }
         }
     }
 }

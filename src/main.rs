@@ -15,6 +15,7 @@ mod parser;
 mod project;
 mod prove;
 mod report;
+mod same_names;
 mod solver;
 mod trait_defaults;
 mod types;
@@ -567,7 +568,9 @@ fn local(project: &modules::Project, file: usize, d: &error::Diag) -> error::Dia
     let fix = |s: &error::Span| s.start.saturating_sub(f.base).min(f.src.len())..s.end.saturating_sub(f.base).min(f.src.len());
     let mut out = d.clone();
     // (the mark in the name of a trait with a default type, see trait_defaults.rs)
-    let clean = |s: &str| s.replace(types::TRAIT_MARK, "");
+    // (`quote { }` is a call of this function, see derive.rs)
+    // (names of methods that a type has from several traits, see same_names.rs)
+    let clean = |s: &str| same_names::plain(s).replace(types::TRAIT_MARK, "").replace("quoteParts(...)", "quote { ... }");
     out.msg = clean(&d.msg);
     out.label = d.label.as_deref().map(clean);
     out.help = d.help.as_deref().map(clean);
@@ -582,6 +585,7 @@ fn local(project: &modules::Project, file: usize, d: &error::Diag) -> error::Dia
 }
 
 fn report_one(project: &modules::Project, d: &error::Diag, kind: &str) {
+    let d = &project.resolve(d);
     let i = project.file_at(d.span.start);
     let f = &project.files[i];
     report::report(&f.name, &f.src, &local(project, i, d), kind);
@@ -594,6 +598,7 @@ fn json_for(project: &modules::Project, focus: usize, diags: &[error::Diag], sev
     let f = &project.files[focus];
     let mut out = Vec::new();
     for d in diags {
+        let d = &project.resolve(d);
         let i = project.file_at(d.span.start);
         if i == focus {
             out.push(local(project, focus, d));
@@ -638,6 +643,7 @@ fn tidy_path(p: &Path) -> PathBuf {
 
 /// `{"file": ..., "range": ...}` of a span of the project.
 fn json_location(project: &modules::Project, span: &error::Span) -> String {
+    let span = &project.resolve(&error::Diag::new(span.clone(), "")).span;
     let f = &project.files[project.file_at(span.start)];
     let local = span.start.saturating_sub(f.base).min(f.src.len())..span.end.saturating_sub(f.base).min(f.src.len());
     format!(
@@ -718,7 +724,7 @@ fn answer_query(
         },
         (Some(r), true) => match r.at(offset) {
             Some((_, def)) => {
-                let items: Vec<String> = r.uses_of(def).iter().map(|s| json_location(project, s)).collect();
+                let items: Vec<String> = r.uses_of(def).iter().filter(|s| project.origin_at(s.start).is_none()).map(|s| json_location(project, s)).collect();
                 format!("[{}]", items.join(","))
             }
             None => "[]".to_string(),

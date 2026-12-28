@@ -8,7 +8,7 @@ use super::*;
 use crate::types::has_impl;
 
 /// Wrappers inside wrappers (`Box<Box<T>>`) are opened at most this many times.
-const MAX_DEREFS: usize = 8;
+pub(super) const MAX_DEREFS: usize = 8;
 
 impl Checker {
     /// What `deref()` of a value of this type gives (`None`: no `impl Deref`).

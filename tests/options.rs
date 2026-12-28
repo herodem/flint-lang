@@ -211,7 +211,7 @@ fn option_errors() {
     check_err("void fn main() { Option<i32> x = Some(1); i32 y = x; }", &["mismatched types"]);
     check_err("void fn main() { Option x = Some(1); }", &["`Option` needs its type arguments"]);
     check_err("enum Option { A } void fn main() {}", &["`Option` is a built-in type"]);
-    check_err("impl<T> Option<T> { bool fn x(this) { return true; } } void fn main() {}", &["`Option` is built in and cannot get an `impl`"]);
+    check_err("impl<T> Option<T> { bool fn x(this) { return true; } } void fn main() {}", &["`Option` is built in and cannot get methods of its own", "impl<T> MyTrait for Option<T>"]);
     check_err("void fn main() { Some := 3; }", &["`Some` is a case of the built-in `Option`"]);
     check_err("void fn main() { y := Option<i32, i32>::None; }", &["`Option` takes 1 type argument(s), but 2 were given"]);
 }
@@ -447,10 +447,9 @@ void fn main() {
         "trait A { i32 fn a(this); i32 fn b(this) { return this.a() + 1; } } enum E { X } impl A for E { } void fn main() {}",
         &["`impl A for E` is missing the method `a`"],
     );
-    check_err(
-        "trait A { i32 fn b(this) { return 1; } } enum E { X } impl E { i32 fn b(this) { return 2; } } impl A for E { } void fn main() {}",
-        &["`E` already has a method `b`, so the default of trait `A` cannot be added"],
-    );
+    // The method of the type and the default of the trait are both there, as in Rust.
+    let out = run_ok("trait A { i32 fn b(this) { return 1; } } enum E { X } impl E { i32 fn b(this) { return 2; } } impl A for E { } void fn main() { println(\"{0} {1}\", E::X.b(), A::b(E::X)); }");
+    assert_eq!(out, "2 1\n");
     check_err("trait A { i32 fn b(this) { return \"x\"; } } void fn main() {}", &["expected `i32`, found `string`"]);
     check_err(
         "trait A { i32 fn b(this) { return this.c(); } } void fn main() {}",

@@ -1,0 +1,950 @@
+// std::procMacro – writing generators for `#[derive(Name)]` (like Rust's
+// `proc_macro` with the crates `syn` and `quote`).
+//
+//     use std::procMacro::{TokenStream, parseItem};
+//
+//     #[deriveMacro(Describe)]
+//     pub own TokenStream fn deriveDescribe(TokenStream input) {
+//         match (parseItem(input)) {
+//             Ok(item) => {
+//                 name := item.name();
+//                 return quote {
+//                     impl ::shapes::Describe for #(name) {
+//                         string fn describe(this) { return #(name.asStr()); }
+//                     }
+//                 };
+//             }
+//             Err(e) => { return e.toCompileError(); }
+//         }
+//     }
+//
+// The generator runs while the program that uses it is compiled. It gets the
+// tokens of the struct or enum and gives the code to add after it; it cannot
+// change the struct itself. It must be in another file than its uses.
+//
+// `quote { ... }` is a `TokenStream` with the code in the braces; `#(value)`
+// puts a value into it (any type with `ToTokens`). Names in the code mean what
+// they mean where the `derive` is written, so use whole paths from the start
+// (`::std::serde::Serialize`) for everything else (as in Rust).
+
+use std::fmt;
+use std::heap::{List, String};
+
+// ---------------------------------------------------------------- tokens
+
+/// Where a token is written, for messages. `callSite()` is the `derive` itself.
+pub copy struct Span {
+    usize start;
+    usize end;
+}
+
+impl Span {
+    pub Span fn callSite() { return Span { start = 0, end = 0 }; }
+
+    /// From the start of this one to the end of the other.
+    pub Span fn join(this, Span other) {
+        if (this.end == 0) { return other; }
+        if (other.end == 0) { return this; }
+        return Span { start = this.start, end = other.end };
+    }
+}
+
+/// The brackets around a `Group`.
+pub enum Delimiter { Parenthesis, Brace, Bracket }
+
+/// A name or a keyword: `Player`, `struct`, `mut`.
+pub struct Ident {
+    String text;
+    Span at;
+}
+
+impl Ident {
+    pub own Ident fn new(string text, Span span) { return Ident { text = own String::from(text), at = span }; }
+    pub string fn asStr(this) { return this.text.asStr(); }
+    pub Span fn span(this) { return this.at; }
+}
+
+impl Printable for Ident {
+    void fn write(this, mut Writer out) { out.write(this.text); }
+}
+
+impl Equatable<string> for Ident {
+    bool fn equals(this, string other) { return this.text.asStr() == other; }
+}
+
+/// An operator or a separator: `:=`, `<`, `;`.
+pub struct Punct {
+    String text;
+    Span at;
+    bool isJoint;
+}
+
+impl Punct {
+    pub own Punct fn new(string text) { return Punct { text = own String::from(text), at = Span::callSite(), isJoint = false }; }
+    pub string fn asStr(this) { return this.text.asStr(); }
+    pub Span fn span(this) { return this.at; }
+    /// Whether the next token follows without a space (`>>` is `>` joined to `>`).
+    pub bool fn joint(this) { return this.isJoint; }
+}
+
+/// A number, a text, a character or a lifetime, as it is written: `42`, `"a\n"`.
+pub struct Literal {
+    String source;
+    Span at;
+}
+
+impl Literal {
+    /// A text literal with this value: `Literal::text("Bob")` is `"Bob"`.
+    pub own Literal fn text(string value) {
+        return Literal { source = own quoted(value), at = Span::callSite() };
+    }
+
+    /// A literal as it is written: `Literal::raw("0x10")`.
+    pub own Literal fn raw(string code) {
+        return Literal { source = own String::from(code), at = Span::callSite() };
+    }
+
+    /// The literal with another place for messages.
+    pub own Literal fn withSpan(own this, Span span) {
+        mut l := own this;
+        l.at = span;
+        return l;
+    }
+
+    /// As it is written, a text with its quotes.
+    pub string fn asStr(this) { return this.source.asStr(); }
+    pub Span fn span(this) { return this.at; }
+
+    /// The value of a text literal (`"a\n"` with a new line in it), `None` for other literals.
+    pub own Option<String> fn textValue(this) {
+        t := this.source.asStr();
+        if (!t.startsWith("\"")) { return None; }
+        return Some(own unquoted(t[1..<t.len() - 1]));
+    }
+}
+
+/// Tokens in brackets: `( ... )`, `{ ... }`, `[ ... ]`.
+pub struct Group {
+    Delimiter kind;
+    TokenStream inner;
+    Span at;
+}
+
+impl Group {
+    pub own Group fn new(Delimiter kind, own TokenStream inner) { return Group { kind = kind, inner = own inner, at = Span::callSite() }; }
+    pub Delimiter fn delimiter(this) { return this.kind; }
+    pub TokenStream fn stream(this) { return this.inner; }
+    /// The opening bracket.
+    pub Span fn span(this) { return this.at; }
+}
+
+/// One token, or a group of tokens in brackets.
+pub enum TokenTree {
+    Group(Group),
+    Ident(Ident),
+    Punct(Punct),
+    Literal(Literal),
+}
+
+impl TokenTree {
+    pub Span fn span(this) {
+        match (this) {
+            Group(g) => { return g.span(); }
+            Ident(i) => { return i.span(); }
+            Punct(p) => { return p.span(); }
+            Literal(l) => { return l.span(); }
+        }
+    }
+}
+
+/// What a `Token` is.
+enum Kind { Ident, Punct, Literal, Open, Close }
+
+/// The tokens are kept in a row, with the brackets as tokens of their own.
+struct Token {
+    Kind kind;
+    String text;
+    Span span;
+    bool joint;
+}
+
+own Token fn token(Kind kind, string text, Span span) {
+    return Token { kind = kind, text = own String::from(text), span = span, joint = false };
+}
+
+/// Code in tokens (like Rust's `proc_macro::TokenStream`).
+pub struct TokenStream {
+    List<Token> tokens;
+}
+
+impl TokenStream {
+    pub own TokenStream fn new() { return TokenStream { tokens = own List<Token>::new() }; }
+
+    pub bool fn isEmpty(this) { return this.tokens.len() == 0; }
+
+    /// Adds everything of `value` at the end: `out.add(quote { ... })`, `out.add(name)`.
+    pub void fn add<T>(mut this, T value) where T : ToTokens { value.toTokens(mut this); }
+
+    /// Where the code is written, from its first token to the last.
+    pub Span fn span(this) {
+        if (this.tokens.len() == 0) { return Span::callSite(); }
+        return this.tokens[0].span.join(this.tokens[$].span);
+    }
+
+    /// The code as text, for messages (the spaces are not those of the source).
+    pub own String fn source(this) {
+        mut out := own String::new();
+        mut glue := true;
+        foreach (t in this.tokens) {
+            if (!glue && !tightBefore(t.text)) { out.append(" "); }
+            out.append(t.text);
+            glue = t.joint || t.text == "(" || t.text == "[" || t.text == "::" || t.text == "<" || t.text == "#" || t.text == "." || t.text == "&";
+        }
+        return out;
+    }
+}
+
+bool fn tightBefore(string t) {
+    return t == "," || t == ";" || t == ")" || t == "]" || t == "(" || t == "[" || t == "<" || t == ">" || t == "::" || t == ".";
+}
+
+impl Printable for TokenStream {
+    void fn write(this, mut Writer out) {
+        s := own this.source();
+        out.write(s);
+    }
+}
+
+/// `foreach (t in stream)`: every token, with a `Group` for what is in brackets.
+pub struct Tokens {
+    TokenStream stream;
+    usize at;
+}
+
+impl Iterable for TokenStream {
+    type Iter = Tokens;
+    own Tokens fn iter(this) { return Tokens { stream = own this.copy(), at = 0 }; }
+}
+
+impl Iterator for Tokens {
+    type Item = TokenTree;
+    own Option<TokenTree> fn next(mut this) {
+        if (this.at >= this.stream.tokens.len()) { return None; }
+        start := this.at;
+        end := groupEnd(this.stream.tokens, start);
+        this.at = end + 1;
+        t := this.stream.tokens[start];
+        match (t.kind) {
+            Ident => { return Some(TokenTree::Ident(Ident { text = own t.text.copy(), at = t.span })); }
+            Literal => { return Some(TokenTree::Literal(Literal { source = own t.text.copy(), at = t.span })); }
+            Open => {
+                kind := t.text == "(" ? Delimiter::Parenthesis : t.text == "{" ? Delimiter::Brace : Delimiter::Bracket;
+                return Some(TokenTree::Group(Group { kind = kind, inner = own part(this.stream.tokens, start + 1, end), at = t.span }));
+            }
+            _ => { return Some(TokenTree::Punct(Punct { text = own t.text.copy(), at = t.span, isJoint = t.joint })); }
+        }
+    }
+}
+
+/// The closing bracket of the one at `at`; `at` itself for another token.
+usize fn groupEnd(List<Token> tokens, usize at) {
+    mut usize depth = 0;
+    mut i := at;
+    while (i < tokens.len()) {
+        match (tokens[i].kind) {
+            Open => { depth++; }
+            Close => { if (depth > 0) { depth--; } }
+            _ => {}
+        }
+        if (depth == 0) { return i; }
+        i++;
+    }
+    return tokens.len() - 1;
+}
+
+/// The tokens `from` up to `to` (without it).
+own TokenStream fn part(List<Token> tokens, usize from, usize to) {
+    mut out := own List<Token>::new();
+    for (mut i := from; i < to; i++) { out.push(own tokens[i].copy()); }
+    return TokenStream { tokens = own out };
+}
+
+// ---------------------------------------------------------------- quote
+
+/// What `#(value)` in `quote { }` can put into the code (like the trait of the
+/// same name in the crate `quote`). Numbers and texts become literals.
+pub trait ToTokens {
+    void fn toTokens(this, mut TokenStream out);
+}
+
+impl ToTokens for TokenStream {
+    void fn toTokens(this, mut TokenStream out) {
+        foreach (t in this.tokens) { out.tokens.push(own t.copy()); }
+    }
+}
+
+impl ToTokens for TokenTree {
+    void fn toTokens(this, mut TokenStream out) {
+        match (this) {
+            Group(g) => { g.toTokens(mut out); }
+            Ident(i) => { i.toTokens(mut out); }
+            Punct(p) => { p.toTokens(mut out); }
+            Literal(l) => { l.toTokens(mut out); }
+        }
+    }
+}
+
+impl ToTokens for Ident {
+    void fn toTokens(this, mut TokenStream out) { out.tokens.push(own token(Kind::Ident, this.text, this.at)); }
+}
+
+impl ToTokens for Literal {
+    void fn toTokens(this, mut TokenStream out) { out.tokens.push(own token(Kind::Literal, this.source, this.at)); }
+}
+
+impl ToTokens for Punct {
+    void fn toTokens(this, mut TokenStream out) {
+        mut t := own token(Kind::Punct, this.text, this.at);
+        t.joint = this.isJoint;
+        out.tokens.push(own t);
+    }
+}
+
+impl ToTokens for Group {
+    void fn toTokens(this, mut TokenStream out) {
+        match (this.kind) {
+            Parenthesis => { out.tokens.push(own token(Kind::Open, "(", this.at)); }
+            Brace => { out.tokens.push(own token(Kind::Open, "{", this.at)); }
+            Bracket => { out.tokens.push(own token(Kind::Open, "[", this.at)); }
+        }
+        this.inner.toTokens(mut out);
+        match (this.kind) {
+            Parenthesis => { out.tokens.push(own token(Kind::Close, ")", this.at)); }
+            Brace => { out.tokens.push(own token(Kind::Close, "}", this.at)); }
+            Bracket => { out.tokens.push(own token(Kind::Close, "]", this.at)); }
+        }
+    }
+}
+
+impl ToTokens for string {
+    void fn toTokens(this, mut TokenStream out) {
+        l := own Literal::text(this);
+        l.toTokens(mut out);
+    }
+}
+
+impl ToTokens for String {
+    void fn toTokens(this, mut TokenStream out) { this.asStr().toTokens(mut out); }
+}
+
+impl ToTokens for bool {
+    void fn toTokens(this, mut TokenStream out) { out.tokens.push(own token(Kind::Ident, this ? "true" : "false", Span::callSite())); }
+}
+
+void fn number(string text, mut TokenStream out) {
+    if (text.startsWith("-")) {
+        out.tokens.push(own token(Kind::Punct, "-", Span::callSite()));
+        out.tokens.push(own token(Kind::Literal, text[1..<text.len()], Span::callSite()));
+    } else {
+        out.tokens.push(own token(Kind::Literal, text, Span::callSite()));
+    }
+}
+
+impl ToTokens for i32 { void fn toTokens(this, mut TokenStream out) { t := own this.toString(); number(t, mut out); } }
+impl ToTokens for i64 { void fn toTokens(this, mut TokenStream out) { t := own this.toString(); number(t, mut out); } }
+impl ToTokens for u32 { void fn toTokens(this, mut TokenStream out) { t := own this.toString(); number(t, mut out); } }
+impl ToTokens for u64 { void fn toTokens(this, mut TokenStream out) { t := own this.toString(); number(t, mut out); } }
+impl ToTokens for usize { void fn toTokens(this, mut TokenStream out) { t := own this.toString(); number(t, mut out); } }
+impl ToTokens for f64 {
+    void fn toTokens(this, mut TokenStream out) {
+        mut t := own this.toString();
+        if (!t.contains(".")) { t.append(".0"); }
+        number(t, mut out);
+    }
+}
+
+/// Nothing for `None` (as in Rust).
+impl<T> ToTokens for Option<T> where T : ToTokens {
+    void fn toTokens(this, mut TokenStream out) {
+        match (this) {
+            Some(v) => { v.toTokens(mut out); }
+            None => {}
+        }
+    }
+}
+
+/// The values one after another, with nothing between them.
+impl<T> ToTokens for List<T> where T : ToTokens {
+    void fn toTokens(this, mut TokenStream out) {
+        foreach (v in this) { v.toTokens(mut out); }
+    }
+}
+
+/// What `quote { ... }` calls: `template` is the code as tokens, each with two
+/// letters in front: its kind (`i`, `p`, `l`, `(`, `)`) and `+` when the next
+/// token is joined to it, else `-`. `#` stands for the next `#(value)`.
+pub own TokenStream fn quoteParts<Args...>(string[] template, Args... values) where Args : ToTokens {
+    mut out := own TokenStream::new();
+    mut usize at = 0;
+    foreach (v in values) {
+        while (template[at] != "#") { out.tokens.push(own tokenOf(template[at], Span::callSite())); at++; }
+        at++;
+        v.toTokens(mut out);
+    }
+    while (at < template.len) { out.tokens.push(own tokenOf(template[at], Span::callSite())); at++; }
+    return out;
+}
+
+own Token fn tokenOf(string t, Span span) {
+    b := t.bytes();
+    kind := b[0] == b'i' ? Kind::Ident : b[0] == b'p' ? Kind::Punct : b[0] == b'l' ? Kind::Literal : b[0] == b'(' ? Kind::Open : Kind::Close;
+    return Token { kind = kind, text = own String::from(t[2..<t.len()]), span = span, joint = b[1] == b'+' };
+}
+
+/// The tokens the compiler gives to a generator, with the start and the end of each.
+pub own TokenStream fn decode(string[] tokens, usize[] places) {
+    mut out := own TokenStream::new();
+    for (mut usize i = 0; i < tokens.len; i++) {
+        out.tokens.push(own tokenOf(tokens[i], Span { start = places[2 * i], end = places[2 * i + 1] }));
+    }
+    return out;
+}
+
+/// The tokens a generator gives back: kind, `+` or `-`, `start:end `, the token and
+/// the character 1 for each.
+pub own Writer fn encode(TokenStream code) {
+    unsafe {
+        mut out := own fmt::writerNew();
+        encodeInto(code, mut out);
+        return out;
+    }
+}
+
+void fn encodeInto(TokenStream code, mut Writer out) {
+    foreach (t in code.tokens) {
+        match (t.kind) {
+            Ident => { out.write("i"); }
+            Punct => { out.write("p"); }
+            Literal => { out.write("l"); }
+            Open => { out.write("("); }
+            Close => { out.write(")"); }
+        }
+        out.write(t.joint ? "+" : "-");
+        out.write(t.span.start);
+        out.write(":");
+        out.write(t.span.end);
+        out.write(" ");
+        out.write(t.text);
+        out.write("\x01");
+    }
+}
+
+const string HEX = "0123456789abcdef";
+
+/// `text` as a literal of Flint, with quotes.
+own String fn quoted(string text) {
+    mut out := own String::from("\"");
+    b := text.bytes();
+    mut usize start = 0;
+    for (mut usize i = 0; i < b.len; i++) {
+        c := b[i];
+        if (c >= 32 && c != b'"' && c != b'\\' && c != 127) { continue; }
+        out.append(text[start..<i]);
+        start = i + 1;
+        if (c == b'"') { out.append("\\\""); }
+        else if (c == b'\\') { out.append("\\\\"); }
+        else if (c == b'\n') { out.append("\\n"); }
+        else {
+            hi := (usize)(c / 16);
+            lo := (usize)(c % 16);
+            out.append("\\x");
+            out.append(HEX[hi..<hi + 1]);
+            out.append(HEX[lo..<lo + 1]);
+        }
+    }
+    out.append(text[start..<b.len]);
+    out.append("\"");
+    return out;
+}
+
+/// The value of what is between the quotes of a literal (the compiler has
+/// already checked its escapes).
+own String fn unquoted(string t) {
+    mut out := own String::new();
+    b := t.bytes();
+    mut usize start = 0;
+    mut usize i = 0;
+    while (i < b.len) {
+        if (b[i] != b'\\') { i++; continue; }
+        out.append(t[start..<i]);
+        e := b[i + 1];
+        i += 2;
+        if (e == b'n') { out.append("\n"); }
+        else if (e == b't') { out.append("\t"); }
+        else if (e == b'r') { out.append("\r"); }
+        else if (e == b'0') { out.append("\0"); }
+        else if (e == b'x') {
+            c := own ((char)(u8)hexValue(t[i..<i + 2])).toString();
+            out.append(c);
+            i += 2;
+        }
+        else { out.append(t[i - 1..<i]); }
+        start = i;
+    }
+    out.append(t[start..<b.len]);
+    return out;
+}
+
+u32 fn hexValue(string t) {
+    mut u32 n = 0;
+    foreach (c in t.bytes()) {
+        if (c == b'_') { continue; }
+        d := c <= b'9' ? c - b'0' : (c | 32) - b'a' + 10;
+        n = n * 16 + (u32)d;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------- errors
+
+/// A mistake in the code a generator was given, with its place (like `syn::Error`).
+pub struct Error {
+    String text;
+    Span at;
+}
+
+impl Error {
+    pub own Error fn new(Span span, string message) { return Error { text = own String::from(message), at = span }; }
+    pub string fn message(this) { return this.text.asStr(); }
+    pub Span fn span(this) { return this.at; }
+
+    /// The code `compileError("message");` at the place of the mistake: what a
+    /// generator returns to report it.
+    pub own TokenStream fn toCompileError(this) {
+        mut out := own TokenStream::new();
+        out.tokens.push(own token(Kind::Ident, "compileError", this.at));
+        out.tokens.push(own token(Kind::Open, "(", this.at));
+        l := own Literal::text(this.text);
+        out.tokens.push(own token(Kind::Literal, l.source, this.at));
+        out.tokens.push(own token(Kind::Close, ")", this.at));
+        out.tokens.push(own token(Kind::Punct, ";", this.at));
+        return out;
+    }
+}
+
+impl Printable for Error {
+    void fn write(this, mut Writer out) { out.write(this.text); }
+}
+
+// ---------------------------------------------------------------- parsing
+
+/// Reads tokens one after another (like `syn::parse::ParseStream`).
+pub struct Parser {
+    List<Token> tokens;
+    usize at;
+    /// For a mistake at the end.
+    Span last;
+}
+
+impl Parser {
+    pub own Parser fn new(TokenStream input) {
+        return Parser { tokens = own input.tokens.copy(), at = 0, last = input.span() };
+    }
+
+    pub bool fn atEnd(this) { return this.at >= this.tokens.len(); }
+
+    /// The next token as it is written, `""` at the end.
+    pub string fn peek(this) { return this.peekAt(0); }
+
+    /// The token `n` after the next one.
+    pub string fn peekAt(this, usize n) {
+        if (this.at + n >= this.tokens.len()) { return ""; }
+        return this.tokens[this.at + n].text.asStr();
+    }
+
+    /// Where the next token is.
+    pub Span fn span(this) {
+        if (this.atEnd()) { return this.last; }
+        return this.tokens[this.at].span;
+    }
+
+    /// An error at the next token.
+    pub own Error fn error(this, string message) { return Error::new(this.span(), message); }
+
+    /// Goes over the next token when it is `text`.
+    pub bool fn eat(mut this, string text) {
+        if (this.atEnd() || this.peek() != text) { return false; }
+        this.at++;
+        return true;
+    }
+
+    /// The next token must be `text`.
+    pub own Result<void, Error> fn expect(mut this, string text) {
+        if (this.eat(text)) { return Ok(); }
+        m := own string::format("expected `{0}`, found `{1}`", text, this.peek());
+        return Err(own this.error(m));
+    }
+
+    /// A name (or a keyword).
+    pub own Result<Ident, Error> fn ident(mut this) {
+        if (!this.atEnd() && this.tokens[this.at].kind == Kind::Ident) {
+            i := own Ident::new(this.peek(), this.span());
+            this.at++;
+            return Ok(own i);
+        }
+        m := own string::format("expected a name, found `{0}`", this.peek());
+        return Err(own this.error(m));
+    }
+
+    /// A number, a text, a character.
+    pub own Result<Literal, Error> fn literal(mut this) {
+        if (!this.atEnd() && this.tokens[this.at].kind == Kind::Literal) {
+            i := own Literal { source = own String::from(this.peek()), at = this.span() };
+            this.at++;
+            return Ok(own i);
+        }
+        m := own string::format("expected a literal, found `{0}`", this.peek());
+        return Err(own this.error(m));
+    }
+
+    /// What is in the brackets that open with the next token (`open`: `(`, `{` or `[`).
+    pub own Result<Parser, Error> fn group(mut this, string open) {
+        if (this.atEnd() || this.peek() != open) {
+            m := own string::format("expected `{0}`, found `{1}`", open, this.peek());
+            return Err(own this.error(m));
+        }
+        end := groupEnd(this.tokens, this.at);
+        inner := own part(this.tokens, this.at + 1, end);
+        last := this.tokens[end].span;
+        this.at = end + 1;
+        return Ok(Parser { tokens = own inner.tokens, at = 0, last = last });
+    }
+
+    /// Everything up to the token `stop` (which stays) or the end. Tokens in
+    /// brackets, also in `< >`, are gone over whole.
+    pub own TokenStream fn until(mut this, string stop) {
+        start := this.at;
+        mut usize angles = 0;
+        while (!this.atEnd()) {
+            if (angles == 0 && (this.peek() == stop || this.peek() == ">")) { break; }
+            if (this.peek() == "<") { angles++; }
+            else if (this.peek() == ">") { angles--; }
+            this.at = groupEnd(this.tokens, this.at) + 1;
+        }
+        return part(this.tokens, start, this.at);
+    }
+
+    /// Everything that is left.
+    pub own TokenStream fn rest(mut this) {
+        start := this.at;
+        this.at = this.tokens.len();
+        return part(this.tokens, start, this.at);
+    }
+
+    /// The attributes `#[...]` before an item or a field.
+    pub own Result<List<Attribute>, Error> fn attributes(mut this) {
+        mut out := own List<Attribute>::new();
+        while (this.peek() == "#") {
+            this.at++;
+            mut p := try this.group("[");
+            name := try p.ident();
+            mut args := own TokenStream::new();
+            if (p.peek() == "(") {
+                mut g := try p.group("(");
+                args = own g.rest();
+            }
+            if (!p.atEnd()) { return Err(own p.error("expected `]`")); }
+            out.push(own Attribute { name = own name, args = own args });
+        }
+        return Ok(own out);
+    }
+}
+
+/// An attribute: `#[serde(rename = "x")]` has the name `serde` and `rename = "x"` in `args`.
+pub struct Attribute {
+    pub Ident name;
+    pub TokenStream args;
+}
+
+/// One part of the arguments of an attribute: `skip`, `rename = "x"`, `bound(...)`.
+pub struct Meta {
+    pub Ident name;
+    /// The literal after `=`.
+    pub Option<Literal> value;
+    /// What is in parentheses after the name.
+    pub Option<TokenStream> args;
+}
+
+impl Meta {
+    /// The value, which must be a text: `rename = "x"`.
+    pub own Result<String, Error> fn text(this) {
+        match (this.value) {
+            Some(l) => {
+                match (l.textValue()) {
+                    Some(t) => { return Ok(own t); }
+                    None => { return Err(own Error::new(l.span(), "expected a text in quotes")); }
+                }
+            }
+            None => {}
+        }
+        m := own string::format("write a value: `{0} = \"...\"`", this.name);
+        return Err(own Error::new(this.name.span(), m));
+    }
+
+    /// There must be no value: `skip`.
+    pub own Result<void, Error> fn plain(this) {
+        if (this.value.isNone() && this.args.isNone()) { return Ok(); }
+        m := own string::format("`{0}` takes no value", this.name);
+        return Err(own Error::new(this.name.span(), m));
+    }
+}
+
+impl Attribute {
+    /// The arguments, which are separated by commas.
+    pub own Result<List<Meta>, Error> fn metas(this) {
+        mut out := own List<Meta>::new();
+        mut p := own Parser::new(this.args);
+        while (!p.atEnd()) {
+            mut m := own Meta { name = try p.ident(), value = None, args = None };
+            if (p.eat("=")) { m.value = own Some(try p.literal()); }
+            else if (p.peek() == "(") {
+                mut g := try p.group("(");
+                m.args = own Some(own g.rest());
+            }
+            out.push(own m);
+            if (!p.atEnd()) { try p.expect(","); }
+        }
+        return Ok(own out);
+    }
+}
+
+/// The type parameters of a struct or enum, with their `where`.
+pub struct Generics {
+    /// `T`, `usize N`: how each is declared.
+    List<TokenStream> decls;
+    List<Ident> names;
+    /// Which of them are types (and not numbers).
+    List<bool> isType;
+    /// The bounds of each: `Clone, Printable`.
+    List<TokenStream> bounds;
+}
+
+impl Generics {
+    pub bool fn isEmpty(this) { return this.names.len() == 0; }
+
+    /// `<T, usize N>`, to write after `impl`.
+    pub own TokenStream fn params(this) {
+        mut out := own TokenStream::new();
+        if (this.isEmpty()) { return out; }
+        for (mut usize i = 0; i < this.decls.len(); i++) {
+            if (i > 0) { out.add(Punct::new(",")); }
+            out.add(this.decls[i]);
+        }
+        return quote { < #(out) > };
+    }
+
+    /// `<T, N>`, to write after the name of the type.
+    pub own TokenStream fn args(this) {
+        mut out := own TokenStream::new();
+        if (this.isEmpty()) { return out; }
+        for (mut usize i = 0; i < this.names.len(); i++) {
+            if (i > 0) { out.add(Punct::new(",")); }
+            out.add(this.names[i]);
+        }
+        return quote { < #(out) > };
+    }
+
+    /// `where T : Clone`, to write before the `{` of the `impl`.
+    pub own TokenStream fn wheres(this) {
+        mut out := own TokenStream::new();
+        for (mut usize i = 0; i < this.names.len(); i++) {
+            if (!this.bounds[i].isEmpty()) {
+                out.add(quote { where #(this.names[i]) : #(this.bounds[i]) });
+            }
+        }
+        return out;
+    }
+
+    /// Gives every type parameter one more bound (`T : ... , ::shapes::Describe`),
+    /// as derived impls in Rust have.
+    pub void fn addBound(mut this, TokenStream bound) {
+        for (mut usize i = 0; i < this.names.len(); i++) {
+            if (!this.isType[i]) { continue; }
+            if (!this.bounds[i].isEmpty()) { this.bounds[i].add(Punct::new(",")); }
+            this.bounds[i].add(bound);
+        }
+    }
+}
+
+/// A field of a struct or of a variant with names.
+pub struct Field {
+    pub List<Attribute> attributes;
+    pub bool isPub;
+    /// As it is written: `List<i32>`, `'a mut Player`.
+    pub TokenStream ty;
+    pub Ident name;
+}
+
+pub struct StructDef {
+    pub List<Attribute> attributes;
+    pub Ident name;
+    pub Generics generics;
+    pub List<Field> fields;
+}
+
+/// The data of a variant.
+pub enum Fields {
+    /// `Empty`
+    Unit,
+    /// `Circle(f64)`: the types
+    Tuple(List<TokenStream>),
+    /// `Rect { f64 w, f64 h }`
+    Named(List<Field>),
+}
+
+pub struct Variant {
+    pub List<Attribute> attributes;
+    pub Ident name;
+    pub Fields fields;
+}
+
+pub struct EnumDef {
+    pub List<Attribute> attributes;
+    pub Ident name;
+    pub Generics generics;
+    pub List<Variant> variants;
+}
+
+/// What a `derive` can stand before (like `syn::DeriveInput`).
+pub enum Item {
+    Struct(StructDef),
+    Enum(EnumDef),
+}
+
+impl Item {
+    pub Ident fn name(this) {
+        match (this) {
+            Struct(s) => { return s.name; }
+            Enum(e) => { return e.name; }
+        }
+    }
+
+    pub Generics fn generics(this) {
+        match (this) {
+            Struct(s) => { return s.generics; }
+            Enum(e) => { return e.generics; }
+        }
+    }
+}
+
+/// Reads a struct; an enum is an error.
+pub own Result<StructDef, Error> fn parseStruct(TokenStream input) {
+    item := try parseItem(input);
+    match (own item) {
+        Struct(s) => { return Ok(own s); }
+        Enum(e) => { return Err(own Error::new(e.name.span(), "this `derive` is only for structs")); }
+    }
+}
+
+/// Reads an enum; a struct is an error.
+pub own Result<EnumDef, Error> fn parseEnum(TokenStream input) {
+    item := try parseItem(input);
+    match (own item) {
+        Enum(e) => { return Ok(own e); }
+        Struct(s) => { return Err(own Error::new(s.name.span(), "this `derive` is only for enums")); }
+    }
+}
+
+/// Reads the struct or enum that a generator was given.
+pub own Result<Item, Error> fn parseItem(TokenStream input) {
+    mut p := own Parser::new(input);
+    attributes := try p.attributes();
+    p.eat("pub");
+    p.eat("copy");
+    isEnum := p.peek() == "enum";
+    if (!isEnum && p.peek() != "struct") { return Err(own p.error("expected a struct or an enum")); }
+    p.at++;
+    name := try p.ident();
+    mut generics := own Generics {
+        decls = own List<TokenStream>::new(), names = own List<Ident>::new(), isType = own List<bool>::new(), bounds = own List<TokenStream>::new(),
+    };
+    if (p.eat("<")) {
+        while (!p.eat(">")) {
+            mut d := own Parser::new(p.until(","));
+            // The last one goes to the `>` of the list.
+            p.eat(",");
+            try param(mut d, mut generics);
+        }
+    }
+    if (p.eat(":")) { p.until("{"); }
+    while (p.eat("where")) {
+        t := try p.ident();
+        try p.expect(":");
+        mut b := own TokenStream::new();
+        while (!p.atEnd() && p.peek() != "where" && p.peek() != "{") {
+            b.tokens.push(own p.tokens[p.at].copy());
+            p.at++;
+        }
+        for (mut usize i = 0; i < generics.names.len(); i++) {
+            if (generics.names[i].asStr() == t.asStr()) { generics.bounds[i] = own b.copy(); }
+        }
+    }
+    mut body := try p.group("{");
+    if (isEnum) {
+        mut variants := own List<Variant>::new();
+        while (!body.atEnd()) {
+            attrs := try body.attributes();
+            vname := try body.ident();
+            mut fields := Fields::Unit;
+            if (body.peek() == "(") {
+                mut g := try body.group("(");
+                mut types := own List<TokenStream>::new();
+                while (!g.atEnd()) {
+                    types.push(own g.until(","));
+                    g.eat(",");
+                }
+                fields = own Fields::Tuple(own types);
+            } else if (body.peek() == "{") {
+                mut g := try body.group("{");
+                fields = own Fields::Named(try fieldList(mut g, ","));
+            } else if (body.eat("=")) {
+                body.until(",");
+            }
+            variants.push(own Variant { attributes = own attrs, name = own vname, fields = own fields });
+            if (!body.atEnd()) { try body.expect(","); }
+        }
+        return Ok(Item::Enum(EnumDef { attributes = own attributes, name = own name, generics = own generics, variants = own variants }));
+    }
+    fields := try fieldList(mut body, ";");
+    return Ok(Item::Struct(StructDef { attributes = own attributes, name = own name, generics = own generics, fields = own fields }));
+}
+
+/// One type parameter: `T`, `usize N`.
+own Result<void, Error> fn param(mut Parser d, mut Generics out) {
+    decl := own d.rest();
+    n := decl.tokens.len();
+    if (n == 0) { return Err(own d.error("expected a type parameter")); }
+    out.names.push(own Ident::new(decl.tokens[n - 1].text, decl.tokens[n - 1].span));
+    out.isType.push(n == 1);
+    out.bounds.push(own TokenStream::new());
+    out.decls.push(own decl);
+    return Ok();
+}
+
+/// Fields that end with `end`: `;` in a struct, `,` in a variant.
+own Result<List<Field>, Error> fn fieldList(mut Parser p, string end) {
+    mut out := own List<Field>::new();
+    while (!p.atEnd()) {
+        attributes := try p.attributes();
+        isPub := p.eat("pub");
+        mut decl := own Parser::new(p.until(end));
+        n := decl.tokens.len();
+        if (n < 2) { return Err(own decl.error("expected a field: its type and its name")); }
+        ty := own part(decl.tokens, 0, n - 1);
+        decl.at = n - 1;
+        name := try decl.ident();
+        out.push(own Field { attributes = own attributes, isPub = isPub, ty = own ty, name = own name });
+        p.eat(end);
+    }
+    return Ok(own out);
+}

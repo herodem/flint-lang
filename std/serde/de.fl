@@ -1,0 +1,1022 @@
+// std::serde::de – reading values: `Deserialize` for the types, `Deserializer` for the formats
+// (like Rust's `serde::de`).
+//
+// A type asks the format for what it needs (`deserializeStruct`) and gives it a `Visitor`:
+// a value with a method for everything the format may find there (`visitI64`, `visitStr`,
+// `visitMap`...). The format reads and calls the one that fits what it found; the visitor
+// makes the value or says that this is not what it expected. `#[derive(Deserialize)]`
+// writes all of it.
+//
+// The lifetime `'de` is the one of the text that is read: what is tied to it (`visitBorrowedStr`)
+// may stay in the value as a `string` without a copy, and then the value cannot live longer
+// than the text. A type that must not borrow is asked for with `where T : Deserialize, 'static`
+// (Rust's `DeserializeOwned`).
+
+use std::heap::{List, String, HashMap, HashSet, Box};
+use std::mem::MaybeUninit;
+use std::ptr;
+use std::hash::Hash;
+use std::mem;
+
+/// What a format found, for messages.
+pub enum Unexpected {
+    Bool(bool),
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Char(char),
+    Str(String),
+    Bytes,
+    Unit,
+    Option,
+    Seq,
+    Map,
+    Enum,
+    UnitVariant,
+    NewtypeVariant,
+    TupleVariant,
+    StructVariant,
+    Other(String),
+}
+
+impl Printable for Unexpected {
+    void fn write(this, mut Writer out) {
+        match (this) {
+            Bool(b) => { out.format("boolean `{0}`", b); }
+            Unsigned(n) => { out.format("integer `{0}`", n); }
+            Signed(n) => { out.format("integer `{0}`", n); }
+            Float(f) => { out.format("floating point `{0}`", f); }
+            Char(c) => { out.format("character `{0}`", c); }
+            Str(s) => {
+                string text = s;
+                b := text.bytes();
+                mut usize start = 0;
+                out.write("string \"");
+                for (mut usize i = 0; i < b.len; i++) {
+                    sign := b[i] == b'\n' ? "\\n" : b[i] == b'\r' ? "\\r" : b[i] == b'\t' ? "\\t" : b[i] == b'"' ? "\\\"" : b[i] == b'\\' ? "\\\\" : "";
+                    if (sign == "") { continue; }
+                    out.write(text[start..<i]);
+                    out.write(sign);
+                    start = i + 1;
+                }
+                out.write(text[start..<b.len]);
+                out.write("\"");
+            }
+            Bytes => { out.write("byte array"); }
+            Unit => { out.write("null"); }
+            Option => { out.write("Option value"); }
+            Seq => { out.write("sequence"); }
+            Map => { out.write("map"); }
+            Enum => { out.write("enum"); }
+            UnitVariant => { out.write("unit variant"); }
+            NewtypeVariant => { out.write("newtype variant"); }
+            TupleVariant => { out.write("tuple variant"); }
+            StructVariant => { out.write("struct variant"); }
+            Other(s) => { out.write(s); }
+        }
+    }
+}
+
+/// What a visitor expects, as a value that can be printed: for the errors of its own methods,
+/// `return Err(own A::Error::invalidLength(1, Expected { visitor = own this }));`.
+pub struct Expected<V> where V : Visitor { pub V visitor; }
+
+impl<V> Printable for Expected<V> where V : Visitor {
+    void fn write(this, mut Writer out) { this.visitor.expecting(mut out); }
+}
+
+/// An error of a format (when reading). Only `custom` must be written; the others say what
+/// is wrong with a value.
+pub trait Error {
+    /// An error with a message: `return Err(own D::Error::custom("..."));`.
+    own Self fn custom<T>(T message) where T : Printable;
+
+    /// Another kind of value than the visitor expects: `invalid type: string "x", expected i32`.
+    own Self fn invalidType<X>(Unexpected found, X expected) where X : Printable {
+        t := own string::format("invalid type: {0}, expected {1}", found, expected);
+        return Self::custom(t);
+    }
+    /// The right kind, but a wrong value: `invalid value: integer `300`, expected u8`.
+    own Self fn invalidValue<X>(Unexpected found, X expected) where X : Printable {
+        t := own string::format("invalid value: {0}, expected {1}", found, expected);
+        return Self::custom(t);
+    }
+    own Self fn invalidLength<X>(usize len, X expected) where X : Printable {
+        t := own string::format("invalid length {0}, expected {1}", len, expected);
+        return Self::custom(t);
+    }
+    own Self fn unknownVariant(string variant, string[] expected) {
+        t := own string::format("unknown variant `{0}`, {1}", variant, OneOf { names = &expected });
+        return Self::custom(t);
+    }
+    own Self fn unknownField(string field, string[] expected) {
+        t := own string::format("unknown field `{0}`, {1}", field, OneOf { names = &expected });
+        return Self::custom(t);
+    }
+    own Self fn missingField(string field) {
+        t := own string::format("missing field `{0}`", field);
+        return Self::custom(t);
+    }
+    own Self fn duplicateField(string field) {
+        t := own string::format("duplicate field `{0}`", field);
+        return Self::custom(t);
+    }
+}
+
+/// ``expected one of `a`, `b` ``.
+struct OneOf { &string[] names; }
+
+impl Printable for OneOf {
+    void fn write(this, mut Writer out) {
+        if (this.names.len == 0) { out.write("there are none"); return; }
+        out.write(this.names.len == 1 ? "expected " : "expected one of ");
+        for (mut usize i = 0; i < this.names.len; i++) {
+            if (i > 0) { out.write(", "); }
+            out.format("`{0}`", this.names[i]);
+        }
+    }
+}
+
+/// A type whose values can be read from every format.
+pub trait Deserialize {
+    own 'de Result<Self, D::Error> fn deserialize<D>(own 'de D deserializer) where D : Deserializer;
+}
+
+/// Reads a value with something known before (like Rust's `DeserializeSeed`): a value of the
+/// type that has this trait is given to the format, which calls `deserialize` on it.
+/// `Of<T>` is the one that reads any `T : Deserialize`.
+pub trait DeserializeSeed {
+    type Value;
+    own 'de Result<Value, D::Error> fn deserialize<D>(own this, own 'de D deserializer) where D : Deserializer;
+}
+
+/// The type `T` itself as a seed (what Rust does with `PhantomData<T>`).
+pub struct Of<T> { }
+
+impl<T> DeserializeSeed for Of<T> where T : Deserialize {
+    type Value = T;
+    own Result<T, D::Error> fn deserialize<D>(own this, own D deserializer) where D : Deserializer {
+        return T::deserialize(own deserializer);
+    }
+}
+
+/// A format that values are read from. Each method says what the type expects there; a format
+/// that describes itself (JSON) may look at what is really there and call another method of the
+/// visitor.
+pub trait Deserializer {
+    type Error : Error, 'static;
+
+    /// The format says what is there (only for formats that describe themselves).
+    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeBool<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeI8<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeI16<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeI32<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeI64<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeU8<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeU16<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeU32<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeU64<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeF32<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeF64<V>(own this, own V visitor) where V : Visitor;
+    /// Few formats have numbers of 128 bits; without this method they are an error.
+    own Result<V::Value, Error> fn deserializeI128<V>(own this, own V visitor) where V : Visitor { return Err(own Error::custom("i128 is not supported")); }
+    own Result<V::Value, Error> fn deserializeU128<V>(own this, own V visitor) where V : Visitor { return Err(own Error::custom("u128 is not supported")); }
+    own Result<V::Value, Error> fn deserializeChar<V>(own this, own V visitor) where V : Visitor;
+    /// Text; the visitor looks at it (`string`)...
+    own Result<V::Value, Error> fn deserializeStr<V>(own this, own V visitor) where V : Visitor;
+    /// ...or keeps it (`String`).
+    own Result<V::Value, Error> fn deserializeString<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeBytes<V>(own this, own V visitor) where V : Visitor;
+    /// `visitNone` or `visitSome`.
+    own Result<V::Value, Error> fn deserializeOption<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeUnit<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeSeq<V>(own this, own V visitor) where V : Visitor;
+    /// A tuple or an array.
+    own Result<V::Value, Error> fn deserializeTuple<V>(own this, usize len, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeMap<V>(own this, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeEnum<V>(own this, string name, string[] variants, own V visitor) where V : Visitor;
+    /// The name of a field or of a variant.
+    own Result<V::Value, Error> fn deserializeIdentifier<V>(own this, own V visitor) where V : Visitor;
+    /// A value that is not needed.
+    own Result<V::Value, Error> fn deserializeIgnoredAny<V>(own this, own V visitor) where V : Visitor;
+    /// Whether people read the format (JSON, XML) or only programs (see `Serializer`).
+    bool fn isHumanReadable(this) { return true; }
+}
+
+/// Makes a value from what the format found. Every method that is not written is an error
+/// `invalid type: ..., expected ...` with the text of `expecting`.
+pub trait Visitor {
+    /// What the visitor makes.
+    type Value;
+
+    /// Writes what the visitor expects: `an integer between 0 and 10`.
+    void fn expecting(this, mut Writer out);
+
+    own Result<Value, E> fn visitBool<E>(own this, bool v) where E : Error {
+        return Err(own E::invalidType(Unexpected::Bool(v), Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitI8<E>(own this, i8 v) where E : Error { return this.visitI64((i64)v); }
+    own Result<Value, E> fn visitI16<E>(own this, i16 v) where E : Error { return this.visitI64((i64)v); }
+    own Result<Value, E> fn visitI32<E>(own this, i32 v) where E : Error { return this.visitI64((i64)v); }
+    own Result<Value, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        return Err(own E::invalidType(Unexpected::Signed(v), Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitU8<E>(own this, u8 v) where E : Error { return this.visitU64((u64)v); }
+    own Result<Value, E> fn visitU16<E>(own this, u16 v) where E : Error { return this.visitU64((u64)v); }
+    own Result<Value, E> fn visitU32<E>(own this, u32 v) where E : Error { return this.visitU64((u64)v); }
+    own Result<Value, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        return Err(own E::invalidType(Unexpected::Unsigned(v), Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitF32<E>(own this, f32 v) where E : Error { return this.visitF64((f64)v); }
+    own Result<Value, E> fn visitF64<E>(own this, f64 v) where E : Error {
+        return Err(own E::invalidType(Unexpected::Float(v), Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitI128<E>(own this, i128 v) where E : Error {
+        t := own string::format("integer `{0}`", v);
+        return Err(own E::invalidType(Unexpected::Other(own t), Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitU128<E>(own this, u128 v) where E : Error {
+        t := own string::format("integer `{0}`", v);
+        return Err(own E::invalidType(Unexpected::Other(own t), Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitChar<E>(own this, char v) where E : Error {
+        t := own v.toString();
+        return this.visitStr(t);
+    }
+    /// Text that ends after the call: a `String` must be made to keep it.
+    own Result<Value, E> fn visitStr<E>(own this, string v) where E : Error {
+        return Err(own E::invalidType(Unexpected::Str(own String::from(v)), Expected { visitor = own this }));
+    }
+    /// Text that is a part of the input: it may stay in the value.
+    own 'de Result<Value, E> fn visitBorrowedStr<E>(own this, 'de string v) where E : Error { return this.visitStr(v); }
+    /// Text that the format made and gives away.
+    own Result<Value, E> fn visitString<E>(own this, own String v) where E : Error { return this.visitStr(v); }
+    own Result<Value, E> fn visitBytes<E>(own this, u8[] v) where E : Error {
+        return Err(own E::invalidType(Unexpected::Bytes, Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitNone<E>(own this) where E : Error {
+        return Err(own E::invalidType(Unexpected::Option, Expected { visitor = own this }));
+    }
+    own 'de Result<Value, D::Error> fn visitSome<D>(own this, own 'de D deserializer) where D : Deserializer {
+        return Err(own D::Error::invalidType(Unexpected::Option, Expected { visitor = own this }));
+    }
+    own Result<Value, E> fn visitUnit<E>(own this) where E : Error {
+        return Err(own E::invalidType(Unexpected::Unit, Expected { visitor = own this }));
+    }
+    own 'de Result<Value, A::Error> fn visitSeq<A>(own this, own 'de A seq) where A : SeqAccess {
+        return Err(own A::Error::invalidType(Unexpected::Seq, Expected { visitor = own this }));
+    }
+    own 'de Result<Value, A::Error> fn visitMap<A>(own this, own 'de A map) where A : MapAccess {
+        return Err(own A::Error::invalidType(Unexpected::Map, Expected { visitor = own this }));
+    }
+    own 'de Result<Value, A::Error> fn visitEnum<A>(own this, own 'de A data) where A : EnumAccess {
+        return Err(own A::Error::invalidType(Unexpected::Enum, Expected { visitor = own this }));
+    }
+}
+
+/// The values of a list, one by one.
+pub trait SeqAccess {
+    type Error : Error, 'static;
+    own Result<Option<T::Value>, Error> fn nextElementSeed<T>(mut this, own T seed) where T : DeserializeSeed;
+    /// The next value, or `None` at the end: `Option<i32> x = try seq.nextElement();`.
+    own Result<Option<T>, Error> fn nextElement<T>(mut this) where T : Deserialize { return this.nextElementSeed(own Of<T> { }); }
+    /// How many values are left, when the format knows it.
+    Option<usize> fn sizeHint(this) { return None; }
+}
+
+/// The keys and values of a map or a struct, one by one.
+pub trait MapAccess {
+    type Error : Error, 'static;
+    own Result<Option<K::Value>, Error> fn nextKeySeed<K>(mut this, own K seed) where K : DeserializeSeed;
+    /// The value of the last key.
+    own Result<V::Value, Error> fn nextValueSeed<V>(mut this, own V seed) where V : DeserializeSeed;
+    own Result<Option<K>, Error> fn nextKey<K>(mut this) where K : Deserialize { return this.nextKeySeed(own Of<K> { }); }
+    own Result<V, Error> fn nextValue<V>(mut this) where V : Deserialize { return this.nextValueSeed(own Of<V> { }); }
+    Option<usize> fn sizeHint(this) { return None; }
+}
+
+/// An enum: first its variant, then (through `VariantAccess`) the data of the variant.
+pub trait EnumAccess {
+    type Error : Error, 'static;
+    type Variant : VariantAccess<Error = Error>;
+    own Result<(V::Value, Variant), Error> fn variantSeed<V>(own this, own V seed) where V : DeserializeSeed;
+}
+
+pub trait VariantAccess {
+    type Error : Error, 'static;
+    /// `Empty`
+    own Result<void, Error> fn unitVariant(own this);
+    /// `Circle(2.5)`
+    own Result<T::Value, Error> fn newtypeVariantSeed<T>(own this, own T seed) where T : DeserializeSeed;
+    own Result<T, Error> fn newtypeVariant<T>(own this) where T : Deserialize { return this.newtypeVariantSeed(own Of<T> { }); }
+    /// `Line(1, 2)`
+    own Result<V::Value, Error> fn tupleVariant<V>(own this, usize len, own V visitor) where V : Visitor;
+    /// `Rect { w = 2.0, h = 3.0 }`
+    own Result<V::Value, Error> fn structVariant<V>(own this, string[] fields, own V visitor) where V : Visitor;
+}
+
+// ---------------------------------------------------------------- the types of the language and std
+
+struct BoolVisitor { }
+impl Visitor for BoolVisitor {
+    type Value = bool;
+    void fn expecting(this, mut Writer out) { out.write("a boolean"); }
+    own Result<bool, E> fn visitBool<E>(own this, bool v) where E : Error { return Ok(v); }
+}
+impl Deserialize for bool {
+    own Result<bool, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeBool(own BoolVisitor { }); }
+}
+
+struct I8Visitor { }
+impl Visitor for I8Visitor {
+    type Value = i8;
+    void fn expecting(this, mut Writer out) { out.write("i8"); }
+    own Result<i8, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < -128 || v > 127) { return Err(own E::invalidValue(Unexpected::Signed(v), "i8")); }
+        return Ok((i8)v);
+    }
+    own Result<i8, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 127) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "i8")); }
+        return Ok((i8)v);
+    }
+}
+impl Deserialize for i8 {
+    own Result<i8, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeI8(own I8Visitor { }); }
+}
+
+struct I16Visitor { }
+impl Visitor for I16Visitor {
+    type Value = i16;
+    void fn expecting(this, mut Writer out) { out.write("i16"); }
+    own Result<i16, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < -32768 || v > 32767) { return Err(own E::invalidValue(Unexpected::Signed(v), "i16")); }
+        return Ok((i16)v);
+    }
+    own Result<i16, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 32767) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "i16")); }
+        return Ok((i16)v);
+    }
+}
+impl Deserialize for i16 {
+    own Result<i16, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeI16(own I16Visitor { }); }
+}
+
+struct I32Visitor { }
+impl Visitor for I32Visitor {
+    type Value = i32;
+    void fn expecting(this, mut Writer out) { out.write("i32"); }
+    own Result<i32, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < -2147483648 || v > 2147483647) { return Err(own E::invalidValue(Unexpected::Signed(v), "i32")); }
+        return Ok((i32)v);
+    }
+    own Result<i32, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 2147483647) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "i32")); }
+        return Ok((i32)v);
+    }
+}
+impl Deserialize for i32 {
+    own Result<i32, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeI32(own I32Visitor { }); }
+}
+
+struct I64Visitor { }
+impl Visitor for I64Visitor {
+    type Value = i64;
+    void fn expecting(this, mut Writer out) { out.write("i64"); }
+    own Result<i64, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        return Ok((i64)v);
+    }
+    own Result<i64, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 9223372036854775807) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "i64")); }
+        return Ok((i64)v);
+    }
+}
+impl Deserialize for i64 {
+    own Result<i64, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeI64(own I64Visitor { }); }
+}
+
+struct IsizeVisitor { }
+impl Visitor for IsizeVisitor {
+    type Value = isize;
+    void fn expecting(this, mut Writer out) { out.write("isize"); }
+    own Result<isize, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        return Ok((isize)v);
+    }
+    own Result<isize, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 9223372036854775807) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "isize")); }
+        return Ok((isize)v);
+    }
+}
+impl Deserialize for isize {
+    own Result<isize, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeI64(own IsizeVisitor { }); }
+}
+
+struct U8Visitor { }
+impl Visitor for U8Visitor {
+    type Value = u8;
+    void fn expecting(this, mut Writer out) { out.write("u8"); }
+    own Result<u8, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < 0 || v > 255) { return Err(own E::invalidValue(Unexpected::Signed(v), "u8")); }
+        return Ok((u8)v);
+    }
+    own Result<u8, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 255) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "u8")); }
+        return Ok((u8)v);
+    }
+}
+impl Deserialize for u8 {
+    own Result<u8, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeU8(own U8Visitor { }); }
+}
+
+struct U16Visitor { }
+impl Visitor for U16Visitor {
+    type Value = u16;
+    void fn expecting(this, mut Writer out) { out.write("u16"); }
+    own Result<u16, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < 0 || v > 65535) { return Err(own E::invalidValue(Unexpected::Signed(v), "u16")); }
+        return Ok((u16)v);
+    }
+    own Result<u16, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 65535) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "u16")); }
+        return Ok((u16)v);
+    }
+}
+impl Deserialize for u16 {
+    own Result<u16, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeU16(own U16Visitor { }); }
+}
+
+struct U32Visitor { }
+impl Visitor for U32Visitor {
+    type Value = u32;
+    void fn expecting(this, mut Writer out) { out.write("u32"); }
+    own Result<u32, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < 0 || v > 4294967295) { return Err(own E::invalidValue(Unexpected::Signed(v), "u32")); }
+        return Ok((u32)v);
+    }
+    own Result<u32, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v > 4294967295) { return Err(own E::invalidValue(Unexpected::Unsigned(v), "u32")); }
+        return Ok((u32)v);
+    }
+}
+impl Deserialize for u32 {
+    own Result<u32, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeU32(own U32Visitor { }); }
+}
+
+struct U64Visitor { }
+impl Visitor for U64Visitor {
+    type Value = u64;
+    void fn expecting(this, mut Writer out) { out.write("u64"); }
+    own Result<u64, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < 0) { return Err(own E::invalidValue(Unexpected::Signed(v), "u64")); }
+        return Ok((u64)v);
+    }
+    own Result<u64, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        return Ok((u64)v);
+    }
+}
+impl Deserialize for u64 {
+    own Result<u64, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeU64(own U64Visitor { }); }
+}
+
+struct UsizeVisitor { }
+impl Visitor for UsizeVisitor {
+    type Value = usize;
+    void fn expecting(this, mut Writer out) { out.write("usize"); }
+    own Result<usize, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < 0) { return Err(own E::invalidValue(Unexpected::Signed(v), "usize")); }
+        return Ok((usize)v);
+    }
+    own Result<usize, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        return Ok((usize)v);
+    }
+}
+impl Deserialize for usize {
+    own Result<usize, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeU64(own UsizeVisitor { }); }
+}
+
+struct I128Visitor { }
+impl Visitor for I128Visitor {
+    type Value = i128;
+    void fn expecting(this, mut Writer out) { out.write("i128"); }
+    own Result<i128, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        return Ok((i128)v);
+    }
+    own Result<i128, E> fn visitU64<E>(own this, u64 v) where E : Error { return Ok((i128)v); }
+    own Result<i128, E> fn visitI128<E>(own this, i128 v) where E : Error { return Ok(v); }
+}
+impl Deserialize for i128 {
+    own Result<i128, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeI128(own I128Visitor { }); }
+}
+
+struct U128Visitor { }
+impl Visitor for U128Visitor {
+    type Value = u128;
+    void fn expecting(this, mut Writer out) { out.write("u128"); }
+    own Result<u128, E> fn visitI64<E>(own this, i64 v) where E : Error {
+        if (v < 0) { return Err(own E::invalidValue(Unexpected::Signed(v), "u128")); }
+        return Ok((u128)v);
+    }
+    own Result<u128, E> fn visitU64<E>(own this, u64 v) where E : Error { return Ok((u128)v); }
+    own Result<u128, E> fn visitU128<E>(own this, u128 v) where E : Error { return Ok(v); }
+}
+impl Deserialize for u128 {
+    own Result<u128, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeU128(own U128Visitor { }); }
+}
+
+struct F32Visitor { }
+impl Visitor for F32Visitor {
+    type Value = f32;
+    void fn expecting(this, mut Writer out) { out.write("f32"); }
+    own Result<f32, E> fn visitI64<E>(own this, i64 v) where E : Error { return Ok((f32)v); }
+    own Result<f32, E> fn visitU64<E>(own this, u64 v) where E : Error { return Ok((f32)v); }
+    own Result<f32, E> fn visitF64<E>(own this, f64 v) where E : Error { return Ok((f32)v); }
+}
+impl Deserialize for f32 {
+    own Result<f32, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeF32(own F32Visitor { }); }
+}
+
+struct F64Visitor { }
+impl Visitor for F64Visitor {
+    type Value = f64;
+    void fn expecting(this, mut Writer out) { out.write("f64"); }
+    own Result<f64, E> fn visitI64<E>(own this, i64 v) where E : Error { return Ok((f64)v); }
+    own Result<f64, E> fn visitU64<E>(own this, u64 v) where E : Error { return Ok((f64)v); }
+    own Result<f64, E> fn visitF64<E>(own this, f64 v) where E : Error { return Ok((f64)v); }
+}
+impl Deserialize for f64 {
+    own Result<f64, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeF64(own F64Visitor { }); }
+}
+
+/// The character of a text that has just one.
+Option<char> fn onlyChar(string text) {
+    b := text.bytes();
+    if (b.len == 0) { return None; }
+    mut code := (u32)b[0];
+    mut usize n = 1;
+    if (code >= 0xF0) { code = code & 7; n = 4; }
+    else if (code >= 0xE0) { code = code & 15; n = 3; }
+    else if (code >= 0xC0) { code = code & 31; n = 2; }
+    if (b.len != n) { return None; }
+    for (mut usize i = 1; i < n; i++) { code = code << 6 | (u32)(b[i] & 63); }
+    // The text is valid UTF-8, so this is the number of a character.
+    unsafe { return Some(*(*const char)&code); }
+}
+
+struct CharVisitor { }
+impl Visitor for CharVisitor {
+    type Value = char;
+    void fn expecting(this, mut Writer out) { out.write("a character"); }
+    own Result<char, E> fn visitChar<E>(own this, char v) where E : Error { return Ok(v); }
+    own Result<char, E> fn visitStr<E>(own this, string v) where E : Error {
+        match (onlyChar(v)) {
+            Some(c) => { return Ok(c); }
+            None => {}
+        }
+        return Err(own E::invalidValue(Unexpected::Str(own String::from(v)), "a character"));
+    }
+}
+impl Deserialize for char {
+    own Result<char, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeChar(own CharVisitor { }); }
+}
+
+struct StrVisitor { }
+impl Visitor for StrVisitor {
+    type Value = string;
+    void fn expecting(this, mut Writer out) { out.write("a borrowed string"); }
+    own Result<string, E> fn visitBorrowedStr<E>(own this, string v) where E : Error { return Ok(v); }
+}
+/// The text stays in the input and is not copied. Text that is not in the input as it is (in
+/// JSON one with escapes like `\n`) cannot be borrowed: then read a `String`.
+impl Deserialize for string {
+    own Result<string, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeStr(own StrVisitor { }); }
+}
+
+struct StringVisitor { }
+impl Visitor for StringVisitor {
+    type Value = String;
+    void fn expecting(this, mut Writer out) { out.write("a string"); }
+    own Result<String, E> fn visitStr<E>(own this, string v) where E : Error { return Ok(own String::from(v)); }
+    own Result<String, E> fn visitString<E>(own this, own String v) where E : Error { return Ok(own v); }
+}
+impl Deserialize for String {
+    own Result<String, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeString(own StringVisitor { }); }
+}
+
+struct OptionVisitor<T> { }
+impl<T> Visitor for OptionVisitor<T> where T : Deserialize {
+    type Value = Option<T>;
+    void fn expecting(this, mut Writer out) { out.write("option"); }
+    own Result<Option<T>, E> fn visitUnit<E>(own this) where E : Error { return Ok(None); }
+    own Result<Option<T>, E> fn visitNone<E>(own this) where E : Error { return Ok(None); }
+    own Result<Option<T>, D::Error> fn visitSome<D>(own this, own D deserializer) where D : Deserializer {
+        T v = try T::deserialize(own deserializer);
+        return Ok(Some(own v));
+    }
+}
+impl<T> Deserialize for Option<T> where T : Deserialize {
+    own Result<Option<T>, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeOption(own OptionVisitor<T> { }); }
+}
+
+impl<T> Deserialize for Box<T> where T : Deserialize {
+    own Result<Box<T>, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer {
+        T v = try T::deserialize(own deserializer);
+        return Ok(own Box::new(own v));
+    }
+}
+
+struct ListVisitor<T> { }
+impl<T> Visitor for ListVisitor<T> where T : Deserialize {
+    type Value = List<T>;
+    void fn expecting(this, mut Writer out) { out.write("a sequence"); }
+    own Result<List<T>, A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        mut List<T> items = own List::new();
+        while (true) {
+            Option<T> next = try seq.nextElement();
+            match (own next) {
+                Some(v) => { items.push(own v); }
+                None => { break; }
+            }
+        }
+        return Ok(own items);
+    }
+}
+impl<T> Deserialize for List<T> where T : Deserialize {
+    own Result<List<T>, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeSeq(own ListVisitor<T> { }); }
+}
+
+struct ArrayVisitor<T, usize N> { }
+impl<T, usize N> Visitor for ArrayVisitor<T, N> where T : Deserialize {
+    type Value = T[N];
+    void fn expecting(this, mut Writer out) { out.format("an array of length {0}", N); }
+    own Result<T[N], A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        mut List<T> items = own List::new();
+        while (items.len() < N) {
+            Option<T> next = try seq.nextElement();
+            match (own next) {
+                Some(v) => { items.push(own v); }
+                None => { return Err(own A::Error::invalidLength(items.len(), Expected { visitor = own this })); }
+            }
+        }
+        mut out := own MaybeUninit<T[N]>::uninit();
+        unsafe {
+            first := (*mut T)out.mutPtr();
+            while (items.len() > 0) {
+                at := items.len() - 1;
+                ptr::write(first + at, own items.pop().unwrap());
+            }
+            return Ok(own out.assumeInit());
+        }
+    }
+}
+impl<T, usize N> Deserialize for T[N] where T : Deserialize {
+    own Result<T[N], D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(N, own ArrayVisitor<T, N> { }); }
+}
+
+struct SetVisitor<T> { }
+impl<T> Visitor for SetVisitor<T> where T : Deserialize, Hash, Equatable {
+    type Value = HashSet<T>;
+    void fn expecting(this, mut Writer out) { out.write("a sequence"); }
+    own Result<HashSet<T>, A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        mut HashSet<T> items = own HashSet::new();
+        while (true) {
+            Option<T> next = try seq.nextElement();
+            match (own next) {
+                Some(v) => { items.insert(own v); }
+                None => { break; }
+            }
+        }
+        return Ok(own items);
+    }
+}
+impl<T> Deserialize for HashSet<T> where T : Deserialize, Hash, Equatable {
+    own Result<HashSet<T>, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeSeq(own SetVisitor<T> { }); }
+}
+
+struct MapVisitor<K, V> { }
+impl<K, V> Visitor for MapVisitor<K, V> where K : Deserialize, Hash, Equatable where V : Deserialize {
+    type Value = HashMap<K, V>;
+    void fn expecting(this, mut Writer out) { out.write("a map"); }
+    own Result<HashMap<K, V>, A::Error> fn visitMap<A>(own this, own A map) where A : MapAccess {
+        mut HashMap<K, V> items = own HashMap::new();
+        while (true) {
+            Option<K> next = try map.nextKey();
+            match (own next) {
+                Some(k) => {
+                    V v = try map.nextValue();
+                    items.insert(own k, own v);
+                }
+                None => { break; }
+            }
+        }
+        return Ok(own items);
+    }
+}
+impl<K, V> Deserialize for HashMap<K, V> where K : Deserialize, Hash, Equatable where V : Deserialize {
+    own Result<HashMap<K, V>, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeMap(own MapVisitor<K, V> { }); }
+}
+
+/// The next value of a tuple, or an error when the list is too short.
+own Result<T, A::Error> fn element<T, A>(mut A seq, usize index, string expected) where T : Deserialize where A : SeqAccess {
+    Option<T> next = try seq.nextElement();
+    match (own next) {
+        Some(v) => { return Ok(own v); }
+        None => { return Err(own A::Error::invalidLength(index, expected)); }
+    }
+}
+
+struct Tuple2Visitor<T, U> { }
+impl<T, U> Visitor for Tuple2Visitor<T, U> where T : Deserialize where U : Deserialize {
+    type Value = (T, U);
+    void fn expecting(this, mut Writer out) { out.write("a tuple of size 2"); }
+    own Result<(T, U), A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        T v0 = try element(mut seq, 0, "a tuple of size 2");
+        U v1 = try element(mut seq, 1, "a tuple of size 2");
+        return Ok((own v0, own v1));
+    }
+}
+impl<T, U> Deserialize for (T, U) where T : Deserialize where U : Deserialize {
+    own Result<(T, U), D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(2, own Tuple2Visitor<T, U> { }); }
+}
+
+struct Tuple3Visitor<T, U, V> { }
+impl<T, U, V> Visitor for Tuple3Visitor<T, U, V> where T : Deserialize where U : Deserialize where V : Deserialize {
+    type Value = (T, U, V);
+    void fn expecting(this, mut Writer out) { out.write("a tuple of size 3"); }
+    own Result<(T, U, V), A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        T v0 = try element(mut seq, 0, "a tuple of size 3");
+        U v1 = try element(mut seq, 1, "a tuple of size 3");
+        V v2 = try element(mut seq, 2, "a tuple of size 3");
+        return Ok((own v0, own v1, own v2));
+    }
+}
+impl<T, U, V> Deserialize for (T, U, V) where T : Deserialize where U : Deserialize where V : Deserialize {
+    own Result<(T, U, V), D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(3, own Tuple3Visitor<T, U, V> { }); }
+}
+
+struct Tuple4Visitor<T, U, V, W> { }
+impl<T, U, V, W> Visitor for Tuple4Visitor<T, U, V, W> where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize {
+    type Value = (T, U, V, W);
+    void fn expecting(this, mut Writer out) { out.write("a tuple of size 4"); }
+    own Result<(T, U, V, W), A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        T v0 = try element(mut seq, 0, "a tuple of size 4");
+        U v1 = try element(mut seq, 1, "a tuple of size 4");
+        V v2 = try element(mut seq, 2, "a tuple of size 4");
+        W v3 = try element(mut seq, 3, "a tuple of size 4");
+        return Ok((own v0, own v1, own v2, own v3));
+    }
+}
+impl<T, U, V, W> Deserialize for (T, U, V, W) where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize {
+    own Result<(T, U, V, W), D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(4, own Tuple4Visitor<T, U, V, W> { }); }
+}
+
+struct Tuple5Visitor<T, U, V, W, X> { }
+impl<T, U, V, W, X> Visitor for Tuple5Visitor<T, U, V, W, X> where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize {
+    type Value = (T, U, V, W, X);
+    void fn expecting(this, mut Writer out) { out.write("a tuple of size 5"); }
+    own Result<(T, U, V, W, X), A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        T v0 = try element(mut seq, 0, "a tuple of size 5");
+        U v1 = try element(mut seq, 1, "a tuple of size 5");
+        V v2 = try element(mut seq, 2, "a tuple of size 5");
+        W v3 = try element(mut seq, 3, "a tuple of size 5");
+        X v4 = try element(mut seq, 4, "a tuple of size 5");
+        return Ok((own v0, own v1, own v2, own v3, own v4));
+    }
+}
+impl<T, U, V, W, X> Deserialize for (T, U, V, W, X) where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize {
+    own Result<(T, U, V, W, X), D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(5, own Tuple5Visitor<T, U, V, W, X> { }); }
+}
+
+struct Tuple6Visitor<T, U, V, W, X, Y> { }
+impl<T, U, V, W, X, Y> Visitor for Tuple6Visitor<T, U, V, W, X, Y> where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize where Y : Deserialize {
+    type Value = (T, U, V, W, X, Y);
+    void fn expecting(this, mut Writer out) { out.write("a tuple of size 6"); }
+    own Result<(T, U, V, W, X, Y), A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        T v0 = try element(mut seq, 0, "a tuple of size 6");
+        U v1 = try element(mut seq, 1, "a tuple of size 6");
+        V v2 = try element(mut seq, 2, "a tuple of size 6");
+        W v3 = try element(mut seq, 3, "a tuple of size 6");
+        X v4 = try element(mut seq, 4, "a tuple of size 6");
+        Y v5 = try element(mut seq, 5, "a tuple of size 6");
+        return Ok((own v0, own v1, own v2, own v3, own v4, own v5));
+    }
+}
+impl<T, U, V, W, X, Y> Deserialize for (T, U, V, W, X, Y) where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize where Y : Deserialize {
+    own Result<(T, U, V, W, X, Y), D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(6, own Tuple6Visitor<T, U, V, W, X, Y> { }); }
+}
+
+struct Tuple7Visitor<T, U, V, W, X, Y, Z> { }
+impl<T, U, V, W, X, Y, Z> Visitor for Tuple7Visitor<T, U, V, W, X, Y, Z> where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize where Y : Deserialize where Z : Deserialize {
+    type Value = (T, U, V, W, X, Y, Z);
+    void fn expecting(this, mut Writer out) { out.write("a tuple of size 7"); }
+    own Result<(T, U, V, W, X, Y, Z), A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        T v0 = try element(mut seq, 0, "a tuple of size 7");
+        U v1 = try element(mut seq, 1, "a tuple of size 7");
+        V v2 = try element(mut seq, 2, "a tuple of size 7");
+        W v3 = try element(mut seq, 3, "a tuple of size 7");
+        X v4 = try element(mut seq, 4, "a tuple of size 7");
+        Y v5 = try element(mut seq, 5, "a tuple of size 7");
+        Z v6 = try element(mut seq, 6, "a tuple of size 7");
+        return Ok((own v0, own v1, own v2, own v3, own v4, own v5, own v6));
+    }
+}
+impl<T, U, V, W, X, Y, Z> Deserialize for (T, U, V, W, X, Y, Z) where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize where Y : Deserialize where Z : Deserialize {
+    own Result<(T, U, V, W, X, Y, Z), D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(7, own Tuple7Visitor<T, U, V, W, X, Y, Z> { }); }
+}
+
+struct Tuple8Visitor<T, U, V, W, X, Y, Z, S> { }
+impl<T, U, V, W, X, Y, Z, S> Visitor for Tuple8Visitor<T, U, V, W, X, Y, Z, S> where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize where Y : Deserialize where Z : Deserialize where S : Deserialize {
+    type Value = (T, U, V, W, X, Y, Z, S);
+    void fn expecting(this, mut Writer out) { out.write("a tuple of size 8"); }
+    own Result<(T, U, V, W, X, Y, Z, S), A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        T v0 = try element(mut seq, 0, "a tuple of size 8");
+        U v1 = try element(mut seq, 1, "a tuple of size 8");
+        V v2 = try element(mut seq, 2, "a tuple of size 8");
+        W v3 = try element(mut seq, 3, "a tuple of size 8");
+        X v4 = try element(mut seq, 4, "a tuple of size 8");
+        Y v5 = try element(mut seq, 5, "a tuple of size 8");
+        Z v6 = try element(mut seq, 6, "a tuple of size 8");
+        S v7 = try element(mut seq, 7, "a tuple of size 8");
+        return Ok((own v0, own v1, own v2, own v3, own v4, own v5, own v6, own v7));
+    }
+}
+impl<T, U, V, W, X, Y, Z, S> Deserialize for (T, U, V, W, X, Y, Z, S) where T : Deserialize where U : Deserialize where V : Deserialize where W : Deserialize where X : Deserialize where Y : Deserialize where Z : Deserialize where S : Deserialize {
+    own Result<(T, U, V, W, X, Y, Z, S), D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeTuple(8, own Tuple8Visitor<T, U, V, W, X, Y, Z, S> { }); }
+}
+
+/// A value that is read and forgotten (an unknown field).
+pub struct IgnoredAny { }
+
+impl Visitor for IgnoredAny {
+    type Value = IgnoredAny;
+    void fn expecting(this, mut Writer out) { out.write("anything at all"); }
+    own Result<IgnoredAny, E> fn visitBool<E>(own this, bool v) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, E> fn visitI64<E>(own this, i64 v) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, E> fn visitU64<E>(own this, u64 v) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, E> fn visitF64<E>(own this, f64 v) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, E> fn visitStr<E>(own this, string v) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, E> fn visitBytes<E>(own this, u8[] v) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, E> fn visitNone<E>(own this) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, E> fn visitUnit<E>(own this) where E : Error { return Ok(own this); }
+    own Result<IgnoredAny, D::Error> fn visitSome<D>(own this, own D deserializer) where D : Deserializer { return IgnoredAny::deserialize(own deserializer); }
+    own Result<IgnoredAny, A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess {
+        while (true) {
+            Option<IgnoredAny> next = try seq.nextElement();
+            if (next.isNone()) { break; }
+        }
+        return Ok(own this);
+    }
+    own Result<IgnoredAny, A::Error> fn visitMap<A>(own this, own A map) where A : MapAccess {
+        while (true) {
+            Option<IgnoredAny> next = try map.nextKey();
+            if (next.isNone()) { break; }
+            IgnoredAny v = try map.nextValue();
+        }
+        return Ok(own this);
+    }
+}
+impl Deserialize for IgnoredAny {
+    own Result<IgnoredAny, D::Error> fn deserialize<D>(own D deserializer) where D : Deserializer { return deserializer.deserializeIgnoredAny(own IgnoredAny { }); }
+}
+
+// ---------------------------------------------------------------- for `#[derive(Deserialize)]`
+
+/// The name of a field (or a variant) read as its number in `names`; a name that is not
+/// there is `names.len`.
+pub struct NameIndex { &string[] names; }
+
+impl NameIndex {
+    pub own NameIndex fn new(string[] names) { return NameIndex { names = &names }; }
+}
+
+impl Visitor for NameIndex {
+    type Value = usize;
+    void fn expecting(this, mut Writer out) { out.write("a name"); }
+    own Result<usize, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        return Ok(v < (u64)this.names.len ? (usize)v : this.names.len);
+    }
+    own Result<usize, E> fn visitStr<E>(own this, string v) where E : Error {
+        for (mut usize i = 0; i < this.names.len; i++) {
+            if (this.names[i] == v) { return Ok(i); }
+        }
+        return Ok(this.names.len);
+    }
+}
+impl DeserializeSeed for NameIndex {
+    type Value = usize;
+    own Result<usize, D::Error> fn deserialize<D>(own this, own D deserializer) where D : Deserializer { return deserializer.deserializeIdentifier(own this); }
+}
+
+/// Like `NameIndex`, for the variants of an enum: another name is an error.
+pub struct VariantIndex { &string[] names; }
+
+impl VariantIndex {
+    pub own VariantIndex fn new(string[] names) { return VariantIndex { names = &names }; }
+}
+
+impl Visitor for VariantIndex {
+    type Value = usize;
+    void fn expecting(this, mut Writer out) { out.write("variant identifier"); }
+    own Result<usize, E> fn visitU64<E>(own this, u64 v) where E : Error {
+        if (v < (u64)this.names.len) { return Ok((usize)v); }
+        return Err(own E::invalidValue(Unexpected::Unsigned(v), "variant index"));
+    }
+    own Result<usize, E> fn visitStr<E>(own this, string v) where E : Error {
+        for (mut usize i = 0; i < this.names.len; i++) {
+            if (this.names[i] == v) { return Ok(i); }
+        }
+        return Err(own E::unknownVariant(v, this.names));
+    }
+}
+impl DeserializeSeed for VariantIndex {
+    type Value = usize;
+    own Result<usize, D::Error> fn deserialize<D>(own this, own D deserializer) where D : Deserializer { return deserializer.deserializeIdentifier(own this); }
+}
+
+/// Reads the value of a field; one that is there twice (`seen`) is an error.
+pub own Result<Option<T>, A::Error> fn readField<T, A>(bool seen, string name, mut A map) where T : Deserialize where A : MapAccess {
+    if (seen) { return Err(own A::Error::duplicateField(name)); }
+    T v = try map.nextValue();
+    return Ok(Some(own v));
+}
+
+/// Skips the value of a field that the struct does not have.
+pub own Result<void, A::Error> fn skipValue<A>(mut A map) where A : MapAccess {
+    IgnoredAny v = try map.nextValue();
+    return Ok();
+}
+
+/// The value of a field after reading. A missing one is an error, only an `Option` is `None`.
+pub own Result<T, E> fn takeField<T, E>(mut Option<T> slot, string name) where T : Deserialize where E : Error {
+    match (mem::replace(mut slot, None)) {
+        Some(v) => { return Ok(own v); }
+        None => {}
+    }
+    match (T::deserialize(own Missing { })) {
+        Ok(v) => { return Ok(own v); }
+        Err(e) => { return Err(own E::missingField(name)); }
+    }
+}
+
+/// The value of a field with `#[serde(default)]`: a missing one is `T::default()`.
+pub own Result<T, E> fn takeOrDefault<T, E>(mut Option<T> slot) where T : Default where E : Error {
+    match (mem::replace(mut slot, None)) {
+        Some(v) => { return Ok(own v); }
+        None => { return Ok(own T::default()); }
+    }
+}
+
+/// The value of a field with `#[serde(default = "f")]`: a missing one is `f()`.
+pub own Result<T, E> fn takeOr<T, E, F>(mut Option<T> slot, F make) where E : Error where F : own T Fn() {
+    match (mem::replace(mut slot, None)) {
+        Some(v) => { return Ok(own v); }
+        None => { return Ok(own make()); }
+    }
+}
+
+/// The value of the field `index` in a format without names. A missing one is an error.
+pub own Result<T, E> fn takeElement<T, E>(mut Option<T> slot, usize index, string expected) where E : Error {
+    match (mem::replace(mut slot, None)) {
+        Some(v) => { return Ok(own v); }
+        None => { return Err(own E::invalidLength(index, expected)); }
+    }
+}
+
+/// Stands for a missing field: gives `None` to an `Option` and an error to all the others.
+struct Missing { }
+
+/// The error of `Missing`: `takeField` says it with the name of the field.
+struct NoValue { }
+
+impl Error for NoValue {
+    own Self fn custom<T>(T message) where T : Printable { return NoValue { }; }
+}
+
+impl Deserializer for Missing {
+    type Error = NoValue;
+    own Result<V::Value, NoValue> fn deserializeAny<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeBool<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeI8<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeI16<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeI32<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeI64<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeU8<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeU16<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeU32<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeU64<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeF32<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeF64<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeChar<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeStr<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeString<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeBytes<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeUnit<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeSeq<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeTuple<V>(own this, usize len, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeMap<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeEnum<V>(own this, string name, string[] variants, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeIdentifier<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeIgnoredAny<V>(own this, own V visitor) where V : Visitor { return Err(NoValue { }); }
+    own Result<V::Value, NoValue> fn deserializeOption<V>(own this, own V visitor) where V : Visitor { return visitor.visitNone(); }
+}

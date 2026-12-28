@@ -34,7 +34,7 @@ use unwind_native::{Cleanup, Unwind};
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-81";
+const CODEGEN_VERSION: &str = "flint-native-82";
 
 pub struct Options {
     /// Where the executable goes.
@@ -255,6 +255,11 @@ fn type_text(t: &Ty) -> String {
     }
 }
 
+/// `Shape::make` of a call `Shape::make(x)`, where `make` is a function, not a variant.
+fn enum_fn_path(ty: &Spanned<String>, targs: &[Spanned<TypeExpr>], name: &Spanned<String>, span: &Span) -> Spanned<Expr> {
+    (Expr::Path { ty: ty.clone(), targs: targs.to_vec(), name: name.clone() }, span.clone())
+}
+
 /// The text of a type in the form both `type_text` and the checker's text have: without
 /// spaces, every pointer and borrow as `*`.
 fn plain_text(text: &str) -> String {
@@ -275,7 +280,7 @@ pub fn fits_pattern(pattern: &str, text: &str, params: &[String], short: bool) -
         let mut out: Vec<String> = Vec::new();
         let mut word = false;
         for c in s.replace("::", "\u{1}").chars() {
-            let part = c.is_alphanumeric() || c == '_' || c == crate::types::TRAIT_MARK || c == '\u{1}' && !short;
+            let part = c.is_alphanumeric() || c == '_' || c == crate::types::TRAIT_MARK || c == crate::same_names::SAME_MARK || c == '\u{1}' && !short;
             match (part, word, out.last_mut()) {
                 (true, true, Some(w)) => w.push(c),
                 // (what stands before `::` is left out)
@@ -2689,7 +2694,10 @@ impl<'a> Gen<'a> {
             // `Shape::unit()` – a function of the enum.
             let VariantArgs::Tuple(a, _) = args else { return self.fail(span, "this function of an enum") };
             let name = format!("{}::{}", ty.0, variant.0);
-            let Some(sig) = self.ctx.fns.get(&name).cloned() else { return self.fail(span, "this call") };
+            let Some(sig) = self.ctx.fns.get(&name).cloned() else {
+                // With type parameters, of its own or of the enum.
+                return self.call(&enum_fn_path(ty, targs, variant, span), a, span, hint);
+            };
             let mut vals = Vec::new();
             for (a, (m, t)) in a.iter().zip(&sig.params) {
                 vals.push(self.arg(a, *m, t)?);
@@ -4498,7 +4506,7 @@ impl<'a> Gen<'a> {
         }
         let Some((k, env)) = self.method_target(&t, &m) else { return self.fail(&index.1, "this indexer") };
         // `impl<K, V, Q> Index<Q>`: `Q` from the key.
-        let (k, env) = self.method_args_env(k, env, std::slice::from_ref(index));
+        let (k, env) = self.method_args_env(k, env, std::slice::from_ref(index), None);
         let Some((fname, sig)) = self.resolve(&k, env) else { return self.fail(&index.1, "this indexer") };
         let Some((km, kt)) = sig.params.get(1).cloned() else { return self.fail(&index.1, "this indexer") };
         let key = self.arg(index, km, &kt)?;
@@ -5111,7 +5119,7 @@ impl<'a> Gen<'a> {
     }
 
     /// The function a call `callee(args)` calls: its name (or generic code) and type arguments.
-    fn call_target(&self, callee: &Spanned<Expr>, args: &[Spanned<Expr>]) -> Option<(String, Vec<(String, Ty)>)> {
+    fn call_target(&self, callee: &Spanned<Expr>, args: &[Spanned<Expr>], span: &Span) -> Option<(String, Vec<(String, Ty)>)> {
         let (key, mut env) = match &callee.0 {
             Expr::Var(n) if self.var(n).is_none() => (n.clone(), Vec::new()),
             Expr::GenericFn { name, targs } => {
@@ -5127,7 +5135,7 @@ impl<'a> Gen<'a> {
                     self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read })?
                 };
                 let (key, env) = self.method_target(&owner, &name.0)?;
-                return Some(self.method_args_env(key, env, args));
+                return Some(self.method_args_env(key, env, args, Some(span)));
             }
             _ => return None,
         };
@@ -5142,6 +5150,7 @@ impl<'a> Gen<'a> {
             }
         }
         bind_fn_bounds(self.ctx, &g.func.wheres, &g.params, &mut env);
+        self.known_types(span, &g.params, &mut env);
         if let Some((pi, pname)) = &pack {
             // `log(1, "a")`: the pack's types are those of the values after the fixed parameters.
             for (i, a) in args.iter().skip(*pi).enumerate() {
@@ -5153,13 +5162,23 @@ impl<'a> Gen<'a> {
     }
 
     /// The method `recv.method(...)` calls (or `Type::method(...)` with `path`).
-    fn method_target_of(&self, recv: &Spanned<Expr>, method: &Spanned<String>, path: bool, args: &[Spanned<Expr>]) -> Option<(String, Vec<(String, Ty)>)> {
+    fn method_target_of(&self, recv: &Spanned<Expr>, method: &Spanned<String>, path: bool, args: &[Spanned<Expr>], span: &Span) -> Option<(String, Vec<(String, Ty)>)> {
         let (key, env) = self.method_target_of_type(recv, method, path)?;
-        Some(self.method_args_env(key, env, args))
+        Some(self.method_args_env(key, env, args, Some(span)))
+    }
+
+    /// The type parameters that only the place of the result of a call tells
+    /// (`Option<i32> x = try seq.next();`), as the checker found them.
+    fn known_types(&self, call: &Span, params: &[String], env: &mut Vec<(String, Ty)>) {
+        for (n, t) in self.info.call_types.get(&(call.start, call.end)).into_iter().flatten() {
+            if params.contains(n) && !env.iter().any(|(m, _)| m == n) {
+                env.extend(self.ctx.ty_in(t, &self.env).map(|t| (n.clone(), t)));
+            }
+        }
     }
 
     /// The type parameters of a method of its own (`File::open<P>(P path)`), from the arguments.
-    fn method_args_env(&self, key: String, mut env: Vec<(String, Ty)>, args: &[Spanned<Expr>]) -> (String, Vec<(String, Ty)>) {
+    fn method_args_env(&self, key: String, mut env: Vec<(String, Ty)>, args: &[Spanned<Expr>], call: Option<&Span>) -> (String, Vec<(String, Ty)>) {
         if let Some(g) = self.ctx.gfns.get(&key) {
             if g.params.iter().any(|p| !env.iter().any(|(n, _)| n == p)) {
                 for (a, p) in args.iter().zip(&g.func.params).filter(|(_, p)| !p.pack) {
@@ -5168,6 +5187,9 @@ impl<'a> Gen<'a> {
                     }
                 }
                 bind_fn_bounds(self.ctx, &g.func.wheres, &g.params, &mut env);
+                if let Some(span) = call {
+                    self.known_types(span, &g.params, &mut env);
+                }
             }
             // A variadic method (`out.format("{0}", x)`): the types of the values of its pack.
             if let Some(p) = g.func.params.last().filter(|p| p.pack) {
@@ -5320,20 +5342,21 @@ impl<'a> Gen<'a> {
     /// The signature of the function a call expression calls.
     fn call_sig(&self, e: &Spanned<Expr>) -> Option<Sig> {
         let (key, env) = match &e.0 {
-            Expr::Call(callee, args) if self.call_target(callee, args).is_none() => return self.static_ty(callee).and_then(|t| self.ctx.sig_of(&t)),
-            Expr::Call(callee, args) => self.call_target(callee, args)?,
+            Expr::Call(callee, args) if self.call_target(callee, args, &e.1).is_none() => return self.static_ty(callee).and_then(|t| self.ctx.sig_of(&t)),
+            Expr::Call(callee, args) => self.call_target(callee, args, &e.1)?,
             Expr::MethodCall { recv, method, args, .. } if self.info.builtin_statics.contains_key(&(e.1.start, e.1.end)) => {
                 // `string::format(...)`: a function from an `impl` for a built-in type.
                 let Expr::Var(tn) = &recv.0 else { return None };
                 let callee = (Expr::Path { ty: (tn.clone(), recv.1.clone()), targs: Vec::new(), name: method.clone() }, recv.1.start..method.1.end);
-                self.call_target(&callee, args)?
+                self.call_target(&callee, args, &e.1)?
             }
-            Expr::MethodCall { method, .. } if self.info.trait_statics.contains_key(&(e.1.start, e.1.end)) => {
+            Expr::MethodCall { method, args, .. } if self.info.trait_statics.contains_key(&(e.1.start, e.1.end)) => {
                 // `T::make()`: the function of the type `T` is here.
                 let param = &self.info.trait_statics[&(e.1.start, e.1.end)];
-                self.method_target(&self.env.iter().find(|(n, _)| n == param)?.1, &method.0)?
+                let (key, env) = self.method_target(&self.env.iter().find(|(n, _)| n == param)?.1, &method.0)?;
+                self.method_args_env(key, env, args, Some(&e.1))
             }
-            Expr::MethodCall { recv, method, path, args } => match self.method_target_of(recv, method, *path, args) {
+            Expr::MethodCall { recv, method, path, args } => match self.method_target_of(recv, method, *path, args, &e.1) {
                 Some(t) => t,
                 None if !path => {
                     // A field holding a function.
@@ -5412,7 +5435,7 @@ impl<'a> Gen<'a> {
                     }
                     let (key, env) = self.method_target(&bt, m)?;
                     // `impl<K, V, Q> Index<Q>`: `Q` from the key.
-                    let (key, env) = self.method_args_env(key, env, std::slice::from_ref(index));
+                    let (key, env) = self.method_args_env(key, env, std::slice::from_ref(index), None);
                     self.peek_sig(&key, &env).map(|s| s.ret)
                 }
                 None => self.view_elem_ty(&self.static_ty(base)?),
@@ -5437,10 +5460,12 @@ impl<'a> Gen<'a> {
             }
             Expr::StructLit { name, .. } => Some(Ty::Struct(name.0.clone())),
             // `Color::parse(text)` – a function of the enum, not a variant.
-            Expr::Variant { ty, targs, variant, .. }
-                if targs.is_empty() && self.ctx.enums.get(&ty.0).is_some_and(|(d, ..)| d.variants.iter().all(|v| v.name.0 != variant.0)) =>
-            {
-                self.ctx.fns.get(&format!("{}::{}", ty.0, variant.0)).map(|s| s.ret.clone())
+            Expr::Variant { ty, targs, variant, args } if self.ctx.enums.get(&ty.0).is_some_and(|(d, ..)| d.variants.iter().all(|v| v.name.0 != variant.0)) => {
+                if let Some(s) = self.ctx.fns.get(&format!("{}::{}", ty.0, variant.0)) {
+                    return Some(s.ret.clone());
+                }
+                let VariantArgs::Tuple(a, _) = args else { return None };
+                self.static_ty(&(Expr::Call(Box::new(enum_fn_path(ty, targs, variant, &e.1)), a.clone()), e.1.clone()))
             }
             Expr::Variant { ty, targs, .. } if targs.is_empty() => self.named_ty(&ty.0),
             Expr::Variant { ty, targs, .. } => self.ty_of(&TypeExpr::Generic { name: ty.0.clone(), args: targs.clone(), mark: Mode::Read }),
@@ -5531,7 +5556,7 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        let target = self.call_target(callee, args).or_else(|| {
+        let target = self.call_target(callee, args, span).or_else(|| {
             // A generic function whose type arguments come only from the place
             // the result goes to: `*mut u8 p = ptr::nullMut();`.
             let (Expr::Var(n), Some(h)) = (&callee.0, hint.as_ref()) else { return None };
@@ -5622,6 +5647,7 @@ impl<'a> Gen<'a> {
             };
             // Any type: a struct, an instance of a generic one (`List<i32>`), a number, an array.
             let Some((key, env)) = self.method_target(&t, &method.0) else { return self.fail(span, "this function of a type parameter") };
+            let (key, env) = self.method_args_env(key, env, args, Some(span));
             let Some((fname, sig)) = self.resolve(&key, env) else { return self.fail(span, "this function of a type parameter") };
             let mut vals = Vec::new();
             for (a, (m, t)) in args.iter().zip(&sig.params) {
@@ -5732,7 +5758,7 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        let Some((key, env)) = self.method_target_of(recv, method, path, args) else {
+        let Some((key, env)) = self.method_target_of(recv, method, path, args, span) else {
             // `a.equals(b)` in generic code with a type that has the built-in one.
             if !path && args.len() == 1 && matches!(method.0.as_str(), "compare" | "equals") && !matches!(self.static_ty(recv), Some(Ty::Struct(_)) | None) {
                 return self.compare_call(recv, &method.0, &args[0], span);

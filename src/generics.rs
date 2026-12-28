@@ -58,6 +58,28 @@ pub(super) struct GenericStruct {
     pub scope: HashMap<String, GScope>,
     /// For every constant parameter: the field whose array length it is.
     pub const_fields: Vec<(usize, usize)>,
+    /// Parameters on which a method of the struct calls functions without `this`
+    /// (see `static_params`).
+    pub statics: HashSet<usize>,
+}
+
+/// The parameters of generic structs (by the name of the struct and the position) that
+/// have a trait with a function without `this` in an impl with methods: `T::make()` in a
+/// method of `struct Maker<T> { }` needs the type, though no field says it.
+pub(super) fn static_params(program: &Program) -> HashSet<(String, usize)> {
+    let mut traits: HashSet<&str> = program.traits.iter().filter(|t| t.methods.iter().any(|m| m.receiver.is_none())).map(|t| t.name.0.as_str()).collect();
+    // (`trait Shape : Default`)
+    while program.traits.iter().any(|t| t.supers.iter().any(|s| traits.contains(s.0.as_str())) && traits.insert(&t.name.0)) {}
+    let mut out = HashSet::new();
+    for imp in program.impls.iter().filter(|i| i.methods.iter().any(|m| m.receiver.is_some())) {
+        for (k, arg) in imp.target_args.iter().enumerate() {
+            let TypeExpr::Named { name, .. } = &arg.0 else { continue };
+            if imp.wheres.iter().any(|w| w.param.0 == *name && w.traits.iter().any(|t| traits.contains(t.0.as_str()))) {
+                out.insert((imp.target.0.clone(), k));
+            }
+        }
+    }
+    out
 }
 
 /// A trait an associated type must have, with the types in terms of the trait's
@@ -317,10 +339,6 @@ impl Checker {
                 // `void fn hash<H>(this, mut H state) where H : Hasher`: type parameters of the method (like Rust).
                 let mut own_scope = None;
                 if !m.func.generics.is_empty() {
-                    if m.has_body {
-                        self.err(span, "a method of a trait with type parameters of its own cannot have a default body (yet)")
-                            .help("write the body in every `impl`");
-                    }
                     let (gp, scope) = self.make_generic_params(&m.func.generics, &m.func.wheres, &[], "method");
                     method_generics.insert(name.clone(), gp);
                     own_scope = Some(scope);
@@ -401,11 +419,16 @@ impl Checker {
             let mut found = Vec::new();
             for w in &t.assoc_bounds {
                 for (k, (tr, tspan)) in w.traits.iter().enumerate() {
+                    // `type Error : Error, 'static;`: the type borrows nothing that may end.
+                    if tr == STATIC {
+                        found.push(AssocBound { name: w.param.0.clone(), tr: tr.clone(), args: Vec::new(), assoc: Vec::new() });
+                        continue;
+                    }
                     let Some(want) = self.traits.get(tr).map(|x| x.params.len()) else {
                         self.err(tspan, format!("cannot find trait `{tr}`"));
                         continue;
                     };
-                    if crate::types::fn_trait(tr).is_some() || tr == STATIC {
+                    if crate::types::fn_trait(tr).is_some() {
                         self.err(tspan, "an associated type cannot ask for this (yet)");
                         continue;
                     }
@@ -759,7 +782,7 @@ impl Checker {
         self.struct_ids.insert(name.clone(), id);
         self.struct_names.insert(id, name.clone());
         self.structs.insert(id, StructInfo { name: shown, fields: Vec::new() });
-        self.generic_structs.insert(name.clone(), GenericStruct { template: id, params, scope, const_fields: Vec::new() });
+        self.generic_structs.insert(name.clone(), GenericStruct { template: id, statics: (0..params.len()).filter(|k| self.static_params.contains(&(name.clone(), *k))).collect(), params, scope, const_fields: Vec::new() });
     }
 
     // ----- instances and substitution -----------------------------------------
@@ -1159,6 +1182,13 @@ impl Checker {
             let bounds = param_bounds(*p);
             let needs_enum = bounds.iter().any(|b| b == "std::core::Enum") && !implements(t, "std::core::Enum");
             let mut bad_assoc = true;
+            if bounds.iter().any(|b| b == STATIC) && bounds.iter().any(|b| crate::types::is_lending(b)) && carries_borrow(t) {
+                // Rust's `T : for<'de> Deserialize<'de>`: the value is made from something that ends.
+                self.err(span, format!("`{pname}` of {owner} must not borrow anything that may end (`'static`), but `{t}` may"))
+                    .help("use a type that owns all it holds (a `String` instead of a `string`)");
+                ok = false;
+                continue;
+            }
             for b in bounds {
                 if crate::types::fn_trait(&b).is_some() {
                     ok &= self.check_fn_bound(pname, *p, t, &b, env, &outer, span, owner);
@@ -1541,9 +1571,10 @@ impl Checker {
         } else if let Some(&sid) = self.struct_ids.get(target) {
             (sid, self.generic_structs.get(target).map(|g| (g.template, g.params.clone())), "struct")
         } else if let Some(&eid) = self.enum_ids.get(target) {
-            if target == "Option" {
-                self.err(tspan, "`Option` is built in and cannot get an `impl`")
-                    .help("it already has `or(default)`, `isSome()`, `isNone()`; it is printable and `==` works when `T` has them");
+            // `impl<T> MyTrait for Option<T>`: a trait like for any other type (as `Result`).
+            if target == "Option" && imp.trait_name.is_none() {
+                self.err(tspan, "`Option` is built in and cannot get methods of its own")
+                    .help("give it a trait instead: `impl<T> MyTrait for Option<T> { ... }`");
                 return None;
             }
             (crate::types::ENUM_KEY + eid, self.generic_enums.get(target).map(|g| (g.template, g.params.clone())), "enum")
@@ -2032,6 +2063,36 @@ impl Checker {
     }
 
     /// Checks that every `impl Trait for X` has exactly the trait's methods.
+    /// `type Error = E;` in an impl: `E` must have what the trait asks of it
+    /// (`type Error : Error;`), as generic code counts on it.
+    fn check_assoc_bounds(&mut self, imp: &ImplBlock, tr: &str, self_param: usize, info: &ImplInfo, env: &Env) {
+        for ((a, _), te) in &imp.assoc {
+            let Type::Param(p) = self.projected(self_param, tr, a) else { continue };
+            let bounds = param_bounds(p);
+            if bounds.is_empty() {
+                continue;
+            }
+            self.generic_scope.push(info.scope.clone());
+            let t = self.resolve_type(te, false, false).map(|t| t.base).unwrap_or(Type::Unknown);
+            self.generic_scope.pop();
+            if t == Type::Unknown {
+                continue;
+            }
+            for b in bounds {
+                if b == STATIC && (carries_borrow(t) || !implements(t, &b)) {
+                    self.err(&te.1, format!("`{t}` may borrow something that ends, but `trait {tr}` needs `type {a} : 'static`"))
+                        .help("a type that owns all it holds is needed here (a `String` instead of a `string`)");
+                } else if !implements(t, &b) {
+                    self.err(&te.1, format!("`{t}` does not have the trait `{b}`, which `trait {tr}` needs of its `type {a}`"))
+                        .help(format!("add `impl {b} for {t} {{ ... }}`"));
+                }
+            }
+            if let Some((of, name, have, want)) = self.wrong_assoc(p, t, env) {
+                self.err(&te.1, format!("`{name}` of `{t}` is `{have}`, but `trait {tr}` needs `type {a} : {of}<{name} = {want}>`"));
+            }
+        }
+    }
+
     pub(super) fn check_trait_impls(&mut self, program: &Program) {
         for (i, imp) in program.impls.iter().enumerate() {
             let Some((tr, trspan)) = &imp.trait_name else { continue };
@@ -2073,6 +2134,7 @@ impl Checker {
             for ((_, p), a) in tparams.iter().zip(&args) {
                 env.types.insert(*p, *a);
             }
+            self.check_assoc_bounds(imp, tr, self_param, &info, &env);
             // `Self::Output` in the trait is the one of this impl's arguments.
             if !tparams.is_empty() {
                 self.bound_args.insert((self_param, tr.clone()), tparams.iter().map(|(_, p)| Type::Param(*p)).collect());
@@ -2139,11 +2201,13 @@ impl Checker {
                         }
                         self.methods.insert(key.clone(), want.clone());
                         self.method_impl.insert(key.clone(), i);
-                        if !info.extra.is_empty() {
+                        if !info.extra.is_empty() || !tgen.is_empty() {
                             // Its parameters are found at each call, like in a method the impl writes.
                             let mut all = info.extra.clone();
                             all.extend(tgen.iter().cloned());
-                            self.method_generics.insert(key.clone(), (all, info.extra_scope.clone()));
+                            let mut scope = info.extra_scope.clone();
+                            scope.extend(Self::params_scope(&tgen));
+                            self.method_generics.insert(key.clone(), (all, scope));
                             if !info.extra_outer.is_empty() {
                                 self.method_outer.insert(key, info.extra_outer.clone());
                             }
@@ -2313,7 +2377,7 @@ impl Checker {
         if sig.ret.is_ref() && !ret.is_ref() {
             self.value_results.insert((span.start, span.end));
         }
-        if !carries_borrow(sig.ret.base) && carries_borrow(ret.base) {
+        if !super::shows_borrow(sig.ret.base) && carries_borrow(ret.base) {
             self.content_results.insert((span.start, span.end));
         }
         Some(MethodSig {
@@ -2464,11 +2528,11 @@ impl Checker {
     /// The parameters of a generic struct that the interpreter keeps after the
     /// fields of a value: `Enum` types, and numbers that are no length of a field.
     pub(super) fn kept_params(g: &GenericStruct) -> Vec<GP> {
-        let kept = |gp: &GP| match gp {
-            GP::Type(p) => param_bounds(*p).iter().any(|b| b == "std::core::Enum"),
+        let kept = |(k, gp): &(usize, GP)| match gp {
+            GP::Type(p) => g.statics.contains(k) || param_bounds(*p).iter().any(|b| b == "std::core::Enum"),
             GP::Const(c) => !g.const_fields.iter().any(|(c2, _)| c2 == c),
         };
-        g.params.iter().map(|(_, gp)| *gp).filter(kept).collect()
+        g.params.iter().map(|(_, gp)| *gp).enumerate().filter(kept).map(|x| x.1).collect()
     }
 
     /// What the interpreter keeps after the fields of a value of this struct.
@@ -2477,11 +2541,12 @@ impl Checker {
         let Some(g) = self.struct_names.get(&template).and_then(|n| self.generic_structs.get(n)).cloned() else { return Vec::new() };
         let kept = Self::kept_params(&g);
         let mut out = Vec::new();
-        for ((_, gp), arg) in g.params.iter().zip(&gargs) {
+        for (k, ((_, gp), arg)) in g.params.iter().zip(&gargs).enumerate() {
             if !kept.contains(gp) {
                 continue;
             }
             match arg {
+                GArg::Type(t) if g.statics.contains(&k) => out.push(self.rt_type_arg(*t)),
                 GArg::Type(t) => out.extend(self.rt_enum_arg(*t)),
                 GArg::Len(n) => out.push(match len_param(*n) {
                     Some(c) => ConstArg::Param(const_param(c).0),
@@ -2589,6 +2654,7 @@ impl Checker {
         let p = register_param(&format!("{}::{name}", param_name(base)));
         self.proj_ids.insert(key.clone(), p);
         self.projections.insert(p, key);
+        crate::types::set_projected_from(p, base, tr, name);
         self.bound_projection(p, &base, tr, name);
         p
     }
@@ -3021,7 +3087,28 @@ impl Checker {
                 }
             }
         }
+        out.extend(self.assoc_args(params, env));
         out.extend(Self::number_args(params, env));
+        out
+    }
+
+    /// `S::Error` in code generic over `S`: known at run time too when its traits have
+    /// functions without `this` (`S::Error::custom("...")`).
+    fn assoc_args(&mut self, params: &[(String, GP)], env: &Env) -> Vec<(String, ConstArg)> {
+        let mut out = Vec::new();
+        for (n, gp) in params {
+            let GP::Type(p) = gp else { continue };
+            let Some(t) = env.types.get(p).copied().filter(|t| *t != Type::Unknown) else { continue };
+            for tr in param_bounds(*p) {
+                for a in self.traits.get(&tr).map(|t| t.assoc.clone()).unwrap_or_default() {
+                    let Type::Param(q) = self.projected(*p, &tr, &a) else { continue };
+                    let statics = param_bounds(q).iter().any(|b| self.traits.get(b).is_some_and(|t| t.methods.iter().any(|(_, s)| s.receiver.is_none())));
+                    if let Some(t) = statics.then(|| self.assoc_type_for(t, &tr, &a, None)).flatten() {
+                        out.push((format!("{n}::{a}"), self.rt_type_arg(t)));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -3065,7 +3152,7 @@ impl Checker {
                         c.rt_id(n.clone());
                         n
                     }
-                    GArg::Len(n) => n.to_string(),
+                    len => len.to_string(),
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -3089,7 +3176,7 @@ impl Checker {
                 let (e, n) = crate::types::array_info(id);
                 let en = self.rt_full_name(e);
                 self.rt_id(en.clone());
-                format!("{en}[{n}]")
+                format!("{en}[{}]", GArg::Len(n))
             }
             Type::Tuple(id) => {
                 let parts: Vec<String> = tuple_elems(id).into_iter().map(|e| self.rt_full_name(e)).collect();
@@ -3210,7 +3297,7 @@ impl Checker {
         if g.ret.is_ref() && !ret.is_ref() {
             self.value_results.insert((span.start, span.end));
         }
-        if !carries_borrow(g.ret.base) && carries_borrow(ret.base) {
+        if !super::shows_borrow(g.ret.base) && carries_borrow(ret.base) {
             self.content_results.insert((span.start, span.end));
         }
         self.note_generic_call(&g.params, &env, span);
@@ -3450,6 +3537,14 @@ impl Checker {
 
     /// The values of constant (and `Enum`) parameters of a generic call, kept for the interpreter.
     pub(super) fn note_generic_call(&mut self, params: &[(String, GP)], env: &Env, span: &Span) {
+        let types = params
+            .iter()
+            .filter_map(|(n, gp)| match gp {
+                GP::Type(p) => Some((n.clone(), crate::types::type_expr_in_generics(*env.types.get(p)?, span)?.0)),
+                GP::Const(_) => None,
+            })
+            .collect();
+        self.call_types.insert((span.start, span.end), types);
         let consts = self.const_args(params, env);
         if !consts.is_empty() {
             self.generic_args.insert((span.start, span.end), consts);
@@ -3508,7 +3603,8 @@ impl Checker {
                     self.bind_fn_bounds(&g.params, &mut env, &vars, &outer);
                     if !literal_pass {
                         if let Some(e) = expected {
-                            self.unify(g.ret.base, e.base, &mut env, &vars);
+                            let e = self.tried(g.ret.base, e.base);
+                            self.unify(g.ret.base, e, &mut env, &vars);
                         }
                     }
                 }
@@ -3538,6 +3634,24 @@ impl Checker {
                     return None;
                 }
         Some(env)
+    }
+
+    /// The type a call of a function that returns `ret` must give: `T x = try f();`
+    /// expects `Result<T, ?>` of it, which is `Option<T>` when `f` returns an `Option`.
+    fn tried(&mut self, ret: Type, expected: Type) -> Type {
+        let (Some(_), Type::Result(id)) = (self.option_inner(ret), expected) else { return expected };
+        let (value, _) = crate::types::result_types(id);
+        let template = self.generic_enums["Option"].template;
+        self.instantiate_enum(template, vec![GArg::Type(value)]).map_or(expected, Type::Enum)
+    }
+
+    /// The names of type parameters in the code they belong to.
+    pub(super) fn params_scope(params: &[(String, GP)]) -> HashMap<String, GScope> {
+        let of = |gp: &GP| match gp {
+            GP::Type(p) => GScope::Type(Type::Param(*p)),
+            GP::Const(c) => GScope::Const(*c),
+        };
+        params.iter().map(|(n, gp)| (n.clone(), of(gp))).collect()
     }
 
     /// `connect(("localhost", 80))` with `impl ... for (string, u16)`: number literals
@@ -3679,8 +3793,49 @@ impl Checker {
         };
         let g = GenericFn { params: info.params.clone(), scope: info.scope.clone(), sig: sig.params, ret: sig.ret };
         let explicit = if targs.is_empty() { None } else { Some(targs) };
+        self.static_call_of(template, g, explicit, ty, name, args, span, expected)
+    }
+
+    /// The call of a function `name` of the generic type `ty` (a struct or an
+    /// enum, by its key in the methods); `g` has the parameters of the type.
+    #[allow(clippy::too_many_arguments)]
+    fn static_call_of(
+        &mut self,
+        owner: usize,
+        g: GenericFn,
+        explicit: Option<&[Spanned<TypeExpr>]>,
+        ty: &Spanned<String>,
+        name: &Spanned<String>,
+        args: &[Spanned<Expr>],
+        span: &Span,
+        expected: Option<Ty>,
+    ) -> (Ty, Vec<Origin>) {
         let what = format!("`{}::{}`", ty.0, name.0);
+        // `List<i32>::read(mut d)` of `own Self fn read<D>(mut D d)`: a function with
+        // type parameters of its own, besides those of the type.
+        let own_gp = self.method_generics.get(&(owner, name.0.clone())).cloned();
         let key = format!("{}::{}", ty.0, name.0);
+        if let (Some((gp, scope)), false) = (own_gp, self.fn_packs.contains_key(&key)) {
+            let Some(targs) = explicit else {
+                let params = g.params.iter().cloned().chain(gp).collect();
+                let g = GenericFn { params, scope, sig: g.sig, ret: g.ret };
+                return self.generic_call(&g, None, args, span, expected, what, key);
+            };
+            let Some(gargs) = self.resolve_gargs(&g.params, targs, span, &what, false) else {
+                self.check_args_read(args);
+                return unknown();
+            };
+            let env = Self::env_of(&g.params, &gargs);
+            let sig = g.sig.iter().map(|t| self.subst_ty(*t, &env)).collect();
+            let ret = self.subst_ty(g.ret, &env);
+            self.outer_env = Some(env.clone());
+            let out = self.generic_call(&GenericFn { params: gp, scope, sig, ret }, None, args, span, expected, what, key);
+            let outer = self.const_args(&g.params, &env);
+            if !outer.is_empty() {
+                self.generic_args.entry((span.start, span.end)).or_default().extend(outer);
+            }
+            return out;
+        }
         self.generic_call(&g, explicit, args, span, expected, what, key)
     }
 
@@ -4014,6 +4169,10 @@ impl Checker {
                 self.err(&a.1, format!("`{}` has no type parameters", ty.0))
                     .help(format!("write `{}::{}(...)`", ty.0, name.0));
             }
+            if let Some((gp, scope)) = self.method_generics.get(&key).cloned() {
+                let g = GenericFn { params: gp, scope, sig: sig.params, ret: sig.ret };
+                return self.generic_call(&g, None, args, span, expected, what, fkey);
+            }
             let ft = Ty::value(intern_fn(sig.params, sig.ret));
             self.const_call(Some(&fkey), span, &what);
             self.set_call_effects(Some(fkey));
@@ -4029,6 +4188,6 @@ impl Checker {
         };
         let g = GenericFn { params: info.params.clone(), scope: info.scope.clone(), sig: sig.params, ret: sig.ret };
         let explicit = if targs.is_empty() { None } else { Some(targs) };
-        self.generic_call(&g, explicit, args, span, expected, what, fkey)
+        self.static_call_of(key.0, g, explicit, ty, name, args, span, expected)
     }
 }

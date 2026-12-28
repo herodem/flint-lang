@@ -1,0 +1,330 @@
+// std::serde::ser – writing values: `Serialize` for the types, `Serializer` for the formats
+// (like Rust's `serde::ser`).
+//
+// A type describes itself through the methods of a `Serializer` and does not know the
+// format; a format says what each of the methods writes and does not know the types.
+// `#[derive(Serialize)]` writes the `impl` of a struct or an enum:
+//
+//     impl Serialize for Player {
+//         own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+//             mut s := try serializer.serializeStruct("Player", 2);
+//             try s.serializeField("name", this.name);
+//             try s.serializeField("age", this.age);
+//             return s.end();
+//         }
+//     }
+
+use std::heap::{List, String, HashMap, HashSet, Box};
+use std::hash::Hash;
+
+/// An error of a format (when writing).
+pub trait Error {
+    /// An error with a message, for a type that cannot write its value:
+    /// `return Err(own S::Error::custom("..."));`.
+    own Self fn custom<T>(T message) where T : Printable;
+}
+
+/// A type whose values can be written in every format.
+pub trait Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer;
+}
+
+/// A format that values are written in. `Ok` is what writing gives: nothing (`void`) for a
+/// format that adds text somewhere, a value for one that builds values.
+pub trait Serializer {
+    type Ok;
+    type Error : Error;
+    type SerializeSeq : SerializeSeq<Ok = Ok, Error = Error>;
+    type SerializeTuple : SerializeTuple<Ok = Ok, Error = Error>;
+    type SerializeTupleVariant : SerializeTupleVariant<Ok = Ok, Error = Error>;
+    type SerializeMap : SerializeMap<Ok = Ok, Error = Error>;
+    type SerializeStruct : SerializeStruct<Ok = Ok, Error = Error>;
+    type SerializeStructVariant : SerializeStructVariant<Ok = Ok, Error = Error>;
+
+    own Result<Ok, Error> fn serializeBool(own this, bool v);
+    own Result<Ok, Error> fn serializeI8(own this, i8 v);
+    own Result<Ok, Error> fn serializeI16(own this, i16 v);
+    own Result<Ok, Error> fn serializeI32(own this, i32 v);
+    own Result<Ok, Error> fn serializeI64(own this, i64 v);
+    own Result<Ok, Error> fn serializeU8(own this, u8 v);
+    own Result<Ok, Error> fn serializeU16(own this, u16 v);
+    own Result<Ok, Error> fn serializeU32(own this, u32 v);
+    own Result<Ok, Error> fn serializeU64(own this, u64 v);
+    own Result<Ok, Error> fn serializeF32(own this, f32 v);
+    own Result<Ok, Error> fn serializeF64(own this, f64 v);
+    /// Few formats have numbers of 128 bits; without this method they are an error.
+    own Result<Ok, Error> fn serializeI128(own this, i128 v) { return Err(own Error::custom("i128 is not supported")); }
+    own Result<Ok, Error> fn serializeU128(own this, u128 v) { return Err(own Error::custom("u128 is not supported")); }
+    own Result<Ok, Error> fn serializeChar(own this, char v);
+    own Result<Ok, Error> fn serializeStr(own this, string v);
+    own Result<Ok, Error> fn serializeBytes(own this, u8[] v);
+    /// `None` and `Some(value)` of an `Option`.
+    own Result<Ok, Error> fn serializeNone(own this);
+    own Result<Ok, Error> fn serializeSome<T>(own this, T value) where T : Serialize;
+    /// Nothing (`null` in JSON).
+    own Result<Ok, Error> fn serializeUnit(own this);
+    /// A variant of an enum without data: `Empty`.
+    own Result<Ok, Error> fn serializeUnitVariant(own this, string name, u32 index, string variant);
+    /// A variant with one value: `Circle(2.5)`.
+    own Result<Ok, Error> fn serializeNewtypeVariant<T>(own this, string name, u32 index, string variant, T value) where T : Serialize;
+    /// A list; `len` when it is known before.
+    own Result<SerializeSeq, Error> fn serializeSeq(own this, Option<usize> len);
+    /// A tuple or an array: the number of its values is a part of the type.
+    own Result<SerializeTuple, Error> fn serializeTuple(own this, usize len);
+    /// A variant with several values: `Line(1, 2)`.
+    own Result<SerializeTupleVariant, Error> fn serializeTupleVariant(own this, string name, u32 index, string variant, usize len);
+    /// Keys with values, known only at run time (`HashMap`).
+    own Result<SerializeMap, Error> fn serializeMap(own this, Option<usize> len);
+    own Result<SerializeStruct, Error> fn serializeStruct(own this, string name, usize len);
+    /// A variant with named values: `Rect { w = 2.0, h = 3.0 }`.
+    own Result<SerializeStructVariant, Error> fn serializeStructVariant(own this, string name, u32 index, string variant, usize len);
+    /// Whether people read the format (JSON, XML) or only programs: some types write
+    /// themselves in two ways (a time as text or as a number).
+    bool fn isHumanReadable(this) { return true; }
+}
+
+/// What `serializeSeq` gives: takes the values one by one, then `end`.
+pub trait SerializeSeq {
+    type Ok;
+    type Error : Error;
+    own Result<void, Error> fn serializeElement<T>(mut this, T value) where T : Serialize;
+    own Result<Ok, Error> fn end(own this);
+}
+
+pub trait SerializeTuple {
+    type Ok;
+    type Error : Error;
+    own Result<void, Error> fn serializeElement<T>(mut this, T value) where T : Serialize;
+    own Result<Ok, Error> fn end(own this);
+}
+
+pub trait SerializeTupleVariant {
+    type Ok;
+    type Error : Error;
+    own Result<void, Error> fn serializeField<T>(mut this, T value) where T : Serialize;
+    own Result<Ok, Error> fn end(own this);
+}
+
+pub trait SerializeMap {
+    type Ok;
+    type Error : Error;
+    own Result<void, Error> fn serializeKey<T>(mut this, T key) where T : Serialize;
+    /// The value of the last key.
+    own Result<void, Error> fn serializeValue<T>(mut this, T value) where T : Serialize;
+    own Result<void, Error> fn serializeEntry<K, V>(mut this, K key, V value) where K : Serialize where V : Serialize {
+        try this.serializeKey(key);
+        return this.serializeValue(value);
+    }
+    own Result<Ok, Error> fn end(own this);
+}
+
+pub trait SerializeStruct {
+    type Ok;
+    type Error : Error;
+    own Result<void, Error> fn serializeField<T>(mut this, string key, T value) where T : Serialize;
+    /// A field left out by the type (`#[serde(skip)]`), for formats that must know.
+    own Result<void, Error> fn skipField(mut this, string key) { return Ok(); }
+    own Result<Ok, Error> fn end(own this);
+}
+
+pub trait SerializeStructVariant {
+    type Ok;
+    type Error : Error;
+    own Result<void, Error> fn serializeField<T>(mut this, string key, T value) where T : Serialize;
+    own Result<void, Error> fn skipField(mut this, string key) { return Ok(); }
+    own Result<Ok, Error> fn end(own this);
+}
+
+// ---------------------------------------------------------------- the types of the language and std
+
+impl Serialize for bool {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeBool(this); }
+}
+impl Serialize for i8 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeI8(this); }
+}
+impl Serialize for i16 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeI16(this); }
+}
+impl Serialize for i32 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeI32(this); }
+}
+impl Serialize for i64 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeI64(this); }
+}
+impl Serialize for u8 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeU8(this); }
+}
+impl Serialize for u16 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeU16(this); }
+}
+impl Serialize for u32 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeU32(this); }
+}
+impl Serialize for u64 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeU64(this); }
+}
+impl Serialize for f32 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeF32(this); }
+}
+impl Serialize for f64 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeF64(this); }
+}
+impl Serialize for i128 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeI128(this); }
+}
+impl Serialize for u128 {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeU128(this); }
+}
+impl Serialize for char {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeChar(this); }
+}
+impl Serialize for string {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeStr(this); }
+}
+impl Serialize for isize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeI64((i64)this); }
+}
+impl Serialize for usize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeU64((u64)this); }
+}
+impl Serialize for String {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return serializer.serializeStr(this.asStr()); }
+}
+
+impl<T> Serialize for Option<T> where T : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        match (this) {
+            Some(v) => { return serializer.serializeSome(v); }
+            None => { return serializer.serializeNone(); }
+        }
+    }
+}
+
+impl<T> Serialize for Box<T> where T : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer { return (*this).serialize(own serializer); }
+}
+
+impl<T> Serialize for T[] where T : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut seq := try serializer.serializeSeq(Some(this.len));
+        foreach (v in this) { try seq.serializeElement(v); }
+        return seq.end();
+    }
+}
+
+impl<T, usize N> Serialize for T[N] where T : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut seq := try serializer.serializeTuple(N);
+        foreach (v in this) { try seq.serializeElement(v); }
+        return seq.end();
+    }
+}
+
+impl<T> Serialize for List<T> where T : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut seq := try serializer.serializeSeq(Some(this.len()));
+        foreach (v in this) { try seq.serializeElement(v); }
+        return seq.end();
+    }
+}
+
+impl<T> Serialize for HashSet<T> where T : Serialize, Hash, Equatable {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut seq := try serializer.serializeSeq(Some(this.len()));
+        foreach (v in this) { try seq.serializeElement(v); }
+        return seq.end();
+    }
+}
+
+impl<K, V> Serialize for HashMap<K, V> where K : Serialize, Hash, Equatable where V : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut map := try serializer.serializeMap(Some(this.len()));
+        foreach (e in this) { try map.serializeEntry(e.key(), e.value); }
+        return map.end();
+    }
+}
+
+impl<A, B> Serialize for (A, B) where A : Serialize where B : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut t := try serializer.serializeTuple(2);
+        try t.serializeElement(this.0);
+        try t.serializeElement(this.1);
+        return t.end();
+    }
+}
+
+impl<A, B, C> Serialize for (A, B, C) where A : Serialize where B : Serialize where C : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut t := try serializer.serializeTuple(3);
+        try t.serializeElement(this.0);
+        try t.serializeElement(this.1);
+        try t.serializeElement(this.2);
+        return t.end();
+    }
+}
+
+impl<A, B, C, D> Serialize for (A, B, C, D) where A : Serialize where B : Serialize where C : Serialize where D : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut t := try serializer.serializeTuple(4);
+        try t.serializeElement(this.0);
+        try t.serializeElement(this.1);
+        try t.serializeElement(this.2);
+        try t.serializeElement(this.3);
+        return t.end();
+    }
+}
+
+impl<A, B, C, D, E> Serialize for (A, B, C, D, E) where A : Serialize where B : Serialize where C : Serialize where D : Serialize where E : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut t := try serializer.serializeTuple(5);
+        try t.serializeElement(this.0);
+        try t.serializeElement(this.1);
+        try t.serializeElement(this.2);
+        try t.serializeElement(this.3);
+        try t.serializeElement(this.4);
+        return t.end();
+    }
+}
+
+impl<A, B, C, D, E, F> Serialize for (A, B, C, D, E, F) where A : Serialize where B : Serialize where C : Serialize where D : Serialize where E : Serialize where F : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut t := try serializer.serializeTuple(6);
+        try t.serializeElement(this.0);
+        try t.serializeElement(this.1);
+        try t.serializeElement(this.2);
+        try t.serializeElement(this.3);
+        try t.serializeElement(this.4);
+        try t.serializeElement(this.5);
+        return t.end();
+    }
+}
+
+impl<A, B, C, D, E, F, G> Serialize for (A, B, C, D, E, F, G) where A : Serialize where B : Serialize where C : Serialize where D : Serialize where E : Serialize where F : Serialize where G : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut t := try serializer.serializeTuple(7);
+        try t.serializeElement(this.0);
+        try t.serializeElement(this.1);
+        try t.serializeElement(this.2);
+        try t.serializeElement(this.3);
+        try t.serializeElement(this.4);
+        try t.serializeElement(this.5);
+        try t.serializeElement(this.6);
+        return t.end();
+    }
+}
+
+impl<A, B, C, D, E, F, G, H> Serialize for (A, B, C, D, E, F, G, H) where A : Serialize where B : Serialize where C : Serialize where D : Serialize where E : Serialize where F : Serialize where G : Serialize where H : Serialize {
+    own Result<S::Ok, S::Error> fn serialize<S>(this, own S serializer) where S : Serializer {
+        mut t := try serializer.serializeTuple(8);
+        try t.serializeElement(this.0);
+        try t.serializeElement(this.1);
+        try t.serializeElement(this.2);
+        try t.serializeElement(this.3);
+        try t.serializeElement(this.4);
+        try t.serializeElement(this.5);
+        try t.serializeElement(this.6);
+        try t.serializeElement(this.7);
+        return t.end();
+    }
+}
