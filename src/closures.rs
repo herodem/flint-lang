@@ -285,7 +285,7 @@ impl Checker {
             .map(|(id, _)| {
                 let v = &self.vars[*id];
                 let lends = v.global.is_none() && (v.ty.is_ref() || carries_borrow(v.ty.base));
-                (Var { name: v.name.clone(), decl: v.decl.clone(), from_param: lends, param_bits: CLOSURE_BIT, ..*v }, self.states[*id].clone())
+                (Var { name: v.name.clone(), decl: v.decl.clone(), from_param: lends, param_bits: CLOSURE_BIT, param_marks: Vec::new(), ..*v }, self.states[*id].clone())
             })
             .collect();
         let saved_scopes = std::mem::take(&mut self.scopes);
@@ -295,7 +295,7 @@ impl Checker {
         let saved_live = std::mem::take(&mut self.live);
         let saved_ret = self.ret_ty;
         let saved_source = (self.ret_source, std::mem::take(&mut self.lenders));
-        let saved_named = self.ret_named.take();
+        let saved_named = (self.ret_named.take(), self.ret_use.take(), std::mem::take(&mut self.lt_slots), std::mem::take(&mut self.lt_names));
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_dollar = std::mem::take(&mut self.dollar);
         let saved_packs = (std::mem::take(&mut self.pack_vars), std::mem::take(&mut self.const_param_vars));
@@ -323,7 +323,7 @@ impl Checker {
         self.live = saved_live;
         self.ret_ty = saved_ret;
         (self.ret_source, self.lenders) = saved_source;
-        self.ret_named = saved_named;
+        (self.ret_named, self.ret_use, self.lt_slots, self.lt_names) = saved_named;
         if used.is_empty() {
             // It uses nothing from outside: a plain function.
             return plain(t);
@@ -453,7 +453,7 @@ impl Checker {
                 break;
             }
             if owned && types[i].is_ref() {
-                n = i + 1; // the borrow in the field (`'a Player p;`) is given on
+                n = i + 1; // the borrow in the field (`&'a Player p;`) is given on
                 break;
             }
         }

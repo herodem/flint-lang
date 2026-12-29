@@ -192,7 +192,7 @@ impl<T> Receiver<T> {
 impl<T> Iterable for Receiver<T> {
     type Iter = Iter<T>;
     /// `foreach (x in rx)`: waits for every value, until all senders are gone.
-    own Iter<T> fn iter(this) { return Iter<T> { receiver = this }; }
+    own Iter<T> fn iter(this) { return Iter<T> { receiver = &this }; }
 }
 
 impl<T> Drop for Receiver<T> {
@@ -209,7 +209,7 @@ impl<T> Drop for Receiver<T> {
 
 /// The values of a channel one by one (see `Receiver`).
 pub struct Iter<T> {
-    'a Receiver<T> receiver;
+    &'a Receiver<T> receiver;
 }
 
 impl<T> Iterator for Iter<T> {

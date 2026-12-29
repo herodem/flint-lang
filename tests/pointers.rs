@@ -13,7 +13,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
     let path: PathBuf = std::env::temp_dir().join(format!("flint_ptr_test_{}_{n}.fl", std::process::id()));
     std::fs::write(&path, src).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_flint"))
-        .arg(cmd).args(if cmd == "run" { &["--interp"][..] } else { &[][..] })
+        .args(cmd.split(' '))
         .arg(&path)
         .output()
         .unwrap();
@@ -39,8 +39,24 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
 }
 
 fn run_ok(src: &str) -> String {
-    let (ok, out, err) = flint("run", src);
+    let (ok, out, err) = flint("run --interp", src);
     assert!(ok, "program failed:\n{err}");
+    out
+}
+
+/// Runs the program in the interpreter and (when clang is there) natively; both must agree.
+fn run_both(src: &str) -> String {
+    let out = {
+        let (ok, out, err) = flint("run --interp", src);
+        assert!(ok, "program failed:\n{err}");
+        out
+    };
+    if Command::new(std::env::var("FLINT_CLANG").unwrap_or("clang".into())).arg("--version").output().is_ok() {
+        let (ok, native, err) = flint("run", src);
+        assert!(ok, "native program failed:\n{err}");
+        assert!(!err.contains("runs in the interpreter"), "not compiled natively:\n{err}");
+        assert_eq!(native, out, "native output differs");
+    }
     out
 }
 
@@ -59,7 +75,7 @@ fn example(name: &str) -> String {
 }
 
 fn run_err(src: &str, expected: &[&str]) {
-    let (ok, _, err) = flint("run", src);
+    let (ok, _, err) = flint("run --interp", src);
     assert!(!ok, "program succeeded, expected a runtime error: {expected:?}");
     assert!(err.contains("Runtime error"), "expected a runtime error:\n{err}");
     for e in expected {
@@ -372,9 +388,8 @@ fn mut_pointer_parameter_does_not_write_data() {
     check_err(
         "void fn fill(mut *const u8 buf) { unsafe { *buf = 1; } }\nvoid fn main() { mut u8 b = 0; fill(&mut b); }",
         &[
-            "the `mut` in front only lets the function change the caller's pointer",
+            "the `mut` in front only lets `buf` itself move",
             "`mut *mut u8 buf`",
-            "changes the caller's pointer variable",
         ],
     );
 }
@@ -383,32 +398,54 @@ fn mut_pointer_parameter_does_not_write_data() {
 fn pointer_parameter_cannot_be_repointed() {
     check_err(
         "void fn walk(*mut u8 buf) { buf = buf + 1; buf++; }\nvoid fn main() { }",
-        &["cannot assign to `buf`: `buf` is a read-only parameter", "mut *mut u8 cur = buf;", "declare `mut *mut u8 buf`"],
+        &["cannot assign to `buf`: `buf` is a read-only parameter", "declare `mut *mut u8 buf`", "`&mut *mut u8 buf`"],
     );
 }
 
+/// Like in Rust: `mut` in front of a pointer or a borrow is about the parameter
+/// itself, a variable of the function; `&mut` lends the caller's pointer.
 #[test]
-fn mut_pointer_parameter_changes_the_callers_pointer() {
-    let out = run_ok(
+fn mut_pointer_parameter_is_a_variable_of_the_function() {
+    let out = run_both(
         r#"
 static mut i32[3] DATA = [1, 2, 3];
-void fn next(mut *const i32 p) { p++; }
-void fn point(mut *mut i32 out) { out = &raw mut DATA[2]; }
+struct P { i32 x; }
+i32 fn walk(mut *const i32 p) { p++; p = p + 1; unsafe { return *p; } }
+void fn next(&mut *const i32 p) { *p = *p + 1; }
+void fn point(&mut *mut i32 out) { *out = &raw mut DATA[2]; }
+i32 fn last(mut &i32 r, &i32 other) { a := *r; r = other; return a * 10 + *r; }
+void fn both(mut &mut P p, &mut P q) { p.x = 5; p = q; p.x = 6; }
 void fn main() {
     mut *const i32 p;
     p = &raw const DATA[0];
-    next(mut p);
-    next(mut p);
+    println("{0}", walk(p));
+    unsafe { println("{0}", *p); }
+    next(&mut p);
+    next(&mut p);
     unsafe { println("{0}", *p); }
     mut x := 0;
     mut *mut i32 w = &mut x;
-    point(mut w);
+    point(&mut w);
     unsafe { *w = 30; }
     unsafe { println("{0}", DATA); }
+    println("{0}", last(&1, &2));
+    mut a := own P { x = 1 };
+    mut b := own P { x = 2 };
+    both(&mut a, &mut b);
+    println("{0} {1}", a.x, b.x);
 }
 "#,
     );
-    assert_eq!(out, "3\n[1, 2, 30]\n");
+    assert_eq!(out, "3\n1\n3\n[1, 2, 30]\n12\n5 6\n");
+    // What the parameter was pointed to may end sooner than what the caller gave.
+    check_err(
+        "struct P { i32 x; }\n&'a P fn f(mut &'a P p) { q := own P { x = 1 }; p = &q; return p; }\nvoid fn main() { }",
+        &["`q`"],
+    );
+    check_err(
+        "struct P { i32 x; }\n&'a P fn f(mut &'a P p, &P q) { p = q; return p; }\nvoid fn main() { }",
+        &["the result of this function cannot borrow from `q`"],
+    );
 }
 
 #[test]
@@ -725,12 +762,17 @@ fn inferred_pointer_types_read_left_to_right() {
 #[test]
 fn mut_star_parameter_must_not_get_a_local_address() {
     check_err(
-        "void fn bad(mut *mut i32 out) { mut x := 5; out = &mut x; }\nvoid fn main() { }",
+        "void fn bad(&mut *mut i32 out) { mut x := 5; *out = &mut x; }\nvoid fn main() { }",
         &["`out` gives the caller the address of `x`, which no longer exists when the function returns"],
     );
     check_err(
-        "void fn f(mut *mut i32 out) { }\nvoid fn main() { mut a := 1; f(&mut a); *mut i32 c = &mut a; f(mut c); }",
-        &["changes the caller's pointer variable (`mut *mut i32`)", "cannot lend `c` for changing because `c` is not `mut`", "`mut *mut i32 c = ...;`"],
+        "void fn f(&mut *mut i32 out) { }\nvoid fn main() { mut a := 1; *mut i32 c = &mut a; f(&mut c); }",
+        &["because `c` is not `mut`", "`mut *mut i32 c = ...;`"],
+    );
+    // The old meaning of `mut` in front: the caller marks what it lends.
+    check_err(
+        "void fn f(mut *mut i32 out) { }\nvoid fn main() { mut a := 1; mut *mut i32 c = &mut a; f(mut c); }",
+        &["`f` does not change this argument", "`&mut *mut i32`"],
     );
 }
 

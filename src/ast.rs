@@ -26,10 +26,10 @@ pub struct Program {
     pub global_asm: Vec<(String, Span)>,
     /// What is `pub`, and which module (file) every part of the program comes from.
     pub vis: Visibility,
-    /// Lifetimes written in front of types (`'a string`), by the place of the
+    /// Lifetimes written on types (`&'a Player`, `string<'a>`), by the place of the
     /// type. The types themselves are plain: the lifetimes are taken off them
     /// when the modules are joined, so only the checker needs to know them.
-    pub lifetimes: HashMap<(usize, usize), Spanned<String>>,
+    pub lifetimes: HashMap<(usize, usize), LtNote>,
     /// Methods of one name that a type has from several traits (see same_names.rs).
     pub same_names: crate::same_names::SameNames,
 }
@@ -161,6 +161,8 @@ pub struct StructDecl {
     /// `#[align(16)]` – the address of a value is a multiple of this number, at
     /// least (Rust's `repr(align(16))`).
     pub align: Option<Spanned<u64>>,
+    /// `<'a, 'b>` after the name: the lifetimes of what the fields borrow.
+    pub lts: Vec<Spanned<String>>,
     pub generics: Vec<GenericParam>,
     pub wheres: Vec<WhereClause>,
     pub fields: Vec<FieldDecl>,
@@ -187,6 +189,8 @@ pub struct WhereClause {
     /// The type arguments of each trait (`Convert<f64>`), empty when none. The
     /// function traits have one, the function type: `bool Fn(i32)` is `Fn<bool fn(i32)>`.
     pub trait_args: Vec<Vec<Spanned<TypeExpr>>>,
+    /// The lifetimes of each trait (`Deserializer<'de>`), empty when none.
+    pub lts: Vec<Vec<Spanned<String>>>,
     /// The associated types asked for with each trait: `Iterator<Item = u8>`.
     pub assoc: Vec<Vec<(Spanned<String>, Spanned<TypeExpr>)>>,
 }
@@ -196,6 +200,8 @@ pub struct WhereClause {
 #[derive(Debug, Clone)]
 pub struct TraitDecl {
     pub name: Spanned<String>,
+    /// `<'de>` after the name: the lifetimes of the trait.
+    pub lts: Vec<Spanned<String>>,
     /// `<T>` after the name (a generic trait such as `Convert<T>`).
     pub generics: Vec<GenericParam>,
     /// `type Output;`: types each impl names (associated types).
@@ -215,6 +221,8 @@ pub struct TraitDecl {
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub name: Spanned<String>,
+    /// `<'a, 'b>` after the name, as on a struct.
+    pub lts: Vec<Spanned<String>>,
     /// `<T>` after the name (a generic enum such as `Option<T>`).
     pub generics: Vec<GenericParam>,
     pub wheres: Vec<WhereClause>,
@@ -277,6 +285,10 @@ pub struct ImplBlock {
     /// `<string>` in `impl Index<string> for Config` (only `Index` / `IndexMut`
     /// take one: the type of the key).
     pub trait_args: Vec<Spanned<TypeExpr>>,
+    /// `<'de>` of the trait in `impl Deserialize<'de> for Token<'de>`.
+    pub trait_lts: Vec<Spanned<String>>,
+    /// ... and of the type.
+    pub target_lts: Vec<Spanned<String>>,
     pub target: Spanned<String>,
     /// The type itself when the target is a tuple (`impl Trait for (string, u16)`);
     /// `target` is then its text.
@@ -384,13 +396,33 @@ pub enum TypeExpr {
         params: Vec<(Mode, Spanned<TypeExpr>)>,
         c_abi: bool,
     },
-    /// `'a string`, `'a mut Player`, `Option<'src string>` – a type with a
-    /// named lifetime written in front (Rust's `&'a str`). The name is
-    /// declared by its first use; the type itself is `inner`.
+    /// `&'a Player`, `string<'a>`, `Pair<'a, 'b>` – a type with the lifetimes
+    /// written on it (Rust's `&'a Player`, `&'a str`): one behind the `&` of a
+    /// borrow, or those in `<>` of a type that holds borrows. The names are
+    /// declared by their first use; the type itself is `inner`.
     Lifetime {
-        name: Spanned<String>,
+        names: Vec<Spanned<String>>,
         inner: Box<Spanned<TypeExpr>>,
     },
+}
+
+/// The lifetimes taken off one type (see `Program::lifetimes`).
+#[derive(Debug, Clone)]
+pub struct LtNote {
+    pub names: Vec<Spanned<String>>,
+    /// The name of the type with the `<>` they stand in; `None` behind `&`.
+    pub on: Option<String>,
+}
+
+/// `inner` with the lifetimes `lts` written on it (see `TypeExpr::Lifetime`).
+pub fn with_lifetimes(lts: &[Spanned<String>], inner: &TypeExpr) -> String {
+    let names = lts.iter().map(|n| format!("'{}", n.0)).collect::<Vec<_>>().join(", ");
+    let text = inner.to_string();
+    match inner {
+        TypeExpr::Ptr { amp: true, .. } => text.replacen('&', &format!("&{names} "), 1),
+        TypeExpr::Generic { .. } => text.replacen('<', &format!("<{names}, "), 1),
+        _ => format!("{text}<{names}>"),
+    }
 }
 
 
@@ -448,7 +480,7 @@ fn mark_prefix(mark: Mode) -> &'static str {
 impl std::fmt::Display for TypeExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TypeExpr::Lifetime { name, inner } => write!(f, "'{} {}", name.0, inner.0),
+            TypeExpr::Lifetime { names, inner } => f.write_str(&with_lifetimes(names, &inner.0)),
             TypeExpr::Named { name, mark, .. } => write!(f, "{}{name}", mark_prefix(*mark)),
             TypeExpr::Tuple { elems, mark } => {
                 let elems: Vec<String> = elems.iter().map(|e| e.0.to_string()).collect();
@@ -537,8 +569,11 @@ pub struct Func {
     pub panic_handler: bool,
     pub ret: Spanned<TypeExpr>,
     pub name: Spanned<String>,
-    /// `'a this`, `'a mut this`: the lifetime of the borrow of `this` (Rust's `&'a self`).
+    /// `&'a this`, `&'a mut this`: the lifetime of the borrow of `this` (Rust's `&'a self`).
     pub this_lt: Option<Spanned<String>>,
+    /// `&this`, `&mut this`, `&'a this`: in the body `this` is a `&T`, like a parameter
+    /// `&T p` (it fits a `&T`, and `*this` is the value).
+    pub this_amp: bool,
     /// `<T, i32 N>` after the name (a generic function).
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
@@ -583,6 +618,9 @@ pub struct Param {
     pub pack: bool,
     /// `const string fmt` – the argument must be known when the program is compiled.
     pub const_span: Option<Span>,
+    /// `mut *mut u8 p`, `mut &'a Player p`: the variable `p` of the function can be
+    /// pointed elsewhere (Rust's `mut p: *mut u8`); the caller's value stays as it is.
+    pub rebind: bool,
 }
 
 /// One step of a place: `.field` / `.0`, or `[index]` (with the span of `[...]`).

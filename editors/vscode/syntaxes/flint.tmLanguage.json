@@ -122,7 +122,7 @@
       ]
     },
     "lifetimes": {
-      "comment": "'a string, Option<'src string> -- a lifetime in front of a type",
+      "comment": "&'a Player, string<'a>, struct Pair<'a, 'b> -- a lifetime behind & or in <>",
       "match": "'[A-Za-z_][A-Za-z0-9_]*\\b(?!')",
       "name": "storage.modifier.lifetime.flint"
     },

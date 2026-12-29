@@ -33,7 +33,7 @@ impl Shape for Square {
     f64 fn doubled(this) { return 100.0; }
 }
 
-'a T fn max<T>('a T a, 'a T b) where T : Comparable {
+own T fn max<T>(own T a, own T b) where T : Comparable {
     return a > b ? a : b;
 }
 

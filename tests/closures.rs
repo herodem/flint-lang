@@ -253,7 +253,7 @@ struct Map<F, T, U> where F : own U Fn(T) { F f; T first; }
 impl<F, T, U> Map<F, T, U> { own U fn run(this) { return this.f(this.first); } }
 own String fn show2<F>(F f) where F : own String Fn(i32, string) { return f(3, "x"); }
 own String fn plain(i32 a, string b) { return string::format("{0}/{1}", a, b); }
-'a T fn pick<T, F>('a T[] xs, F f) where F : bool Fn(T) { mut i := 0; while (!f(xs[i])) { i += 1; } return xs[i]; }
+&'a T fn pick<T, F>(&'a T[] xs, F f) where F : bool Fn(T) { mut i := 0; while (!f(xs[i])) { i += 1; } return &xs[i]; }
 void fn fill<F>(mut i32[] xs, F f) where F : i32 Fn(usize) { mut i := (usize)0; while (i < xs.len) { xs[i] = f(i); i += 1; } }
 void fn bump(mut i32 v, mut P p) {
     mut add := void fn(i32 k) => { v += k; p.hp += k; };
@@ -282,7 +282,7 @@ void fn main() {
     println("{0}", m2.run());
     println("{0} {1}", show2(plain), show2(own String fn(i32 a, string b) => string::format("{0}{1}{2}", a, b, k)));
     ps := own [P { name = "a", hp = 1 }, P { name = "b", hp = 20 }];
-    println("{0}", pick(ps, bool fn(P p) => p.hp > k).name);
+    println("{0}", pick(&ps, bool fn(P p) => p.hp > k).name);
     mut arr := [0; 5];
     fill(mut arr, i32 fn(usize i) => (i32)i * k);
     println("{0}", arr);

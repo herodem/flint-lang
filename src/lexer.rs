@@ -113,7 +113,7 @@ pub enum Token {
     /// `b'A'`, `b'\xFF'` – one byte (`u8`).
     #[regex(r"b'([^'\\\n]|\\[^\n]|\\x[0-9a-fA-F]{2})'", |lex| unescape_byte(lex.slice()))]
     Byte(u8),
-    /// `'a`, `'src` – the name of a lifetime (written in front of a type).
+    /// `'a`, `'src` – the name of a lifetime (`&'a Player`, `string<'a>`).
     #[regex(r"'[A-Za-z_][A-Za-z0-9_]*", |lex| lex.slice()[1..].to_string())]
     Lifetime(String),
     /// `3.14`, `2.5e-3`, `1e9` – an exponent alone makes the number a float, like in Rust.

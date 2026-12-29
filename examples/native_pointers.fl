@@ -22,8 +22,8 @@ i32 fn sum(*const i32 p, i32 n) {
     return s;
 }
 
-void fn take(mut *mut u8 slot, *mut u8 to) {
-    slot = to;
+void fn take(&mut *mut u8 slot, *mut u8 to) {
+    *slot = to;
 }
 
 i32 fn main() {
@@ -46,7 +46,7 @@ i32 fn main() {
         println("{0}", *cur);
         mut u8[2] other = [9, 8];
         mut *mut u8 slot = &mut bytes[0];
-        take(mut slot, &mut other[1]);
+        take(&mut slot, &mut other[1]);
         println("{0}", *slot);
         *const u32 reg = (*const u32)0x40021000;
         println("{0}", reg == (*const u32)0x40021000);

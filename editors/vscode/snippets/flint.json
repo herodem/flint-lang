@@ -347,11 +347,11 @@
   "pointer out parameter": {
     "prefix": "ptrout",
     "body": [
-      "void fn ${1:take}(mut *${2|const,mut|} ${3:u8} ${4:out}) {",
+      "void fn ${1:take}(&mut *${2|const,mut|} ${3:u8} ${4:out}) {",
       "\t$0",
       "}"
     ],
-    "description": "Parameter that points the caller's pointer elsewhere (call `take(mut p)`)"
+    "description": "Parameter that points the caller's pointer elsewhere (`*out = q;`, call `take(&mut p)`)"
   },
   "array of pointers": {
     "prefix": "ptrarr",

@@ -282,7 +282,7 @@ fn struct_field_needs_owned_value() {
 fn returning_a_borrow() {
     let out = run_ok(
         r#"
-'a string fn longer('a string a, 'a string b) {
+string<'a> fn longer(string<'a> a, string<'a> b) {
     if (a > b) { return a; }
     return b;
 }
@@ -442,11 +442,11 @@ fn own_functions_and_borrowing_functions() {
         r#"
 struct Player { String name; i32 score; }
 own Player fn create(string name) { return Player { name = own String::from(name), score = 0 }; }
-'a Player fn best('a Player a, 'a Player b) {
+&'a Player fn best(&'a Player a, &'a Player b) {
     if (a.score > b.score) { return a; }
     return b;
 }
-'a mut Player fn pick('a mut Player a, 'a mut Player b, bool first) {
+&'a mut Player fn pick(&'a mut Player a, &'a mut Player b, bool first) {
     if (first) { return a; }
     return b;
 }
@@ -454,12 +454,12 @@ void fn main() {
     mut jan := own create("Jan");
     mut eva := own create("Eva");
     eva.score = 5;
-    w := best(jan, eva);
+    w := best(&jan, &eva);
     println("{0}", w.name);
-    p := mut pick(mut jan, mut eva, true);
+    p := pick(&mut jan, &mut eva, true);
     p.score = 10;
     println("{0}", jan.score);
-    println("{0}", best(jan, eva).name);
+    println("{0}", best(&jan, &eva).name);
 }
 "#,
     );

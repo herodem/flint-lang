@@ -165,9 +165,9 @@ impl<T> V<T> {
 }
 struct P { i32 x; }
 const *const u8 ADR = (*const u8)0x08000000;
-'static u8[] fn rom() { unsafe { return ((*const u8)0x08000000)[0..<1024]; } }
-'static u8[] fn view(*const u8 p, usize n) { unsafe { q := p + 1; s := q[0..<n]; return s; } }
-'static P fn one(*const P p) { unsafe { return *(p + 1); } }
+&'static u8[] fn rom() { unsafe { return ((*const u8)0x08000000)[0..<1024]; } }
+&'static u8[] fn view(*const u8 p, usize n) { unsafe { q := p + 1; s := q[0..<n]; return s; } }
+&'static P fn one(*const P p) { unsafe { return &*(p + 1); } }
 i32 fn sum(i32[] a) { mut s := 0; foreach (x in a) { s += x; } return s; }
 void fn main() {
     mut a := own [P { x = 1 }, P { x = 2 }, P { x = 3 }];

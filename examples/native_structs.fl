@@ -44,7 +44,7 @@ own Player fn newPlayer(i32 id) {
     return Player { id = id, score = 0, pos = Point::origin(), history = [0; 3] };
 }
 
-'a Player fn better('a Player a, 'a Player b) {
+&'a Player fn better(&'a Player a, &'a Player b) {
     if (a.score >= b.score) { return a; }
     return b;
 }
@@ -90,7 +90,7 @@ i32 fn main() {
     a.win(5);
     b.win(3);
     b.win(4);
-    best := better(a, b);
+    best := better(&a, &b);
     println("{0}", best.id);
     println("{0}", best.total());
     println("{0}", b.history[$]);

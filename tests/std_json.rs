@@ -292,16 +292,16 @@ void fn main() {
     let out = run_both(r#"
 struct N { i32 v; }
 static N W = N { v = 7 };
-'static N fn get() { return W; }
+&'static N fn get() { return &W; }
 void fn main() { println("{0}", get().v); }
 "#);
     assert_eq!(out, "7\n");
     check_err(r#"
 struct N { i32 v; }
 static mut N W = N { v = 1 };
-'static N fn get() { unsafe { return W; } }
+&'static N fn get() { unsafe { return &W; } }
 void fn main() {}
-"#, &["cannot return a borrow of the global `W`"]);
+"#, &["cannot take `&W`: `W` is a `static mut`"]);
 }
 
 /// `a := m.get(k).unwrap();` of a collection is a borrow (was a double free natively).

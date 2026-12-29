@@ -1096,7 +1096,7 @@ impl TcpListener {
 
     /// The clients one after another, without end:
     /// `foreach (client in l.incoming()) { ... }`.
-    pub own Incoming fn incoming(this) { return Incoming { l = this }; }
+    pub own Incoming fn incoming(this) { return Incoming { l = &this }; }
 
     /// Another owner of the same listening socket.
     pub own Result<TcpListener, Error> fn tryClone(this) {
@@ -1115,7 +1115,7 @@ impl TcpListener {
 
 /// The clients of a `TcpListener` (like Rust's `Incoming`).
 pub struct Incoming {
-    'a TcpListener l;
+    &'a TcpListener l;
 }
 
 impl Iterator for Incoming {

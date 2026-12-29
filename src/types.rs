@@ -1370,12 +1370,12 @@ thread_local! {
 
 thread_local! {
     /// The traits whose methods say with a lifetime that a value of a type parameter may
-    /// borrow: `own 'a Result<Self, i32> fn read('a string text);`.
+    /// borrow: `own Result<Self, i32> fn read(string<'a> text);`.
     static LENDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// `V::Value` → `V`, the trait and the name.
     static PROJECTED_FROM: RefCell<HashMap<usize, (usize, String, String)>> = RefCell::new(HashMap::new());
     /// The types of a trait whose values borrow the value they were made from: `Iter` of
-    /// `own 'a Iter fn iter('a this);`.
+    /// `own Iter<'a> fn iter(&'a this);`.
     static LENT_PARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
 }
 

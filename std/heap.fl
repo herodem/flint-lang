@@ -358,13 +358,13 @@ impl<T> List<T> {
         }
         // Without its drop the list would keep only what is before the range.
         this.count = from;
-        return Drain<T> { list = mut this, at = from, to = to, len = len };
+        return Drain<T> { list = &mut this, at = from, to = to, len = len };
     }
 }
 
 /// The values `List::drain` takes out.
 pub struct Drain<T> {
-    'a mut List<T> list;
+    &'a mut List<T> list;
     /// The next value, the end of the range and the length the list had.
     usize at;
     usize to;
@@ -1188,11 +1188,11 @@ impl<K, V> HashMap<K, V> where K : Hash, Equatable {
         match (this.slot(key, hash)) {
             Some(s) => {
                 e := this.index.table[s] - 1;
-                return Entry::Occupied(OccupiedEntry<K, V> { map = mut this, at = e });
+                return Entry::Occupied(OccupiedEntry<K, V> { map = &mut this, at = e });
             }
             None => {}
         }
-        return Entry::Vacant(VacantEntry<K, V> { map = mut this, k = own key, hash = hash });
+        return Entry::Vacant(VacantEntry<K, V> { map = &mut this, k = own key, hash = hash });
     }
 
     /// The value of `key`; when the map does not have it, `value` is put in first
@@ -1216,8 +1216,8 @@ impl<K, V> HashMap<K, V> where K : Hash, Equatable {
 /// A key of a `HashMap` with its place in the map (Rust's `Entry`): it is there
 /// (`Occupied`), or not yet (`Vacant`). Made by `map.entry(key)`.
 pub enum Entry<K, V> {
-    Occupied('a OccupiedEntry<K, V>),
-    Vacant('a VacantEntry<K, V>),
+    Occupied(OccupiedEntry<'a, K, V>),
+    Vacant(VacantEntry<'a, K, V>),
 }
 
 impl<K, V> Entry<K, V> where K : Hash, Equatable {
@@ -1230,7 +1230,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
     }
 
     /// The value; `value` is put in first when the key is missing.
-    pub 'a &mut V fn orInsert(own this, own V value) {
+    pub &'a mut V fn orInsert(own this, own V value) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => { return v.insert(own value); }
@@ -1238,7 +1238,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
     }
 
     /// The value; when the key is missing, `make()` gives the value put in first.
-    pub 'a &mut V fn orInsertWith(own this, own V fn() make) {
+    pub &'a mut V fn orInsertWith(own this, own V fn() make) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => { return v.insert(own make()); }
@@ -1246,7 +1246,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
     }
 
     /// The value; when the key is missing, `make(key)` gives the value put in first.
-    pub 'a &mut V fn orInsertWithKey(own this, own V fn(K) make) {
+    pub &'a mut V fn orInsertWithKey(own this, own V fn(K) make) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => {
@@ -1271,7 +1271,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable {
 
 impl<K, V> Entry<K, V> where K : Hash, Equatable where V : Default {
     /// The value; `V::default()` is put in first when the key is missing.
-    pub 'a &mut V fn orDefault(own this) {
+    pub &'a mut V fn orDefault(own this) {
         match (own this) {
             Entry::Occupied(o) => { return o.intoMut(); }
             Entry::Vacant(v) => { return v.insert(own V::default()); }
@@ -1281,7 +1281,7 @@ impl<K, V> Entry<K, V> where K : Hash, Equatable where V : Default {
 
 /// A key that the map has (Rust's `OccupiedEntry`).
 pub struct OccupiedEntry<K, V> {
-    'a mut HashMap<K, V> map;
+    &'a mut HashMap<K, V> map;
     /// The position of the key and its value in `map.entries`.
     usize at;
 }
@@ -1303,7 +1303,7 @@ impl<K, V> OccupiedEntry<K, V> where K : Hash, Equatable {
     }
 
     /// The value, lent for changing as long as the map is (the entry is used up).
-    pub 'a &mut V fn intoMut(own this) {
+    pub &'a mut V fn intoMut(own this) {
         return &mut this.map.entries[this.at].value;
     }
 
@@ -1339,7 +1339,7 @@ impl<K, V> OccupiedEntry<K, V> where K : Hash, Equatable {
 
 /// A key that the map does not have yet (Rust's `VacantEntry`).
 pub struct VacantEntry<K, V> {
-    'a mut HashMap<K, V> map;
+    &'a mut HashMap<K, V> map;
     K k;
     u64 hash;
 }
@@ -1357,7 +1357,7 @@ impl<K, V> VacantEntry<K, V> where K : Hash, Equatable {
     }
 
     /// Puts the key with `value` in; the value comes back, lent for changing as long as the map is.
-    pub 'a &mut V fn insert(own this, own V value) {
+    pub &'a mut V fn insert(own this, own V value) {
         hash := this.hash;
         key := own this.k;
         this.map.index.add(hash);

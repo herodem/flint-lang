@@ -39,7 +39,7 @@ impl Shape for Circle {
 
 // A generic function: `T` is any type that has `Comparable`.
 // The result is borrowed from `a` or `b` (a copy for copy types).
-'a T fn max<T>('a T a, 'a T b) where T : Comparable {
+own T fn max<T>(own T a, own T b) where T : Comparable {
     return a > b ? a : b;
 }
 

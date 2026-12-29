@@ -1560,7 +1560,7 @@ impl<'a> Interpreter<'a> {
                     // what it pointed to before is not touched.
                     std::mem::replace(&mut *self.slot_of(&target.root.0).borrow_mut(), v)
                 } else if self.info.kept_borrows.contains(&(value.1.start, value.1.end)) {
-                    // `e.p = mut other;` with `'a mut Player p;`: the field borrows `other` now.
+                    // `e.p = mut other;` with `&'a mut Player p;`: the field borrows `other` now.
                     let Some(Seg::Field(f)) = target.path.last() else { unreachable!("checker guarantees a field") };
                     let parent = Place { root: target.root.clone(), path: target.path[..target.path.len() - 1].to_vec() };
                     let (s, mut path) = self.place_ref(&parent)?;
@@ -1876,7 +1876,7 @@ impl<'a> Interpreter<'a> {
         let index = self.field_index(at(&s.borrow(), &path), &field.0);
         self.union_place(at_mut(&mut s.borrow_mut(), &path), index);
         path.push(index);
-        // A field that keeps a borrow (`'a mut Player p;`): the borrowed data.
+        // A field that keeps a borrow (`&'a mut Player p;`): the borrowed data.
         let kept = match at(&s.borrow(), &path) {
             Value::Ref(s2, p2) => Some((s2.clone(), p2.clone())),
             _ => None,
@@ -2755,7 +2755,7 @@ impl<'a> Interpreter<'a> {
                         let mut values: HashMap<&str, Value> = HashMap::new();
                         for (fname, v) in fields {
                             let x = self.eval(v)?;
-                            // `Right { p = mut a }` with `'a mut Player p`: the borrow itself.
+                            // `Right { p = mut a }` with `&'a mut Player p`: the borrow itself.
                             let kept = matches!(x, Value::Ref(..)) && self.info.kept_borrows.contains(&(v.1.start, v.1.end));
                             values.insert(fname.0.as_str(), if kept { x } else { deref(x) });
                         }
@@ -3186,7 +3186,7 @@ impl<'a> Interpreter<'a> {
                         v
                     }
                 }
-                // The borrow in a field (`'a Player p;`): the place it points to.
+                // The borrow in a field (`&'a Player p;`): the place it points to.
                 (Kept::Lent(_), _) => {
                     let (s, path) = place(self)?;
                     let v = at(&s.borrow(), &path).clone();

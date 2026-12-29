@@ -250,9 +250,13 @@ own Result<TokenStream, Error> fn serializeEnum(EnumDef e) {
 
 own Result<TokenStream, Error> fn deserializeItem(TokenStream input) {
     item := try parseItem(input);
-    mut generics := own item.generics().copy();
-    generics.addBound(quote { ::std::serde::de::Deserialize });
+    named := item.generics().lifetimes.len() > 0;
+    // A type that names its lifetimes borrows from the text that is read (`'de`).
+    de := named ? own quote { <'de> } : own TokenStream::new();
+    mut generics := own item.generics().withoutLifetimes();
+    generics.addBound(quote { ::std::serde::de::Deserialize #(de) });
     name := own item.name().copy();
+    ty := own quote { #(name) #(item.generics().args().withLifetime("'de")) };
     visitor := own Ident::new(own string::format("__{0}Visitor", name.asStr()), Span::callSite());
     mut before := own TokenStream::new();
     mut body := own TokenStream::new();
@@ -261,7 +265,7 @@ own Result<TokenStream, Error> fn deserializeItem(TokenStream input) {
             set := try settings(s.attributes, s.name, false, false);
             parts := try namedParts(s.fields);
             shown := own string::format("struct {0}", s.name.asStr());
-            before = own visitorOf(visitor, name, generics, quote { #(name) }, parts, true, shown);
+            before = own visitorOf(visitor, ty, de, generics, quote { #(name) }, parts, true, shown);
             body = own quote {
                 #(namesOf(partNames(parts)))
                 return __deserializer.deserializeStruct(#(set.name), __names, own #(visitor) #(generics.args()) { });
@@ -288,13 +292,13 @@ own Result<TokenStream, Error> fn deserializeItem(TokenStream input) {
                     Tuple(types) => {
                         if (types.len() == 1) { arm = own quote { return Ok(#(make)(try __data.newtypeVariant())); }; }
                         else {
-                            before.add(visitorOf(inner, name, generics, make, tupleParts(types), false, shown));
+                            before.add(visitorOf(inner, ty, de, generics, make, tupleParts(types), false, shown));
                             arm = own quote { return __data.tupleVariant(#(types.len()), own #(inner) #(generics.args()) { }); };
                         }
                     }
                     Named(fields) => {
                         parts := try namedParts(fields);
-                        before.add(visitorOf(inner, name, generics, make, parts, true, shown));
+                        before.add(visitorOf(inner, ty, de, generics, make, parts, true, shown));
                         arm = own quote {
                             #(listOf("__fields", partNames(parts)))
                             return __data.structVariant(__fields, own #(inner) #(generics.args()) { });
@@ -306,10 +310,10 @@ own Result<TokenStream, Error> fn deserializeItem(TokenStream input) {
             expecting := own string::format("enum {0}", name.asStr());
             before.add(quote {
                 struct #(visitor) #(generics.params()) { }
-                impl #(generics.params()) ::std::serde::de::Visitor for #(visitor) #(generics.args()) #(generics.wheres()) {
-                    type Value = #(name) #(generics.args());
+                impl #(generics.params()) ::std::serde::de::Visitor #(de) for #(visitor) #(generics.args()) #(generics.wheres()) {
+                    type Value = #(ty);
                     void fn expecting(this, mut Writer __out) { __out.write(#(expecting)); }
-                    own Result<#(name) #(generics.args()), __A::Error> fn visitEnum<__A>(own this, own __A __access) where __A : ::std::serde::de::EnumAccess {
+                    own Result<#(ty), __A::Error> fn visitEnum<__A>(own this, own __A __access) where __A : ::std::serde::de::EnumAccess #(de) {
                         #(namesOf(names))
                         __index, __data := try __access.variantSeed(own ::std::serde::de::VariantIndex::new(__names));
                         #(arms)
@@ -325,8 +329,8 @@ own Result<TokenStream, Error> fn deserializeItem(TokenStream input) {
     }
     return Ok(own quote {
         #(before)
-        impl #(generics.params()) ::std::serde::de::Deserialize for #(name) #(generics.args()) #(generics.wheres()) {
-            own Result<#(name) #(generics.args()), __D::Error> fn deserialize<__D>(own __D __deserializer) where __D : ::std::serde::de::Deserializer {
+        impl #(generics.params()) ::std::serde::de::Deserialize #(de) for #(ty) #(generics.wheres()) {
+            own Result<#(ty), __D::Error> fn deserialize<__D>(own __D __deserializer) where __D : ::std::serde::de::Deserializer #(de) {
                 #(body)
             }
         }
@@ -334,7 +338,7 @@ own Result<TokenStream, Error> fn deserializeItem(TokenStream input) {
 }
 
 /// The visitor that reads `parts` and makes `make { ... }` (or `make(...)`) of them.
-own TokenStream fn visitorOf(Ident visitor, Ident name, Generics generics, TokenStream make, List<Part> parts, bool named, string shown) {
+own TokenStream fn visitorOf(Ident visitor, TokenStream ty, TokenStream de, Generics generics, TokenStream make, List<Part> parts, bool named, string shown) {
     mut slots := own TokenStream::new();
     mut reads := own TokenStream::new();
     mut arms := own TokenStream::new();
@@ -345,7 +349,7 @@ own TokenStream fn visitorOf(Ident visitor, Ident name, Generics generics, Token
     for (mut usize i = 0; i < parts.len(); i++) {
         p := parts[i];
         x := own slotOf(i, p);
-        slots.add(quote { mut Option<#(p.ty)> #(x) = None; });
+        slots.add(quote { mut Option<#(p.ty.withLifetime("'de"))> #(x) = None; });
         // How the value is taken when the format may not have it.
         mut other := own quote { ::std::serde::de::takeOrDefault(mut #(x)) };
         match (p.set.make) {
@@ -374,7 +378,7 @@ own TokenStream fn visitorOf(Ident visitor, Ident name, Generics generics, Token
     mut readMap := own TokenStream::new();
     if (named) {
         readMap = own quote {
-            own Result<#(name) #(generics.args()), __A::Error> fn visitMap<__A>(own this, own __A __access) where __A : ::std::serde::de::MapAccess {
+            own Result<#(ty), __A::Error> fn visitMap<__A>(own this, own __A __access) where __A : ::std::serde::de::MapAccess #(de) {
                 mut __map := own __access;
                 #(namesOf(partNames(parts)))
                 #(slots)
@@ -394,10 +398,10 @@ own TokenStream fn visitorOf(Ident visitor, Ident name, Generics generics, Token
     }
     return quote {
         struct #(visitor) #(generics.params()) { }
-        impl #(generics.params()) ::std::serde::de::Visitor for #(visitor) #(generics.args()) #(generics.wheres()) {
-            type Value = #(name) #(generics.args());
+        impl #(generics.params()) ::std::serde::de::Visitor #(de) for #(visitor) #(generics.args()) #(generics.wheres()) {
+            type Value = #(ty);
             void fn expecting(this, mut Writer __out) { __out.write(#(shown)); }
-            own Result<#(name) #(generics.args()), __A::Error> fn visitSeq<__A>(own this, own __A __access) where __A : ::std::serde::de::SeqAccess {
+            own Result<#(ty), __A::Error> fn visitSeq<__A>(own this, own __A __access) where __A : ::std::serde::de::SeqAccess #(de) {
                 mut __seq := own __access;
                 #(slots)
                 #(reads)

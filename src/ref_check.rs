@@ -143,7 +143,13 @@ impl Checker {
             if let Some((_, decl)) = &root {
                 e.note(decl.clone(), "declared here");
             }
-            e.help(if root.is_some_and(|r| r.0) {
+            let field = match &p.0 {
+                Expr::Field { field, .. } => Some(field.0.clone()),
+                _ => None,
+            };
+            e.help(if let Some(f) = field {
+                format!("the field keeps a borrow; declare it as `{t} {f};` to change the value it borrows")
+            } else if root.is_some_and(|r| r.0) {
                 format!("declare the parameter as `{t} {name}`; the caller then writes `&mut x`")
             } else {
                 format!("borrow the value for changing: `{t} {name} = &mut x;` (the variable `x` must be `mut`)")
@@ -192,7 +198,8 @@ impl Checker {
         if let Some(root) = root {
             let part = self.part_of(e);
             self.access_part(root, &part, if only_read { Access::Read } else { Access::BorrowMut }, &e.1);
-            self.lent_carried.insert(key, vec![Origin::Local { target: root, part, mutable: !only_read, span: e.1.clone(), reborrow: true }]);
+            let reborrow = self.free_at_end(root);
+            self.lent_carried.insert(key, vec![Origin::Local { target: root, part, mutable: !only_read, span: e.1.clone(), reborrow, lt: None }]);
         }
         plain(if only_read { intern_ref(elem, false) } else { t })
     }
@@ -208,13 +215,13 @@ impl Checker {
                 let v = &self.vars[root];
                 let mut o = if v.param.is_some() && v.ty.is_ref() && !mutable {
                     // What the parameter holds lives longer than the parameter.
-                    vec![Origin::Param((v.param_bits & !CONTENTS_MASK) << 32)]
+                    self.out_of_part(root, &part, self.contents(v.param_bits & !CONTENTS_MASK, None))
                 } else {
-                    Self::with_mutability(self.origins_of(root), mutable)
+                    self.out_of_part(root, &part, Self::with_mutability(self.origins_of(root), mutable))
                 };
                 let copied = deref_root(&e.0).and_then(|p| self.inner_mut_place(&p.0, &mut false)).is_some_and(|t| matches!(t.amp(), Some((_, false))));
                 if !copied {
-                    o.push(Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: true });
+                    o.push(Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: self.free_at_end(root), lt: None });
                 }
                 o
             }
@@ -223,16 +230,20 @@ impl Checker {
         (Ty { base: t.base, reference: if mutable { RefKind::Mut } else { RefKind::Shared } }, origins)
     }
 
+    /// Whether what the variable `root` borrows for changing can stay lent on after the
+    /// variable ends: not when its clean-up (`Drop`) may still use it.
+    pub(super) fn free_at_end(&self, root: usize) -> bool {
+        self.vars[root].ty.is_ref() || !self.drop_reads(self.vars[root].ty.base)
+    }
+
     /// A borrow of a place behind a field that keeps a borrow (`r.p`, `r.p.score` with
-    /// `'a Player p;`) of a variable that is no borrow itself. Like in Rust it points to
+    /// `&'a Player p;`) of a variable that is no borrow itself. Like in Rust it points to
     /// what the variable borrows, not into the variable. When every borrow on the way is
     /// for changing, the field also waits until the new borrow ends.
     pub(super) fn field_borrow(&self, info: &PlaceInfo, mutable: bool, span: &Span) -> Vec<Origin> {
-        let mut o = self.origins_of(info.root);
+        let mut o = self.out_of_part(info.root, &info.part, self.origins_of(info.root));
         if !info.via_read {
-            // (the clean-up of a variable with `Drop` uses the field at its end)
-            let reborrow = !self.drop_reads(self.vars[info.root].ty.base);
-            o.push(Origin::Local { target: info.root, part: info.part.clone(), mutable, span: span.clone(), reborrow });
+            o.push(Origin::Local { target: info.root, part: info.part.clone(), mutable, span: span.clone(), reborrow: self.free_at_end(info.root), lt: None });
         }
         o
     }
@@ -245,11 +256,11 @@ impl Checker {
             return self.field_borrow(info, mutable, span);
         }
         if !self.vars[root].ty.is_ref() {
-            return vec![Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: false }];
+            return vec![Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: false, lt: None }];
         }
         let mut o = Self::with_mutability(self.origins_of(root), mutable);
         if self.vars[root].ty.reference == RefKind::Mut {
-            o.push(Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: true });
+            o.push(Origin::Local { target: root, part, mutable, span: span.clone(), reborrow: true, lt: None });
         }
         o
     }
@@ -607,14 +618,14 @@ impl Checker {
         for o in from {
             match o {
                 Origin::Local { target, .. } => known.push(target),
-                Origin::Param(b) => own_bits |= b | (b << 32),
+                Origin::Param(b, _) => own_bits |= b | self.contents_bits(b),
                 Origin::Temp(_) => {}
             }
         }
         // What the value already holds may be stored back into it.
         let new = origins.iter().any(|o| match o {
             Origin::Local { target, .. } => !known.contains(target),
-            Origin::Param(b) => b & !own_bits != 0,
+            Origin::Param(b, _) => b & !own_bits != 0 || !self.stays_in_place(o),
             Origin::Temp(_) => true,
         });
         if !new {
@@ -622,6 +633,7 @@ impl Checker {
         }
         if own_bits == 0 && !known.is_empty() {
             // Only variables of this function can be behind `r`: any of them may keep it now.
+            let origins = self.unmarked(origins);
             self.store_in(&known, origins, value);
             return;
         }
@@ -629,7 +641,11 @@ impl Checker {
             Expr::Deref(p) => expr_text(&p.0).map(|p| format!("*{p}")),
             e => expr_text(e),
         };
-        let text = text.unwrap_or_else(|| "*r".to_string());
+        let mut text = text.unwrap_or_else(|| "*r".to_string());
+        if text.contains('.') {
+            // (`this.out.push(...)` is written without the `*`)
+            text = text.trim_start_matches('*').to_string();
+        }
         self.err(&value.1, format!("cannot store something borrowed in `{text}`: it changes a variable elsewhere, which may live longer"))
             .label("borrowed")
             .help("store it in the variable itself, or store a value that borrows nothing (a literal, a `const`)");

@@ -261,6 +261,28 @@ void fn main() {
 "#);
 }
 
+/// A type that names its lifetimes borrows from the text that is read, all of them.
+#[test]
+fn types_with_named_lifetimes() {
+    let types = r##"use std::json; use std::xml; use std::heap::{List, String}; use std::serde::{Serialize, Deserialize};
+#[derive(Serialize, Deserialize)] struct One { string name; i32 n; }
+#[derive(Serialize, Deserialize)] struct OneL<'a> { string<'a> name; Option<string<'a>> b; }
+#[derive(Serialize, Deserialize)] enum El<'a, 'b> { Nic, L(string<'a>), P(string<'a>, i32), Both { string<'a> l, string<'b> r } }
+#[derive(Serialize, Deserialize)] struct G<'a, T> { string<'a> n; T v; }
+#[derive(Serialize, Deserialize)] struct Out { One one; List<One> many; }
+#[derive(Serialize, Deserialize)] struct Two<'a, 'b> { string<'a> f; string<'b> s; }
+"##;
+    let out = run(&format!("{types}{}", r##"void fn main() { t := own String::from("{\"f\":\"1\",\"s\":\"2\"}"); o := own json::fromString<Two>(t).unwrap(); println("{0}{1}", o.f, o.s); println("{0}", json::toString(o).unwrap()); l := own json::fromString<OneL>("{\"name\":\"a\",\"b\":\"c\"}").unwrap(); println("{0} {1}", l.name, l.b.unwrap()); g := own json::fromString<G<El>>("{\"n\":\"g\",\"v\":{\"Both\":{\"l\":\"1\",\"r\":\"2\"}}}").unwrap(); println("{0}", json::toString(g).unwrap()); x := own xml::fromString<Two>("<Two><f>1</f><s>2</s></Two>").unwrap(); println("{0}", x.s); }
+"##));
+    assert_eq!(out, "12\n{\"f\":\"1\",\"s\":\"2\"}\na c\n{\"n\":\"g\",\"v\":{\"Both\":{\"l\":\"1\",\"r\":\"2\"}}}\n2\n");
+    for format in ["json", "xml"] {
+        fails(
+            &format!("{types}void fn main() {{ t := own String::from(\"x\"); o := own {format}::fromString<Two>(t).unwrap(); drop(own t); println(\"{{0}}\", o.f); }}\n"),
+            &["cannot give away `t` because it is borrowed"],
+        );
+    }
+}
+
 #[test]
 fn text_in_messages_is_escaped() {
     let out = run(r#"use std::json;
@@ -276,33 +298,33 @@ fn own_traits_like_serde() {
 
 pub trait DeError { own Self fn custom(string message); }
 
-pub trait Visitor {
+pub trait Visitor<'de> {
     type Value;
     void fn expecting(this, mut Writer out);
     own Result<Value, E> fn visitI64<E>(own this, i64 v) where E : DeError { return wrong(this, "number"); }
     own Result<Value, E> fn visitStr<E>(own this, string v) where E : DeError { return wrong(this, "text"); }
-    own 'de Result<Value, E> fn visitBorrowedStr<E>(own this, 'de string v) where E : DeError { return this.visitStr(v); }
-    own 'de Result<Value, A::Error> fn visitSeq<A>(own this, own 'de A seq) where A : SeqAccess { return wrong(this, "list"); }
-    own 'de Result<Value, A::Error> fn visitMap<A>(own this, own 'de A map) where A : MapAccess { return wrong(this, "map"); }
+    own Result<Value, E> fn visitBorrowedStr<E>(own this, string<'de> v) where E : DeError { return this.visitStr(v); }
+    own Result<Value, A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess<'de> { return wrong(this, "list"); }
+    own Result<Value, A::Error> fn visitMap<A>(own this, own A map) where A : MapAccess<'de> { return wrong(this, "map"); }
 }
 own Result<T, E> fn wrong<V, T, E>(V v, string what) where V : Visitor where E : DeError { return Err(own E::custom(what)); }
 
-pub trait SeqAccess {
+pub trait SeqAccess<'de> {
     type Error : DeError;
-    own Result<Option<T>, Error> fn nextElement<T>(mut this) where T : Deserialize;
+    own Result<Option<T>, Error> fn nextElement<T>(mut this) where T : Deserialize<'de>;
 }
-pub trait MapAccess {
+pub trait MapAccess<'de> {
     type Error : DeError;
-    own Result<Option<K>, Error> fn nextKey<K>(mut this) where K : Deserialize;
-    own Result<V, Error> fn nextValue<V>(mut this) where V : Deserialize;
+    own Result<Option<K>, Error> fn nextKey<K>(mut this) where K : Deserialize<'de>;
+    own Result<V, Error> fn nextValue<V>(mut this) where V : Deserialize<'de>;
 }
-pub trait Deserializer {
+pub trait Deserializer<'de> {
     type Error : DeError;
-    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor;
-    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor<'de>;
+    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor<'de>;
 }
-pub trait Deserialize {
-    own 'de Result<Self, D::Error> fn deserialize<D>(own 'de D d) where D : Deserializer;
+pub trait Deserialize<'de> {
+    own Result<Self, D::Error> fn deserialize<D>(own D d) where D : Deserializer<'de>;
 }
 struct I32Visitor { }
 impl Visitor for I32Visitor {
@@ -503,33 +525,33 @@ fn borrowed_value_may_not_outlive_the_text() {
 
 pub trait DeError { own Self fn custom(string message); }
 
-pub trait Visitor {
+pub trait Visitor<'de> {
     type Value;
     void fn expecting(this, mut Writer out);
     own Result<Value, E> fn visitI64<E>(own this, i64 v) where E : DeError { return wrong(this, "number"); }
     own Result<Value, E> fn visitStr<E>(own this, string v) where E : DeError { return wrong(this, "text"); }
-    own 'de Result<Value, E> fn visitBorrowedStr<E>(own this, 'de string v) where E : DeError { return this.visitStr(v); }
-    own 'de Result<Value, A::Error> fn visitSeq<A>(own this, own 'de A seq) where A : SeqAccess { return wrong(this, "list"); }
-    own 'de Result<Value, A::Error> fn visitMap<A>(own this, own 'de A map) where A : MapAccess { return wrong(this, "map"); }
+    own Result<Value, E> fn visitBorrowedStr<E>(own this, string<'de> v) where E : DeError { return this.visitStr(v); }
+    own Result<Value, A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess<'de> { return wrong(this, "list"); }
+    own Result<Value, A::Error> fn visitMap<A>(own this, own A map) where A : MapAccess<'de> { return wrong(this, "map"); }
 }
 own Result<T, E> fn wrong<V, T, E>(V v, string what) where V : Visitor where E : DeError { return Err(own E::custom(what)); }
 
-pub trait SeqAccess {
+pub trait SeqAccess<'de> {
     type Error : DeError;
-    own Result<Option<T>, Error> fn nextElement<T>(mut this) where T : Deserialize;
+    own Result<Option<T>, Error> fn nextElement<T>(mut this) where T : Deserialize<'de>;
 }
-pub trait MapAccess {
+pub trait MapAccess<'de> {
     type Error : DeError;
-    own Result<Option<K>, Error> fn nextKey<K>(mut this) where K : Deserialize;
-    own Result<V, Error> fn nextValue<V>(mut this) where V : Deserialize;
+    own Result<Option<K>, Error> fn nextKey<K>(mut this) where K : Deserialize<'de>;
+    own Result<V, Error> fn nextValue<V>(mut this) where V : Deserialize<'de>;
 }
-pub trait Deserializer {
+pub trait Deserializer<'de> {
     type Error : DeError;
-    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor;
-    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor<'de>;
+    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor<'de>;
 }
-pub trait Deserialize {
-    own 'de Result<Self, D::Error> fn deserialize<D>(own 'de D d) where D : Deserializer;
+pub trait Deserialize<'de> {
+    own Result<Self, D::Error> fn deserialize<D>(own D d) where D : Deserializer<'de>;
 }
 struct I32Visitor { }
 impl Visitor for I32Visitor {
@@ -619,33 +641,33 @@ fn borrowed_value_of_a_local_text() {
 
 pub trait DeError { own Self fn custom(string message); }
 
-pub trait Visitor {
+pub trait Visitor<'de> {
     type Value;
     void fn expecting(this, mut Writer out);
     own Result<Value, E> fn visitI64<E>(own this, i64 v) where E : DeError { return wrong(this, "number"); }
     own Result<Value, E> fn visitStr<E>(own this, string v) where E : DeError { return wrong(this, "text"); }
-    own 'de Result<Value, E> fn visitBorrowedStr<E>(own this, 'de string v) where E : DeError { return this.visitStr(v); }
-    own 'de Result<Value, A::Error> fn visitSeq<A>(own this, own 'de A seq) where A : SeqAccess { return wrong(this, "list"); }
-    own 'de Result<Value, A::Error> fn visitMap<A>(own this, own 'de A map) where A : MapAccess { return wrong(this, "map"); }
+    own Result<Value, E> fn visitBorrowedStr<E>(own this, string<'de> v) where E : DeError { return this.visitStr(v); }
+    own Result<Value, A::Error> fn visitSeq<A>(own this, own A seq) where A : SeqAccess<'de> { return wrong(this, "list"); }
+    own Result<Value, A::Error> fn visitMap<A>(own this, own A map) where A : MapAccess<'de> { return wrong(this, "map"); }
 }
 own Result<T, E> fn wrong<V, T, E>(V v, string what) where V : Visitor where E : DeError { return Err(own E::custom(what)); }
 
-pub trait SeqAccess {
+pub trait SeqAccess<'de> {
     type Error : DeError;
-    own Result<Option<T>, Error> fn nextElement<T>(mut this) where T : Deserialize;
+    own Result<Option<T>, Error> fn nextElement<T>(mut this) where T : Deserialize<'de>;
 }
-pub trait MapAccess {
+pub trait MapAccess<'de> {
     type Error : DeError;
-    own Result<Option<K>, Error> fn nextKey<K>(mut this) where K : Deserialize;
-    own Result<V, Error> fn nextValue<V>(mut this) where V : Deserialize;
+    own Result<Option<K>, Error> fn nextKey<K>(mut this) where K : Deserialize<'de>;
+    own Result<V, Error> fn nextValue<V>(mut this) where V : Deserialize<'de>;
 }
-pub trait Deserializer {
+pub trait Deserializer<'de> {
     type Error : DeError;
-    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor;
-    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor;
+    own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor<'de>;
+    own Result<V::Value, Error> fn deserializeStruct<V>(own this, string name, string[] fields, own V visitor) where V : Visitor<'de>;
 }
-pub trait Deserialize {
-    own 'de Result<Self, D::Error> fn deserialize<D>(own 'de D d) where D : Deserializer;
+pub trait Deserialize<'de> {
+    own Result<Self, D::Error> fn deserialize<D>(own D d) where D : Deserializer<'de>;
 }
 struct I32Visitor { }
 impl Visitor for I32Visitor {
@@ -759,11 +781,11 @@ void fn main() {
 #[test]
 fn text_kept_behind_a_mut_borrow() {
     fails(r#"use std::heap::{String, List};
-struct P { 'a mut List<string> out; }
+struct P { &'a mut List<string> out; }
 impl P { void fn f(mut this, string v) { this.out.push(v); } }
 void fn main() { }
 void fn g(mut P p, string v) { p.f(v); }
-"#, &[r#"cannot store borrowed text in `this`"#, r#"cannot store borrowed text in `p`"#]);
+"#, &[r#"cannot store something borrowed in `this.out`"#, r#"cannot store borrowed text in `p`"#]);
 }
 
 #[test]
@@ -810,9 +832,9 @@ void fn main() { Result<string, i32> s = leak(own G { }); match (s) { Ok(v) => {
 #[test]
 fn result_of_a_trait_method_3() {
     fails(r#"use std::heap::String;
-trait Get { type V; own 'a Result<V, i32> fn get(own this, 'a string s); }
+trait Get<'a> { type V; own Result<V, i32> fn get(own this, string<'a> s); }
 struct G { }
-impl Get for G { type V = string; 'a Result<string, i32> fn get(own this, 'a string s) { return Ok(s); } }
+impl Get<'a> for G { type V = string; Result<string<'a>, i32> fn get(own this, string<'a> s) { return Ok(s); } }
 own Result<X::V, i32> fn leak<X>(own X g) where X : Get { String l = own String::from("local text here"); return g.get(l); }
 void fn main() { Result<string, i32> s = leak(own G { }); match (s) { Ok(v) => { println("{0}", v); } Err(e) => { } } }
 "#, &[r#"cannot return a borrow of the local variable `l`"#]);

@@ -361,7 +361,7 @@ fn globals_cannot_be_given_away() {
     check_err("struct N { i32 v; }\nstatic mut N W = N { v = 1 };\nvoid fn main() { unsafe { x := own W; } }", &["cannot give away the global `W`"]);
     check_err(
         "struct N { i32 v; }\nstatic N W = N { v = 1 };\nN fn get() { return W; }\nvoid fn main() {}",
-        &["nothing borrowed", "`'static N fn` to return a borrow of a `static`"],
+        &["nothing borrowed", "`&'static N fn` to return a borrow of a `static`"],
     );
 }
 

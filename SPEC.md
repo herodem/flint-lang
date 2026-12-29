@@ -356,7 +356,7 @@ void fn tick() {
 - **Globals always own their values.** `own NAME` and storing a move-type `static` somewhere (`take(own W)`, `H { s = W }`, `return W` from a function returning a borrow) are errors: use `NAME.copy()`. `g = value;` on a `static mut` needs an owned value, like a struct field. A local variable or a parameter cannot have the name of a global, a global not the name of a function or a type.
 - **`static mut` needs `unsafe`** (like Rust): reading or changing a `static mut` outside `unsafe { }` is a compile error that suggests `unsafe`. Only its address (`&raw mut st`) may be taken anywhere. Any function and any thread can change it at any time, so the programmer marks the places where they have checked that this is fine. Safe shared state for threads (atomics, a mutex, a value set once) is in `std::sync` (§17.8). `static` and `const` without `mut` never change and need no `unsafe`; because every thread sees a `static`, its type must have the trait `Sync` (§16.7).
 - **A `static mut` is never borrowed** (like Rust 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (a move type), and methods (`cur.grow()`, `cur.get()`) are compile errors. Inside `unsafe` its value is read and written directly – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (a copy of a copy type), `println("{0}", buf)` – or through a pointer: `p := &raw mut st; (*p).grow();`. `&st` and `&mut st` (also `&buf[i]`, `&st.x`) are errors inside `unsafe` too: write `&raw const` / `&raw mut` (§15.8). Because nothing can hold a borrow of it, a `static mut` can never change under a borrow.
-- **A global slice** (`const T[] A = ...;`, `static T[] A = ...;`) borrows an array that lives as long as the program: an array written there (stored once), another global array or slice, a part of a `static` (`S[0..1]`), or `includeBytes`. A function may return it as `'static T[] fn`. What a function call gives cannot be borrowed when it is itself a slice, and a `static mut` cannot be a slice (yet).
+- **A global slice** (`const T[] A = ...;`, `static T[] A = ...;`) borrows an array that lives as long as the program: an array written there (stored once), another global array or slice, a part of a `static` (`S[0..1]`), or `includeBytes`. A function may return it as `&'static T[] fn`. What a function call gives cannot be borrowed when it is itself a slice, and a `static mut` cannot be a slice (yet).
 - **A borrow `&T` as a global** works as in Rust: `const &i32[3] A = &[1, 2, 3];` stores the value once for the whole program (also a value from a `const fn`: `&make()`), `const &Config C = &DEFAULTS;` borrows another `static`. `&NAME` of a `static mut` and `&mut` are errors here.
 - Not yet: `static` inside functions, returning a borrow of a global from a function, a lambda as the value of a global.
 
@@ -542,7 +542,7 @@ void fn heal2(mut Player p) { p.hp += 1; }     // heal2(mut player);
 - **A new value may be borrowed too:** `show(&5)`, `inc(&mut count())`, `&MAX` with a `const`. The value lives to the end of the statement, with `r := &count();` to the end of the block, like in Rust. `r = &count();` for an older variable and `return &count();` are errors. A `static mut` cannot be borrowed.
 - **A borrow of a constant value lasts for the whole program**, like in Rust: `return &5;`, `return &MAX;`, `r = &(2 * MAX);`, `list.push(&5)`. The value must be made only of literals, `const`s (global ones and those declared inside a function), operators on whole numbers, arrays, tuples, structs and enum values of them, or be a field or an element (`&TABLE[1]`) of a `const`, and need no cleanup. It holds only for reading: `return &mut 5;` is an error.
 - **`&mut` of a `const` borrows a temporary copy**, so `inc(&mut MAX)` does not change `MAX`. The compiler reports it as a warning; the program still runs.
-- **Slices:** `&i32[]` is Rust's `&[i32]` and `&mut i32[]` is `&mut [i32]`. It is made from a part of an array, `&a[1..3]`, `&mut a[0..<2]`, and where a slice is expected also from the whole array, `List` or slice: `sum(&a)`, `clear(&mut list)`, `&i32[] all = &a;`. Used like any slice (`s[0] = 1`, `s.len`, `foreach (mut x in s)`), without `*`. The older `i32[]` / `mut i32[]` means the same borrow and is called without `&` (`sum(a)`, `clear(mut a)`); a value of either form fits a parameter of the other: `old(s)`, `oldClear(mut s)`, `sum(&t)`. `&mut &i32[]` borrows the slice variable itself (Rust's `&mut &[i32]`): `*s = &(*s)[1..$];` moves it on.
+- **Slices:** `&i32[]` is Rust's `&[i32]` and `&mut i32[]` is `&mut [i32]`. It is made from a part of an array, `&a[1..3]`, `&mut a[0..<2]`, and where a slice is expected also from the whole array, `List` or slice: `sum(&a)`, `clear(&mut list)`, `&i32[] all = &a;`. A slice `i32[] s` is a borrow already, so it fits `&'a i32[]` as it is: `return s;`, `View { data = s }`. Used like any slice (`s[0] = 1`, `s.len`, `foreach (mut x in s)`), without `*`. The older `i32[]` / `mut i32[]` means the same borrow and is called without `&` (`sum(a)`, `clear(mut a)`); a value of either form fits a parameter of the other: `old(s)`, `oldClear(mut s)`, `sum(&t)`. `&mut &i32[]` borrows the slice variable itself (Rust's `&mut &[i32]`): `*s = &(*s)[1..$];` moves it on.
 - **In generic code `&T` and `&mut T` work for every `T`**, and the call looks the same for numbers and structs:
 
 ```
@@ -561,9 +561,9 @@ The return type says what the caller gets, and the call repeats it, just like pa
 
 | Declaration | Call | The result |
 |-------------|------|------------|
-| `'a Player fn best('a Player a, 'a Player b)` | `w := best(a, b)` | a **borrow** of a parameter (the default) |
+| `&'a Player fn best(&'a Player a, &'a Player b)` | `w := best(&a, &b)` | a **borrow** of a parameter (the default) |
 | `own Player fn create(string name)` | `p := own create("Jan")` | a **new value**, owned by the caller |
-| `'a mut Player fn pick('a mut Player a, 'a mut Player b)` | `x := mut pick(mut a, mut b)` | a **borrow for changing** |
+| `&'a mut Player fn pick(&'a mut Player a, &'a mut Player b)` | `x := pick(&mut a, &mut b)` | a **borrow for changing** |
 | `i32 fn add(i32 a, i32 b)` | `n := add(1, 2)` | simple types are always copied, never marked |
 
 ```
@@ -571,12 +571,12 @@ own Player fn create(string name) {          // struct Player { String name; i32
     return Player { name = own String::from(name), score = 0 };
 }
 
-'a Player fn best('a Player a, 'a Player b) {
+&'a Player fn best(&'a Player a, &'a Player b) {
     if (a.score > b.score) { return a; }
     return b;
 }
 
-'a mut Player fn pick('a mut Player a, 'a mut Player b, bool first) {
+&'a mut Player fn pick(&'a mut Player a, &'a mut Player b, bool first) {
     if (first) { return a; }
     return b;
 }
@@ -596,7 +596,7 @@ Lifetimes are hidden and inferred, like Rust's lifetime elision. This holds for 
 
 1. A method that borrows `this` gives a result tied to `this`; returning something borrowed from another parameter is an error.
 2. Otherwise, with one borrowed parameter, the result borrows from it.
-3. With several borrowed parameters (and no `this`) it is not clear which one the result borrows from: like in Rust, this is an error, and the signature must name it with a lifetime (§7.9): `'a string fn longer('a string a, 'a string b)`. A result that borrows nothing (`bool fn same(string a, string b)`) needs nothing.
+3. With several borrowed parameters (and no `this`) it is not clear which one the result borrows from: like in Rust, this is an error, and the signature must name it with a lifetime (§7.9): `string<'a> fn longer(string<'a> a, string<'a> b)`. A result that borrows nothing (`bool fn same(string a, string b)`) needs nothing.
 4. A borrow of a local variable cannot be returned. Text that lives for the whole program (a literal, `const`, `static`) can always be returned.
 5. A result whose type borrows only through a type parameter (`own T fn remove(mut this, i32 i)` of `List<Token>`) borrows what the values given to the call hold, not the receiver itself (like a Rust `T` carrying its own lifetime).
 
@@ -623,7 +623,7 @@ Lifetimes are hidden and inferred, like Rust's lifetime elision. This holds for 
    ```
    This holds for a receiver reached without a call: a variable, its field, an element of an array or a slice. `derefMut` of a wrapper (`box.heal(box.hp)`, `list.swap(0, list.len() - 1)`) and `indexMut` or an element of a `List` (`list[0].heal(list.len())`) run before the arguments, so there it stays an error, as in Rust; store the value in a variable first.
 6. Borrowing a field borrows only that field, as in Rust: `change(mut this.a, this.b)`, `foreach (mut x in this.items) { this.count += 1; }` and `q := &mut p.pos;` while `p.name` is read are all fine. The same field twice, or a field and the whole struct, stays an error, and so does a method call on the struct (`change(mut this.a, this.sum())`): the method borrows all of `this`. This holds for fields inside fields and for the parts of a tuple. Which element of an array is meant is not known (`mut a[0]` and `mut a[1]` meet), the fields of a union share one place, and what is reached through a `Deref` or an indexer (`Box`, `List`, your own type) borrows the whole wrapper.
-7. Borrowing from a borrow points to the same data (`w := v` borrows what `v` borrows); while `w` is used, `v` cannot change it. The same holds for a borrow out of a field that only borrows itself (`x := r.p`, `&r.p.score` with `'a Player p;`): the owner of the data stays borrowed, also after `r` ends. Such a value cannot be given away (`own r.p`), it belongs to someone else.
+7. Borrowing from a borrow points to the same data (`w := v` borrows what `v` borrows); while `w` is used, `v` cannot change it. The same holds for a borrow out of a field that only borrows itself (`x := r.p`, `&r.p.score` with `&Player p;`): the owner of the data stays borrowed, also after `r` ends. Such a value cannot be given away (`own r.p`), it belongs to someone else.
 
 ### 7.8 Values that borrow text
 
@@ -647,48 +647,68 @@ println("{0}", list.len());                // ... because list still holds it
 - A literal, `const` or `static` text lives for the whole program, so a value holding only such text borrows nothing.
 - Storing borrowed text into something that lives longer (a field of a parameter, a global) is an error.
 
-### 7.9 Writing lifetimes: `'a`
+### 7.9 Writing lifetimes: `&'a T`, `Token<'a>`
 
-Where the hidden rules of §7.6 do not say what you mean, name the lifetime. A lifetime is a name with `'` written **in front of the type**; it is declared by its first use (no `<'a>`):
+Where the hidden rules of §7.6 do not say what you mean, name the lifetime. A lifetime is a name with `'`, and like in Rust it stands in only two places:
+
+- **right behind `&`**: `&'a Player p` (a borrow for reading), `&'a mut Player p` (for changing), `&'a i32 n`, `&'a u8[] data`, `&'a this`, `&'a mut this`. A type with a lifetime of its own borrow always has the `&`; the short forms `Player p` and `mut Player p` stay for the many places that need no lifetime.
+- **in `<>` behind a type that holds borrows**: `string<'a>`, `own Token<'a> t`, `Option<string<'a>>`, `Iter<'a, T>` (lifetimes come first). `&'b Token<'a> t` says both: the token is borrowed for `'b`, its text for `'a`.
 
 ```
-'a string fn pick('a string text, string sep) { ... }   // the result borrows only `text`
-'a mut Player fn first('a mut Player a, mut Player b) { ... }
+string<'a> fn pick(string<'a> text, string sep) { ... }      // the result borrows only `text`
+&'a mut Player fn first(&'a mut Player a, mut Player b) { ... }
 
-struct Pair { 'a string first; 'b string second; }      // fields may come from different texts
-struct Lexer { 'src string text; i32 pos; }
+struct Pair<'a, 'b> { string<'a> first; string<'b> second; } // two different texts
+struct Lexer { string<'src> text; i32 pos; }
 impl Lexer {
-    Option<'src string> fn next(mut this) { ... }      // tied to the text, not to the lexer
+    Option<string<'src>> fn next(mut this) { ... }           // tied to the text, not to the lexer
 }
 ```
 
-- The order is read like Rust's `&'a mut T`: `'a mut Player p` (a borrow for changing with lifetime `'a`), `own 'a Token t` (an owned value that borrows `'a`). `mut 'a Player p` and `'a own T` are errors with the fixed form. On a variable `mut` comes first as usual: `mut 'a string s = t;`.
-- With a lifetime on the result, the result borrows only from the parameters with the same name; returning anything else is an error. A lifetime of the struct's fields (`'src`) ties the result of its method to what `this` holds, so the method can be called again while the result is used (`a := lx.next(); b := lx.next();`).
-- A name used only once in a signature is an error (it ties nothing; it catches typos), unless it is a lifetime of the struct. A lifetime on a parameter or result that borrows nothing (`'a i32`) is an error; on a field it makes the field a borrow (§7.10).
-- `this` may have a lifetime too, `'a this` and `'a mut this` (Rust's `&'a self`): the result with the same name borrows the value the method is called on. It is needed where the result alone would not say it: next to other borrowed parameters (`'a string fn pick('a this, string other)`), and in a trait whose result is a type of the implementation (`own 'a Iter fn iter('a this);` in `Iterable`), so that generic code knows that `t.iter()` cannot outlive `t`. An `impl` need not repeat it.
-- `'static` is text that lives for the whole program (a literal, `const`, `static`): `Result<i32, 'static string> fn parse2(string a, string b)` may return only such text. The same goes for a borrow of a `static` (not `static mut`), like Rust's `&'static T`: `'static Config fn defaults() { return DEFAULTS; }`; a function with parameters may return it too (`return NULL;` in an indexer that has nothing to give).
+- A function declares its lifetimes by using them; there is no `fn pick<'a>(...)`.
+- **A `struct` or an `enum` with two or more lifetimes declares them** behind its name: `struct Pair<'a, 'b> { ... }`, and every field that borrows then says which one it means. With one lifetime the declaration may be written or left out (`struct Lexer<'src>` = `struct Lexer`), and with none written at all the type has one hidden lifetime (§7.8).
+- **The lifetimes of one type are followed separately**: what comes out of `pair.first` borrows only the first text.
+  ```
+  string<'a> fn left(Pair<'a, 'b> p) { return p.first; }   // `return p.second;` is an error
+  a := own String::from("left");
+  mut string l = "";
+  {
+      b := own String::from("right");
+      p := own Pair { first = a, second = b };
+      l = left(p);
+  }                                                          // `b` ends here, `l` does not mind
+  println("{0}", l);
+  ```
+- Where such a type is written without `<>` (`Pair p`), nothing is known about which is which. A result that borrows from it then needs the names (`string<'a> fn left(Pair<'a, 'b> p)`); a wrong number of names is an error.
+- With a lifetime on the result, the result borrows only from the parameters with the same name; returning anything else is an error. A lifetime of the struct (`'src`) ties the result of its method to what `this` holds, so the method can be called again while the result is used (`a := lx.next(); b := lx.next();`). In an `impl` the lifetimes have the names from the struct, or those written in its header (`impl Pair<'x, 'y> { ... }`).
+- A name used only once in a signature is an error (it ties nothing; it catches typos), unless it is a lifetime of the struct or the trait. A lifetime on something that borrows nothing (`i32<'a>`) is an error.
+- `this` may have a lifetime too, `&'a this` and `&'a mut this` (Rust's `&'a self`): the result with the same name borrows the value the method is called on. It is needed where the result alone would not say it: next to other borrowed parameters (`string<'a> fn pick(&'a this, string other)`), and in a trait whose result is a type of the implementation (`own Iter<'a> fn iter(&'a this);` in `Iterable`), so that generic code knows that `t.iter()` cannot outlive `t`. An `impl` need not repeat it. Without a lifetime there are two ways to write the receiver, as for parameters: `this` / `mut this`, and `&this` / `&mut this`. Callers see no difference, a trait may use one and its `impl` the other. In the body `this.x` needs no `*` in either; in a method with `&this` the name `this` is a `&T`, so it is given on as it is (`show(this)` for a `&T`, `return this;`) and the whole value is `*this` (`*this = own P { ... };`). With plain `this` these are `show(&this)` and `this = own P { ... };`.
+- `'static` is what lives for the whole program (a literal, `const`, `static`): `Result<i32, string<'static>> fn parse2(string a, string b)` may return only such text. The same goes for a borrow of a `static` (not `static mut`): `&'static Config fn defaults() { return &DEFAULTS; }`; a function with parameters may return it too (`return NULL;` in an indexer that has nothing to give).
 - On a local variable a lifetime is allowed but adds nothing yet; the compiler infers it.
+- Traits may have lifetimes too (§16.6).
+- The older forms with the lifetime in front of the type (`'a Player p`, `'a mut Player p`, `'a string s`, `own 'a Token t`) are errors whose help shows the new one.
 
-### 7.10 Fields that borrow: `'a Player p;`
+### 7.10 Fields that borrow: `&Player p;`
 
-A lifetime in front of the type of a field (or of data in an enum variant) makes it a **borrow**, like Rust's `&'a T` / `&'a mut T`; without it the field owns its value:
+A field (or data in an enum variant) whose type starts with `&` is a **borrow**; without it the field owns its value:
 
 ```
-struct View { 'a Player p; }                 // borrows a Player for reading (Rust: &'a Player)
-struct Edit { 'a mut Player p; i32 step; }   // borrows for changing (Rust: &'a mut Player)
-enum Pick { Left('a mut Player), Nobody }
+struct View { &Player p; }                   // borrows a Player for reading
+struct Edit { &mut Player p; i32 step; }     // borrows for changing
+enum Pick { Left(&mut Player), Nobody }
 
 mut pl := own Player { name = own String::from("Ann"), score = 3 };
-v := own View { p = pl };                    // `pl` is borrowed while `v` is used
-mut e := own Edit { p = mut pl, step = 2 };  // lent with `mut`; nothing else may use `pl` meanwhile
-e.p.score += e.step;                         // writes into `pl`; `e` must be `mut`, like Rust
-e.p = mut other;                             // the field now borrows `other` (`pl` is not touched)
+v := own View { p = &pl };                   // `pl` is borrowed while `v` is used
+mut e := own Edit { p = &mut pl, step = 2 }; // nothing else may use `pl` meanwhile
+e.p.score += e.step;                         // writes into `pl`
+e.p = &mut other;                            // the field now borrows `other` (`pl` is not touched)
 ```
 
-- The value of the field is a place (a variable, `this.items[i]`, …), never a new value; a field that borrows for changing needs `mut` (`p = mut pl`). The struct borrows what its fields borrow (§7.8), so the usual rules hold: the source cannot be changed (read borrow) or used at all (`mut` borrow) while the struct is used, and the struct cannot outlive it. The form `&Player p;` / `&mut Player p;` (§7.5) means the same, with the borrow written `&pl` / `&mut pl`.
-- Reading `v.p` gives the borrowed value; changing through it (`v.p.score = 1`, `v.p.bump()`, `mut v.p`) needs a field with `'a mut` and a struct that may be changed (`mut e`, `mut this`, a `mut` parameter).
-- A struct with a `mut` borrow cannot be copied (`.copy()` is an error, like Rust's `&mut`); it is given away with `own`. A struct with read borrows copies the borrows.
-- A method returns a borrow of what the struct borrows: without a lifetime the result borrows `this` (`mut Player fn get(mut this) { return this.p; }`). With the struct's lifetime it borrows the source itself and `this` may end: `'a mut Player fn intoMut(own this) { return this.p; }`. Like Rust, this needs `own this` when the struct borrows for changing (through `this` / `mut this` it would give two borrows for changing).
+- A lifetime is written only where it is needed (§7.9): `&'a Player p;` in `struct Two<'a, 'b> { &'a Player p; string<'b> note; }`. With and without it the field is the same borrow (§7.5), and its value is written `&pl` / `&mut pl`.
+- The struct borrows what its fields borrow (§7.8), so the usual rules hold: the source cannot be changed (read borrow) or used at all (`&mut`) while the struct is used, and the struct cannot outlive it.
+- `v.p` is the borrow, and `v.p.score` reads through it. Changing through it (`e.p.score = 1`, `e.p.bump()`) needs a field with `&mut` and a struct that is not itself lent only for reading (`this`, a plain parameter). As in Rust the variable needs no `mut` for it, only for putting another borrow into the field (`e.p = &mut other`).
+- A struct with a `&mut` borrow cannot be copied (`.copy()` is an error, like Rust's `&mut`); it is given away with `own`. A struct with read borrows copies the borrows.
+- A method returns a borrow of what the struct borrows: without a lifetime the result borrows `this` (`&mut Player fn get(mut this) { return this.p; }`). With the struct's lifetime it borrows the source itself and `this` may end: `&'a mut Player fn intoMut(own this) { return this.p; }`. Like Rust, this needs `own this` when the lifetime is that of a borrow for changing (through `this` / `mut this` it would give two borrows for changing).
 - `match` on a value lent only for reading gives a borrow for changing inside it only for reading (Rust's `&&mut T`).
 
 ---
@@ -756,7 +776,7 @@ hello := move void fn() => { println("Hello {0}", name); };   // `name` belongs 
 
 - The usual rules of borrowing hold (§7): while the closure is used later, `limit` cannot be changed and `count` cannot be used at all; the closure cannot outlive what it borrows.
 - A closure that changes something must be in a `mut` variable to be called (or to be lent with `mut add`), like in Rust. Calling a closure that gives something away takes the closure itself: it can be called only once.
-- Only the used fields are kept (as in Rust 2021): with `mut add := void fn() => { p.score += 1; };` the field `p.name` stays free, and `move` with `p.name` takes that field and leaves the others. All of the value is kept when the body uses all of it (also by a method call, `p.hit()`), and where §7.7 rule 6 does not tell parts apart (an element of an array, a `union`, through `Box` or another `Deref`), of a `#[packed]` struct, and when a field would have to be taken out of a value with `Drop`. `move` with a borrow (`this`, `mut Player p`) or with a field that holds one (`'a mut Player p;`) gives on the borrow itself: one for reading is copied, one for changing belongs to the closure from then on, so the variable or field cannot be used any more, as in Rust (without `move` it is only lent); the other fields stay free.
+- Only the used fields are kept (as in Rust 2021): with `mut add := void fn() => { p.score += 1; };` the field `p.name` stays free, and `move` with `p.name` takes that field and leaves the others. All of the value is kept when the body uses all of it (also by a method call, `p.hit()`), and where §7.7 rule 6 does not tell parts apart (an element of an array, a `union`, through `Box` or another `Deref`), of a `#[packed]` struct, and when a field would have to be taken out of a value with `Drop`. `move` with a borrow (`this`, `mut Player p`) or with a field that holds one (`&mut Player p;`) gives on the borrow itself: one for reading is copied, one for changing belongs to the closure from then on, so the variable or field cannot be used any more, as in Rust (without `move` it is only lent); the other fields stay free.
 - What the closure took ends with it. It is copied like a number when everything it keeps is (a borrow for reading is, a borrow for changing is not).
 - Every closure has a type of its own, which cannot be written. Nothing is allocated on the heap and calls are direct. A lambda that uses nothing from outside stays a plain function and fits `bool fn(i32)`; a closure does not.
 - `move` is not a reserved word: a variable or a function may still be called `move`.
@@ -1466,15 +1486,17 @@ Parameters, struct fields and return types use the same types:
 ```
 void fn fill(*mut u8 buf, i32 n, u8 v) { ... }    // writes the data
 i32 fn sum(*const i32 values, i32 n) { ... }      // only reads
-void fn take(mut *mut u8 out) { out = ...; }      // changes the caller's pointer
+usize fn len(mut *const u8 p) { ... p++; ... }    // moves its own copy
+void fn take(&mut *mut u8 out) { *out = ...; }    // changes the caller's pointer
 struct Buffer { *mut u8 data; i32 length; }
 *mut u8 fn first(mut u8[] s) { return &mut s[0]; }
 ```
 
 - A pointer is passed as it is: `fill(&mut data[0], 4, 7);`. Passing `&data[0]` to `*mut u8 buf` is an error; passing `&mut x` to a read-only `*const i32 p` is fine.
-- A **parameter without `mut` cannot be pointed elsewhere** (`buf = buf + 1;` and `buf++` are errors). To walk through the data, copy it into a local variable: `mut *mut u8 p = buf;` and move that one.
-- A **parameter with `mut` in front** (`mut *mut u8 out`) lends the caller's pointer variable, like `mut i32 x` (§8.1): it is called with `take(mut slot);` and assigning `out = ...` or `out++` in the function changes `slot`. The caller must pass a `mut` variable (`take(&mut x)` is an error: "store the address in a `mut` pointer variable and pass `mut ptr`").
-- Pointing such a parameter to a local variable of the function (`out = &mut x;`) is a compile error: the caller would get the address of a variable that no longer exists when the function returns.
+- A **parameter without `mut` cannot be pointed elsewhere** (`buf = buf + 1;` and `buf++` are errors), like any other parameter.
+- **`mut` in front of a pointer parameter** (`mut *const u8 p`) belongs to the variable of the function, as in Rust (`mut p: *const u8`): `p++` and `p = ...` move the function's own copy and the caller sees nothing of it. It is called like without `mut`: `len(p)`. The same holds in front of a borrow (`mut &Player best`).
+- **To change the caller's pointer** the parameter borrows it: `&mut *mut u8 out`, called with `take(&mut slot)`; `*out = ...` changes `slot`.
+- Storing the address of a local variable there (`*out = &mut x;`) is a compile error: the caller would get the address of a variable that no longer exists when the function returns.
 - `own` in front of a pointer type is an error (a pointer never owns what it points to), and so is `mut` in front of a returned pointer (it is a copy) or of a field.
 - Whether a field or an element may be pointed elsewhere follows the variable that holds it, as in Rust: `mut s := S { p = &a }; s.p = &b;` (an error when `s` is not `mut`), `mut (*const i32)[2] ps = ...; ps[1] = &b;`.
 
@@ -1485,7 +1507,7 @@ struct Buffer { *mut u8 data; i32 length; }
 - `*` outside of `unsafe { ... }` is a compile error. `unsafe` is also needed to read or change a `static mut` (§5.3). An `unsafe` block is an ordinary block (with its own variables); it can be nested in any statement.
 - A value of a move type behind a pointer (a `String`, a plain struct) can be read where it is used (`println("{0}", *p)`, `(*p).name.len()`), but not given away (`t := own *p;` is an error, `t := own (*p).copy();` makes your own copy). It can be **borrowed only inside `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(*mut M)this.m).value;`), like a reference made from a raw pointer in Rust: the borrow counts as a borrow of the variable the pointer comes from (`p`, or `this` in `(*this.inner).name`), so a method may return it as a borrow of `this`. The compiler cannot check that the pointer is still valid; that is what `unsafe` promises.
 - **A slice from a pointer**: `p[a..<b]` (also `p[a..b]`) in `unsafe` gives the values from `a` on as a `T[]` (`mut p[a..<b]` a `mut T[]`), like Rust's `slice::from_raw_parts`. Nothing checks how many values there are.
-- **How long such a borrow lives.** Without a lifetime in the header of the function it is a borrow of the variable the pointer comes from (`return this.data[0..<this.n];` borrows `this`). With a lifetime written in the header (`'static u8[] fn rom()`, `'a T[] fn f('a List<T> list, *const T p)`) that one holds, and the author guarantees that it is true, like in Rust. When there is no variable to borrow from, the lifetime must be written.
+- **How long such a borrow lives.** Without a lifetime in the header of the function it is a borrow of the variable the pointer comes from (`return this.data[0..<this.n];` borrows `this`). With a lifetime written in the header (`&'static u8[] fn rom()`, `&'a T[] fn f(&'a List<T> list, *const T p)`) that one holds, and the author guarantees that it is true, like in Rust. When there is no variable to borrow from, the lifetime must be written.
 - **`unsafe fn`** (also methods, `unsafe` methods of traits and `unsafe extern "C"` functions with a body): a function that asks its caller for something the compiler cannot check. It can be called only inside `unsafe { }`. Its body is ordinary code: what is unsafe in it needs its own `unsafe { }` (like Rust 2024). It cannot be used as a value. An `impl` may be `unsafe` only where the trait is.
 - `*x` on something that is not a pointer is an error ("a borrowed value is used directly"), except on a type with `impl Deref` (`Box`, the guard of a `Mutex`): there `*b` is safe and needs no `unsafe` (§16.7).
 
@@ -1671,7 +1693,7 @@ Generic code is written once for many types. Flint follows Rust: a generic funct
 ### 16.1 Generic functions
 
 ```
-'a T fn max<T>('a T a, 'a T b) where T : Comparable {
+own T fn max<T>(own T a, own T b) where T : Comparable {
     return a > b ? a : b;
 }
 
@@ -1697,7 +1719,7 @@ string fn describe<K, V>(K key, V value)
 struct Sorted<T, usize N> where T : Comparable { T[N] items; usize count; }
 ```
 
-Without constraints a `T` value can only be passed on, borrowed and moved (`own`). Using `.copy()` (`Clone`), `<`, `==`, `print` or a method needs the trait: `'a T fn max<T>('a T a, 'a T b) { return a > b ? a : b; }` is an error *"operator `>` cannot be used with `T`"* with the hint `add where T : Comparable`. A call whose type lacks a trait is reported at the call: *"`Point` does not have the trait `Comparable`, which `T` of `max` needs"*.
+Without constraints a `T` value can only be passed on, borrowed and moved (`own`). Using `.copy()` (`Clone`), `<`, `==`, `print` or a method needs the trait: `own T fn max<T>(own T a, own T b) { return a > b ? a : b; }` is an error *"operator `>` cannot be used with `T`"* with the hint `add where T : Comparable`. A call whose type lacks a trait is reported at the call: *"`Point` does not have the trait `Comparable`, which `T` of `max` needs"*.
 
 **`'static`** in the list says that the value borrows nothing that may end before the program does: it owns everything it has, or borrows only from a `static` or a literal. It is for functions that keep a value longer than the call lasts, like `thread::spawn`: `void fn later<F>(own F f) where F : void FnOnce(), Send, 'static`. A closure that borrows a local variable does not fit; the error names the variable and suggests `move`. As in Rust it is written like a trait, but it is not one. For now only functions and methods may ask for it, not `struct`, `enum` and `impl`.
 
@@ -1788,6 +1810,24 @@ void fn describe<S>(S s) where S : Shape { println("{0}", s.area()); }
 - A generic struct implements a trait for all its arguments, or only for those that have some traits: `impl<T> Printable for Box<T> where T : Printable { ... }` – then `Box<i32>` is `Printable`, `Box<Point>` only when `Point` is.
 - Enums get traits the same way (section 9.5).
 - Trait methods take `this`/`mut this`/`own this`.
+- **Lifetimes of a trait.** A trait whose values hand out something borrowed can declare a lifetime, like Rust's `trait Read<'a>`. It stands first in `<>`, and a bound or an `impl` names it the same way:
+  ```
+  trait Read<'a> {
+      type Error;
+      own Result<string<'a>, Error> fn text(mut this);        // tied to the source, not to `this`
+  }
+  struct Words { string<'x> all; usize at; }
+  impl Read<'x> for Words<'x> {                             // the lifetime of `Words` is that of `Read`
+      type Error = i32;
+      Result<string<'x>, i32> fn text(mut this) { ... }
+  }
+  struct Access<'r, 'x> { &'r mut Words<'x> words; }        // of two, `'x` is the one of `Read`
+  impl Read<'x> for Access<'r, 'x> { ... }
+
+  // the text lives as long as what `r` reads from, also after `r` ends
+  own Result<string<'t>, R::Error> fn second<R>(own R r) where R : Read<'t> { ... }
+  ```
+  The lifetime belongs to the trait, never to a type parameter or to `Self` (`R<'t>`, `Self<'t>` are errors). In a bound and in an `impl` it may be left out where no name is needed (`where R : Read`, `impl Read for Numbers`). Left out in an `impl`, it says that what the type itself borrows has nothing to do with the lifetime of the trait, as in Rust. `where T : Read, 'static` asks for a value that borrows nothing (what Rust writes as `for<'a> Read<'a>` for such types).
 
 **Traits for built-in types.** Any code may implement a trait for a number type, `bool`, `char`, `string`, a slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; the impl is for every slice of that element type), all slices (`impl<T> Twice for T[]`, like Rust's `impl<T> ... for [T]`; it cannot stand beside an impl of the same trait for one slice type) or every fixed array (`impl<T, usize N> AsRef<T[]> for T[N]`, like Rust's `impl<T, const N: usize> ... for [T; N]`: always for every element type and length, bounds in `where`; `N` is the length inside the methods), like Rust: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, then `5.twice()`, `x.twice()`. `impl string { ... }`, `impl char { ... }` or `impl<T> T[] { ... }` without a trait is an error outside `std`: only the standard library gives built-in types methods of their own, like Rust (a deliberate exception from the rule that every program can do what std does); your own methods go through a trait. **Orphan rule, like Rust:** the trait or the type must come from your own code. `impl Equatable for string` is an error (both from the standard library); `impl Index<MyKey> for string` is fine (a type in the trait's arguments is yours); `impl Printable for Point[]` is fine when `Point` is yours. "Your own code" means everything outside `std` (Flint has no packages yet).
 
@@ -2001,7 +2041,7 @@ impl Drop for File {
 `drop` may use what the value borrows, so that must live longer than the value (Rust's drop check). This holds for a type with `Drop` that keeps a borrow and for everything that owns such a value (a struct, enum, tuple, array, closure, `List<Show>`):
 
 ```
-struct Show { 'a string text; }
+struct Show { string text; }
 impl Drop for Show { void fn drop(mut this) { println("{0}", this.text); } }
 
 mut a := own Show { text = "x" };
@@ -2203,7 +2243,7 @@ void fn main() { println("{0}", Point { x = 1, y = 2 }.describe()); }    // x y
 - `#[deriveMacro(Name)]` stands before `pub own TokenStream fn f(TokenStream input)`. The program that uses it brings in `Name` with `use`; a trait of the same name can be brought in beside it. The generator gets the tokens of the struct or enum and gives the code to add behind it. It can only add code, it does not change the type.
 - It runs in the interpreter while the program is compiled, and may do everything a program can (as in Rust); what it prints goes to stderr. It must be in another file than its uses (an ordinary module is enough, Rust needs a separate crate). A panic in it is an error at the `derive`.
 - `attributes(describe)` names the attributes it reads: `#[describe(...)]` on the type, its fields and variants. Another attribute is an error (*"unknown attribute `descibe`"*).
-- `std::procMacro` has the tokens (`TokenStream`, `TokenTree`, `Ident`, `Literal`, `Punct`, `Group`, `Span`), `parseStruct`, `parseEnum`, `parseItem` for reading a type (`StructDef`, `EnumDef`, `Field`, `Variant`, `Generics`, `Attribute` with `metas()`), and `Parser` for syntax of one's own. In Rust these are the crates `proc_macro`, `syn` and `quote`.
+- `std::procMacro` has the tokens (`TokenStream`, `TokenTree`, `Ident`, `Literal`, `Punct`, `Group`, `Span`), `parseStruct`, `parseEnum`, `parseItem` for reading a type (`StructDef`, `EnumDef`, `Field`, `Variant`, `Generics` with the lifetimes and type parameters, `Attribute` with `metas()`), and `Parser` for syntax of one's own. In Rust these are the crates `proc_macro`, `syn` and `quote`.
 - `quote { ... }` is a `TokenStream` with the code in the braces. `#(value)` puts in a value: any type with the trait `ToTokens` (tokens, names, texts and numbers as literals, `Option`, `List`). `#` followed by a parenthesis is the only thing with a meaning of its own.
 - Names in the added code mean what they mean in the file with the `derive`. For everything else write the path from the start, `::describe::Describe`, `::std::heap::List`; such whole paths work in any code and need no `use`.
 - `compileError("text");` in the added code (what `Error.toCompileError()` makes) is an error with that text. Its place, and the place of every other error in the added code, is the place of the token it came from: a field whose type has not the trait is reported at the field.
@@ -2480,9 +2520,9 @@ Lookups take any `Q` the key can be borrowed as (trait `Borrow<Q>` of std::core,
 
 | | |
 |---|---|
-| `Entry` | `key()`, `orInsert(own V v)` → `'a &mut V`, `orDefault()` (with `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
-| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `&mut V`, `intoMut()` → `'a &mut V`, `insert(own V v)` → `own V` (the old one), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
-| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a &mut V` |
+| `Entry` | `key()`, `orInsert(own V v)` → `&'a mut V`, `orDefault()` (with `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
+| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `&mut V`, `intoMut()` → `&'a mut V`, `insert(own V v)` → `own V` (the old one), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
+| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `&'a mut V` |
 
 ```
 s := mut stats.entry(own name.copy()).orInsertWith(newStat);   // a struct value: change it through `s`
@@ -2900,11 +2940,12 @@ Attributes, all in `#[serde(...)]` (an unknown one is an error):
 
 - A missing `Option` field is `None`; another missing field is an error (*"missing field `hp`"*). Fields the struct does not have are ignored, as in serde.
 - Enums are "externally tagged", as in serde: in JSON `"Empty"`, `{"Circle": 2.5}`, `{"Line": [1, 2]}`, `{"Rect": {"w": 2.0, "h": 3.0}}`.
-- The traits are there for numbers, `bool`, `char`, `String`, `string`, `Option`, `List`, `HashMap`, `HashSet`, `Box`, arrays, tuples and `()`. A field of type `string` borrows from the text that is read, so the value cannot outlive the text; where the text has escapes in it, reading it into a `string` is an error (use `String`), as in serde.
+- The traits are there for numbers, `bool`, `char`, `String`, `string`, `Option`, `List`, `HashMap`, `HashSet`, `Box`, arrays, tuples and `()`. A field of type `string` borrows from the text that is read, so the value cannot outlive the text; where the text has escapes in it, reading it into a `string` is an error (use `String`), as in serde. Types with named lifetimes (`struct Pair<'a, 'b>`) work the same way: all of them borrow from the text.
+- The reading traits have the lifetime of the text, as in serde: `Deserialize<'de>`, `Deserializer<'de>`, `Visitor<'de>`, … (§16.6). An `impl` that keeps nothing of the text leaves it out: `impl Deserialize for Color`.
 - By hand: `impl Serialize for T` calls one method of the `Serializer` (`serializer.serializeStr(...)`, `serializeStruct(...)` and then `serializeField`, `end`). `impl Deserialize for T` gives a `Visitor` to the `Deserializer`, which calls the `visit...` method of what it finds. The traits, their methods and the data model are those of serde (in camelCase), in `std::serde::ser` and `std::serde::de`.
 - Each format has its own type of error, with `ser::Error` and `de::Error` (`S::Error::custom("...")`).
 - `where T : Deserialize, 'static` is Rust's `DeserializeOwned`: a value that borrows nothing from the text.
-- Different from serde: `rename_all`, `flatten`, `tag`, `untagged` and `with` are missing. A format that lends text and keeps its place in a separate `mut` value cannot say Rust's two lifetimes, so `std::json` keeps a raw pointer there.
+- Different from serde: `rename_all`, `flatten`, `tag`, `untagged` and `with` are missing.
 
 ### 17.17 XML: `std::xml`
 
@@ -3120,7 +3161,6 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 3. `struct X(u32)` as a new distinct type (newtype)
 4. Integer overflow in release builds
 5. Execution model (bytecode, native compilation)
-6. Syntax of future explicit lifetime annotations
 7. Whether method receivers should be marked at the call (`mut list.push(1)`, `own jan.retire()`); now they are not
 9. Whether `mut` parameters of simple types (`void fn inc(mut i32 x)`) stay, or are replaced by pointers
 10. A null pointer: there is none; a pointer that may be missing is an `Option<*const u8>` (§11.1). Open: whether `Option<*const T>` should be as small as a plain pointer (address 0 meaning `None`, as in Rust) when compiled
@@ -3138,7 +3178,5 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 - Generics: generic functions as values, number parameters of enums
 - Heap: `Rc` (shared ownership in one thread), a map and a set on the heap, `drop(x)` and plain blocks `{ }` to end a value earlier, calling `mut` methods on elements (`list[0].push(1)`)
 - Several patterns in one `match` arm, `match` as an expression; short forms for `Option` (`T?`, `?.`, `??`) are possible later
-- Borrows stored in struct fields
 - Project file (name, version, dependencies); warnings for unused `use` and for private types in `pub` signatures
-- Explicit lifetime annotations (optional)
 - Scoped threads, `RwLock`, `Weak`; interrupt safety of `static mut` globals

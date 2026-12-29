@@ -112,10 +112,10 @@ usize fn sum(u8[] data) {
     return s;
 }
 
-'static u8[] fn logo() { return LOGO; }
-'static u8[] fn kept() { return KEPT; }
+&'static u8[] fn logo() { return LOGO; }
+&'static u8[] fn kept() { return KEPT; }
 
-struct Image { 'a u8[] data; }
+struct Image { &'a u8[] data; }
 
 void fn main() {
     print("{0} {1} {2} {3}", LOGO, LOGO.len, LOGO[1], LOGO[$]);
@@ -254,8 +254,8 @@ static i32[] PART = S;
 const i32 fn two() { return 2; }
 const i32[2] fn pair() { return [two(), 9]; }
 i32 fn sum(i32[] v) { mut s := 0; foreach (x in v) { s += x; } return s; }
-'static u8[] fn a() { return A; }
-'static i32[] fn far() { return S; }
+&'static u8[] fn a() { return A; }
+&'static i32[] fn far() { return S; }
 
 void fn main() {
     print("{0} {1} {2} {3} {4} {5}", A, S, B, C, D, ZERO);
@@ -275,10 +275,10 @@ void fn main() {
         &[("a.bin", b"ab")],
         r#"
 const i32 N = 4;
-'static i32[] fn lit() { const i32 K = 7; const i32[] D = [1, K, N]; return D; }
-'static i32[] fn named() { const i32[2] A = [5, 6]; const i32[] D = A; const i32[] E = D; return E; }
-'static u8[] fn file() { const u8[] D = includeBytes("a.bin"); return D; }
-'static u8[] fn direct() { return includeBytes("a.bin"); }
+&'static i32[] fn lit() { const i32 K = 7; const i32[] D = [1, K, N]; return D; }
+&'static i32[] fn named() { const i32[2] A = [5, 6]; const i32[] D = A; const i32[] E = D; return E; }
+&'static u8[] fn file() { const u8[] D = includeBytes("a.bin"); return D; }
+&'static u8[] fn direct() { return includeBytes("a.bin"); }
 void fn main() {
     a := lit();
     b := named();
@@ -309,13 +309,13 @@ fn bytes_know_their_length() {
 const &u8[3] LOGO = includeBytes("x.bin");
 static &u8[3] KEPT = includeBytes("x.bin");
 const u8[] SAME = LOGO;
-struct Fixed { 'a &u8[3] d; }
-struct Open { 'a u8[] d; }
+struct Fixed { &'a u8[3] d; }
+struct Open { &'a u8[] d; }
 void fn fixed(&u8[3] a) { print("{0} ", a.len); }
 usize fn known<usize N>(&u8[N] a) { return N; }
 void fn open(u8[] a) { print("{0} ", a.len); }
-'static u8[] fn slice() { return includeBytes("x.bin"); }
-'static &u8[3] fn array() { return includeBytes("x.bin"); }
+&'static u8[] fn slice() { return includeBytes("x.bin"); }
+&'static u8[3] fn array() { return includeBytes("x.bin"); }
 u8[] fn lent(&u8[3] a) { return a; }
 own Open fn opened(&u8[3] a) { return Open { d = a }; }
 void fn main() {
@@ -359,7 +359,7 @@ const &P NEW = &P { x = 1, n = "z" };
 const &P MADE = &make();
 const &i32[] OPEN = &[1, 2, 3];
 const (&i32, i32) PAIR = (&8, 6);
-'static &i32 fn get() { return CALLED; }
+&'static i32 fn get() { return CALLED; }
 void fn main() {
     print("{0} {1} {2} {3} {4} {5} {6} {7}", *NUMBER, *CALLED, *OTHER, *PART, NEW.n, MADE.x, OPEN, *PAIR.0);
     const &i32[2] HERE = &[two(), 4];
@@ -373,11 +373,11 @@ void fn main() {
     assert!(e.contains("cannot take `&G`"), "{e}");
     let e = errors("write_through", &[], "const &u8[2] E = &[1, 2];\nvoid fn main() { E[0] = 1; }");
     assert!(e.contains("cannot write through `E`"), "{e}");
-    let e = errors("ends_first", &[], "'static u8[] fn f() { u8[2] a = [1, 2]; return &a; }\nvoid fn main() { }");
-    assert!(e.contains("cannot return a borrow of local variable `a`"), "{e}");
+    let e = errors("ends_first", &[], "&'static u8[] fn f() { u8[2] a = [1, 2]; return &a; }\nvoid fn main() { }");
+    assert!(e.contains("cannot return a borrow of the local variable `a`"), "{e}");
     let e = errors("temporary", &[], "u8[2] fn mk() { return [1, 2]; }\nvoid fn main() { u8[] q = &mk(); print(\"{0}\", q); }");
     assert!(e.contains("this temporary value ends at the end of the statement"), "{e}");
-    let e = errors("kept_in_field", &[], "struct O { 'a u8[] d; }\nvoid fn main() { mut u8[2] a = [1, 2]; o := own O { d = &a }; a[0] = 5; print(\"{0}\", o.d); }");
+    let e = errors("kept_in_field", &[], "struct O { &'a u8[] d; }\nvoid fn main() { mut u8[2] a = [1, 2]; o := own O { d = &a }; a[0] = 5; print(\"{0}\", o.d); }");
     assert!(e.contains("cannot change `a` because it is borrowed"), "{e}");
     let e = errors("still_lent", &[], "void fn main() { mut u8[2] a = [1, 2]; &u8[2] r = &a; u8[] w = r; a[1] = 3; print(\"{0}\", w); }");
     assert!(e.contains("cannot change `a` because it is borrowed"), "{e}");

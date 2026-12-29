@@ -44,7 +44,7 @@ fn sort(t: Type) -> &'static str {
     }
 }
 
-/// `'a Player p;` keeps a borrow, but is used like the value.
+/// `&'a Player p;` keeps a borrow, but is used like the value.
 fn plain(t: Type) -> Type {
     match t {
         Type::Borrow(id) => plain(types::borrow_info(id).0),

@@ -42,7 +42,7 @@ fn flint(cmd: &str, src: &str) -> (bool, String, String) {
 
 const DECLS: &str = r#"use std::heap::{List, Box};
 use std::sync::Mutex;
-struct Show { 'a string t; }
+struct Show { string<'a> t; }
 impl Drop for Show { void fn drop(mut this) { println("[{0}]", this.t); } }
 struct Num { &i32 r; }
 impl Drop for Num { void fn drop(mut this) { println("num {0}", this.r); } }

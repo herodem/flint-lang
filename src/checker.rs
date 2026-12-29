@@ -38,6 +38,8 @@ mod borrow_parts;
 use borrow_parts::{part_text, parts_meet};
 #[path = "contracts.rs"]
 mod contracts;
+#[path = "lifetimes.rs"]
+mod lifetimes;
 pub use contracts::{Conditions, ContractInfo, REQ_FN};
 pub use generics::{ConstArg, EmptyShape};
 use generics::{GScope, GenericEnum, GenericFn, GenericStruct, ImplInfo, TraitInfo, GP};
@@ -157,10 +159,10 @@ pub struct Info {
     /// Where a borrow kept in an `Option` is taken out (`Some(v) =>` names,
     /// `x.unwrap()` calls): the value there is the borrow itself.
     pub kept_borrows: HashSet<(usize, usize)>,
-    /// Fields that keep a borrow (`'a Player p;`, `'a mut HashMap<K, V> map;`):
+    /// Fields that keep a borrow (`&'a Player p;`, `&'a mut HashMap<K, V> map;`):
     /// struct name (without type arguments) and field name.
     pub borrow_fields: HashSet<(String, String)>,
-    /// Spans of field and variant data types that keep a borrow (`'a Player`).
+    /// Spans of field and variant data types that keep a borrow (`&'a Player`).
     pub borrow_types: HashSet<(usize, usize)>,
     /// Spans of variables in `x = value;` where `x` is a `mut` parameter: the
     /// value goes to the caller's variable instead of replacing `x` itself.
@@ -480,6 +482,8 @@ struct Loan {
     span: Span,
     /// The target is itself a borrow (see [`Origin::Local`]).
     reborrow: bool,
+    /// The lifetime of the type of the holder it belongs to.
+    lt: lifetimes::Lt,
     /// The holder owns a value whose clean-up may use the borrow (it, or a part
     /// of it, has `Drop`): the borrow lasts until that value is gone.
     dropped: bool,
@@ -497,11 +501,13 @@ enum Origin {
         mutable: bool,
         span: Span,
         reborrow: bool,
+        lt: lifetimes::Lt,
     },
     /// Something the caller lent to this function through parameters: bit 0
     /// is `this`, bit `i + 1` the parameter `i` (for the rules of what a
-    /// function may return, like Rust's lifetime elision).
-    Param(u64),
+    /// function may return, like Rust's lifetime elision). Like above with the
+    /// lifetime of the type of the value that holds it.
+    Param(u64, lifetimes::Lt),
     /// A temporary value (a struct literal, the result of a call): it lives
     /// only until the end of the statement (`;`), like in Rust.
     Temp(Span),
@@ -521,6 +527,8 @@ struct Var {
     from_param: bool,
     /// Which parameters that is (bits as in `Origin::Param`).
     param_bits: u64,
+    /// Those of them whose lifetime in the type of the variable is known.
+    param_marks: Vec<(u64, lifetimes::Lt)>,
     /// Declared in the header of a `for` loop.
     for_init: bool,
     /// The variable of a `foreach` loop.
@@ -665,7 +673,7 @@ struct PlaceInfo {
     /// Type of the whole place (always a value type).
     ty: Ty,
     /// The place is reached through a field that keeps a borrow
-    /// (`e.p.score` with `'a mut Player p;`).
+    /// (`e.p.score` with `&'a mut Player p;`).
     via_borrow: bool,
     /// ... and one of these fields keeps it only for reading.
     via_read: bool,
@@ -716,26 +724,10 @@ struct TraitRet {
     /// `Visitor::visitStr`, for messages.
     name: String,
     /// The lifetimes written there.
-    tie: Option<Tie>,
+    tie: Option<lifetimes::Tie>,
     /// The parameters whose types there are the types of the trait (`Self`, `T` of
     /// `trait From<T>`): what they hold may be in the result (bits as in `Origin::Param`).
     holds: u64,
-}
-
-/// What the result of a function with lifetimes written on it borrows.
-#[derive(Debug, Clone)]
-struct Tie {
-    /// The parameters with a lifetime of the result (bits as in `Origin::Param`).
-    mask: u64,
-    /// A lifetime of the result is one of the struct's fields (`Option<'src
-    /// string> fn next(mut this)` of `struct Lexer { 'src string text; }`):
-    /// the result borrows what `this` holds, not `this` itself.
-    this_contents: bool,
-    /// The lifetimes of the result.
-    names: Vec<String>,
-    /// The parameters of a type that the type of the result comes from (`own V visitor`
-    /// with a result `V::Value`): the result may also hold what they hold.
-    shared: u64,
 }
 
 /// How to change a copied value in place, for a hint: `n += 1;` for a
@@ -855,14 +847,22 @@ struct Checker {
     /// What the signatures in traits say about the results (`Visitor::visitStr`), also under
     /// the names of the methods from their impls (`NameVisitor::visitStr`).
     trait_rets: HashMap<String, TraitRet>,
-    /// Lifetimes written in front of types (`'a string`), by the place of the type.
-    lifetimes: HashMap<(usize, usize), Spanned<String>>,
-    /// The lifetimes written on the fields of each struct (`'src string text;`).
-    struct_lts: HashMap<String, Vec<String>>,
+    /// Lifetimes written on types (`&'a Player`, `string<'a>`), by the place of the type.
+    lifetimes: HashMap<(usize, usize), crate::ast::LtNote>,
+    /// The lifetimes of the structs and enums (`string<'src> text;`).
+    lt_decls: lifetimes::LtDecls,
+    /// Bits for what the parameters of the function hold with each lifetime of their types.
+    lt_slots: Vec<lifetimes::Slot>,
+    /// The lifetimes in the signature that such bits, and those of the parameters, stand for.
+    lt_names: Vec<(u64, Vec<String>)>,
+    /// The lifetimes on the result, as in `ret_named`.
+    ret_use: Option<lifetimes::LtUse>,
     /// The lifetimes of the struct whose `impl` is being checked.
     self_lts: Vec<String>,
+    /// All lifetimes named in the header of the `impl` or the trait being checked.
+    scope_lts: Vec<String>,
     /// Functions and methods (`Lexer::next`) with lifetimes written on the result.
-    ties: HashMap<String, Tie>,
+    ties: HashMap<String, lifetimes::Tie>,
     /// The function a call being checked calls (`ties`).
     call_key: Option<String>,
     /// Reads of a field of a parameter that hold text (`this.text`): they give
@@ -892,6 +892,8 @@ struct Checker {
     /// `&mk()[0..1]`: the array is a new value, which lives for the statement.
     /// Holds the type of the elements, when it is known from the context.
     temp_slice: Option<Option<Type>>,
+    /// Whether `this` of the method being checked is a `&T` (`&this`).
+    this_amp: bool,
     kept_borrows: HashSet<(usize, usize)>,
     borrow_fields: HashSet<(String, String)>,
     borrow_types: HashSet<(usize, usize)>,
@@ -1344,8 +1346,12 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         trait_rets: HashMap::new(),
         this_names: Vec::new(),
         lifetimes: program.lifetimes.clone(),
-        struct_lts: HashMap::new(),
+        lt_decls: Default::default(),
+        lt_slots: Vec::new(),
+        lt_names: Vec::new(),
+        ret_use: None,
         self_lts: Vec::new(),
+        scope_lts: Vec::new(),
         ties: HashMap::new(),
         call_key: None,
         field_contents: HashSet::new(),
@@ -1363,6 +1369,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         const_copies: HashSet::new(),
         warnings: Vec::new(),
         temp_slice: None,
+        this_amp: false,
         kept_borrows: HashSet::new(),
         borrow_fields: HashSet::new(),
         borrow_types: HashSet::new(),
@@ -1519,6 +1526,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
     c.check_type_cycles(program);
     c.check_alignments(program);
     c.collect_trait_methods(program);
+    c.collect_lt_decls(program);
+    c.collect_trait_lts(program);
     c.collect_lending(program);
     c.collect_signatures(program);
     c.collect_methods(program);
@@ -2118,6 +2127,14 @@ fn variant_params(program: &Program) -> HashMap<String, Vec<String>> {
     all
 }
 
+/// The type behind the borrows `&T`, which `.field` and `[i]` open by themselves.
+fn behind_refs(mut t: Type) -> Type {
+    while let Some((to, _)) = t.amp() {
+        t = to;
+    }
+    t
+}
+
 pub(crate) fn carries_borrow(t: Type) -> bool {
     carries_borrow_in(t, &mut Vec::new())
 }
@@ -2134,7 +2151,7 @@ pub(crate) fn shows_borrow(t: Type) -> bool {
 
 /// Whether a value of `t` could keep something of `part` that is given to its
 /// method. Text gives only reading, so nothing of it fits where there are
-/// only borrows for changing (`struct Out { 'a mut String text; }`).
+/// only borrows for changing (`struct Out { &'a mut String text; }`).
 fn can_keep(t: Type, part: Type) -> bool {
     part != Type::Str
         || holds_in(t, &mut Vec::new(), &|t| match t {
@@ -2142,7 +2159,8 @@ fn can_keep(t: Type, part: Type) -> bool {
                 let (to, mutable) = crate::types::borrow_info(b);
                 !mutable || carries_borrow(to)
             }
-            Type::Str | Type::Ref(_) => true,
+            Type::Ref(_) => t.amp().is_none_or(|(to, mutable)| !mutable || carries_borrow(to)),
+            Type::Str => true,
             Type::Param(p) => crate::types::param_lends(p),
             Type::Closure(_) => carries_borrow(t),
             _ => false,
@@ -2160,7 +2178,7 @@ fn carries_borrow_in(t: Type, seen: &mut Vec<Type>) -> bool {
     })
 }
 
-/// Whether a value of `t` keeps a borrow for changing (`'a mut Player p;`),
+/// Whether a value of `t` keeps a borrow for changing (`&'a mut Player p;`),
 /// which cannot be copied (like Rust's `&mut T`).
 fn keeps_mut_borrow(t: Type) -> bool {
     holds_in(t, &mut Vec::new(), &|t| match t {
@@ -2260,6 +2278,18 @@ fn place_text(e: &Expr) -> Option<String> {
             expr_text(&index.0).unwrap_or("..".to_string())
         )),
         _ => None,
+    }
+}
+
+/// `place_text` of a place that goes through borrows and pointers: `r.p.name`, `(*p).name`.
+fn way_text(e: &Spanned<Expr>) -> Option<String> {
+    match &e.0 {
+        Expr::Field { base, field } => Some(format!("{}.{}", way_text(base)?, field.0)),
+        Expr::Index { base, index } => Some(format!("{}[{}]", way_text(base)?, expr_text(&index.0).unwrap_or("..".to_string()))),
+        // (without a star in the source: the compiler put it in)
+        Expr::Deref(p) if p.1.start <= e.1.start => way_text(p),
+        Expr::Deref(p) => Some(format!("(*{})", way_text(p)?)),
+        x => place_text(x),
     }
 }
 
@@ -2613,33 +2643,20 @@ impl Checker {
     }
 
     /// The type of data a variant carries; a `copy enum` needs copy data.
-    /// The type of a struct field or of data in a variant. With a lifetime on
-    /// a type that borrows nothing (`'a Player`, `'a mut Player`) it keeps a
-    /// borrow (Rust's `&'a Player` / `&'a mut Player`); `example` shows how
-    /// to write a field that borrows for changing.
+    /// The type of a struct field or of data in a variant; `example` shows how
+    /// to write one that borrows for changing.
     fn stored_type(&mut self, t: &Spanned<TypeExpr>, example: &str) -> Ty {
-        let lifetime = self.lifetimes.contains_key(&(t.1.start, t.1.end));
-        let mark = type_mark(&t.0);
-        let ty = if lifetime && mark == Mode::Mut {
-            let plain_ty = (with_mark(&t.0, Mode::Read), t.1.clone());
-            self.resolve_type(&plain_ty, false, false).unwrap_or(Ty::unknown())
-        } else {
-            self.resolve_type(t, false, false).unwrap_or(Ty::unknown())
-        };
-        if lifetime && !ty.is_unknown() && (mark == Mode::Mut || !carries_borrow(ty.base)) {
-            self.borrow_types.insert((t.1.start, t.1.end));
-            return Ty::value(crate::types::intern_borrow(ty.base, mark == Mode::Mut));
-        }
-        if !lifetime && mark == Mode::Mut {
+        let ty = self.resolve_type(t, false, false).unwrap_or(Ty::unknown());
+        if type_mark(&t.0) == Mode::Mut {
             if let Some(d) = self.errors.iter_mut().rev().find(|d| d.span == t.1) {
-                d.help = Some(format!("data that borrows for changing names its lifetime: `{example}`"));
+                d.help = Some(format!("data that borrows for changing is written with `&`: `{example}`"));
             }
         }
         ty
     }
 
     fn payload_type(&mut self, t: &Spanned<TypeExpr>, e: &EnumDecl, what: &str) -> Ty {
-        let mut ty = self.stored_type(t, &format!("'a mut {}", with_mark(&t.0, Mode::Read)));
+        let mut ty = self.stored_type(t, &format!("&mut {}", with_mark(&t.0, Mode::Read)));
         if ty.base.has_slice() {
             let elem = ty.base.elem().map(|e| e.to_string()).unwrap_or("i32".into());
             self.err(&t.1, format!("{what} cannot be a slice `{}`", ty.base))
@@ -2715,7 +2732,7 @@ impl Checker {
                     self.err(&f.name.1, format!("field `{}` is declared twice", f.name.0));
                     continue;
                 }
-                let mut t = self.stored_type(&f.ty, &format!("'a mut {} {};", with_mark(&f.ty.0, Mode::Read), f.name.0));
+                let mut t = self.stored_type(&f.ty, &format!("&mut {} {};", with_mark(&f.ty.0, Mode::Read), f.name.0));
                 if matches!(t.base, Type::Borrow(_)) {
                     self.borrow_fields.insert((s.name.0.clone(), f.name.0.clone()));
                 }
@@ -3288,7 +3305,7 @@ impl Checker {
             .map(|(_, t)| *t)
     }
 
-    /// A field read: a field that keeps a borrow (`'a Player p;`) gives the
+    /// A field read: a field that keeps a borrow (`&'a Player p;`) gives the
     /// borrowed value, lent like a borrowed variable.
     fn read_field_ty(&self, sid: usize, field: &str) -> Option<Ty> {
         let t = self.field_ty(sid, field)?;
@@ -3515,15 +3532,15 @@ impl Checker {
             self.check_const_params(f, name, &params);
             if let Some((gparams, scope)) = generic {
                 self.generic_scope.pop();
-                // `'static N fn get()`: a borrow of a `static` (Rust's `&'static N`).
-            let static_ret = self.lifetimes.get(&(f.ret.1.start, f.ret.1.end)).is_some_and(|l| l.0 == "static");
+                // `&'static N fn get()`: a borrow of a `static` (Rust's `&'static N`).
+            let static_ret = self.lives_static(&f.ret);
             if ret.is_ref() && !static_ret && !params.iter().any(|p| p.is_ref() || carries_borrow(p.base)) && !(ret.base == Type::Str && ret.reference == RefKind::Shared) {
                     self.err(&f.ret.1, format!("`{}` fn returns a borrow, but the function has nothing borrowed", ret.base))
                         .label("without `own` the result is borrowed from a parameter")
                         .help(if ret.is_copy() {
                         format!("remove `mut` to return a copy: `{} fn {}(...)`; `mut {} fn` returns the place of a number in a `mut` parameter", ret.base, f.name.0, ret.base)
                     } else {
-                        format!("write `own {} fn {}(...)` to return a new value, or `'static {} fn` to return a borrow of a `static`", ret.base, f.name.0, ret.base)
+                        format!("write `own {} fn {}(...)` to return a new value, or `&'static {} fn` to return a borrow of a `static`", ret.base, f.name.0, ret.base)
                     });
                 }
                 // Not usable as a value; the entry lets other checks see a function here.
@@ -3535,15 +3552,15 @@ impl Checker {
                 self.sigs.insert(name.clone(), FuncSig { params, ret });
                 continue;
             }
-            // `'static N fn get()`: a borrow of a `static` (Rust's `&'static N`).
-            let static_ret = self.lifetimes.get(&(f.ret.1.start, f.ret.1.end)).is_some_and(|l| l.0 == "static");
+            // `&'static N fn get()`: a borrow of a `static` (Rust's `&'static N`).
+            let static_ret = self.lives_static(&f.ret);
             if ret.is_ref() && !static_ret && !params.iter().any(|p| p.is_ref() || carries_borrow(p.base)) && !(ret.base == Type::Str && ret.reference == RefKind::Shared) {
                 self.err(&f.ret.1, format!("`{}` fn returns a borrow, but the function has nothing borrowed", ret.base))
                     .label("without `own` the result is borrowed from a parameter")
                     .help(if ret.is_copy() {
                         format!("remove `mut` to return a copy: `{} fn {}(...)`; `mut {} fn` returns the place of a number in a `mut` parameter", ret.base, f.name.0, ret.base)
                     } else {
-                        format!("write `own {} fn {}(...)` to return a new value, or `'static {} fn` to return a borrow of a `static`", ret.base, f.name.0, ret.base)
+                        format!("write `own {} fn {}(...)` to return a new value, or `&'static {} fn` to return a borrow of a `static`", ret.base, f.name.0, ret.base)
                     });
             }
             let value_ty = if f.c_export && !ret.is_unknown() && !params.iter().any(|p| p.is_unknown()) {
@@ -3726,7 +3743,7 @@ impl Checker {
                     self.generic_scope.pop();
                 }
                 let receiver = m.receiver.as_ref().map(|r| r.0);
-                // `'a mut V fn intoMut(own this)`: the result borrows what `this`
+                // `&'a mut V fn intoMut(own this)`: the result borrows what `this`
                 // keeps for its lifetime `'a`, not `this` itself.
                 let keeps = receiver == Some(Mode::Own) && carries_borrow(info.self_ty) && !self.lts_of(&m.func.ret).is_empty();
                 let lends = params.iter().any(|p| p.is_ref())
@@ -3918,7 +3935,8 @@ impl Checker {
             return;
         };
         self.generic_scope.push(info.scope.clone());
-        self.self_lts = self.struct_lts.get(&imp.target.0).cloned().unwrap_or_default();
+        self.self_lts = self.impl_lts(imp);
+        self.scope_lts = imp.trait_lts.iter().chain(&imp.target_lts).map(|l| l.0.clone()).collect();
         for m in &imp.methods {
             // Generic code calls the method of the trait without `unsafe`.
             if let Some(tr) = &imp.trait_name {
@@ -3974,6 +3992,7 @@ impl Checker {
             }
             self.this_names = imp.generics.iter().map(|g| g.name.0.clone()).collect();
             self.ret_trait = imp.trait_name.as_ref().and_then(|t| self.trait_rets.get(&format!("{}::{}", t.0, crate::ast::base_method_name(&m.func.name.0))).cloned());
+            self.ret_trait = self.ret_trait.take().map(|r| TraitRet { tie: r.tie.map(|t| self.tie_in_impl(imp, t)), ..r });
             self.run_body(&m.func, this, params, ret);
             for (p, tr, old, old_args) in saved.into_iter().rev() {
                 crate::types::set_param_bounds(p, old);
@@ -4012,13 +4031,16 @@ impl Checker {
         // that lends something, else none (only text that lives for the whole program).
         let mut lenders: Vec<(u64, String)> = Vec::new();
         let mut this_lends = false;
+        self.lt_slots.clear();
         if let Some((mode, sid, span)) = this.clone() {
             let ty = receiver_ty(mode, sid);
+            self.this_amp = f.this_amp;
             let id = self.declare(&("this".to_string(), span), ty, mode == Mode::Own);
             self.vars[id].param = Some(mode);
             let lends = ty.is_ref() || carries_borrow(sid);
             self.vars[id].from_param = lends;
             self.vars[id].param_bits = 1;
+            self.add_slots(1, sid, f.params.len());
             if lends {
                 this_lends = true;
                 lenders.push((1, "this".to_string()));
@@ -4027,7 +4049,7 @@ impl Checker {
         self.pack_vars.clear();
         self.const_param_vars.clear();
         for (i, (p, ty)) in f.params.iter().zip(params).enumerate() {
-            let id = self.declare(&p.name, ty, p.mode == Mode::Own);
+            let id = self.declare(&p.name, ty, p.mode == Mode::Own || p.rebind);
             if p.pack {
                 self.pack_vars.insert(id);
             }
@@ -4039,6 +4061,7 @@ impl Checker {
             let lends = ty.is_ref() || carries_borrow(ty.base);
             self.vars[id].from_param = lends;
             self.vars[id].param_bits = bit;
+            self.add_slots(bit, ty.base, f.params.len());
             if lends {
                 lenders.push((bit, p.name.0.clone()));
             }
@@ -4046,47 +4069,47 @@ impl Checker {
         // (a result `V::Value` may hold what `own V visitor` holds, which its type says)
         let shared = if shows_borrow(ret.base) { 0 } else { Self::shared(f, &self.this_names) };
         // Several: tied to all of them (Rust with one `'a` on each).
-        self.ret_source = shared << 32 | if this_lends { 1 } else { lenders.iter().fold(0, |m, (b, _)| m | b) };
+        self.ret_source = self.contents_bits(shared) | if this_lends { 1 } else { lenders.iter().fold(0, |m, (b, _)| m | b) };
         self.ret_named = None;
+        self.ret_use = None;
         let of_trait = self.ret_trait.take();
-        let own_tie = self.signature_tie(f, &params_copy, ret);
+        let own_tie = self.signature_tie(f);
         if let (Some(t), Some(r)) = (&own_tie, &of_trait) {
-            let more = t.mask & !r.tie.as_ref().map_or(r.holds, |t| t.mask);
+            let more = (t.mask & !r.tie.as_ref().map_or(r.holds, |t| t.mask)) | (t.outer & !r.tie.as_ref().map_or(r.holds, |t| t.outer));
             if more != 0 && self.lt_reported.insert((f.ret.1.start, f.ret.1.end)) {
                 let names: Vec<String> = f.params.iter().enumerate().filter(|(i, _)| more & (1u64 << (i + 1).min(31)) != 0).map(|(_, p)| format!("`{}`", p.name.0)).collect();
                 self.err(&f.ret.1, format!("the trait does not say that the result of `{}` borrows from {}", r.name, names.join(", ")))
                     .help("write the same lifetimes in the trait, or return a new value: code that knows only the trait relies on its signature");
             }
         }
-        // Lifetimes written in the signature say it instead (`'a string fn
-        // pick('a string text, string sep)`).
+        // Lifetimes written in the signature say it instead (`string<'a> fn
+        // pick(string<'a> text, string sep)`).
         if let Some(tie) = own_tie.or_else(|| of_trait.as_ref().and_then(|r| r.tie.clone())) {
             if let (true, Some((mode, sid, span))) = (tie.this_contents, &this) {
                 // Like Rust: what `this` lends for changing can be handed out for
                 // its whole lifetime only when `this` is given away.
-                if *mode != Mode::Own && keeps_mut_borrow(*sid) {
-                    let lt = tie.names.first().cloned().unwrap_or_default();
+                if let Some(lt) = tie.own_names().into_iter().find(|n| *mode != Mode::Own && self.mut_for(*sid, n, tie.own())) {
                     self.err(&f.ret.1, format!("the result cannot borrow for `'{lt}`: `this` keeps a borrow for changing, and `{}` only lends it", if *mode == Mode::Mut { "mut this" } else { "this" }))
                         .note(span.clone(), "lent here")
                         .help(format!("take `own this` (like Rust's `self`) to hand out the borrow, or remove `'{lt}` so the result borrows `this`"));
                 }
             }
-            self.ret_source = tie.mask | tie.shared << 32 | if tie.this_contents { CONTENTS } else { 0 };
+            self.ret_source = self.tie_source(&tie, &params_copy);
+            self.ret_use = Some(self.lt_use(&f.ret));
             self.ret_named = Some(tie.names);
-        } else if of_trait.is_none() && !this_lends && lenders.iter().filter(|(b, _)| shared & b == 0).count() > 1 && (ret.is_ref() || carries_borrow(ret.base)) && self.lt_reported.insert((f.ret.1.start, f.ret.1.end)) {
-            // Like Rust: with several borrowed parameters it is not clear which
-            // one the result borrows, so the signature must say it.
+        } else if of_trait.is_none() && !this_lends && (ret.is_ref() || carries_borrow(ret.base)) && self.unclear_source(&lenders, shared) && self.lt_reported.insert((f.ret.1.start, f.ret.1.end)) {
+            // Like Rust: with several borrowed parameters (or one that holds borrows
+            // with several lifetimes) it is not clear which one the result borrows,
+            // so the signature must say it.
             let names: Vec<String> = lenders.iter().map(|(_, n)| format!("`{n}`")).collect();
-            let example = f.params.iter().map(|p| {
-                let lends = lenders.iter().any(|(_, n)| *n == p.name.0);
-                let mode = match p.mode { Mode::Mut => "mut ", Mode::Own => "own ", Mode::Read => "" };
-                if lends && p.mode != Mode::Own { format!("'a {mode}{} {}", p.ty.0, p.name.0) } else { format!("{mode}{} {}", p.ty.0, p.name.0) }
-            }).collect::<Vec<_>>().join(", ");
-            let ret_text = f.ret.0.to_string();
-            let ret_text = match ret_text.strip_prefix("mut ") { Some(r) => format!("'a mut {r}"), None => format!("'a {ret_text}") };
-            self.err(&f.ret.1, format!("it is not clear which parameter the result borrows from: {}", names.join(", ")))
+            let header = self.named_header(f, &|p| lenders.iter().any(|(_, n)| n == p), &|i| params_copy[i].is_ref());
+            let msg = match &names[..] {
+                [n] => format!("it is not clear which lifetime of {n} the result borrows for"),
+                _ => format!("it is not clear which parameter the result borrows from: {}", names.join(", ")),
+            };
+            self.err(&f.ret.1, msg)
                 .label("this result borrows")
-                .help(format!("name it with a lifetime, like Rust: `{ret_text} fn {}({example})` – the same `'a` on the result and on the parameters it may borrow from", f.name.0.rsplit('.').next().unwrap_or(&f.name.0)));
+                .help(format!("name it with a lifetime, like Rust: `{header}` – the same `'a` on the result and on the parameters it may borrow from"));
         }
         let signed = self.ret_named.is_some();
         self.ret_trait = of_trait.filter(|r| r.tie.is_none());
@@ -4099,10 +4122,12 @@ impl Checker {
                 i => f.params.get(i - 1).is_some_and(|p| p.mode == Mode::Own || !params_copy[i - 1].is_ref()),
             };
             let given = (0..32).filter(|&i| owned(i)).fold(0u64, |m, i| m | 1 << i);
-            self.ret_source = (holds & given) | holds << 32 | (self.ret_source & CONTENTS_MASK);
+            self.ret_source = (holds & given) | self.contents_bits(holds) | (self.ret_source & CONTENTS_MASK);
         }
         // What a borrowed parameter holds lives at least as long as the borrow.
-        self.ret_source |= (self.ret_source & !CONTENTS_MASK) << 32;
+        if !signed {
+            self.ret_source |= self.contents_bits(self.ret_source);
+        }
         if !self.captured.is_empty() {
             // A lambda may also return what the variables it uses lend.
             self.ret_source |= CLOSURE_BIT | CLOSURE_BIT << 32;
@@ -4126,6 +4151,12 @@ impl Checker {
             )
             .help("add a `return` statement at the end of the function");
         }
+    }
+
+    /// Whether a result without a lifetime could borrow for several of the caller's lifetimes.
+    fn unclear_source(&self, lenders: &[(u64, String)], shared: u64) -> bool {
+        let own: Vec<&(u64, String)> = lenders.iter().filter(|(b, _)| shared & b == 0).collect();
+        own.len() > 1 || own.iter().any(|(b, _)| self.contents_bits(*b).count_ones() > 1)
     }
 
     fn lookup(&self, name: &str) -> Option<usize> {
@@ -4197,6 +4228,7 @@ impl Checker {
             param: None,
             from_param: false,
             param_bits: 0,
+            param_marks: Vec::new(),
             for_init: false,
             loop_var: false,
             global: None,
@@ -4274,7 +4306,7 @@ impl Checker {
         self.loans.retain(|l| keep.contains(&l.id));
     }
 
-    fn add_loan(&mut self, target: usize, part: Vec<String>, mutable: bool, holder: Option<usize>, span: Span, reborrow: bool) {
+    fn add_loan(&mut self, target: usize, part: Vec<String>, mutable: bool, holder: Option<usize>, span: Span, reborrow: bool, lt: lifetimes::Lt) {
         let id = self.next_loan;
         self.next_loan += 1;
         let dropped = holder.is_some_and(|h| !self.vars[h].ty.is_ref() && self.drop_reads(self.vars[h].ty.base));
@@ -4287,6 +4319,7 @@ impl Checker {
             holder,
             span,
             reborrow,
+            lt,
         });
     }
 
@@ -4302,10 +4335,17 @@ impl Checker {
                     mutable,
                     span,
                     reborrow,
-                } => self.add_loan(target, part, mutable, Some(holder), span, reborrow),
-                Origin::Param(bits) => {
+                    lt,
+                } => self.add_loan(target, part, mutable, Some(holder), span, reborrow, lt),
+                Origin::Param(bits, lt) => {
                     self.vars[holder].from_param = true;
                     self.vars[holder].param_bits |= bits;
+                    if lt.is_some() && !self.vars[holder].param_marks.contains(&(bits, lt)) {
+                        self.vars[holder].param_marks.push((bits, lt));
+                    } else if lt.is_none() {
+                        // (known before, not known now)
+                        self.vars[holder].param_marks.retain(|(b, _)| b & bits == 0);
+                    }
                 }
                 Origin::Temp(span) => self.temp_kept(&span, &format!("`{}`", self.vars[holder].name)),
             }
@@ -4323,7 +4363,7 @@ impl Checker {
                 ..
             } = o
             {
-                self.add_loan(*target, part.clone(), *mutable, None, span.clone(), false);
+                self.add_loan(*target, part.clone(), *mutable, None, span.clone(), false, None);
             }
         }
     }
@@ -4401,11 +4441,14 @@ impl Checker {
         };
         let lent = root.and_then(|n| self.lookup(n)).map(|id| &self.vars[id]).is_some_and(|v| matches!(v.param, Some(Mode::Read | Mode::Mut)) && v.ty.is_ref());
         if lent {
-            for o in &mut out {
-                if let Origin::Param(b) = o {
-                    *b = (*b & !CONTENTS_MASK) << 32 | (*b & CONTENTS_MASK);
-                }
-            }
+            out = out
+                .into_iter()
+                .flat_map(|o| match o {
+                    Origin::Param(b, lt) => self.contents(b, lt),
+                    o => vec![o],
+                })
+                .collect();
+            out = self.out_of_place(&e, out);
         }
         out
     }
@@ -4437,11 +4480,28 @@ impl Checker {
             }
             Expr::Own(x) | Expr::MutOf(x) | Expr::Unary(_, x) | Expr::Try(x) | Expr::Deref(x) | Expr::Legacy { inner: x, .. } => self.carried_into(x, out),
             Expr::Field { .. } if self.field_contents.contains(&(e.1.start, e.1.end)) => {
-                let param = pure_field_root(&e.0).and_then(|n| self.lookup(n));
-                if let Some(id) = param {
+                if let Some(id) = self.copied_from(e) {
                     let bits = self.vars[id].param_bits & !CONTENTS_MASK;
-                    out.push(Origin::Param(bits << 32));
+                    out.extend(self.out_of_place(e, self.contents(bits, None)));
                 }
+            }
+            Expr::Field { .. } | Expr::Index { .. } if self.lts_known() => {
+                // What the whole value holds, then only what this part of it can.
+                let mut base = e;
+                let mut all = Vec::new();
+                while let Expr::Field { base: b, .. } | Expr::Index { base: b, .. } | Expr::Deref(b) = &base.0 {
+                    base = b;
+                    if self.field_contents.contains(&(b.1.start, b.1.end)) {
+                        // `this.text[0..4]`: of the copied text, not of `this`.
+                        out.extend(self.unmarked(self.carried(b)));
+                        return;
+                    }
+                    if let Some(o) = self.lent_carried.get(&(b.1.start, b.1.end)) {
+                        all.extend(o.iter().cloned());
+                    }
+                }
+                self.carried_into(base, &mut all);
+                out.extend(self.out_of_place(e, all));
             }
             Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => self.carried_into(base, out),
             // Numbers, `bool` and new text (`a + b` gives a new `String`) borrow
@@ -4460,11 +4520,23 @@ impl Checker {
                 }
                 args.iter().for_each(|x| self.carried_into(x, out));
             }
-            Expr::StructLit { fields, .. } => fields.iter().for_each(|(_, x)| self.carried_into(x, out)),
-            Expr::Variant { args, .. } => match args {
+            Expr::StructLit { name, fields, .. } => {
+                for (f, x) in fields {
+                    out.extend(self.carried_by_field(&name.0, &f.0, x));
+                }
+            }
+            Expr::Variant { ty, variant, args, .. } => match args {
                 VariantArgs::None => {}
-                VariantArgs::Tuple(xs, _) => xs.iter().for_each(|x| self.carried_into(x, out)),
-                VariantArgs::Named(xs) => xs.iter().for_each(|(_, x)| self.carried_into(x, out)),
+                VariantArgs::Tuple(xs, _) => {
+                    for (i, x) in xs.iter().enumerate() {
+                        out.extend(self.carried_by_field(&ty.0, &format!("{}.{i}", variant.0), x));
+                    }
+                }
+                VariantArgs::Named(xs) => {
+                    for (f, x) in xs {
+                        out.extend(self.carried_by_field(&ty.0, &format!("{}.{}", variant.0, f.0), x));
+                    }
+                }
             },
         }
     }
@@ -4483,16 +4555,27 @@ impl Checker {
                 mutable: l.mutable,
                 span: l.span.clone(),
                 reborrow: lent || l.reborrow,
+                lt: l.lt,
             });
-            if lent && !out.iter().any(|o| matches!(o, Origin::Param(b) if *b == t.param_bits)) {
-                out.push(Origin::Param(t.param_bits));
+            if lent && !out.iter().any(|o| matches!(o, Origin::Param(b, _) if *b == t.param_bits)) {
+                out.push(Origin::Param(t.param_bits, None));
             }
         }
         if self.vars[id].from_param {
-            let bits = self.vars[id].param_bits;
-            // An `own` parameter is no borrow itself: only what it holds is the caller's.
-            let bits = if self.vars[id].param == Some(Mode::Own) { (bits & !CONTENTS_MASK) << 32 | (bits & CONTENTS_MASK) } else { bits };
-            out.push(Origin::Param(bits));
+            let v = &self.vars[id];
+            let of_marks = v.param_marks.iter().fold(0, |m, (b, _)| m | b);
+            let mut all = v.param_marks.clone();
+            if v.param_bits & !of_marks != 0 || all.is_empty() {
+                all.push((v.param_bits & !of_marks, None));
+            }
+            for (bits, lt) in all {
+                // An `own` parameter is no borrow itself: only what it holds is the caller's.
+                if v.param == Some(Mode::Own) {
+                    out.extend(self.contents(bits, lt));
+                } else {
+                    out.push(Origin::Param(bits, lt));
+                }
+            }
         }
         out
     }
@@ -4506,6 +4589,7 @@ impl Checker {
                     part,
                     span,
                     reborrow,
+                    lt,
                     ..
                 } => Origin::Local {
                     target,
@@ -4513,6 +4597,7 @@ impl Checker {
                     mutable,
                     span,
                     reborrow,
+                    lt,
                 },
                 o => o,
             })
@@ -4710,7 +4795,7 @@ impl Checker {
     /// away out of a variable that owns its value, like a partial move in Rust.
     /// Returns whether it is allowed (errors are reported).
     fn move_field(&mut self, e: &Spanned<Expr>, span: &Span, at_return: bool) -> bool {
-        let text = place_text(&e.0).unwrap_or_default();
+        let text = way_text(e).unwrap_or_else(|| "it".to_string());
         // At `return` no `own` is written.
         let copy = if at_return { format!("return a copy: `return {text}.copy();`") } else { format!("give away a copy: `own {text}.copy()`") };
         let Some((vspan, path)) = field_chain(&e.0) else { return false };
@@ -4766,7 +4851,7 @@ impl Checker {
                 return false;
             }
             match self.member_of(t.base, f) {
-                // (the field holds only a borrow, `'a Player p;`: its value has another owner)
+                // (the field holds only a borrow, `&'a Player p;`: its value has another owner)
                 Some(ft) if ft.is_ref() => {
                     self.err(span, format!("cannot give away `{text}`: `{}` is only borrowed", f.0))
                         .label("borrowed, not owned")
@@ -5053,7 +5138,7 @@ impl Checker {
         if let (true, Some(part)) = (self.deref_write, through_read) {
             self.err(&place.root.1, format!("cannot change `{}`: `{part}` is a read borrow", place_string(place)))
                 .label("the field keeps a borrow only for reading")
-                .help("let the struct borrow for changing: `'a mut T field;`, and lend the value with `mut`");
+                .help("let the struct borrow for changing: `&'a mut T field;`, and lend the value with `mut`");
             return None;
         }
         let part = self.part_of(&place.to_expr());
@@ -5132,7 +5217,7 @@ impl Checker {
     }
 
     /// The first field on the way to place `e` that keeps a borrow only for
-    /// reading (`v.p` of `v.p.score` with `'a Player p;`).
+    /// reading (`v.p` of `v.p.score` with `&'a Player p;`).
     fn read_borrow_part(&self, e: &Expr) -> Option<String> {
         match e {
             Expr::Field { base, field } => {
@@ -5337,12 +5422,12 @@ impl Checker {
             self.access_part(info.root, &info.part, Access::Read, span);
             self.field_borrow(info, false, span)
         } else if info.via_borrow && self.vars[info.root].param.is_some() {
-            // `this.p` with `'a Player p;`: what the parameter keeps, not the parameter.
+            // `this.p` with `&'a Player p;`: what the parameter keeps, not the parameter.
             self.access_part(info.root, &info.part, Access::Read, span);
-            let mut o = vec![Origin::Param((self.vars[info.root].param_bits & !CONTENTS_MASK) << 32)];
+            let mut o = self.out_of_part(info.root, &info.part, self.contents(self.vars[info.root].param_bits & !CONTENTS_MASK, None));
             if root_ty.reference == RefKind::Mut && !info.via_read {
                 // While it is used, nothing may change through the field.
-                o.push(Origin::Local { target: info.root, part: info.part.clone(), mutable: false, span: span.clone(), reborrow: true });
+                o.push(Origin::Local { target: info.root, part: info.part.clone(), mutable: false, span: span.clone(), reborrow: true, lt: None });
             }
             o
         } else if root_ty.is_ref() {
@@ -5357,6 +5442,7 @@ impl Checker {
                     mutable: false,
                     span: span.clone(),
                     reborrow: true,
+                    lt: None,
                 });
             }
             o
@@ -5368,6 +5454,7 @@ impl Checker {
                 mutable: false,
                 span: span.clone(),
                 reborrow: false,
+                lt: None,
             }]
         };
         (
@@ -5416,6 +5503,10 @@ impl Checker {
             return false;
         }
         if self.vars[root].param == Some(Mode::Read) && matches!(ty.base, Type::Ptr(_) | Type::Ref(_)) {
+            // `mut *mut u8 p`: the parameter is a variable of the function.
+            if self.vars[root].mutable {
+                return true;
+            }
             self.pointer_param_err(root, span, action);
             return false;
         }
@@ -5493,14 +5584,14 @@ impl Checker {
             self.err(span, format!("cannot {action}: `{name}` is a read-only parameter"))
                 .label("the parameter keeps the borrow the caller gave")
                 .note(decl, "declared here")
-                .help(format!("to change the value it borrows, write `*{name} = ...`; to borrow something else, use a variable of your own (`mut {ty} r = {name};`)"));
+                .help(format!("to change the value it borrows, write `*{name} = ...`; to borrow something else, declare the parameter as `mut {ty} {name}`"));
             return;
         }
         self.err(span, format!("cannot {action}: `{name}` is a read-only parameter"))
             .label("a pointer parameter keeps the address the caller gave")
             .note(decl, "declared here")
             .help(format!(
-                "to walk through the data, copy it into a local variable (`mut {ty} cur = {name};`) and move that one; to change the caller's pointer, declare `mut {ty} {name}` and call with `f(mut ptr)`"
+                "to move the pointer inside this function, declare `mut {ty} {name}`; to change the caller's pointer, declare `&mut {ty} {name}`, write `*{name} = ...` and call with `f(&mut ptr)`"
             ));
     }
 
@@ -5891,6 +5982,14 @@ impl Checker {
                 if t.is_unknown() {
                     self.check_expr(value, None, Ctx::Read);
                 } else {
+                    if let (Type::Ptr(_), Expr::Deref(p)) = (t.base, &target.0) {
+                        if let Expr::Var(out) = &p.0 {
+                            let v = self.lookup(out).map(|id| &self.vars[id]);
+                            if v.is_some_and(|v| v.param.is_some() && !v.mutable && v.ty.base.amp().is_some()) {
+                                self.local_address(out, value);
+                            }
+                        }
+                    }
                     self.own_site(value);
                     self.check_expr_expect(value, t, Ctx::Own);
                     if self.behind_ref(&target.0) {
@@ -5909,6 +6008,7 @@ impl Checker {
                             self.store_through_ref(target, origins, value);
                         } else if !origins.is_empty() {
                             let roots = self.changed_roots(target, &[]);
+                            let origins = self.into_place(target, self.marks_for(t.base, origins));
                             self.store_in(&roots, origins, value);
                         }
                     }
@@ -6097,8 +6197,8 @@ impl Checker {
                     let name = expr_text(&p.0).unwrap_or("p".to_string());
                     let wanted = crate::types::intern_ptr(elem, true);
                     let help = match self.lookup(&name).map(|id| self.vars[id].param) {
-                        Some(Some(Mode::Mut)) => format!(
-                            "the `mut` in front only lets the function change the caller's pointer; to write the data, the type must be `*mut` too: `mut {wanted} {name}`"
+                        Some(Some(_)) if self.lookup(&name).is_some_and(|id| self.vars[id].mutable) => format!(
+                            "the `mut` in front only lets `{name}` itself move; to write the data, the type must be `*mut` too: `mut {wanted} {name}`"
                         ),
                         Some(Some(_)) => format!("declare the parameter as `{wanted} {name}` to write through it"),
                         Some(None) => format!(
@@ -6180,7 +6280,7 @@ impl Checker {
 
     /// What a borrow made through the raw pointer `p` borrows: the variable the
     /// pointer comes from. In a function whose result has a lifetime written in
-    /// the signature (`'static u8[] fn rom()`), that lifetime holds and the
+    /// the signature (`&'static u8[] fn rom()`), that lifetime holds and the
     /// author of the `unsafe` code answers for it, like in Rust.
     fn ptr_origins(&mut self, p: &Expr, mutable: bool, span: &Span) -> Vec<Origin> {
         let root = self.raw_ptr_root(p);
@@ -6193,13 +6293,13 @@ impl Checker {
         let Some(root) = root else {
             self.err(span, "it is not known what this borrow through a pointer borrows from")
                 .label("the pointer does not come from a variable")
-                .help("write how long the result lives in the signature, e.g. `'static u8[] fn rom()`, or keep the pointer in a variable first: the borrow then lasts at most as long as the variable");
+                .help("write how long the result lives in the signature, e.g. `&'static u8[] fn rom()`, or keep the pointer in a variable first: the borrow then lasts at most as long as the variable");
             return Vec::new();
         };
         if self.vars[root].ty.is_ref() {
             self.origins_of(root)
         } else {
-            vec![Origin::Local { target: root, part: Vec::new(), mutable, span: span.clone(), reborrow: false }]
+            vec![Origin::Local { target: root, part: Vec::new(), mutable, span: span.clone(), reborrow: false, lt: None }]
         }
     }
 
@@ -6434,11 +6534,11 @@ impl Checker {
         let t = match e {
             Expr::Var(n) => self.vars[self.lookup(n)?].ty.base,
             Expr::Field { base, field } => {
-                let b = self.inner_mut_place(&base.0, found)?;
+                let b = behind_refs(self.inner_mut_place(&base.0, found)?);
                 self.member_of(b, field)?.base
             }
             Expr::Index { base, .. } => {
-                let b = self.inner_mut_place(&base.0, found)?;
+                let b = behind_refs(self.inner_mut_place(&base.0, found)?);
                 b.elem().or_else(|| self.cached_view(b))?
             }
             Expr::Deref(p) => {
@@ -6453,7 +6553,7 @@ impl Checker {
             }
             _ => return None,
         };
-        if crate::types::has_impl(t, "std::core::InnerMut") {
+        if crate::types::has_impl(behind_refs(t), "std::core::InnerMut") {
             *found = true;
         }
         Some(t)
@@ -6909,7 +7009,7 @@ impl Checker {
         let mut seen: HashMap<usize, Span> = HashMap::new();
         let mut wildcard: Option<Span> = None;
         // The names declared by every arm, with their types.
-        let mut arm_binds: Vec<Vec<(Spanned<String>, Ty)>> = Vec::new();
+        let mut arm_binds: Vec<Vec<(Spanned<String>, Ty, String)>> = Vec::new();
         for arm in arms {
             let p = &arm.pattern;
             let mut binds = Vec::new();
@@ -6964,8 +7064,8 @@ impl Checker {
                         self.err(&p.1, format!("`{}` carries {} value(s), but {} name(s) are given", p.0, ts.len(), names.len()))
                             .help(format!("write `{example} => {{ ... }}`; use `_` for values you do not need"));
                     }
-                    for (n, t) in names.iter().zip(ts) {
-                        binds.push((n.clone(), *t));
+                    for (i, (n, t)) in names.iter().zip(ts).enumerate() {
+                        binds.push((n.clone(), *t, format!("{}.{i}", p.0)));
                     }
                 }
                 (VKind::Named(fs), PatBinds::Named(names)) => {
@@ -6979,7 +7079,7 @@ impl Checker {
                             continue;
                         }
                         match fs.iter().find(|f| f.0 == n.0) {
-                            Some(f) => binds.push((n.clone(), f.1)),
+                            Some(f) => binds.push((n.clone(), f.1, format!("{}.{}", p.0, f.0))),
                             None => {
                                 let fields: Vec<String> = fs.iter().map(|f| format!("`{}`", f.0)).collect();
                                 self.err(&n.1, format!("variant `{}` has no field `{}`", p.0, n.0))
@@ -7024,7 +7124,7 @@ impl Checker {
         for (arm, binds) in arms.iter().zip(arm_binds) {
             self.restore(&before);
             self.scopes.push(HashMap::new());
-            for (name, ty) in binds {
+            for (name, ty, field) in binds {
                 if name.0 == "_" {
                     continue;
                 }
@@ -7036,7 +7136,7 @@ impl Checker {
                     let m = m && !read_only_value;
                     let id = self.declare(&name, Ty { base: inner, reference: if m { RefKind::Mut } else { RefKind::Shared } }, false);
                     self.kept_borrows.insert((name.1.start, name.1.end));
-                    let kept = self.carried(value);
+                    let kept = self.out_of_field(&ename, &field, self.carried(value));
                     self.hold(id, kept);
                     continue;
                 }
@@ -7045,10 +7145,10 @@ impl Checker {
                     let t = if read_only_value { crate::types::intern_ref(elem, false) } else { ty.base };
                     let id = self.declare(&name, Ty::value(t), false);
                     self.amp_uses.insert((name.1.start, name.1.end));
-                    let mut kept = self.carried(value);
+                    let mut kept = self.out_of_field(&ename, &field, self.carried(value));
                     if let Some(root) = self.ref_root(&strip_marker(value).0) {
                         let part = self.part_of(&strip_marker(value));
-                        kept.push(Origin::Local { target: root, part, mutable: !read_only_value, span: value.1.clone(), reborrow: true });
+                        kept.push(Origin::Local { target: root, part, mutable: !read_only_value, span: value.1.clone(), reborrow: self.free_at_end(root), lt: None });
                     }
                     self.hold(id, kept);
                     continue;
@@ -7064,7 +7164,7 @@ impl Checker {
                     self.borrows.insert((name.1.start, name.1.end));
                     let mut kept = origins.clone();
                     if carries_borrow(ty.base) {
-                        kept.extend(self.carried(value));
+                        kept.extend(self.out_of_field(&ename, &field, self.carried(value)));
                     }
                     self.hold(id, kept);
                 } else {
@@ -7073,7 +7173,8 @@ impl Checker {
                         self.match_copies.insert(id);
                     }
                     if carries_borrow(ty.base) {
-                        let kept = self.carried(value);
+                        // (a copy: what the value holds, not a borrow of the value)
+                        let kept = self.out_of_field(&ename, &field, self.held_inside(value));
                         self.hold(id, kept);
                     }
                 }
@@ -7387,6 +7488,7 @@ impl Checker {
     /// through the parameter the result is tied to (Rust's lifetime elision),
     /// or nothing (text written in the program).
     fn returned_text(&mut self, origins: &[Origin], v: &Spanned<Expr>, ret: Ty) {
+        self.check_ret_marks(origins, v);
         for o in origins {
             match o {
                 Origin::Temp(at) => {
@@ -7426,7 +7528,7 @@ impl Checker {
                         .help(help);
                     return;
                 }
-                Origin::Param(bits) => {
+                Origin::Param(bits, _) => {
                     if !self.captured.is_empty() && bits & (CLOSURE_BIT | CLOSURE_BIT << 32) != 0 {
                         self.returns_closure_part(keeps_mut_borrow(ret.base), "what it uses from outside", &v.1);
                     }
@@ -7436,76 +7538,11 @@ impl Checker {
         }
     }
 
-    /// The lifetimes written in a type (`'a string`, `Option<'src string>`).
-    fn lts_of(&self, t: &Spanned<TypeExpr>) -> Vec<Spanned<String>> {
-        let mut out = Vec::new();
-        self.lts_into(t, &mut out);
-        out
-    }
-
-    fn lts_into(&self, t: &Spanned<TypeExpr>, out: &mut Vec<Spanned<String>>) {
-        if let Some(n) = self.lifetimes.get(&(t.1.start, t.1.end)) {
-            out.push(n.clone());
-        }
-        match &t.0 {
-            TypeExpr::Named { .. } | TypeExpr::Func { .. } => {}
-            TypeExpr::Tuple { elems, .. } => elems.iter().for_each(|e| self.lts_into(e, out)),
-            TypeExpr::Generic { args, .. } => args.iter().for_each(|e| self.lts_into(e, out)),
-            TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.lts_into(elem, out),
-        }
-    }
-
-    /// The lifetimes of struct fields, and what the results of functions and
-    /// methods with lifetimes written on them borrow (for the calls).
+    /// What the results of functions and methods with lifetimes written on them
+    /// borrow (for the calls).
     fn collect_lifetimes(&mut self, program: &Program) {
-        if self.lifetimes.is_empty() {
+        if self.no_lifetimes() {
             return;
-        }
-        for s in &program.structs {
-            let mut names: Vec<String> = Vec::new();
-            for f in &s.fields {
-                let lts = self.lts_of(&f.ty);
-                let fty = self
-                    .struct_ids
-                    .get(&s.name.0)
-                    .and_then(|id| self.structs.get(id))
-                    .and_then(|st| st.fields.iter().find(|x| x.0 == f.name.0).map(|x| x.1));
-                if let (Some(t), Some(n)) = (fty, lts.first()) {
-                    if !t.is_ref() && !carries_borrow(t.base) && !t.is_unknown() {
-                        self.err(&n.1, format!("the lifetime `'{}` stands on `{}`, which borrows nothing", n.0, t.base))
-                            .help("a lifetime belongs on text or on a value that borrows (`'a string text;`); remove it here");
-                    }
-                }
-                for n in lts {
-                    if !names.contains(&n.0) {
-                        names.push(n.0);
-                    }
-                }
-            }
-            if !names.is_empty() {
-                self.struct_lts.insert(s.name.0.clone(), names);
-            }
-        }
-        // The lifetimes written on the data of enums (`Occupied('a OccupiedEntry<K, V>)`).
-        for e in &program.enums {
-            let mut names: Vec<String> = Vec::new();
-            for v in &e.variants {
-                let tys: Vec<&Spanned<TypeExpr>> = match &v.data {
-                    VariantData::None => Vec::new(),
-                    VariantData::Tuple(ts) => ts.iter().collect(),
-                    VariantData::Named(fs) => fs.iter().map(|f| &f.ty).collect(),
-                };
-                for t in tys {
-                    for n in self.lts_of(t) {
-                        if !names.contains(&n.0) {
-                            names.push(n.0);
-                        }
-                    }
-                }
-            }
-            if !names.is_empty() {
-                self.struct_lts.insert(e.name.0.clone(), names);
-            }
         }
         for f in &program.funcs {
             if let Some(tie) = self.tie_of(f, &[], &[]) {
@@ -7514,22 +7551,24 @@ impl Checker {
         }
         for t in &program.traits {
             for m in &t.methods {
-                if let Some(tie) = self.tie_of(&m.func, &[], &Self::names_of_trait(t)) {
+                let own: Vec<String> = t.lts.iter().map(|l| l.0.clone()).collect();
+                if let Some(tie) = self.tie_of(&m.func, &own, &Self::names_of_trait(t)) {
                     self.ties.insert(format!("{}::{}", t.name.0, m.func.name.0), tie);
                 }
             }
         }
         for (method, default) in self.default_methods.clone() {
             if let Some(tie) = self.ties.get(&default).cloned() {
+                let tie = self.tie_of_default(program, &method, &default, tie);
                 self.ties.insert(method, tie);
             }
         }
         for imp in &program.impls {
-            let own = self.struct_lts.get(&imp.target.0).cloned().unwrap_or_default();
+            let own = self.impl_lts(imp);
             let names: Vec<String> = imp.generics.iter().map(|g| g.name.0.clone()).collect();
             for m in &imp.methods {
                 // Without lifetimes in the `impl` those of the trait hold.
-                let of_trait = || self.ties.get(&format!("{}::{}", imp.trait_name.as_ref()?.0, crate::ast::base_method_name(&m.func.name.0))).cloned();
+                let of_trait = || self.ties.get(&format!("{}::{}", imp.trait_name.as_ref()?.0, crate::ast::base_method_name(&m.func.name.0))).cloned().map(|t| self.tie_in_impl(imp, t));
                 if let Some(tie) = self.tie_of(&m.func, &own, &names).or_else(of_trait) {
                     self.ties.insert(format!("{}::{}", imp.target.0, m.func.name.0), tie);
                 }
@@ -7588,7 +7627,7 @@ impl Checker {
         }
         crate::types::set_lent_parts(parts);
         let mut found: Vec<String> = Vec::new();
-        if !self.lifetimes.is_empty() {
+        if !self.no_lifetimes() {
             let ties = |t: &TraitDecl| {
                 t.methods.iter().any(|m| {
                     let sig = self.traits.get(&t.name.0).and_then(|i| i.methods.iter().find(|(n, _)| *n == m.func.name.0));
@@ -7627,12 +7666,14 @@ impl Checker {
             let Some(tr) = &imp.trait_name else { continue };
             for m in &imp.methods {
                 if let Some(r) = self.trait_rets.get(&format!("{}::{}", tr.0, crate::ast::base_method_name(&m.func.name.0))).cloned() {
+                    let r = TraitRet { tie: r.tie.map(|t| self.tie_in_impl(imp, t)), ..r };
                     self.trait_rets.insert(format!("{}::{}", imp.target.0, m.func.name.0), r);
                 }
             }
         }
         for (method, default) in &self.default_methods {
             if let Some(r) = self.trait_rets.get(default).cloned() {
+                let r = TraitRet { tie: r.tie.map(|t| self.tie_of_default(program, method, default, t)), ..r };
                 self.trait_rets.insert(method.clone(), r);
             }
         }
@@ -7662,57 +7703,29 @@ impl Checker {
         Some(TraitRet { name, tie, holds })
     }
 
-    /// What the result of `f` borrows when its signature names lifetimes:
-    /// the parameters with a lifetime of the result, or what `this` holds for
-    /// a lifetime of the struct (`own_lts`).
-    fn tie_of(&self, f: &Func, own_lts: &[String], of_this: &[String]) -> Option<Tie> {
-        let ret: Vec<String> = self.lts_of(&f.ret).into_iter().map(|n| n.0).collect();
-        if ret.is_empty() {
-            return None;
-        }
-        let mut mask = 0u64;
-        for (i, p) in f.params.iter().enumerate() {
-            if self.lts_of(&p.ty).iter().any(|n| ret.contains(&n.0)) {
-                mask |= 1u64 << (i + 1).min(31);
-            }
-        }
-        if f.this_lt.as_ref().is_some_and(|n| ret.contains(&n.0)) {
-            mask |= 1;
-        }
-        let this_contents = ret.iter().any(|n| own_lts.contains(n));
-        Some(Tie { mask, this_contents, names: ret, shared: Self::shared(f, of_this) })
-    }
-
-    /// Checks the lifetimes written in the signature of `f` (each name stands
-    /// on something that borrows, and is used at least twice, unless it is
-    /// one of the struct's) and gives what its result borrows.
-    fn signature_tie(&mut self, f: &Func, params: &[Ty], ret: Ty) -> Option<Tie> {
-        if self.lifetimes.is_empty() {
+    /// Checks the lifetimes written in the signature of `f` (each name is used
+    /// at least twice, unless it is one of the struct's) and gives what its
+    /// result borrows.
+    fn signature_tie(&mut self, f: &Func) -> Option<lifetimes::Tie> {
+        if self.no_lifetimes() {
             return None;
         }
         let own = self.self_lts.clone();
-        let mut uses: Vec<(Spanned<String>, Ty)> = Vec::new();
-        for (p, t) in f.params.iter().zip(params) {
-            uses.extend(self.lts_of(&p.ty).into_iter().map(|n| (n, *t)));
-        }
-        uses.extend(self.lts_of(&f.ret).into_iter().map(|n| (n, ret)));
-        for (n, t) in &uses {
-            if !self.lt_reported.insert((n.1.start, n.1.end)) {
-                continue;
-            }
-            if !t.is_ref() && !carries_borrow(t.base) && !t.is_unknown() {
-                self.err(&n.1, format!("the lifetime `'{}` stands on `{}`, which borrows nothing", n.0, t.base))
-                    .help("a lifetime belongs on a borrow or on text (`'a string`, `'a Player`, `'a mut Player`); remove it here");
-                continue;
-            }
-            let count = uses.iter().map(|(m, _)| m).chain(&f.this_lt).filter(|m| m.0 == n.0).count();
+        let mut uses: Vec<Spanned<String>> = f.params.iter().flat_map(|p| self.lts_of(&p.ty)).collect();
+        uses.extend(self.lts_of(&f.ret));
+        uses.extend(f.wheres.iter().flat_map(|w| w.lts.iter().flatten().cloned()));
+        let mut beside: Vec<String> = f.params.iter().map(|p| &p.ty).chain([&f.ret]).flat_map(|t| self.lts_beside(t)).collect();
+        beside.extend(f.wheres.iter().flat_map(|w| w.lts.iter().filter(|l| l.len() > 1).flatten().map(|l| l.0.clone())));
+        for n in &uses {
+            // (`Pair<'a, 'b> p` names both, also where only one of them matters.)
+            let count = if beside.contains(&n.0) { 2 } else { uses.iter().chain(&f.this_lt).filter(|m| m.0 == n.0).count() };
             // `'static`: text that lives for the whole program (a literal, a `const`).
-            if count == 1 && !own.contains(&n.0) && n.0 != "static" {
+            if count == 1 && !own.contains(&n.0) && !self.scope_lts.contains(&n.0) && n.0 != "static" && self.lt_reported.insert((n.1.start, n.1.end)) {
                 self.err(&n.1, format!("the lifetime `'{}` is used only once in this signature", n.0))
-                    .help("a lifetime ties the result to a parameter: write the same name on both (`'a string fn pick('a string text, string sep)`), or leave it out");
+                    .help("a lifetime ties the result to a parameter: write the same name on both (`string<'a> fn pick(string<'a> text, string sep)`), or leave it out");
             }
         }
-        if let Some(n) = f.this_lt.as_ref().filter(|n| !uses.iter().any(|(m, _)| m.0 == n.0)) {
+        if let Some(n) = f.this_lt.as_ref().filter(|n| !uses.iter().any(|m| m.0 == n.0)) {
             if self.lt_reported.insert((n.1.start, n.1.end)) {
                 self.err(&n.1, format!("the lifetime `'{}` is used only once in this signature", n.0))
                     .help("a lifetime ties the result to `this`: write the same name on the result, or leave it out");
@@ -7730,7 +7743,7 @@ impl Checker {
             return;
         }
         // The contents of a parameter are named like the parameter.
-        let extra = (extra & !CONTENTS_MASK) | (extra >> 32);
+        let extra = self.params_of(extra);
         let names = |mask: u64, lenders: &[(u64, String)]| -> Vec<String> {
             lenders.iter().filter(|(b, _)| mask & b != 0).map(|(_, n)| format!("`{n}`")).collect()
         };
@@ -7745,13 +7758,15 @@ impl Checker {
         let e = self.err(&v.1, format!("the result of this function cannot borrow from {from}"));
         if let Some(name) = of_trait {
             e.label(format!("the signature of `{name}` in the trait does not say that the result borrows it"))
-                .help(format!("return a new value, or tie them with a lifetime in the trait: `own 'a ... fn {}('a ...)`", name.rsplit("::").next().unwrap_or(&name)));
+                .help(format!("return a new value, or tie them with a lifetime in the trait: `string<'a> fn {}(&'a this, string<'a> text)`", name.rsplit("::").next().unwrap_or(&name)));
             return;
         }
         if let Some(names) = named {
+            // (text of a parameter: how it is written there)
+            let form = names.first().filter(|_| ret.base == Type::Str && from != "`this`").map(|n| format!(" (`string<'{n}> {}`)", from.trim_matches('`'))).unwrap_or_default();
             let names: Vec<String> = names.iter().map(|n| format!("`'{n}`")).collect();
             e.label(format!("the result is tied to what has {} in the signature", names.join(", ")))
-                .help(format!("write the same lifetime on {from}, or return a new value (`own {new_ty} fn ...`)"));
+                .help(format!("write the same lifetime on {from}{form}, or return a new value (`own {new_ty} fn ...`)"));
         } else if source & !CONTENTS_MASK == 1 {
             e.label("a method that borrows `this` gives a result tied to `this`")
                 .help(format!("return something borrowed from `this`, or a new value (`own {new_ty} fn ...`)"));
@@ -7801,7 +7816,7 @@ impl Checker {
                     .help(format!("return a new value instead: `own {} fn ...`", ret.base));
                 continue;
             }
-            if let Origin::Param(bits) = &o {
+            if let Origin::Param(bits, _) = &o {
                 if !self.captured.is_empty() && bits & (CLOSURE_BIT | CLOSURE_BIT << 32) != 0 {
                     self.returns_closure_part(ret.reference == RefKind::Mut, "what it uses from outside", &v.1);
                 }
@@ -7852,6 +7867,21 @@ impl Checker {
     /// `x = own b` / `x = b.copy()` / a new value makes `x` the owner. The value
     /// `x` pointed to before is never overwritten. Only a `mut` parameter writes
     /// to the caller's variable.
+    /// `*out = &local;` for a parameter `&mut *mut T out` (or a `mut T out` with a pointer
+    /// `T`): the caller would get the address of a variable that is gone when the
+    /// function returns.
+    fn local_address(&mut self, out: &str, value: &Spanned<Expr>) {
+        let Expr::AddrOf { inner, .. } = &value.0 else { return };
+        let Some(local) = expr_root(&inner.0).and_then(|r| self.lookup(r)) else { return };
+        let v = &self.vars[local];
+        if v.param.is_none() && v.global.is_none() && !v.from_param {
+            let (vn, vdecl) = (v.name.clone(), v.decl.clone());
+            self.err(&value.1, format!("`{out}` gives the caller the address of `{vn}`, which no longer exists when the function returns"))
+                .note(vdecl, "a local variable of this function")
+                .help(format!("point `{out}` to something the caller gave (a parameter) or to a `static`"));
+        }
+    }
+
     fn assign_var(&mut self, name: &Spanned<String>, value: &Spanned<Expr>) {
         let Some(id) = self.lookup(&name.0) else {
             self.missing_var(&name.0, &name.1);
@@ -7892,11 +7922,11 @@ impl Checker {
             return;
         }
         match self.vars[id].param {
-            Some(Mode::Read) if matches!(base.base, Type::Ptr(_) | Type::Ref(_)) => {
+            Some(Mode::Read) if matches!(base.base, Type::Ptr(_) | Type::Ref(_)) && !self.vars[id].mutable => {
                 self.check_expr(value, None, Ctx::Read);
                 self.pointer_param_err(id, &name.1, &format!("assign to `{n}`"));
             }
-            Some(Mode::Read) => {
+            Some(Mode::Read) if !self.vars[id].mutable => {
                 self.check_expr(value, None, Ctx::Read);
                 let help = if base.is_copy() {
                     format!("copy it into a variable (`mut my_{n} := {n};`), or declare `mut {base} {n}` to change the caller's variable")
@@ -7917,18 +7947,8 @@ impl Checker {
             // A `mut` parameter is the caller's value: `=` replaces it there. So does a
             // variable from outside of a lambda, whose place is there.
             _ if self.vars[id].param == Some(Mode::Mut) || (self.captured.contains_key(&id) && self.vars[id].mutable) => {
-                // `out = &local;` for a `mut *mut T out` parameter: the caller would get the
-                // address of a variable that is gone when the function returns.
-                if let (Type::Ptr(_), Expr::AddrOf { inner, .. }) = (base.base, &value.0) {
-                    if let Some(local) = expr_root(&inner.0).and_then(|r| self.lookup(r)) {
-                        let v = &self.vars[local];
-                        if v.param.is_none() && v.global.is_none() && !v.from_param {
-                            let (vn, vdecl) = (v.name.clone(), v.decl.clone());
-                            self.err(&value.1, format!("`{n}` gives the caller the address of `{vn}`, which no longer exists when the function returns"))
-                                .note(vdecl, "a local variable of this function")
-                                .help(format!("point `{n}` to something the caller gave (a parameter) or to a `static`"));
-                        }
-                    }
+                if let Type::Ptr(_) = base.base {
+                    self.local_address(&n, value);
                 }
                 self.check_expr_expect(value, base, Ctx::Own);
                 // Writing through a borrow that a `move` closure took.
@@ -8003,6 +8023,7 @@ impl Checker {
                 self.loans.retain(|l| l.holder != Some(id));
                 self.vars[id].from_param = false;
                 self.vars[id].param_bits = 0;
+                self.vars[id].param_marks.clear();
                 if !found.is_unknown() {
                     self.vars[id].ty.reference = found.reference;
                 }
@@ -8027,6 +8048,7 @@ impl Checker {
         if carries_borrow(info.ty.base) {
             let mut origins = self.take_origins();
             origins.extend(self.carried(value));
+            let origins = self.into_place(&target.to_expr(), self.marks_for(info.ty.base, origins));
             self.store_borrowed(info.root, origins, &place_string(target), value);
         }
         let action = format!("change `{}`", place_string(target));
@@ -8051,7 +8073,7 @@ impl Checker {
         }
     }
 
-    /// `e.p = mut other;` where `p` keeps a borrow (`'a mut Player p;`): the
+    /// `e.p = mut other;` where `p` keeps a borrow (`&'a mut Player p;`): the
     /// field now borrows `other` (like `e.p = &mut other` in Rust); the value
     /// it borrowed before is not touched. `None` when `target` is not such a field.
     fn rebind_field(&mut self, target: &Place, value: &Spanned<Expr>) -> Option<()> {
@@ -8069,6 +8091,7 @@ impl Checker {
         if self.check_changeable(info.root, &target.root.1, &action) {
             self.access_part(info.root, &info.part, Access::Write, &target.root.1);
         }
+        let origins = self.into_place(&target.to_expr(), self.unmarked(origins));
         self.store_borrowed(info.root, origins, &place_string(target), value);
         self.part_back(info.root, target);
         Some(())
@@ -8096,8 +8119,8 @@ impl Checker {
         for o in origins {
             match o {
                 Origin::Local { target, mutable: true, .. } => out.push(*target),
-                Origin::Param(b) => {
-                    let bits = (b | b >> 32) & !CONTENTS_MASK;
+                Origin::Param(b, _) => {
+                    let bits = self.params_of(*b);
                     out.extend((0..self.vars.len()).filter(|&i| self.vars[i].param.is_some() && self.vars[i].param_bits & bits != 0));
                 }
                 _ => {}
@@ -8134,8 +8157,16 @@ impl Checker {
         }
         let own_bits = self.vars[root].param_bits;
         // What the value already holds may be stored back into it.
-        let own_bits = own_bits | (own_bits << 32);
-        let origins: Vec<Origin> = origins.into_iter().filter(|o| !matches!(o, Origin::Param(b) if *b & !own_bits == 0)).collect();
+        let own_bits = own_bits | self.contents_bits(own_bits);
+        let (own, origins): (Vec<Origin>, Vec<Origin>) = origins.into_iter().partition(|o| matches!(o, Origin::Param(b, _) if *b & !own_bits == 0));
+        if own.iter().any(|o| !self.stays_in_place(o)) && self.vars[root].param.is_some_and(|m| m != Mode::Own) {
+            self.err(&value.1, format!("cannot store this in `{place}`: it borrows for another lifetime of `{}`", self.vars[root].name))
+                .label("what this borrows may end sooner")
+                .help("the caller keeps the lifetimes of the value apart, so a part may only get what borrows for its own lifetime");
+            return;
+        }
+        // (an `own` parameter belongs to the function: its parts may borrow anything)
+        let origins: Vec<Origin> = if self.vars[root].param == Some(Mode::Own) { own.into_iter().filter(|o| !self.stays_in_place(o)).chain(origins).collect() } else { origins };
         if origins.is_empty() {
             return;
         }
@@ -8148,7 +8179,7 @@ impl Checker {
         let whose = if v.param.is_some() { "the caller" } else { "another variable" };
         self.err(&value.1, format!("cannot store borrowed text in `{place}`: `{name}` belongs to {whose}, and the text may end before it"))
             .label("borrowed text")
-            .help("store text that lives for the whole program (a literal or `const`), or a new `String`; naming how long it lives (like Rust's lifetimes) is not possible yet");
+            .help("store text that lives for the whole program (a literal or `const`), or a new `String`");
     }
 
     // ----- expressions --------------------------------------------------
@@ -8213,16 +8244,50 @@ impl Checker {
         }
     }
 
+    /// `this` of a method with `&this` where its borrow `want` is expected.
+    fn is_this_ref(&self, e: &Spanned<Expr>, want: Type) -> bool {
+        self.this_amp && matches!(&e.0, Expr::Var(n) if n == "this" && self.lookup(n).is_some_and(|id| want.amp().is_some_and(|(t, _)| t == self.vars[id].ty.base)))
+    }
+
     fn check_expr_expect(&mut self, e: &Spanned<Expr>, expected: Ty, ctx: Ctx) -> Ty {
         // `string t = p.name;`, `return p.name;` with a `String` field: a
         // `string` is a borrow, so the field is lent (deref coercion), not moved.
         let mut ctx = ctx;
+        if let (Some((_, mutable)), true) = (expected.base.amp(), self.is_this_ref(e, expected.base)) {
+            self.op_uses.insert((e.1.start, e.1.end), OpUse::ThisRef(mutable));
+            return self.check_expr_expect(&op_traits::this_ref(e.clone(), mutable), expected, ctx);
+        }
+        // A slice `T[]` is a borrow already, so it fits `&'a T[]` without another `&`.
+        if let (Some((want @ Type::Slice(_), false)), false) = (expected.base.amp(), matches!(e.0, Expr::AddrOf { .. } | Expr::Own(_) | Expr::MutRef(_) | Expr::MutOf(_) | Expr::Array(_))) {
+            let quiet = std::mem::replace(&mut self.peek_quiet, true);
+            let found = self.peek_type_in(e, Ctx::Bind).base;
+            self.peek_quiet = quiet;
+            if found == want {
+                self.str_arg = false;
+                self.ret_mut = false;
+                self.check_expr_expect(e, Ty { base: want, reference: RefKind::Shared }, Ctx::Bind);
+                self.op_uses.insert((e.1.start, e.1.end), OpUse::SameSlice);
+                return expected;
+            }
+        }
         if matches!(ctx, Ctx::Own | Ctx::Return) && matches!(expected.base, Type::Str | Type::Slice(_)) && matches!(e.0, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_) | Expr::AddrOf { raw: false, .. }) {
             let pt = self.peek_type(e);
             // (`return r;` with a `&u8[3] r` in a `u8[] fn`, in the second pass `return *r;`)
             let array = matches!(e.0, Expr::Deref(_)) && matches!(pt.base, Type::Array(_)) && self.view_elem(pt.base) == expected.base.elem() && self.behind_ref(&e.0);
             if !pt.is_unknown() && !pt.base.fits_into(expected.base) && (array || self.deref_coercion(pt.base, expected.base, false).is_some()) {
                 ctx = Ctx::Bind;
+            }
+        }
+        // `View { p = pl }`, `v.p = mut pl` with a field `&Player p;`: the `&` is missing.
+        if let (Ctx::Own, Some((elem, mutable))) = (ctx, expected.base.amp()) {
+            let bare = strip_marker(e);
+            let of = self.expr_place(&bare.0).filter(|p| p.ty.base == elem && !elem.is_copy());
+            if let (Some(_), Some(text)) = (of, place_text(&bare.0)) {
+                self.err(&e.1, format!("a borrow `{expected}` is expected here, and a borrow is written with `&`"))
+                    .label(format!("this is a `{elem}`"))
+                    .help(format!("write `{}{text}`", if mutable { "&mut " } else { "&" }));
+                self.origins = Vec::new();
+                return expected;
             }
         }
         // An array (or a row of a 2D array) passed as a slice `T[]` is borrowed,
@@ -8239,6 +8304,11 @@ impl Checker {
             (Expr::AddrOf { raw: false, .. }, Type::Slice(_)) => Ty::value(crate::types::intern_ref(expected.base, false)),
             _ => expected,
         };
+        // `T fn get(this) { return this.item; }` with a `&mut T item`: what is behind it is
+        // only read, so the borrow is lent on for reading.
+        if ctx != Ctx::Own && !ret_mut && !is_mut_arg(&e.0) && hint.base.amp().is_none() && hint.base.ptr().is_none() && !hint.is_unknown() {
+            self.ref_want = Some(((e.1.start, e.1.end), crate::types::intern_ref(hint.base, false)));
+        }
         let mut found = self.check_expr(e, Some(hint), ctx);
         self.borrow_copy_at = None;
         if let (Type::Slice(_), Type::Array(_) | Type::Struct(_)) = (expected.base, found.base) {
@@ -8637,7 +8707,7 @@ impl Checker {
                 self.op_recvs.insert((base.1.start, base.1.end));
                 let r = self.field_access(e, base, field, ctx);
                 if !r.0.is_ref() && r.0.base.is_copy() && carries_borrow(r.0.base) {
-                    let param = pure_field_root(&e.0).and_then(|n| self.lookup(n)).filter(|&id| self.vars[id].param.is_some());
+                    let param = self.copied_from(e).filter(|&id| self.vars[id].param.is_some());
                     if param.is_some() {
                         self.field_contents.insert((span.start, span.end));
                     }
@@ -8992,6 +9062,11 @@ impl Checker {
             let want = self.wanted_ref(&whole.1);
             return self.take_ref(whole, elem.base, want);
         }
+        // `this.map.table[i]` with a borrow `map` on the way (see `field_access`).
+        if let Some(open) = self.open_expr(whole) {
+            let Expr::Index { base, .. } = &open.0 else { unreachable!() };
+            return self.index_expr(&open, base, index, ctx);
+        }
         let text = place_text(&whole.0);
         match (ctx, self.expr_place(&whole.0)) {
             (Ctx::Bind, Some(info)) => self.bind_place(&info, &whole.1),
@@ -9075,7 +9150,9 @@ impl Checker {
         }
         let temp_elem = std::mem::take(&mut self.temp_slice);
         let temp = temp_elem.is_some() && expr_to_place(base).is_none() && !self.behind_ref(&base.0) && !matches!(base.0, Expr::Slice { .. });
-        let temp = temp && (literal || !self.peek_type(base).is_ref());
+        // (a call may give a borrow, `s.bytes()[1..$]`, that is no temporary value)
+        let call = matches!(base.0, Expr::Call(..) | Expr::MethodCall { .. });
+        let temp = temp && (literal || !(self.peek_type(base).is_ref() || call && self.peek_type_in(base, Ctx::Bind).is_ref()));
         let (bt, origins) = if temp {
             let t = self.check_expr(base, temp_elem.flatten().map(|e| Ty::value(intern_slice(e))), Ctx::Read);
             self.take_origins();
@@ -9121,6 +9198,14 @@ impl Checker {
             }
             let t = self.check_expr(base, None, Ctx::Bind);
             self.borrow_copy_at = None;
+            // `far()[1..$]` with a `&'a i32[] fn far()`: a borrow of a slice is the slice.
+            let t = match t.base.amp() {
+                Some((s @ Type::Slice(_), m)) => {
+                    self.coercions.insert((base.1.start, base.1.end), (1, false));
+                    Ty { base: s, reference: if m { RefKind::Mut } else { RefKind::Shared } }
+                }
+                _ => t,
+            };
             (t, self.take_origins())
         };
         self.check_index_value(lo);
@@ -9799,15 +9884,18 @@ impl Checker {
         let root = info.root;
         let root_ty = self.vars[root].ty;
         if info.via_borrow && self.vars[root].param.is_some() && root_ty.is_ref() {
-            // `mut this.map` with `'a mut HashMap<K, V> map;`: what the parameter keeps.
+            // `mut this.map` with `&'a mut HashMap<K, V> map;`: what the parameter keeps.
             if !self.check_changeable(root, span, &format!("lend `{text}` for changing")) {
                 return (Ty { base: info.ty.base, reference: RefKind::Mut }, Vec::new());
             }
             self.access_part(root, &info.part, Access::BorrowMut, span);
-            let bits = (self.vars[root].param_bits & !CONTENTS_MASK) << 32;
+            let mut held = self.out_of_part(root, &info.part, self.contents(self.vars[root].param_bits & !CONTENTS_MASK, None));
             // The field waits until the new borrow ends.
-            let waits = Origin::Local { target: root, part: info.part.clone(), mutable: true, span: span.clone(), reborrow: true };
-            return (Ty { base: info.ty.base, reference: RefKind::Mut }, vec![Origin::Param(bits), waits]);
+            let waits = Origin::Local { target: root, part: info.part.clone(), mutable: true, span: span.clone(), reborrow: true, lt: None };
+            return (Ty { base: info.ty.base, reference: RefKind::Mut }, {
+                held.push(waits);
+                held
+            });
         }
         let origins = match root_ty.reference {
             _ if info.via_borrow && !root_ty.is_ref() => {
@@ -9828,6 +9916,7 @@ impl Checker {
                     mutable: true,
                     span: span.clone(),
                     reborrow: true,
+                    lt: None,
                 });
                 o
             }
@@ -9847,6 +9936,7 @@ impl Checker {
                     mutable: true,
                     span: span.clone(),
                     reborrow: false,
+                    lt: None,
                 }]
             }
         };
@@ -10267,6 +10357,11 @@ impl Checker {
             let want = self.wanted_ref(&whole.1);
             return self.take_ref(whole, ft.base, want);
         }
+        // `this.map.entries[i].k` with a borrow `map` on the way: `(*this.map).entries[i].k`.
+        if let Some(open) = self.open_expr(whole) {
+            let Expr::Field { base, .. } = &open.0 else { unreachable!() };
+            return self.field_access(&open, base, field, ctx);
+        }
         let text = place_text(&whole.0);
         match (ctx, self.expr_place(&whole.0)) {
             (Ctx::Bind, Some(info)) => self.bind_place(&info, &whole.1),
@@ -10445,7 +10540,7 @@ impl Checker {
             e.help(help);
             return unknown();
         }
-        // A copy keeps the same borrows (`'a Player p;`, text).
+        // A copy keeps the same borrows (`&'a Player p;`, text).
         let kept = if carries_borrow(t.base) { self.carried(recv) } else { Vec::new() };
         (Ty::value(t.base), kept)
     }
@@ -10766,11 +10861,12 @@ impl Checker {
                                 self.check_args_read(args);
                                 return unknown();
                             };
-                            let generic_sig = sig.params.clone();
+                            let (generic_sig, generic_ret) = (sig.params.clone(), sig.ret.base);
                             sig.params = sig.params.iter().map(|p| self.subst_ty(*p, &env)).collect();
                             sig.ret = self.subst_ty(sig.ret, &env);
                             self.note_generic_call(&gp, &env, span);
                             self.trait_calls.insert((span.start, span.end));
+                            self.note_unheld(&gp, &generic_sig, generic_ret, &env, span);
                             self.note_static_args(&gp, &generic_sig, span, &what);
                         }
                         let ft = Ty::value(intern_fn(sig.params.clone(), sig.ret));
@@ -11133,22 +11229,7 @@ impl Checker {
             };
             let free = generic_sig.iter().enumerate().filter(|(_, p)| of_call(p.base)).map(|x| x.0).collect();
             self.free_args.insert((span.start, span.end), free);
-            // `own V::Value fn read<V>(own V seed)` with `V::Value` = `usize`: nothing of `seed` is in it.
-            let parts = std::cell::RefCell::new(Vec::new());
-            holds_in(generic_ret, &mut Vec::new(), &|t| {
-                if let Type::Param(q) = t {
-                    parts.borrow_mut().push(q);
-                }
-                false
-            });
-            let lending: Vec<String> = parts.into_inner().into_iter().filter(|q| carries_borrow(self.subst_type(Type::Param(*q), &env))).map(crate::types::param_name).collect();
-            let unheld = |p: &Ty| {
-                let (mut types, mut lens) = (Vec::new(), Vec::new());
-                crate::types::params_in(p.base, &mut types, &mut lens);
-                of_call(p.base) && !lending.iter().any(|n| types.iter().any(|t| t == n.split("::").next().unwrap_or(n)))
-            };
-            let unheld = generic_sig.iter().enumerate().filter(|(_, p)| unheld(p)).map(|x| x.0).collect();
-            self.unheld_args.insert((span.start, span.end), unheld);
+            self.note_unheld(&gp, &generic_sig, generic_ret, &env, span);
             self.note_static_args(&gp, &generic_sig, span, &what);
         }
         // `V::default()` in a method of `impl<K, V> Entry<K, V>`: the types of the
@@ -11239,6 +11320,7 @@ impl Checker {
                                 mutable: false,
                                 span: recv.1.clone(),
                                 reborrow: true,
+                                lt: None,
                             });
                         }
                     } else {
@@ -11249,6 +11331,7 @@ impl Checker {
                             mutable: false,
                             span: recv.1.clone(),
                             reborrow: false,
+                            lt: None,
                         }];
                     }
                 }
@@ -11319,7 +11402,7 @@ impl Checker {
                 if let Some(part) = self.read_borrow_part(&recv.0) {
                     self.err(&recv.1, format!("cannot call `{m}` on `{text}` (it changes `this`): `{part}` is a read borrow"))
                         .label("the field keeps a borrow only for reading")
-                        .help("let the struct borrow for changing: `'a mut T field;`, and lend the value with `mut`");
+                        .help("let the struct borrow for changing: `&'a mut T field;`, and lend the value with `mut`");
                     return self.call_with(fn_ty, args, span, what, Vec::new());
                 }
                 if !self.check_changeable(info.root, &recv.1, &format!("call `{m}` on `{text}` (it changes `this`)")) {
@@ -11338,6 +11421,7 @@ impl Checker {
                         mutable: true,
                         span: recv.1.clone(),
                         reborrow: true,
+                        lt: None,
                     });
                 } else {
                     recv_origins = vec![Origin::Local {
@@ -11346,6 +11430,7 @@ impl Checker {
                         mutable: true,
                         span: recv.1.clone(),
                         reborrow: false,
+                        lt: None,
                     }];
                 }
             }
@@ -11353,7 +11438,7 @@ impl Checker {
             Some(Mode::Own) => {
                 let t = Ty::value(b);
                 // What it keeps stays borrowed by the result (`own Token fn next(own this)`,
-                // `'a mut V fn intoMut(own this)`).
+                // `&'a mut V fn intoMut(own this)`).
                 let temp = place.is_none();
                 let mut kept = if temp { Vec::new() } else { self.carried(recv) };
                 match (&recv.0, place) {
@@ -11917,6 +12002,8 @@ impl Checker {
                 }
             }
             self.generic_scope.push(scope);
+            self.self_lts = t.lts.iter().map(|l| l.0.clone()).collect();
+            self.scope_lts = self.self_lts.clone();
             for m in &t.methods {
                 if !m.has_body {
                     continue;
@@ -12341,8 +12428,8 @@ impl Checker {
                         .help(format!("write `{}{t}`", if mutable { "&mut " } else { "&" }));
                     return Vec::new();
                 }
-                if let (Some((elem, mutable)), Some(at)) = (p.base.amp(), self.expr_place(&a.0).filter(|_| !matches!(a.0, Expr::Own(_)))) {
-                    if at.ty.base == elem && !elem.is_copy() {
+                if let (Some((elem, mutable)), Some(at)) = (p.base.amp(), self.expr_place(&a.0).filter(|_| !matches!(a.0, Expr::Own(_)) && !self.is_this_ref(a, p.base))) {
+                    if at.ty.base == elem && !elem.is_copy() && (mutable || !matches!(elem, Type::Slice(_))) {
                         // (a copied value gets the same hint from `check_expr_expect`)
                         self.err(&a.1, format!("{what} takes a borrow `{}`, so the argument is written with `&`", p.base))
                             .help(format!("write `{}{t}`", if mutable { "&mut " } else { "&" }));
@@ -12354,7 +12441,11 @@ impl Checker {
             RefKind::None => {
                 if is_mut_arg(&a.0) {
                     let help = if base.is_copy() {
-                        format!("write just `{t}` – `{base}` is copied")
+                        let more = match base.base.ptr() {
+                            Some(_) => format!("; a function that should point your `{t}` elsewhere takes `&mut {base}`, called with `&mut {t}`"),
+                            None => String::new(),
+                        };
+                        format!("write just `{t}` – `{base}` is copied{more}")
                     } else {
                         format!("write `own {t}` to give it away, or `own {t}.copy()` for a copy")
                     };
@@ -12415,7 +12506,7 @@ impl Checker {
                 Origin::Local { target, .. } if self.vars[target].global == Some(GlobalKind::Const) => continue,
                 Origin::Local { reborrow: true, .. } => continue,
                 Origin::Local { target, span, .. } => (format!("it borrows `{}`, which ends sooner", self.vars[target].name), Some(span)),
-                Origin::Param(_) => ("it borrows what the caller lent to this function".to_string(), None),
+                Origin::Param(..) => ("it borrows what the caller lent to this function".to_string(), None),
                 Origin::Temp(at) => ("it borrows a value that ends with this statement".to_string(), Some(at)),
             };
             let e = self.err(&a.1, msg);
@@ -12570,7 +12661,7 @@ impl Checker {
             let mut stored: Vec<Origin> = stored
                 .iter()
                 .filter(|(part, _, i)| can_keep(*t, *part) && !(arg.is_none() && free.contains(i)))
-                .flat_map(|(_, o, _)| o.iter().cloned())
+                .flat_map(|(part, o, _)| self.marks_for(*part, o.clone()))
                 .collect();
             // `mem::swap(mut a, mut b)`: each may get what the other one holds.
             for (t2, roots2, arg2) in &changed {
@@ -12590,7 +12681,17 @@ impl Checker {
                         };
                         self.store_through_ref(&target, stored, &at);
                     }
-                    None => self.store_in(roots, stored, &at),
+                    None => {
+                        let stored = match target {
+                            Some(e) => {
+                                let e = strip_marker(e);
+                                let e = if let Expr::AddrOf { inner, .. } = &e.0 { (**inner).clone() } else { e };
+                                self.into_place(&e, stored)
+                            }
+                            None => self.unmarked(stored),
+                        };
+                        self.store_in(roots, stored, &at)
+                    }
                 }
             }
         }
@@ -12604,9 +12705,9 @@ impl Checker {
             let mut out = Vec::new();
             if tie.this_contents {
                 if let Some(kept) = own_kept {
-                    out.extend(kept);
+                    out.extend(self.tied_this(&tie, kept));
                 } else if let Some((r, _, _, _)) = &call_recv {
-                    out.extend(self.carried(r));
+                    out.extend(self.tied_this(&tie, self.held_inside(r)));
                 }
             } else if tie.shared & 1 != 0 {
                 if let Some((r, _, _, _)) = call_recv.as_ref().filter(|r| carries_borrow(r.1)) {
@@ -12619,14 +12720,12 @@ impl Checker {
                     out.extend(self.held(a));
                 }
             }
-            for (i, lent) in arg_lent.into_iter().take(args.len()).enumerate() {
-                if tie.mask & (1u64 << (i + 1).min(31)) != 0 {
-                    out.extend(lent);
-                }
+            for (i, (lent, (a, p))) in arg_lent.into_iter().zip(args.iter().zip(&params)).enumerate() {
+                out.extend(self.tied_arg(&tie, i, a, *p, lent));
             }
             if tie.mask & 1 != 0 {
-                // `'a this`
-                out.extend(recv_lent);
+                // `&'a this`
+                out.extend(self.unmarked(recv_lent));
             }
             out
         } else if contents_only {
@@ -12642,12 +12741,12 @@ impl Checker {
             }
             out
         } else if call_recv.is_some() {
-            recv_lent
+            self.unmarked(recv_lent)
         } else if let (Some(kept), true) = (&own_kept, own_this_lends) {
             // `own this` that borrows, like `this`: the result is tied to it alone.
-            kept.clone()
+            self.unmarked(kept.clone())
         } else {
-            own_kept.into_iter().flatten().chain(arg_lent.into_iter().flatten()).collect()
+            self.unmarked(own_kept.into_iter().flatten().chain(arg_lent.into_iter().flatten()).collect())
         };
         if !variadic {
             self.check_args_read(&args[params.len().min(args.len())..]);
@@ -12938,6 +13037,7 @@ impl Checker {
                 param: None,
                 from_param: false,
                 param_bits: 0,
+                param_marks: Vec::new(),
                 for_init: false,
                 loop_var: false,
                 global: Some(g.kind),
@@ -13633,6 +13733,29 @@ impl Checker {
     /// A count in `[value; count]`: a number or an integer constant.
     fn repeat_count(&mut self, c: &Spanned<Expr>) -> Option<i128> {
         self.const_int_expr(&c.0)
+    }
+
+    /// `own V::Value fn read<V>(own V seed)` with `V::Value` = `usize`: nothing of `seed` is
+    /// in the result of this call.
+    fn note_unheld(&mut self, gp: &[(String, GP)], sig: &[Ty], ret: Type, env: &generics::Env, span: &Span) {
+        let parts = std::cell::RefCell::new(Vec::new());
+        holds_in(ret, &mut Vec::new(), &|t| {
+            if let Type::Param(q) = t {
+                parts.borrow_mut().push(q);
+            }
+            false
+        });
+        let lending: Vec<String> = parts.into_inner().into_iter().filter(|q| carries_borrow(self.subst_type(Type::Param(*q), env))).map(crate::types::param_name).collect();
+        let unheld = |p: &Ty| {
+            let (mut types, mut lens) = (Vec::new(), Vec::new());
+            crate::types::params_in(p.base, &mut types, &mut lens);
+            !shows_borrow(p.base)
+                && !types.is_empty()
+                && types.iter().all(|n| gp.iter().any(|g| g.0 == *n))
+                && !lending.iter().any(|n| types.iter().any(|t| t == n.split("::").next().unwrap_or(n)))
+        };
+        let unheld = sig.iter().enumerate().filter(|(_, p)| unheld(p)).map(|x| x.0).collect();
+        self.unheld_args.insert((span.start, span.end), unheld);
     }
 
     /// Calls `call_with` knowing which function is called (for globals it changes).

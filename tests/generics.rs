@@ -78,7 +78,7 @@ impl Printable for Point {
 #[test]
 fn generic_function_infers_types() {
     let out = run_ok(r#"
-'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
+own T fn max<T>(own T a, own T b) where T : Comparable { return a > b ? a : b; }
 void fn main() {
     println("{0}", max(3, 7));
     println("{0}", max("pear", "apple"));
@@ -93,7 +93,7 @@ void fn main() {
 #[test]
 fn explicit_type_arguments() {
     let out = run_ok(r#"
-'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
+own T fn max<T>(own T a, own T b) where T : Comparable { return a > b ? a : b; }
 T[N] fn fill<T, i32 N>(T v) where T : Copy { return [v; N]; }
 void fn main() {
     println("{0}", max<f64>(1.5, 0.5));
@@ -108,7 +108,7 @@ void fn main() {
 #[test]
 fn comparison_operators_need_comparable() {
     check_err(
-        "'a T fn max<T>('a T a, 'a T b) { return a > b ? a : b; }\nvoid fn main() { }",
+        "own T fn max<T>(own T a, own T b) { return a > b ? a : b; }\nvoid fn main() { }",
         &["operator `>` cannot be used with `T`", "add `where T : Comparable`"],
     );
 }
@@ -133,7 +133,7 @@ fn errors_are_found_at_the_definition() {
 #[test]
 fn struct_traits_enable_operators_and_print() {
     let src = format!("{POINT}{}", r#"
-'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
+own T fn max<T>(own T a, own T b) where T : Comparable { return a > b ? a : b; }
 void fn main() {
     p := Point { x = 1, y = 2 };
     q := Point { x = 5, y = 0 };
@@ -155,7 +155,7 @@ fn missing_trait_is_reported_at_the_call() {
     check_err(
         r#"
 struct Point { i32 x; }
-'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
+own T fn max<T>(own T a, own T b) where T : Comparable { return a > b ? a : b; }
 void fn main() { a := own Point { x = 1 }; b := own Point { x = 2 }; m := max(a, b); }
 "#,
         &["`Point` does not have the trait `Comparable`, which `T` of `max` needs", "impl Comparable for Point"],
@@ -444,7 +444,7 @@ void fn main() {
 #[test]
 fn recursion_and_nested_generic_calls() {
     let out = run_ok(r#"
-'a T fn max<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }
+own T fn max<T>(own T a, own T b) where T : Comparable { return a > b ? a : b; }
 T fn max3<T>(T a, T b, T c) where T : Comparable, Copy { return max(max(a, b), c); }
 i32 fn depth<T>(T x, i32 n) where T : Printable { if (n == 0) { println("{0}", x); return 0; } return 1 + depth(x, n - 1); }
 void fn main() {

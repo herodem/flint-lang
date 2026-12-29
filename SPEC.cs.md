@@ -356,7 +356,7 @@ void fn tick() {
 - **Globální proměnné vždy vlastní svou hodnotu.** `own NAME` a uložení `static` přesouvacího typu jinam (`take(own W)`, `H { s = W }`, `return W` z funkce vracející výpůjčku) jsou chyby: použij `NAME.copy()`. `g = hodnota;` do `static mut` potřebuje vlastněnou hodnotu, stejně jako pole struktury. Lokální proměnná ani parametr se nesmí jmenovat jako globální proměnná, globální proměnná ne jako funkce nebo typ.
 - **`static mut` potřebuje `unsafe`** (jako v Rustu): každé čtení nebo změna `static mut` mimo `unsafe { }` je chyba při překladu s nápovědou na `unsafe`. Jen adresu (`&raw mut st`) jde vzít kdekoli. Každá funkce a každé vlákno ji může kdykoli změnit, takže programátor označí místa, kde ověřil, že je to v pořádku. Bezpečný sdílený stav pro vlákna (atomické typy, mutex, hodnota nastavená jednou) je v `std::sync` (§17.8). `static` a `const` bez `mut` se nemění a `unsafe` nepotřebují; protože `static` vidí všechna vlákna, musí mít jeho typ trait `Sync` (§16.7).
 - **`static mut` se nikdy nepůjčuje** (jako v Rustu 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (přesouvací typ) a metody (`cur.grow()`, `cur.get()`) jsou chyby při překladu. Uvnitř `unsafe` se její hodnota čte a zapisuje přímo – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (kopie kopírovacího typu), `println("{0}", buf)` – nebo přes ukazatel: `p := &raw mut st; (*p).grow();`. `&st` a `&mut st` (i `&buf[i]`, `&st.x`) jsou chyby i uvnitř `unsafe`: napiš `&raw const` / `&raw mut` (§15.8). Protože ji nic nemůže držet půjčenou, nemůže se `static mut` změnit pod výpůjčkou.
-- **Globální slice** (`const T[] A = ...;`, `static T[] A = ...;`) si půjčuje pole, které žije po celý běh programu: pole napsané přímo tam (uloží se jednou), jiné globální pole nebo slice, část `static` (`S[0..1]`), nebo `includeBytes`. Funkce ho může vrátit jako `'static T[] fn`. Slice, který vrátí volaná funkce, použít nejde a `static mut` nemůže být slice (zatím).
+- **Globální slice** (`const T[] A = ...;`, `static T[] A = ...;`) si půjčuje pole, které žije po celý běh programu: pole napsané přímo tam (uloží se jednou), jiné globální pole nebo slice, část `static` (`S[0..1]`), nebo `includeBytes`. Funkce ho může vrátit jako `&'static T[] fn`. Slice, který vrátí volaná funkce, použít nejde a `static mut` nemůže být slice (zatím).
 - **Výpůjčka `&T` jako globální hodnota** funguje jako v Rustu: `const &i32[3] A = &[1, 2, 3];` uloží hodnotu jednou pro celý program (i hodnotu z `const fn`: `&make()`), `const &Config C = &DEFAULTS;` si půjčí jiný `static`. `&JMENO` u `static mut` a `&mut` jsou tu chyby.
 - Zatím ne: `static` uvnitř funkcí, vracení výpůjčky globální proměnné z funkce, lambda jako hodnota globální proměnné.
 
@@ -542,7 +542,7 @@ void fn heal2(mut Player p) { p.hp += 1; }     // heal2(mut player);
 - **Půjčit jde i novou hodnotu:** `show(&5)`, `inc(&mut count())`, `&MAX` u `const`. Hodnota žije do konce příkazu, u `r := &count();` do konce bloku, jako v Rustu. `r = &count();` do starší proměnné a `return &count();` jsou chyby. `static mut` si půjčit nejde.
 - **Výpůjčka konstantní hodnoty platí po celý běh programu**, jako v Rustu: `return &5;`, `return &MAX;`, `r = &(2 * MAX);`, `list.push(&5)`. Hodnota se musí skládat jen z literálů, `const` (globálních i deklarovaných uvnitř funkce), operátorů na celých číslech a polí, n-tic, struktur a hodnot enumu z nich, nebo to může být pole struktury či prvek (`&TABLE[1]`) z `const`, a nesmí potřebovat úklid. Platí to jen pro čtení: `return &mut 5;` je chyba.
 - **`&mut` na `const` si půjčí dočasnou kopii**, takže `inc(&mut MAX)` hodnotu `MAX` nezmění. Překladač na to upozorní varováním; program se přesto spustí.
-- **Slicy:** `&i32[]` je v Rustu `&[i32]` a `&mut i32[]` je `&mut [i32]`. Vznikne z části pole, `&a[1..3]`, `&mut a[0..<2]`, a kde se slice čeká, i z celého pole, `List` nebo slicu: `sum(&a)`, `clear(&mut list)`, `&i32[] all = &a;`. Používá se jako každý slice (`s[0] = 1`, `s.len`, `foreach (mut x in s)`), bez `*`. Starší `i32[]` / `mut i32[]` znamená stejnou výpůjčku a volá se bez `&` (`sum(a)`, `clear(mut a)`); hodnota jedné podoby se hodí do parametru druhé: `old(s)`, `oldClear(mut s)`, `sum(&t)`. `&mut &i32[]` si půjčí samotnou proměnnou se slicem (v Rustu `&mut &[i32]`): `*s = &(*s)[1..$];` ji posune dál.
+- **Slicy:** `&i32[]` je v Rustu `&[i32]` a `&mut i32[]` je `&mut [i32]`. Vznikne z části pole, `&a[1..3]`, `&mut a[0..<2]`, a kde se slice čeká, i z celého pole, `List` nebo slicu: `sum(&a)`, `clear(&mut list)`, `&i32[] all = &a;`. Slice `i32[] s` už výpůjčka je, takže se hodí do `&'a i32[]` tak, jak je: `return s;`, `View { data = s }`. Používá se jako každý slice (`s[0] = 1`, `s.len`, `foreach (mut x in s)`), bez `*`. Starší `i32[]` / `mut i32[]` znamená stejnou výpůjčku a volá se bez `&` (`sum(a)`, `clear(mut a)`); hodnota jedné podoby se hodí do parametru druhé: `old(s)`, `oldClear(mut s)`, `sum(&t)`. `&mut &i32[]` si půjčí samotnou proměnnou se slicem (v Rustu `&mut &[i32]`): `*s = &(*s)[1..$];` ji posune dál.
 - **V generickém kódu fungují `&T` a `&mut T` pro každé `T`** a volání vypadá stejně u čísel i struktur:
 
 ```
@@ -561,9 +561,9 @@ Návratový typ říká, co volající dostane, a volání to zopakuje, stejně 
 
 | Deklarace | Volání | Výsledek |
 |-----------|--------|----------|
-| `'a Player fn best('a Player a, 'a Player b)` | `w := best(a, b)` | **výpůjčka** parametru (výchozí) |
+| `&'a Player fn best(&'a Player a, &'a Player b)` | `w := best(&a, &b)` | **výpůjčka** parametru (výchozí) |
 | `own Player fn create(string name)` | `p := own create("Jan")` | **nová hodnota**, kterou vlastní volající |
-| `'a mut Player fn pick('a mut Player a, 'a mut Player b)` | `x := mut pick(mut a, mut b)` | **výpůjčka k měnění** |
+| `&'a mut Player fn pick(&'a mut Player a, &'a mut Player b)` | `x := pick(&mut a, &mut b)` | **výpůjčka k měnění** |
 | `i32 fn add(i32 a, i32 b)` | `n := add(1, 2)` | jednoduché typy se vždy kopírují, neoznačují se |
 
 ```
@@ -571,12 +571,12 @@ own Player fn create(string name) {          // struct Player { String name; i32
     return Player { name = own String::from(name), score = 0 };
 }
 
-'a Player fn best('a Player a, 'a Player b) {
+&'a Player fn best(&'a Player a, &'a Player b) {
     if (a.score > b.score) { return a; }
     return b;
 }
 
-'a mut Player fn pick('a mut Player a, 'a mut Player b, bool first) {
+&'a mut Player fn pick(&'a mut Player a, &'a mut Player b, bool first) {
     if (first) { return a; }
     return b;
 }
@@ -596,7 +596,7 @@ Lifetimy jsou skryté a odvozují se, jako lifetime elision v Rustu. Platí to p
 
 1. Metoda, která si půjčuje `this`, dává výsledek svázaný s `this`; vrátit něco vypůjčeného z jiného parametru je chyba.
 2. Jinak s jedním vypůjčeným parametrem si výsledek půjčuje z něj.
-3. S více vypůjčenými parametry (a bez `this`) není jasné, ze kterého si výsledek půjčuje: jako v Rustu je to chyba a podpis to musí říct lifetimem (§7.9): `'a string fn longer('a string a, 'a string b)`. Výsledek, který si nic nepůjčuje (`bool fn same(string a, string b)`), nepotřebuje nic.
+3. S více vypůjčenými parametry (a bez `this`) není jasné, ze kterého si výsledek půjčuje: jako v Rustu je to chyba a podpis to musí říct lifetimem (§7.9): `string<'a> fn longer(string<'a> a, string<'a> b)`. Výsledek, který si nic nepůjčuje (`bool fn same(string a, string b)`), nepotřebuje nic.
 4. Výpůjčku lokální proměnné nejde vrátit. Text, který žije po celý běh programu (literál, `const`, `static`), jde vrátit vždy.
 5. Výsledek, jehož typ si půjčuje jen přes typový parametr (`own T fn remove(mut this, i32 i)` u `List<Token>`), si půjčuje to, co drží hodnoty předané volání, ne samotného příjemce (jako `T` v Rustu, který nese svůj vlastní lifetime).
 
@@ -623,7 +623,7 @@ Lifetimy jsou skryté a odvozují se, jako lifetime elision v Rustu. Platí to p
    ```
    Platí to pro objekt dosažitelný bez volání: proměnná, její pole, prvek pole nebo výřezu. `derefMut` obalu (`box.heal(box.hp)`, `list.swap(0, list.len() - 1)`) a `indexMut` nebo prvek typu `List` (`list[0].heal(list.len())`) proběhnou před argumenty, takže tam zůstává chyba jako v Rustu; ulož hodnotu nejdřív do proměnné.
 6. Výpůjčka pole půjčuje jen to pole, jako v Rustu: `change(mut this.a, this.b)`, `foreach (mut x in this.items) { this.count += 1; }` i `q := &mut p.pos;`, zatímco se čte `p.name`, jsou v pořádku. Stejné pole dvakrát nebo pole a celá struktura zůstává chyba, a stejně tak volání metody na struktuře (`change(mut this.a, this.sum())`): metoda si půjčuje celé `this`. Platí to i pro pole uvnitř polí a pro části n-tice. Který prvek pole hodnot se myslí, se neví (`mut a[0]` a `mut a[1]` se potkají), pole v `union` sdílejí jedno místo a to, k čemu se jde přes `Deref` nebo indexer (`Box`, `List`, vlastní typ), půjčuje celý obal.
-7. Výpůjčka z výpůjčky ukazuje na stejná data (`w := v` si půjčí to, co si půjčuje `v`); dokud se `w` používá, `v` je nemůže měnit. Stejně tak výpůjčka z pole, které samo jen půjčuje (`x := r.p`, `&r.p.score` s `'a Player p;`): vypůjčený zůstává vlastník dat, i když `r` skončí. Dát pryč (`own r.p`) takovou hodnotu nejde, patří jinému.
+7. Výpůjčka z výpůjčky ukazuje na stejná data (`w := v` si půjčí to, co si půjčuje `v`); dokud se `w` používá, `v` je nemůže měnit. Stejně tak výpůjčka z pole, které samo jen půjčuje (`x := r.p`, `&r.p.score` s `&Player p;`): vypůjčený zůstává vlastník dat, i když `r` skončí. Dát pryč (`own r.p`) takovou hodnotu nejde, patří jinému.
 
 ### 7.8 Hodnoty, které si půjčují text
 
@@ -647,48 +647,68 @@ println("{0}", list.len());                // ... protože ho list pořád drž�
 - Literál, `const` či `static` text žije po celý běh programu, takže hodnota, která drží jen takový text, si nic nepůjčuje.
 - Uložit vypůjčený text do něčeho, co žije déle (pole parametru, globální proměnná), je chyba.
 
-### 7.9 Psaní lifetimů: `'a`
+### 7.9 Psaní lifetimů: `&'a T`, `Token<'a>`
 
-Kde skrytá pravidla z §7.6 neříkají, co chcete, lifetime pojmenujte. Lifetime je jméno s `'` napsané **před typem**; deklaruje se prvním použitím (žádné `<'a>`):
+Kde skrytá pravidla z §7.6 neříkají, co chcete, lifetime pojmenujte. Lifetime je jméno s `'` a jako v Rustu stojí jen na dvou místech:
+
+- **hned za `&`**: `&'a Player p` (výpůjčka ke čtení), `&'a mut Player p` (ke změně), `&'a i32 n`, `&'a u8[] data`, `&'a this`, `&'a mut this`. Typ s lifetimem samotné výpůjčky má `&` vždy; krátké tvary `Player p` a `mut Player p` zůstávají pro všechna místa, kde lifetime není potřeba.
+- **v `<>` za typem, který drží výpůjčky**: `string<'a>`, `own Token<'a> t`, `Option<string<'a>>`, `Iter<'a, T>` (lifetimy jsou první). `&'b Token<'a> t` říká obojí: token je půjčený na `'b`, jeho text na `'a`.
 
 ```
-'a string fn pick('a string text, string sep) { ... }   // výsledek si půjčuje jen `text`
-'a mut Player fn first('a mut Player a, mut Player b) { ... }
+string<'a> fn pick(string<'a> text, string sep) { ... }      // výsledek si půjčuje jen `text`
+&'a mut Player fn first(&'a mut Player a, mut Player b) { ... }
 
-struct Pair { 'a string first; 'b string second; }      // pole mohou pocházet z různých textů
-struct Lexer { 'src string text; i32 pos; }
+struct Pair<'a, 'b> { string<'a> first; string<'b> second; } // dva různé texty
+struct Lexer { string<'src> text; i32 pos; }
 impl Lexer {
-    Option<'src string> fn next(mut this) { ... }      // svázané s textem, ne s lexerem
+    Option<string<'src>> fn next(mut this) { ... }           // svázané s textem, ne s lexerem
 }
 ```
 
-- Pořadí se čte jako `&'a mut T` v Rustu: `'a mut Player p` (výpůjčka ke změně s lifetimem `'a`), `own 'a Token t` (vlastněná hodnota, která si půjčuje `'a`). `mut 'a Player p` a `'a own T` jsou chyby s opraveným tvarem. U proměnné je `mut` jako obvykle první: `mut 'a string s = t;`.
-- S lifetimem na výsledku si výsledek půjčuje jen z parametrů se stejným jménem; vrátit cokoli jiného je chyba. Lifetime polí struktury (`'src`) váže výsledek její metody na to, co `this` drží, takže metodu jde volat znovu, zatímco se výsledek používá (`a := lx.next(); b := lx.next();`).
-- Jméno použité v podpisu jen jednou je chyba (nic nesvazuje; zachytí překlepy), pokud to není lifetime struktury. Lifetime na parametru nebo výsledku, který si nic nepůjčuje (`'a i32`), je chyba; na poli z pole udělá výpůjčku (§7.10).
-- Lifetime smí mít i `this`, `'a this` a `'a mut this` (v Rustu `&'a self`): výsledek se stejným jménem si půjčuje hodnotu, na které se metoda volá. Je potřeba tam, kde by to výsledek sám neřekl: vedle jiných půjčených parametrů (`'a string fn pick('a this, string other)`) a v traitu, jehož výsledek je typ implementace (`own 'a Iter fn iter('a this);` v `Iterable`), aby generický kód věděl, že `t.iter()` nemůže přežít `t`. V `impl` se to opakovat nemusí.
-- `'static` je text, který žije po celý běh programu (literál, `const`, `static`): `Result<i32, 'static string> fn parse2(string a, string b)` smí vrátit jen takový text. Totéž platí pro výpůjčku `static` (ne `static mut`), jako `&'static T` v Rustu: `'static Config fn defaults() { return DEFAULTS; }`; vrátit ji smí i funkce s parametry (`return NULL;` v indexeru, který nemá co dát).
+- Funkce lifetimy deklaruje tím, že je použije; `fn pick<'a>(...)` se nepíše.
+- **`struct` nebo `enum` se dvěma a více lifetimy je deklaruje** za svým jménem: `struct Pair<'a, 'b> { ... }` a každé pole, které si půjčuje, pak říká, který z nich to je. S jedním lifetimem se deklarace psát může i nemusí (`struct Lexer<'src>` = `struct Lexer`) a když není napsaný žádný, má typ jeden skrytý (§7.8).
+- **Lifetimy jednoho typu se sledují zvlášť**: co vyjde z `pair.first`, půjčuje si jen první text.
+  ```
+  string<'a> fn left(Pair<'a, 'b> p) { return p.first; }   // `return p.second;` je chyba
+  a := own String::from("left");
+  mut string l = "";
+  {
+      b := own String::from("right");
+      p := own Pair { first = a, second = b };
+      l = left(p);
+  }                                                          // `b` tu končí, `l` to nevadí
+  println("{0}", l);
+  ```
+- Kde je takový typ napsaný bez `<>` (`Pair p`), není známo, který je který. Výsledek, který si z něj půjčuje, pak potřebuje jména (`string<'a> fn left(Pair<'a, 'b> p)`); jiný počet jmen je chyba.
+- S lifetimem na výsledku si výsledek půjčuje jen z parametrů se stejným jménem; vrátit cokoli jiného je chyba. Lifetime struktury (`'src`) váže výsledek její metody na to, co `this` drží, takže metodu jde volat znovu, zatímco se výsledek používá (`a := lx.next(); b := lx.next();`). V `impl` mají lifetimy jména ze struktury, nebo ta napsaná v jeho hlavičce (`impl Pair<'x, 'y> { ... }`).
+- Jméno použité v podpisu jen jednou je chyba (nic nesvazuje; zachytí překlepy), pokud to není lifetime struktury nebo traitu. Lifetime na něčem, co si nic nepůjčuje (`i32<'a>`), je chyba.
+- Lifetime smí mít i `this`, `&'a this` a `&'a mut this` (v Rustu `&'a self`): výsledek se stejným jménem si půjčuje hodnotu, na které se metoda volá. Je potřeba tam, kde by to výsledek sám neřekl: vedle jiných půjčených parametrů (`string<'a> fn pick(&'a this, string other)`) a v traitu, jehož výsledek je typ implementace (`own Iter<'a> fn iter(&'a this);` v `Iterable`), aby generický kód věděl, že `t.iter()` nemůže přežít `t`. V `impl` se to opakovat nemusí. Bez lifetimu jsou dva zápisy příjemce, stejně jako u parametrů: `this` / `mut this` a `&this` / `&mut this`. Pro volajícího v tom rozdíl není, trait může použít jeden a jeho `impl` druhý. V těle se `this.x` píše bez `*` v obou; v metodě s `&this` je `this` typu `&T`, takže se předává tak, jak je (`show(this)` pro `&T`, `return this;`), a celá hodnota je `*this` (`*this = own P { ... };`). S prostým `this` je to `show(&this)` a `this = own P { ... };`.
+- `'static` je to, co žije po celý běh programu (literál, `const`, `static`): `Result<i32, string<'static>> fn parse2(string a, string b)` smí vrátit jen takový text. Totéž platí pro výpůjčku `static` (ne `static mut`): `&'static Config fn defaults() { return &DEFAULTS; }`; vrátit ji smí i funkce s parametry (`return NULL;` v indexeru, který nemá co dát).
 - U lokální proměnné je lifetime povolený, ale zatím nic nepřidává; překladač ho odvodí.
+- Lifetimy smí mít i traity (§16.6).
+- Starší tvary s lifetimem před typem (`'a Player p`, `'a mut Player p`, `'a string s`, `own 'a Token t`) jsou chyby a nápověda ukáže nový tvar.
 
-### 7.10 Pole, která si půjčují: `'a Player p;`
+### 7.10 Pole, která si půjčují: `&Player p;`
 
-Lifetime před typem pole (nebo dat varianty enumu) z něj udělá **výpůjčku**, jako `&'a T` / `&'a mut T` v Rustu; bez něj pole svou hodnotu vlastní:
+Pole (nebo data varianty enumu), jehož typ začíná `&`, je **výpůjčka**; bez něj pole svou hodnotu vlastní:
 
 ```
-struct View { 'a Player p; }                 // půjčuje si Player ke čtení (Rust: &'a Player)
-struct Edit { 'a mut Player p; i32 step; }   // půjčuje si ke změně (Rust: &'a mut Player)
-enum Pick { Left('a mut Player), Nobody }
+struct View { &Player p; }                   // půjčuje si Player ke čtení
+struct Edit { &mut Player p; i32 step; }     // půjčuje si ke změně
+enum Pick { Left(&mut Player), Nobody }
 
 mut pl := own Player { name = own String::from("Ann"), score = 3 };
-v := own View { p = pl };                    // `pl` je vypůjčený, dokud se `v` používá
-mut e := own Edit { p = mut pl, step = 2 };  // půjčeno s `mut`; nic jiného zatím `pl` použít nesmí
-e.p.score += e.step;                         // zapisuje do `pl`; `e` musí být `mut`, jako v Rustu
-e.p = mut other;                             // pole si teď půjčuje `other` (`pl` se nemění)
+v := own View { p = &pl };                   // `pl` je vypůjčený, dokud se `v` používá
+mut e := own Edit { p = &mut pl, step = 2 }; // nic jiného zatím `pl` použít nesmí
+e.p.score += e.step;                         // zapisuje do `pl`
+e.p = &mut other;                            // pole si teď půjčuje `other` (`pl` se nemění)
 ```
 
-- Hodnotou pole je místo (proměnná, `this.items[i]`, …), nikdy nová hodnota; pole s výpůjčkou ke změně chce `mut` (`p = mut pl`). Struktura si půjčuje to, co její pole (§7.8), takže platí běžná pravidla: zdroj nejde měnit (výpůjčka ke čtení) ani vůbec použít (výpůjčka `mut`), dokud se struktura používá, a struktura ho nesmí přežít. Zápis `&Player p;` / `&mut Player p;` (§7.5) znamená totéž, jen se výpůjčka píše `&pl` / `&mut pl`.
-- Čtení `v.p` dá vypůjčenou hodnotu; měnit přes ni (`v.p.score = 1`, `v.p.bump()`, `mut v.p`) jde jen s polem `'a mut` a strukturou, kterou lze měnit (`mut e`, `mut this`, parametr `mut`).
-- Strukturu s výpůjčkou `mut` nejde kopírovat (`.copy()` je chyba, jako `&mut` v Rustu); předává se přes `own`. Struktura s výpůjčkami ke čtení je při kopii zkopíruje.
-- Metoda vrací výpůjčku toho, co si struktura půjčuje: bez lifetimu si výsledek půjčuje `this` (`mut Player fn get(mut this) { return this.p; }`). S lifetimem struktury si půjčuje přímo zdroj a `this` může skončit: `'a mut Player fn intoMut(own this) { return this.p; }`. Jako v Rustu to u struktury s výpůjčkou ke změně chce `own this` (přes `this` / `mut this` by vznikly dvě výpůjčky ke změně).
+- Lifetime se píše jen tam, kde je potřeba (§7.9): `&'a Player p;` ve `struct Two<'a, 'b> { &'a Player p; string<'b> note; }`. S ním i bez něj je pole tatáž výpůjčka (§7.5) a jeho hodnota se píše `&pl` / `&mut pl`.
+- Struktura si půjčuje to, co její pole (§7.8), takže platí běžná pravidla: zdroj nejde měnit (výpůjčka ke čtení) ani vůbec použít (`&mut`), dokud se struktura používá, a struktura ho nesmí přežít.
+- `v.p` je ta výpůjčka a `v.p.score` přes ni čte. Měnit přes ni (`e.p.score = 1`, `e.p.bump()`) jde jen s polem `&mut` a strukturou, která sama není půjčená jen ke čtení (`this`, obyčejný parametr). Proměnná k tomu jako v Rustu `mut` nepotřebuje, jen k vložení jiné výpůjčky do pole (`e.p = &mut other`).
+- Strukturu s výpůjčkou `&mut` nejde kopírovat (`.copy()` je chyba, jako `&mut` v Rustu); předává se přes `own`. Struktura s výpůjčkami ke čtení je při kopii zkopíruje.
+- Metoda vrací výpůjčku toho, co si struktura půjčuje: bez lifetimu si výsledek půjčuje `this` (`&mut Player fn get(mut this) { return this.p; }`). S lifetimem struktury si půjčuje přímo zdroj a `this` může skončit: `&'a mut Player fn intoMut(own this) { return this.p; }`. Jako v Rustu to chce `own this`, když je to lifetime výpůjčky ke změně (přes `this` / `mut this` by vznikly dvě výpůjčky ke změně).
 - `match` na hodnotě půjčené jen ke čtení dá výpůjčku ke změně uvnitř jen ke čtení (Rustí `&&mut T`).
 
 ---
@@ -756,7 +776,7 @@ hello := move void fn() => { println("Hello {0}", name); };   // `name` teď pat
 
 - Platí běžná pravidla výpůjček (§7): dokud se closure ještě použije, `limit` nejde měnit a `count` nejde použít vůbec; closure nesmí přežít to, co si půjčuje.
 - Closure, která něco mění, musí být při volání v proměnné `mut` (nebo se půjčuje přes `mut add`), jako v Rustu. Volání closure, která něco dává pryč, si vezme i ji samotnou: jde zavolat jen jednou.
-- Drží jen použitá pole (jako v Rustu 2021): s `mut add := void fn() => { p.score += 1; };` zůstává pole `p.name` volné a `move` s `p.name` si vezme to pole a ostatní nechá. Celou hodnotu drží, když ji tělo používá celou (i voláním metody, `p.hit()`), a tam, kde části nerozlišuje §7.7 pravidlo 6 (prvek pole hodnot, `union`, přes `Box` nebo jiný `Deref`), u struktury s `#[packed]` a když by se pole muselo vyjmout z hodnoty s `Drop`. `move` s výpůjčkou (`this`, `mut Player p`) nebo s polem, které ji drží (`'a mut Player p;`), předá samotnou výpůjčku: ta ke čtení se zkopíruje, ta k měnění od té chvíle patří closure, takže proměnnou nebo pole už nejde použít, jako v Rustu (bez `move` se jen půjčí); ostatní pole zůstanou volná.
+- Drží jen použitá pole (jako v Rustu 2021): s `mut add := void fn() => { p.score += 1; };` zůstává pole `p.name` volné a `move` s `p.name` si vezme to pole a ostatní nechá. Celou hodnotu drží, když ji tělo používá celou (i voláním metody, `p.hit()`), a tam, kde části nerozlišuje §7.7 pravidlo 6 (prvek pole hodnot, `union`, přes `Box` nebo jiný `Deref`), u struktury s `#[packed]` a když by se pole muselo vyjmout z hodnoty s `Drop`. `move` s výpůjčkou (`this`, `mut Player p`) nebo s polem, které ji drží (`&mut Player p;`), předá samotnou výpůjčku: ta ke čtení se zkopíruje, ta k měnění od té chvíle patří closure, takže proměnnou nebo pole už nejde použít, jako v Rustu (bez `move` se jen půjčí); ostatní pole zůstanou volná.
 - Co si closure vzala, končí s ní. Kopíruje se jako číslo, když se tak kopíruje všechno, co drží (výpůjčka ke čtení ano, k měnění ne).
 - Každá closure má svůj vlastní typ, který nejde napsat. Nic se nealokuje na haldě a volá se přímo. Lambda, která zvenku nic nepoužívá, zůstává obyčejnou funkcí a hodí se do `bool fn(i32)`; closure ne.
 - `move` není vyhrazené slovo: proměnná nebo funkce se tak dál může jmenovat.
@@ -1466,15 +1486,17 @@ Parametry, pole struktur a návratové typy používají stejné typy:
 ```
 void fn fill(*mut u8 buf, i32 n, u8 v) { ... }    // zapisuje data
 i32 fn sum(*const i32 values, i32 n) { ... }      // jen čte
-void fn take(mut *mut u8 out) { out = ...; }      // změní ukazatel volajícího
+usize fn len(mut *const u8 p) { ... p++; ... }    // posouvá vlastní kopii
+void fn take(&mut *mut u8 out) { *out = ...; }    // změní ukazatel volajícího
 struct Buffer { *mut u8 data; i32 length; }
 *mut u8 fn first(mut u8[] s) { return &mut s[0]; }
 ```
 
 - Ukazatel se předává tak, jak je: `fill(&mut data[0], 4, 7);`. Předat `&data[0]` do `*mut u8 buf` je chyba; předat `&mut x` do `*const i32 p` jen pro čtení je v pořádku.
-- **Parametr bez `mut` nejde přesměrovat** (`buf = buf + 1;` i `buf++` jsou chyby). Pro procházení dat ho zkopíruj do lokální proměnné: `mut *mut u8 p = buf;` a posouvej tu.
-- **Parametr s `mut` vpředu** (`mut *mut u8 out`) půjčí proměnnou s ukazatelem volajícího, stejně jako `mut i32 x` (§8.1): volá se `take(mut slot);` a přiřazení `out = ...` nebo `out++` ve funkci změní `slot`. Volající musí předat proměnnou `mut` (`take(&mut x)` je chyba: „ulož adresu do proměnné `mut` s ukazatelem a předej `mut ptr`“).
-- Nasměrovat takový parametr na lokální proměnnou funkce (`out = &mut x;`) je chyba při kompilaci: volající by dostal adresu proměnné, která po návratu z funkce už neexistuje.
+- **Parametr bez `mut` nejde přesměrovat** (`buf = buf + 1;` i `buf++` jsou chyby), jako žádný jiný parametr.
+- **`mut` před ukazatelem v parametru** (`mut *const u8 p`) patří proměnné té funkce, jako v Rustu (`mut p: *const u8`): `p++` a `p = ...` posouvá vlastní kopii funkce a volající z toho nic nevidí. Volá se stejně jako bez `mut`: `len(p)`. Totéž platí před výpůjčkou (`mut &Player best`).
+- **Kdo má změnit ukazatel volajícího**, půjčí si ho: `&mut *mut u8 out`, volá se `take(&mut slot)` a `*out = ...` změní `slot`.
+- Uložit tam adresu lokální proměnné funkce (`*out = &mut x;`) je chyba při kompilaci: volající by dostal adresu proměnné, která po návratu z funkce už neexistuje.
 - `own` před typem ukazatele je chyba (ukazatel nikdy nevlastní to, na co ukazuje) a stejně tak `mut` před vráceným ukazatelem (je to kopie) nebo před polem struktury.
 - Jestli jde pole struktury nebo prvek přesměrovat, určuje jako v Rustu proměnná, která je drží: `mut s := S { p = &a }; s.p = &b;` (chyba, když `s` není `mut`), `mut (*const i32)[2] ps = ...; ps[1] = &b;`.
 
@@ -1485,7 +1507,7 @@ struct Buffer { *mut u8 data; i32 length; }
 - `*` mimo `unsafe { ... }` je chyba při kompilaci. `unsafe` je potřeba i pro každé čtení a změnu `static mut` (§5.3). Blok `unsafe` je obyčejný blok (s vlastními proměnnými) a může být uvnitř jakéhokoli příkazu.
 - Hodnotu přesouvacího typu za ukazatelem (`String`, obyčejnou strukturu) jde číst tam, kde se použije (`println("{0}", *p)`, `(*p).name.len()`), ale ne předat (`t := own *p;` je chyba, `t := own (*p).copy();` udělá vlastní kopii). **Půjčit ji jde jen uvnitř `unsafe`** (`t := *p;`, `return (*this.inner).name;`, `return (*(*mut M)this.m).value;`), jako referenci vyrobenou z ukazatele v Rustu: výpůjčka se počítá jako výpůjčka proměnné, ze které ukazatel pochází (`p`, nebo `this` v `(*this.inner).name`), takže ji metoda smí vrátit jako výpůjčku `this`. Kompilátor nemůže ověřit, že ukazatel ještě platí; to slibuje `unsafe`.
 - **Slice z ukazatele**: `p[a..<b]` (i `p[a..b]`) v `unsafe` dá hodnoty od `a` jako `T[]` (`mut p[a..<b]` jako `mut T[]`), jako `slice::from_raw_parts` v Rustu. Kolik hodnot tam je, nikdo nekontroluje.
-- **Jak dlouho taková výpůjčka žije.** Bez lifetime v hlavičce funkce je to výpůjčka proměnné, ze které ukazatel pochází (`return this.data[0..<this.n];` půjčuje `this`). S lifetime napsaným v hlavičce (`'static u8[] fn rom()`, `'a T[] fn f('a List<T> list, *const T p)`) platí ten a za jeho pravdivost ručí autor, jako v Rustu. Když není proměnná, ze které by se půjčovalo, musí být lifetime napsaný.
+- **Jak dlouho taková výpůjčka žije.** Bez lifetime v hlavičce funkce je to výpůjčka proměnné, ze které ukazatel pochází (`return this.data[0..<this.n];` půjčuje `this`). S lifetime napsaným v hlavičce (`&'static u8[] fn rom()`, `&'a T[] fn f(&'a List<T> list, *const T p)`) platí ten a za jeho pravdivost ručí autor, jako v Rustu. Když není proměnná, ze které by se půjčovalo, musí být lifetime napsaný.
 - **`unsafe fn`** (i metody, `unsafe` metody traitů a funkce `unsafe extern "C"` s tělem): funkce, která po volajícím chce něco, co překladač neumí ověřit. Volat ji jde jen uvnitř `unsafe { }`. Její tělo je obyčejný kód: co je v něm nebezpečné, potřebuje vlastní `unsafe { }` (jako Rust 2024). Jako hodnotu ji použít nejde. `impl` smí být `unsafe` jen tam, kde je `unsafe` trait.
 - `*x` na něčem, co není ukazatel, je chyba („vypůjčená hodnota se používá přímo“), kromě typu s `impl Deref` (`Box`, strážce `Mutex`): tam je `*b` bezpečné a `unsafe` nepotřebuje (§16.7).
 
@@ -1671,7 +1693,7 @@ Generický kód se píše jednou pro mnoho typů. Flint se drží Rustu: generic
 ### 16.1 Generické funkce
 
 ```
-'a T fn max<T>('a T a, 'a T b) where T : Comparable {
+own T fn max<T>(own T a, own T b) where T : Comparable {
     return a > b ? a : b;
 }
 
@@ -1697,7 +1719,7 @@ string fn describe<K, V>(K key, V value)
 struct Sorted<T, usize N> where T : Comparable { T[N] items; usize count; }
 ```
 
-Bez omezení jde hodnotu typu `T` jen předat dál, půjčit a přesunout (`own`). Použít `.copy()` (`Clone`), `<`, `==`, `print` nebo metodu vyžaduje trait: `'a T fn max<T>('a T a, 'a T b) { return a > b ? a : b; }` je chyba *„operator `>` cannot be used with `T`"* s nápovědou `add where T : Comparable`. Volání s typem, kterému trait chybí, se ohlásí u volání: *„`Point` does not have the trait `Comparable`, which `T` of `max` needs"*.
+Bez omezení jde hodnotu typu `T` jen předat dál, půjčit a přesunout (`own`). Použít `.copy()` (`Clone`), `<`, `==`, `print` nebo metodu vyžaduje trait: `own T fn max<T>(own T a, own T b) { return a > b ? a : b; }` je chyba *„operator `>` cannot be used with `T`"* s nápovědou `add where T : Comparable`. Volání s typem, kterému trait chybí, se ohlásí u volání: *„`Point` does not have the trait `Comparable`, which `T` of `max` needs"*.
 
 **`'static`** v seznamu říká, že si hodnota nepůjčuje nic, co může skončit dřív než program: všechno, co má, vlastní, nebo si půjčuje jen ze `static` či z literálu. Je pro funkce, které si hodnotu nechají déle, než trvá volání, jako `thread::spawn`: `void fn later<F>(own F f) where F : void FnOnce(), Send, 'static`. Closure, která si půjčuje lokální proměnnou, nevyhoví; chyba proměnnou pojmenuje a poradí `move`. Jako v Rustu se píše jako trait, ale trait to není. Zatím ho smějí chtít jen funkce a metody, ne `struct`, `enum` a `impl`.
 
@@ -1788,6 +1810,24 @@ void fn describe<S>(S s) where S : Shape { println("{0}", s.area()); }
 - Generická struktura implementuje trait pro všechny své argumenty, nebo jen pro ty, které mají určité traity: `impl<T> Printable for Box<T> where T : Printable { ... }` – pak je `Box<i32>` `Printable`, `Box<Point>` jen když je `Point`.
 - Enumy dostávají traity stejně (kapitola 9.5).
 - Metody traitu berou `this`/`mut this`/`own this`.
+- **Lifetimy traitu.** Trait, jehož hodnoty vydávají něco vypůjčeného, může deklarovat lifetime, jako `trait Read<'a>` v Rustu. V `<>` stojí první a stejně ho pojmenuje podmínka i `impl`:
+  ```
+  trait Read<'a> {
+      type Error;
+      own Result<string<'a>, Error> fn text(mut this);        // svázané se zdrojem, ne s `this`
+  }
+  struct Words { string<'x> all; usize at; }
+  impl Read<'x> for Words<'x> {                             // lifetime `Words` je lifetime `Read`
+      type Error = i32;
+      Result<string<'x>, i32> fn text(mut this) { ... }
+  }
+  struct Access<'r, 'x> { &'r mut Words<'x> words; }        // ze dvou patří `Read` ten `'x`
+  impl Read<'x> for Access<'r, 'x> { ... }
+
+  // text žije tak dlouho jako to, z čeho `r` čte, i když `r` skončí
+  own Result<string<'t>, R::Error> fn second<R>(own R r) where R : Read<'t> { ... }
+  ```
+  Lifetime patří traitu, nikdy typovému parametru ani `Self` (`R<'t>`, `Self<'t>` jsou chyby). V podmínce a v `impl` jde vynechat, kde jméno není potřeba (`where R : Read`, `impl Read for Numbers`). Vynechaný v `impl` říká, že to, co si půjčuje sám typ, nemá s lifetimem traitu nic společného, jako v Rustu. `where T : Read, 'static` chce hodnotu, která si nic nepůjčuje (co Rust u takových typů píše jako `for<'a> Read<'a>`).
 
 **Traity pro vestavěné typy.** Jakýkoli kód smí implementovat trait pro číselný typ, `bool`, `char`, `string`, slice (`impl Total for i32[]`, `impl AsRef<u8[]> for u8[]`; impl platí pro každý slice toho typu prvků), všechny slicy (`impl<T> Twice for T[]`, jako Rustí `impl<T> ... for [T]`; nesmí stát vedle implu téhož traitu pro jeden typ slicu) nebo každé pevné pole (`impl<T, usize N> AsRef<T[]> for T[N]`, jako Rustí `impl<T, const N: usize> ... for [T; N]`: vždy pro každý typ prvků a délku, omezení ve `where`; `N` je uvnitř metod délka), jako v Rustu: `impl Twice for i32 { i32 fn twice(this) { return this * 2; } }`, pak `5.twice()`, `x.twice()`. `impl string { ... }`, `impl char { ... }` nebo `impl<T> T[] { ... }` bez traitu je mimo `std` chyba: vlastní metody dává vestavěným typům jen standardní knihovna, jako v Rustu (vědomá výjimka z pravidla, že každý program umí totéž co std); vaše metody jdou přes trait. **Pravidlo sirotka, jako v Rustu:** trait nebo typ musí být z vašeho kódu. `impl Equatable for string` je chyba (obojí je ze standardní knihovny); `impl Index<MyKey> for string` je v pořádku (typ v argumentech traitu je váš); `impl Printable for Point[]` je v pořádku, když je `Point` váš. „Váš kód" znamená vše mimo `std` (Flint zatím nemá balíčky).
 
@@ -2001,7 +2041,7 @@ impl Drop for File {
 `drop` smí použít to, co si hodnota půjčuje, takže to musí žít déle než ona (v Rustu „drop check“). Platí to pro typ s `Drop`, který drží výpůjčku, a pro všechno, co takovou hodnotu vlastní (struktura, enum, n-tice, pole, closure, `List<Show>`):
 
 ```
-struct Show { 'a string text; }
+struct Show { string text; }
 impl Drop for Show { void fn drop(mut this) { println("{0}", this.text); } }
 
 mut a := own Show { text = "x" };
@@ -2203,7 +2243,7 @@ void fn main() { println("{0}", Point { x = 1, y = 2 }.describe()); }    // x y
 - `#[deriveMacro(Jmeno)]` stojí před `pub own TokenStream fn f(TokenStream input)`. Program, který generátor používá, si `Jmeno` přinese přes `use`; trait stejného jména může být přinesený vedle něj. Generátor dostane tokeny structu nebo enumu a vrátí kód, který se přidá za něj. Umí jen přidat kód, typ nezmění.
 - Běží v interpretu během překladu programu a smí všechno, co program (jako v Rustu); co vypíše, jde na stderr. Musí být v jiném souboru než jeho použití (stačí obyčejný modul, Rust chce zvláštní crate). Panika v něm je chyba u `derive`.
 - `attributes(describe)` vyjmenuje atributy, které čte: `#[describe(...)]` na typu, jeho polích a variantách. Jiný atribut je chyba (*"unknown attribute `descibe`"*).
-- `std::procMacro` má tokeny (`TokenStream`, `TokenTree`, `Ident`, `Literal`, `Punct`, `Group`, `Span`), `parseStruct`, `parseEnum`, `parseItem` pro čtení typu (`StructDef`, `EnumDef`, `Field`, `Variant`, `Generics`, `Attribute` s `metas()`) a `Parser` pro vlastní syntaxi. V Rustu jsou to crates `proc_macro`, `syn` a `quote`.
+- `std::procMacro` má tokeny (`TokenStream`, `TokenTree`, `Ident`, `Literal`, `Punct`, `Group`, `Span`), `parseStruct`, `parseEnum`, `parseItem` pro čtení typu (`StructDef`, `EnumDef`, `Field`, `Variant`, `Generics` s lifetimy a typovými parametry, `Attribute` s `metas()`) a `Parser` pro vlastní syntaxi. V Rustu jsou to crates `proc_macro`, `syn` a `quote`.
 - `quote { ... }` je `TokenStream` s kódem ve složených závorkách. `#(hodnota)` do něj vloží hodnotu: jakýkoli typ s traitem `ToTokens` (tokeny, jména, texty a čísla jako literály, `Option`, `List`). Vlastní význam má jen `#` s kulatou závorkou.
 - Jména v přidaném kódu znamenají to, co znamenají v souboru s `derive`. Pro všechno ostatní pište cestu od začátku, `::describe::Describe`, `::std::heap::List`; takové celé cesty fungují v každém kódu a nepotřebují `use`.
 - `compileError("text");` v přidaném kódu (to vyrábí `Error.toCompileError()`) je chyba s tímto textem. Její místo, i místo každé jiné chyby v přidaném kódu, je místo tokenu, ze kterého vznikla: pole, jehož typ nemá trait, se hlásí u toho pole.
@@ -2480,9 +2520,9 @@ Hledání bere libovolné `Q`, jako které jde klíč vypůjčit (trait `Borrow<
 
 | | |
 |---|---|
-| `Entry` | `key()`, `orInsert(own V v)` → `'a &mut V`, `orDefault()` (s `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
-| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `&mut V`, `intoMut()` → `'a &mut V`, `insert(own V v)` → `own V` (stará), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
-| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `'a &mut V` |
+| `Entry` | `key()`, `orInsert(own V v)` → `&'a mut V`, `orDefault()` (s `V : Default`), `orInsertWith(make)` (`own V fn()`), `orInsertWithKey(make)` (`own V fn(K)`), `andModify(change)` (`void fn(mut V)`) → `own Entry` |
+| `OccupiedEntry` | `key()`, `get()`, `getMut()` → `&mut V`, `intoMut()` → `&'a mut V`, `insert(own V v)` → `own V` (stará), `remove()` → `own V`, `removeEntry()` → `own KeyValue<K, V>` |
+| `VacantEntry` | `key()`, `intoKey()` → `own K`, `insert(own V v)` → `&'a mut V` |
 
 ```
 s := mut stats.entry(own name.copy()).orInsertWith(newStat);   // struktura: mění se přes `s`
@@ -2900,11 +2940,12 @@ Atributy, všechny v `#[serde(...)]` (neznámý je chyba):
 
 - Chybějící pole `Option` je `None`; jiné chybějící pole je chyba (*"missing field `hp`"*). Pole, která struct nemá, se přeskočí, jako v serde.
 - Enumy jsou "externally tagged" jako v serde: v JSON `"Empty"`, `{"Circle": 2.5}`, `{"Line": [1, 2]}`, `{"Rect": {"w": 2.0, "h": 3.0}}`.
-- Traity mají čísla, `bool`, `char`, `String`, `string`, `Option`, `List`, `HashMap`, `HashSet`, `Box`, pole, tuply a `()`. Pole typu `string` si půjčuje z čteného textu, takže hodnota nemůže text přežít; když jsou v textu escape sekvence, je čtení do `string` chyba (použijte `String`), jako v serde.
+- Traity mají čísla, `bool`, `char`, `String`, `string`, `Option`, `List`, `HashMap`, `HashSet`, `Box`, pole, tuply a `()`. Pole typu `string` si půjčuje z čteného textu, takže hodnota nemůže text přežít; když jsou v textu escape sekvence, je čtení do `string` chyba (použijte `String`), jako v serde. Stejně fungují typy s pojmenovanými lifetimy (`struct Pair<'a, 'b>`): všechny si půjčují z textu.
+- Traity pro čtení mají lifetime textu, jako v serde: `Deserialize<'de>`, `Deserializer<'de>`, `Visitor<'de>`, … (§16.6). `impl`, který z textu nic nedrží, ho vynechá: `impl Deserialize for Color`.
 - Ručně: `impl Serialize for T` zavolá jednu metodu `Serializer` (`serializer.serializeStr(...)`, `serializeStruct(...)` a pak `serializeField`, `end`). `impl Deserialize for T` dá `Visitor` objektu `Deserializer`, který zavolá metodu `visit...` podle toho, co našel. Traity, jejich metody i datový model jsou ty ze serde (v camelCase), v `std::serde::ser` a `std::serde::de`.
 - Každý formát má vlastní typ chyby s `ser::Error` a `de::Error` (`S::Error::custom("...")`).
 - `where T : Deserialize, 'static` je rustovské `DeserializeOwned`: hodnota, která si z textu nic nepůjčuje.
-- Rozdíly proti serde: chybí `rename_all`, `flatten`, `tag`, `untagged` a `with`. Formát, který půjčuje text a pozici drží ve zvláštní `mut` hodnotě, neumí vyjádřit dvě rustovské lifetimes, proto tam `std::json` drží raw pointer.
+- Rozdíly proti serde: chybí `rename_all`, `flatten`, `tag`, `untagged` a `with`.
 
 ### 17.17 XML: `std::xml`
 
@@ -3120,7 +3161,6 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 3. `struct X(u32)` jako nový samostatný typ (newtype)
 4. Přetečení celých čísel v release buildu
 5. Model spouštění (bytecode, nativní kompilace)
-6. Syntaxe budoucích explicitních lifetime anotací
 7. Jestli označovat příjemce metody při volání (`mut list.push(1)`, `own jan.retire()`); teď se neoznačuje
 9. Jestli parametry `mut` jednoduchých typů (`void fn inc(mut i32 x)`) zůstanou, nebo je nahradí ukazatele
 10. Nulový ukazatel: žádný není; ukazatel, který může chybět, je `Option<*const u8>` (§11.1). Otevřené: zda má být `Option<*const T>` po kompilaci stejně malý jako obyčejný ukazatel (adresa 0 znamená `None`, jako v Rustu)
@@ -3138,7 +3178,5 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 - Generika: generické funkce jako hodnoty, číselné parametry enumů
 - Halda: `Rc` (sdílené vlastnictví), mapa a množina na haldě, `drop(x)` a samostatné bloky `{ }` pro dřívější úklid, volání `mut` metod na prvcích (`list[0].push(1)`)
 - Více vzorů v jedné větvi `match`, `match` jako výraz; později možné zkratky pro `Option` (`T?`, `?.`, `??`)
-- Výpůjčky uložené v polích struktur
 - Projektový soubor (jméno, verze, závislosti); varování pro nepoužité `use` a pro soukromé typy v `pub` signaturách
-- Explicitní lifetime anotace (volitelné)
 - Vlákna s rozsahem, `RwLock`, `Weak`; bezpečnost `static mut` při přerušeních

@@ -121,7 +121,7 @@ pub struct App {
     List<*mut Handler> handlers;
     /// Nothing is stored here: the lifetime says that an `App` may keep
     /// closures that borrow (like Rust's `PhantomData<&'a ()>`).
-    'a string borrows;
+    string<'a> borrows;
 }
 
 impl App {

@@ -1124,6 +1124,7 @@ impl Loader<'_> {
                 files: &self.files,
                 by_module: &self.by_module,
                 ret_mut: Vec::new(),
+            this_amp: false,
                 lifetimes: HashMap::new(),
                 stand_ins: HashMap::new(),
             };
@@ -1541,6 +1542,28 @@ fn contract_texts(p: &mut Program, file: &SourceFile) {
     }
 }
 
+/// `*this` in a method with `&this`: `this`, which stands for the value everywhere.
+fn deref_this(e: &mut Spanned<Expr>) {
+    match &mut e.0 {
+        Expr::Deref(x) if matches!(&x.0, Expr::Var(n) if n == "this") => e.0 = Expr::Var("this".to_string()),
+        Expr::MutOf(x) => {
+            deref_this(x);
+            if let Some(p) = crate::ast::expr_to_place(x).filter(|p| p.root.0 == "this") {
+                e.0 = Expr::MutRef(p);
+            }
+        }
+        Expr::DerefIncDec { target, increment, prefix } => {
+            deref_this(target);
+            if let Some(place) = crate::ast::expr_to_place(target).filter(|p| p.root.0 == "this") {
+                e.0 = Expr::IncDec { place, increment: *increment, prefix: *prefix };
+            }
+        }
+        // (the place in `(*this).x` as a whole, for `mut` and `++` around it)
+        Expr::Field { base, .. } | Expr::Index { base, .. } => deref_this(base),
+        _ => {}
+    }
+}
+
 struct Renamer<'a> {
     reexports: &'a HashMap<String, String>,
     module: String,
@@ -1561,8 +1584,10 @@ struct Renamer<'a> {
     /// For each function being walked: whether it returns a borrow for
     /// changing (`mut T fn`), so `return x;` lends `x` with `mut`.
     ret_mut: Vec<bool>,
-    /// Lifetimes taken off the types (`'a string`), by the place of the type.
-    lifetimes: HashMap<(usize, usize), Spanned<String>>,
+    /// Whether `this` of the method being walked is a `&T` (`&this`), so `*this` is its value.
+    this_amp: bool,
+    /// Lifetimes taken off the types (`string<'a>`), by the place of the type.
+    lifetimes: HashMap<(usize, usize), crate::ast::LtNote>,
     /// In the plain declaration of `trait Add<T = List<Self>>`: the type a
     /// parameter stands for, by the name the parameter gets there.
     stand_ins: HashMap<String, TypeExpr>,
@@ -1856,6 +1881,9 @@ impl Renamer<'_> {
             _ => Mode::Read,
         };
         self.ret_mut.push(mark == Mode::Mut);
+        // (a lambda sees the `this` of its method)
+        let outer = self.this_amp;
+        self.this_amp |= f.this_amp;
         f.contracts.req.iter_mut().for_each(|c| self.expr(c));
         self.push();
         if let Some(s) = self.scopes.last_mut() {
@@ -1864,16 +1892,21 @@ impl Renamer<'_> {
         f.contracts.ens.iter_mut().for_each(|c| self.expr(c));
         self.pop();
         self.block(&mut f.body);
+        self.this_amp = outer;
         self.ret_mut.pop();
         self.pop();
     }
 
     fn ty(&mut self, t: &mut Spanned<TypeExpr>) {
-        if let TypeExpr::Lifetime { name, inner } = &mut t.0 {
-            let name = name.clone();
-            let mut inner = std::mem::replace(&mut **inner, (TypeExpr::Func { ret: Box::new((TypeExpr::Named { name: String::new(), mark: Mode::Read, legacy: None }, 0..0)), params: Vec::new(), c_abi: false }, 0..0));
-            self.lifetimes.insert((inner.1.start, inner.1.end), name);
+        if let TypeExpr::Lifetime { names, inner } = &mut t.0 {
+            let names = std::mem::take(names);
+            let mut inner = std::mem::replace(&mut **inner, (TypeExpr::Named { name: String::new(), mark: Mode::Read, legacy: None }, 0..0));
             self.ty(&mut inner);
+            let on = match &inner.0 {
+                TypeExpr::Named { name, .. } | TypeExpr::Generic { name, .. } => Some(name.clone()),
+                _ => None,
+            };
+            self.lifetimes.insert((inner.1.start, inner.1.end), crate::ast::LtNote { names, on });
             *t = inner;
             return;
         }
@@ -2051,6 +2084,10 @@ impl Renamer<'_> {
             Stmt::DerefAssign { target, value } => {
                 self.expr(target);
                 self.expr(value);
+                // `*this = x;` with `&mut this`
+                if let Some(target) = crate::ast::expr_to_place(target).filter(|p| p.root.0 == "this") {
+                    s.0 = Stmt::Assign { target, value: value.clone() };
+                }
             }
             Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => self.block(b),
         }
@@ -2058,6 +2095,9 @@ impl Renamer<'_> {
 
     fn expr(&mut self, e: &mut Spanned<Expr>) {
         let span = e.1.clone();
+        if self.this_amp {
+            deref_this(e);
+        }
         match &mut e.0 {
             Expr::Spread(_) => {}
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined => {}

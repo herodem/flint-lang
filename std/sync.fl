@@ -233,7 +233,7 @@ impl Once {
 
 /// Ends the making: with `READY`, or after a panic with what it was made with.
 struct Making {
-    'a Once once;
+    &'a Once once;
     u32 end;
 }
 
@@ -288,7 +288,7 @@ impl<T> OnceLock<T> {
         if (!this.once.begin()) {
             return Err(own value);
         }
-        making := own Making { once = this.once, end = READY };
+        making := own Making { once = &this.once, end = READY };
         unsafe {
             p := (*mut Option<T>)&this.value;
             *p = Some(own value);
@@ -300,7 +300,7 @@ impl<T> OnceLock<T> {
     /// for it. When `init` panics, there is no value and the next call tries again.
     pub T fn getOrInit<F>(this, own F init) where F : own T FnOnce() {
         if (!this.once.isReady() && this.once.begin()) {
-            mut making := own Making { once = this.once, end = EMPTY };
+            mut making := own Making { once = &this.once, end = EMPTY };
             made := own init();
             unsafe {
                 p := (*mut Option<T>)&this.value;
@@ -342,7 +342,7 @@ impl<T> LazyLock<T> {
     /// threads wait for it. When `init` panics, every later use panics too.
     pub T fn force(this) {
         if (!this.once.isReady() && this.once.begin()) {
-            mut making := own Making { once = this.once, end = FAILED };
+            mut making := own Making { once = &this.once, end = FAILED };
             made := own this.init();
             unsafe {
                 p := (*mut Option<T>)&this.value;
@@ -449,7 +449,7 @@ impl<T> Mutex<T> {
     own Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> fn guard(this) {
         this.owner.store(threadId(), Ordering::Relaxed);
         (*const u8)[0] none = [];
-        g := own MutexGuard<T> { mutex = this, panicking = panicking(), oneThread = none };
+        g := own MutexGuard<T> { mutex = &this, panicking = panicking(), oneThread = none };
         if (this.poisoned.load(Ordering::Relaxed)) {
             return Err(PoisonError<MutexGuard<T>> { value = own g });
         }
@@ -486,7 +486,7 @@ impl<T> Mutex<T> {
 /// inside; changes need a `mut` guard (`mut g := own m.lock().unwrap();`). The
 /// lock opens when the guard ends. It stays in the thread that locked the `Mutex`.
 pub struct MutexGuard<T> {
-    'a Mutex<T> mutex;
+    &'a Mutex<T> mutex;
     /// The thread was already cleaning up after a panic when it locked.
     bool panicking;
     /// Takes no room; a pointer is not `Send`, so neither is the guard.
@@ -585,7 +585,7 @@ impl Condvar {
 
     /// Opens the lock, sleeps until `notifyOne` or `notifyAll`, and locks again.
     /// It may also wake up for nothing: check in a loop, or use `waitWhile`.
-    pub own Result<'a MutexGuard<T>, PoisonError<MutexGuard<T>>> fn wait<T>(this, own 'a MutexGuard<T> guard) {
+    pub own Result<MutexGuard<'a, T>, PoisonError<MutexGuard<'a, T>>> fn wait<T>(this, own MutexGuard<'a, T> guard) {
         mutex := guard.mutex;
         // (Read before the lock opens, so that no notification is missed.)
         seen := this.count.load(Ordering::Relaxed);
@@ -596,7 +596,7 @@ impl Condvar {
 
     /// Waits as long as `condition` holds for the value:
     /// `g := own CHANGED.waitWhile(own g, bool fn(mut bool ready) => !ready).unwrap();`
-    pub own Result<'a MutexGuard<T>, PoisonError<MutexGuard<T>>> fn waitWhile<T, F>(this, own 'a MutexGuard<T> guard, mut F condition) where F : bool FnMut(mut T) {
+    pub own Result<MutexGuard<'a, T>, PoisonError<MutexGuard<'a, T>>> fn waitWhile<T, F>(this, own MutexGuard<'a, T> guard, mut F condition) where F : bool FnMut(mut T) {
         mut g := own guard;
         while (condition(mut *g)) {
             match (own this.wait(own g)) {
@@ -608,7 +608,7 @@ impl Condvar {
     }
 
     /// Like `wait`, but at most for `time`. The second value says whether it ran out.
-    pub own Result<('a MutexGuard<T>, bool), PoisonError<(MutexGuard<T>, bool)>> fn waitTimeout<T>(this, own 'a MutexGuard<T> guard, Duration time) {
+    pub own Result<(MutexGuard<'a, T>, bool), PoisonError<(MutexGuard<'a, T>, bool)>> fn waitTimeout<T>(this, own MutexGuard<'a, T> guard, Duration time) {
         mutex := guard.mutex;
         seen := this.count.load(Ordering::Relaxed);
         drop(own guard);

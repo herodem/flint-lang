@@ -3348,6 +3348,7 @@ impl Checker {
         }
         self.note_generic_call(&g.params, &env, span);
         self.note_static_args(&g.params, &g.sig, span, &what);
+        self.note_unheld(&g.params, &g.sig, g.ret.base, &env, span);
         if params.iter().any(|p| p.is_unknown()) || ret.is_unknown() {
             self.check_args_read(args);
             return unknown();
@@ -3941,7 +3942,7 @@ impl Checker {
                 self.want_ptr = ft.base.ptr().is_some() && matches!(value.0, Expr::AddrOf { .. });
                 let t = self.peek_type_in(&strip_marker(value), Ctx::Read);
                 self.want_ptr = false;
-                // A field that keeps a borrow (`'a mut T item;`): `T` is the borrowed type.
+                // A field that keeps a borrow (`&'a mut T item;`): `T` is the borrowed type.
                 let fb = match ft.base {
                     Type::Borrow(b) => crate::types::borrow_info(b).0,
                     other => other,

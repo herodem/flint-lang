@@ -116,8 +116,8 @@ fn through_borrows_and_this() {
 }
 void fn amp(&mut Player r) { mut f := void fn() => { r.score += 1; r.name.append("?"); }; f(); r.pos.x = 5; f(); println("{0} {1} {2}", r.score, r.name, r.pos.x); }
 void fn kept(mut Player r) { q := mut r.pos; mut f := void fn() => { q.x += 1; }; q.y = 8; f(); println("{0} {1}", q.x, q.y); }
-struct View { 'a mut Player p; i32 n; }
-void fn view(mut Player r) { mut v := own View { p = mut r, n = 1 }; mut f := void fn() => { v.p.score += 1; }; v.n = 3; f(); f(); println("{0} {1}", v.p.score, v.n); }"#;
+struct View { &'a mut Player p; i32 n; }
+void fn view(mut Player r) { mut v := own View { p = &mut r, n = 1 }; mut f := void fn() => { v.p.score += 1; }; v.n = 3; f(); f(); println("{0} {1}", v.p.score, v.n); }"#;
     runs(items, "mut p := own jan(); p.play(); amp(&mut p); kept(mut p); view(mut p);", "3 3\n5 Jan?? 5\n6 8\n7 3\n");
 }
 
@@ -181,11 +181,11 @@ own A fn ma() { return A { arr = [1, 2, 3, 4], t = (1, own String::from("t")), o
 /// Items for the tests below: structs that hold functions and structs that hold borrows.
 const HOLDERS: &str = r#"
 struct P { i32 score; i32 best; }
-struct V { 'a mut P p; i32 n; String t; }
-struct R { 'a String s; 'a P p; i32 n; String t; }
+struct V { &'a mut P p; i32 n; String t; }
+struct R { &'a String s; &'a P p; i32 n; String t; }
 struct A { &mut P p; i32 n; }
 struct AR { &P p; i32 n; }
-struct DV { 'a mut P p; 'a P q; i32 n; }
+struct DV { &'a mut P p; &'a P q; i32 n; }
 impl Drop for DV { void fn drop(mut this) { println("dv {0} {1}", this.n, this.q.score); } }
 struct W { V v; i32 k; }
 struct B<F> where F : void Fn() { F on; void fn() pl; i32 n; String s; }
@@ -197,7 +197,7 @@ impl<F> M<F> where F : void FnMut() {
 void fn hi() { println("hi"); }
 own String fn st(string s) { return String::from(s); }
 own P fn pt(i32 s) { return P { score = s, best = 0 }; }
-own V fn mkv(mut P p) { return V { p = mut p, n = 1, t = own st("t") }; }
+own V fn mkv(mut P p) { return V { p = &mut p, n = 1, t = own st("t") }; }
 own B<void fn()> fn mkb() { return B { on = hi, pl = hi, n = 1, s = own st("tmp") }; }
 own F fn id<F>(own F f) { return f; }
 "#;
@@ -205,7 +205,7 @@ own F fn id<F>(own F f) { return f; }
 /// `s`, `p` and the values that borrow them: `v` for changing.
 const V: &str = "mut p := own pt(3); mut v := own mkv(mut p);";
 /// ... and `r` only for reading.
-const R: &str = r#"s := own st("s"); mut p := own pt(3); mut r := own R { s = s, p = p, n = 1, t = own st("t") };"#;
+const R: &str = r#"s := own st("s"); mut p := own pt(3); mut r := own R { s = &s, p = &p, n = 1, t = own st("t") };"#;
 
 fn holds(body: &str, want: &str) {
     runs(HOLDERS, body, want);
@@ -260,20 +260,20 @@ fn move_takes_the_borrow_in_a_field() {
     // Only for reading: copied, so the field is free too.
     holds(&format!(r#"{R} f := move void fn() => {{ println("{{0}} {{1}}", r.s, r.p.score); }}; x := own r.t; f(); println("{{0}} {{1}} {{2}}", x, r.s, r.p.score); f();"#), "s 3\nt s 3\ns 3\n");
     // The closure keeps the old borrow when the field gets another one.
-    holds(&format!(r#"{R} s2 := own st("s2"); mut p2 := own pt(1); f := move void fn() => {{ println("{{0}} {{1}}", r.s, r.p.score); }}; r.s = s2; r.p = p2; f(); println("{{0}} {{1}}", r.s, r.p.score);"#), "s 3\ns2 1\n");
-    holds(&format!(r#"{R} p2 := own pt(1); f := move i32 fn() => r.p.score; r.p = p2; println("{{0}}", f()); drop(own p2);"#), "3\n");
+    holds(&format!(r#"{R} s2 := own st("s2"); mut p2 := own pt(1); f := move void fn() => {{ println("{{0}} {{1}}", r.s, r.p.score); }}; r.s = &s2; r.p = &p2; f(); println("{{0}} {{1}}", r.s, r.p.score);"#), "s 3\ns2 1\n");
+    holds(&format!(r#"{R} p2 := own pt(1); f := move i32 fn() => r.p.score; r.p = &p2; println("{{0}}", f()); drop(own p2);"#), "3\n");
     // A type with `Drop`: a borrow for reading is copied out, one for changing takes it all.
-    holds(r#"mut p := own pt(1); q := own pt(5); { mut d := own DV { p = mut p, q = q, n = 1 }; f := move i32 fn() => d.q.score; println("{0}", f()); d.n = 2; } println("e"); { mut d := own DV { p = mut p, q = q, n = 3 }; { mut f := move void fn() => { d.p.score += 1; }; f(); } println("x"); } println("{0}", p.score);"#, "5\ndv 2 5\ne\ndv 3 5\nx\n2\n");
+    holds(r#"mut p := own pt(1); q := own pt(5); { mut d := own DV { p = &mut p, q = &q, n = 1 }; f := move i32 fn() => d.q.score; println("{0}", f()); d.n = 2; } println("e"); { mut d := own DV { p = &mut p, q = &q, n = 3 }; { mut f := move void fn() => { d.p.score += 1; }; f(); } println("x"); } println("{0}", p.score);"#, "5\ndv 2 5\ne\ndv 3 5\nx\n2\n");
 }
 
 /// The result may live as long as the owner of the data, not only as the struct with the borrow.
 #[test]
 fn lent_text_outlives_the_struct() {
-    holds(r#"s := own st("s"); p := own pt(3); mut string t = ""; { r := own R { s = s, p = p, n = 1, t = own st("t") }; g := move string fn() => r.s; t = g(); } println("{0}", t);"#, "s\n");
-    holds_not(r#"p := own pt(3); mut string t = ""; { s := own st("in"); r := own R { s = s, p = p, n = 1, t = own st("t") }; g := move string fn() => r.s; t = g(); } println("{0}", t);"#, "`t` borrows `s`, which no longer exists");
+    holds(r#"s := own st("s"); p := own pt(3); mut string t = ""; { r := own R { s = &s, p = &p, n = 1, t = own st("t") }; g := move string fn() => r.s; t = g(); } println("{0}", t);"#, "s\n");
+    holds_not(r#"p := own pt(3); mut string t = ""; { s := own st("in"); r := own R { s = &s, p = &p, n = 1, t = own st("t") }; g := move string fn() => r.s; t = g(); } println("{0}", t);"#, "`t` borrows `s`, which no longer exists");
     holds_not(&format!(r#"{R} g := move string fn() => r.t; println("{{0}}", g());"#), "cannot return a borrow of `r.t`, which it keeps");
     check_err(
-        &format!(r#"{ITEMS}{HOLDERS} 'a string fn bad('a String s) {{ p := own pt(3); l := own st("local"); r := own R {{ s = l, p = p, n = 1, t = own st("t") }}; g := move string fn() => r.s; return g(); }} void fn main() {{ }}"#),
+        &format!(r#"{ITEMS}{HOLDERS} string<'a> fn bad(&'a String s) {{ p := own pt(3); l := own st("local"); r := own R {{ s = &l, p = &p, n = 1, t = own st("t") }}; g := move string fn() => r.s; return g(); }} void fn main() {{ }}"#),
         &["cannot return text borrowed from the local variable `l`"],
     );
 }
@@ -300,7 +300,7 @@ fn owner_stays_borrowed() {
         }
     }
     // The field got another borrow, but the closure still uses the first one.
-    holds_not(&format!(r#"{R} p2 := own pt(1); f := move i32 fn() => r.p.score; r.p = p2; drop(own p); println("{{0}}", f());"#), "cannot give away `p` because it is borrowed");
+    holds_not(&format!(r#"{R} p2 := own pt(1); f := move i32 fn() => r.p.score; r.p = &p2; drop(own p); println("{{0}}", f());"#), "cannot give away `p` because it is borrowed");
     // Through a function, a field and another closure.
     holds_not(&format!("{V} mut b := own id(move void fn() => {{ v.p.score += 1; }}); p.score = 1; b();"), "cannot change `p` because it is lent for changing");
     holds_not(&format!(r#"{R} b := own B {{ on = move void fn() => {{ println("{{0}}", r.p.score); }}, pl = hi, n = 1, s = own st("z") }}; drop(own p); b.on();"#), "cannot give away `p` because it is borrowed");
@@ -309,5 +309,5 @@ fn owner_stays_borrowed() {
     holds_not(&format!("{V} mut f := move void fn() => {{ v.p.score += 1; }}; mut g := move void fn() => {{ v.p.score += 1; }}; f(); g();"), "`v.p` was given away");
     holds_not(&format!(r#"{V} mut g := move void fn() => {{ v.p.score += 1; }}; f := i32 fn() => v.p.score; println("{{0}}", f());"#), "`v.p` was given away");
     // `Drop`: all of it is taken.
-    holds_not("mut p := own pt(1); q := own pt(5); mut d := own DV { p = mut p, q = q, n = 1 }; mut f := move void fn() => { d.p.score += 1; }; d.n = 2; f();", "`d` was given away");
+    holds_not("mut p := own pt(1); q := own pt(5); mut d := own DV { p = &mut p, q = &q, n = 1 }; mut f := move void fn() => { d.p.score += 1; }; d.n = 2; f();", "`d` was given away");
 }

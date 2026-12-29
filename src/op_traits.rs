@@ -53,6 +53,10 @@ pub enum OpUse {
     /// `&a` (or a borrow `r` of `a`) where `&T[]` is expected: `&a[0..$]`
     /// (`&(*r)[0..$]`); `true`: `&mut`.
     AsSlice(bool),
+    /// A slice `s` where `&T[]` is expected: `&s[0..$]`, the same slice.
+    SameSlice,
+    /// `this` of a method with `&this` where a `&T` is expected: `&this` (`true`: `&mut this`).
+    ThisRef(bool),
     /// `5` of `&5`, `MAX` of `&MAX` (recorded under the value): the value is
     /// stored once for the whole program, in a hidden `static` of this type.
     Promote(Type),
@@ -107,6 +111,11 @@ fn global_names(e: &mut Spanned<Expr>, names: &[(String, String)]) {
 }
 
 /// `&a[0..$]` for `&a`, `&(*r)[0..$]` for a borrow `r`.
+pub fn this_ref(e: Spanned<Expr>, mutable: bool) -> Spanned<Expr> {
+    let span = e.1.start..e.1.end + 35;
+    (Expr::AddrOf { mutable, raw: false, inner: Box::new(e) }, span)
+}
+
 fn as_slice(e: Spanned<Expr>, mutable: bool) -> Spanned<Expr> {
     let span = e.1.clone();
     let at = |k: usize| span.end..span.end + k;
@@ -1082,6 +1091,18 @@ impl Lower<'_> {
                 let mut inner = std::mem::replace(e, (Expr::Undefined, 0..0));
                 self.sub(&mut inner);
                 *e = as_slice(inner, mutable);
+                return;
+            }
+            Some(OpUse::ThisRef(mutable)) => {
+                let inner = std::mem::replace(e, (Expr::Undefined, 0..0));
+                *e = this_ref(inner, mutable);
+                return;
+            }
+            Some(OpUse::SameSlice) => {
+                let mut inner = std::mem::replace(e, (Expr::Undefined, 0..0));
+                self.sub(&mut inner);
+                let span = inner.1.clone();
+                *e = as_slice((Expr::AddrOf { mutable: false, raw: false, inner: Box::new(inner) }, span), false);
                 return;
             }
             Some(OpUse::Get(m)) => {

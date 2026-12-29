@@ -92,14 +92,14 @@ impl de::Error for Error {
 /// Writes a value as XML on one line. The element is called as the struct or the variant.
 pub own Result<String, Error> fn toString<T>(T value) where T : Serialize {
     mut out := own String::new();
-    try value.serialize(own Root { out = mut out, pretty = false });
+    try value.serialize(own Root { out = &mut out, pretty = false });
     return Ok(own out);
 }
 
 /// Like `toString`, each element on a line of its own.
 pub own Result<String, Error> fn toStringPretty<T>(T value) where T : Serialize {
     mut out := own String::new();
-    try value.serialize(own Root { out = mut out, pretty = true });
+    try value.serialize(own Root { out = &mut out, pretty = true });
     return Ok(own out);
 }
 
@@ -107,7 +107,7 @@ pub own Result<String, Error> fn toStringPretty<T>(T value) where T : Serialize 
 pub own Result<String, Error> fn toStringWithRoot<T>(string root, T value) where T : Serialize {
     mut out := own String::new();
     try checkName(root);
-    try value.serialize(own Element { out = mut out, name = root, pretty = false, depth = 0, inList = false });
+    try value.serialize(own Element { out = &mut out, name = root, pretty = false, depth = 0, inList = false });
     return Ok(own out);
 }
 
@@ -148,7 +148,7 @@ void fn newline(mut String out, bool pretty, usize depth) {
 
 /// Writes a value as the element `name`.
 struct Element {
-    'a mut String out;
+    &'a mut String out;
     string name;
     bool pretty;
     usize depth;
@@ -187,8 +187,8 @@ impl Element {
 }
 
 /// An empty element `name` that gets its attributes and elements.
-own 'a Node fn node('a mut String out, string name, own Option<String> around, bool pretty, usize depth) {
-    return Node { out = mut out, name = own String::from(name), around = own around, attributes = own String::new(), inside = own String::new(), pretty = pretty, depth = depth, hasText = false, key = own String::new() };
+own Node<'a> fn node(&'a mut String out, string name, own Option<String> around, bool pretty, usize depth) {
+    return Node { out = out, name = own String::from(name), around = own around, attributes = own String::new(), inside = own String::new(), pretty = pretty, depth = depth, hasText = false, key = own String::new() };
 }
 
 impl ser::Serializer for Element {
@@ -223,31 +223,31 @@ impl ser::Serializer for Element {
     own Result<void, Error> fn serializeNewtypeVariant<T>(own this, string name, u32 index, string variant, T value) where T : Serialize {
         try checkName(variant);
         this.start();
-        try value.serialize(own Element { out = mut this.out, name = variant, pretty = this.pretty, depth = this.depth + 1, inList = false });
+        try value.serialize(own Element { out = &mut *this.out, name = variant, pretty = this.pretty, depth = this.depth + 1, inList = false });
         this.finish();
         return Ok();
     }
     own Result<Items, Error> fn serializeSeq(own this, Option<usize> len) {
         if (this.inList) { return Err(own Error::new("a list in a list has no element of its own in XML; put a struct around it")); }
-        return Ok(Items { out = mut this.out, name = own String::from(this.name), around = None, pretty = this.pretty, depth = this.depth });
+        return Ok(Items { out = &mut *this.out, name = own String::from(this.name), around = None, pretty = this.pretty, depth = this.depth });
     }
     own Result<Items, Error> fn serializeTuple(own this, usize len) { return this.serializeSeq(None); }
     own Result<Items, Error> fn serializeTupleVariant(own this, string name, u32 index, string variant, usize len) {
         try checkName(variant);
         this.start();
-        return Ok(Items { out = mut this.out, name = own String::from(variant), around = Some(own String::from(this.name)), pretty = this.pretty, depth = this.depth + 1 });
+        return Ok(Items { out = &mut *this.out, name = own String::from(variant), around = Some(own String::from(this.name)), pretty = this.pretty, depth = this.depth + 1 });
     }
-    own Result<Node, Error> fn serializeMap(own this, Option<usize> len) { return Ok(own node(mut this.out, this.name, None, this.pretty, this.depth)); }
-    own Result<Node, Error> fn serializeStruct(own this, string name, usize len) { return Ok(own node(mut this.out, this.name, None, this.pretty, this.depth)); }
+    own Result<Node, Error> fn serializeMap(own this, Option<usize> len) { return Ok(own node(this.out, this.name, None, this.pretty, this.depth)); }
+    own Result<Node, Error> fn serializeStruct(own this, string name, usize len) { return Ok(own node(this.out, this.name, None, this.pretty, this.depth)); }
     own Result<Node, Error> fn serializeStructVariant(own this, string name, u32 index, string variant, usize len) {
         try checkName(variant);
         this.start();
-        return Ok(own node(mut this.out, variant, own Some(own String::from(this.name)), this.pretty, this.depth + 1));
+        return Ok(own node(this.out, variant, own Some(own String::from(this.name)), this.pretty, this.depth + 1));
     }
 }
 
 /// The value at the top: a struct or a variant says the name of its element.
-struct Root { 'a mut String out; bool pretty; }
+struct Root { &'a mut String out; bool pretty; }
 
 impl Root {
     own Error fn noName(this) { return Error::new("the top element has no name; write it with `xml::toStringWithRoot(name, value)`"); }
@@ -284,11 +284,11 @@ impl ser::Serializer for Root {
     own Result<void, Error> fn serializeUnit(own this) { return Err(own this.noName()); }
     own Result<void, Error> fn serializeUnitVariant(own this, string name, u32 index, string variant) {
         try checkName(variant);
-        return Element { out = mut this.out, name = variant, pretty = this.pretty, depth = 0, inList = false }.text("");
+        return Element { out = &mut *this.out, name = variant, pretty = this.pretty, depth = 0, inList = false }.text("");
     }
     own Result<void, Error> fn serializeNewtypeVariant<T>(own this, string name, u32 index, string variant, T value) where T : Serialize {
         try checkName(variant);
-        return value.serialize(own Element { out = mut this.out, name = variant, pretty = this.pretty, depth = 0, inList = false });
+        return value.serialize(own Element { out = &mut *this.out, name = variant, pretty = this.pretty, depth = 0, inList = false });
     }
     own Result<Items, Error> fn serializeSeq(own this, Option<usize> len) { return Err(own Error::new("XML has one top element; put a struct around the list")); }
     own Result<Items, Error> fn serializeTuple(own this, usize len) { return Err(own Error::new("XML has one top element; put a struct around the tuple")); }
@@ -296,17 +296,17 @@ impl ser::Serializer for Root {
     own Result<Node, Error> fn serializeMap(own this, Option<usize> len) { return Err(own this.noName()); }
     own Result<Node, Error> fn serializeStruct(own this, string name, usize len) {
         try checkName(name);
-        return Ok(own node(mut this.out, name, None, this.pretty, 0));
+        return Ok(own node(this.out, name, None, this.pretty, 0));
     }
     own Result<Node, Error> fn serializeStructVariant(own this, string name, u32 index, string variant, usize len) { return this.serializeStruct(variant, len); }
 }
 
 /// The values of a list: each is the element `name`.
-struct Items { 'a mut String out; String name; Option<String> around; bool pretty; usize depth; }
+struct Items { &'a mut String out; String name; Option<String> around; bool pretty; usize depth; }
 
 impl Items {
     own Result<void, Error> fn item<T>(mut this, T value) where T : Serialize {
-        return value.serialize(own Element { out = mut this.out, name = this.name, pretty = this.pretty, depth = this.depth, inList = true });
+        return value.serialize(own Element { out = &mut *this.out, name = this.name, pretty = this.pretty, depth = this.depth, inList = true });
     }
 
     own Result<void, Error> fn close(own this) {
@@ -325,7 +325,7 @@ impl Items {
 
 /// An element with attributes and elements in it: a struct or a map.
 struct Node {
-    'a mut String out;
+    &'a mut String out;
     String name;
     /// The element around the variant that this is.
     Option<String> around;
@@ -343,13 +343,13 @@ impl Node {
     own Result<void, Error> fn part<T>(mut this, string key, T value) where T : Serialize {
         if (key == "$text") {
             this.hasText = true;
-            try value.serialize(own Text { out = mut this.inside, attribute = false });
+            try value.serialize(own Text { out = &mut this.inside, attribute = false });
             return Ok();
         }
         if (key.startsWith("@")) {
             try checkName(key[1..<key.len()]);
             mut text := own String::new();
-            if (try value.serialize(own Text { out = mut text, attribute = true })) {
+            if (try value.serialize(own Text { out = &mut text, attribute = true })) {
                 this.attributes.append(" ");
                 this.attributes.append(key[1..<key.len()]);
                 this.attributes.append("=\"");
@@ -359,7 +359,7 @@ impl Node {
             return Ok();
         }
         try checkName(key);
-        return value.serialize(own Element { out = mut this.inside, name = key, pretty = this.pretty && !this.hasText, depth = this.depth + 1, inList = false });
+        return value.serialize(own Element { out = &mut this.inside, name = key, pretty = this.pretty && !this.hasText, depth = this.depth + 1, inList = false });
     }
 
     own Result<void, Error> fn close(own this) {
@@ -429,7 +429,7 @@ impl ser::SerializeMap for Node {
     type Error = Error;
     own Result<void, Error> fn serializeKey<T>(mut this, T key) where T : Serialize {
         this.key.clear();
-        try key.serialize(own Text { out = mut this.key, attribute = false });
+        try key.serialize(own Text { out = &mut this.key, attribute = false });
         return Ok();
     }
     own Result<void, Error> fn serializeValue<T>(mut this, T value) where T : Serialize {
@@ -441,7 +441,7 @@ impl ser::SerializeMap for Node {
 
 /// Writes a value that is only text: an attribute, `$text`, the key of a map.
 /// Gives `false` for `None`, which leaves the attribute out.
-struct Text { 'a mut String out; bool attribute; }
+struct Text { &'a mut String out; bool attribute; }
 
 impl Text {
     own Result<bool, Error> fn text(own this, string text) {
@@ -810,7 +810,7 @@ own Result<Tag, Error> fn top(mut Parser p) {
 }
 
 /// The texts of the pieces as one, when it can be a part of the input.
-'de Option<string> fn whole('de string input, *const List<Piece> pieces) {
+Option<string<'de>> fn whole(string<'de> input, *const List<Piece> pieces) {
     unsafe {
         if ((*pieces).len() == 0) { return Some(input[0..<0]); }
         if ((*pieces).len() > 1 || (*pieces)[0].coded) { return None; }
@@ -830,7 +830,7 @@ own Result<String, Error> fn joined(string input, *const List<Piece> pieces) {
 /// Reads a value from text only: an attribute, or the text of an element.
 struct Words { string input; *const List<Piece> pieces; usize at; }
 
-own 'de Words fn words('de string input, *const List<Piece> pieces, usize at) { return Words { input = input, pieces = pieces, at = at }; }
+own Words<'de> fn words(string<'de> input, *const List<Piece> pieces, usize at) { return Words { input = input, pieces = pieces, at = at }; }
 
 impl Words {
     own Result<String, Error> fn all(this) { return joined(this.input, this.pieces); }
@@ -1006,7 +1006,7 @@ impl de::VariantAccess for NoData {
 /// Reads a value from an element.
 struct Reader { string input; *const Tag tag; }
 
-own 'de Reader fn reader('de string input, *const Tag tag) { return Reader { input = input, tag = tag }; }
+own Reader<'de> fn reader(string<'de> input, *const Tag tag) { return Reader { input = input, tag = tag }; }
 
 impl Reader {
     usize fn at(this) { unsafe { return (*this.tag).name.start; } }
@@ -1256,7 +1256,7 @@ impl de::MapAccess for Fields {
 /// The value of a field: an element, or for a list all the elements of its name.
 struct FieldReader { string input; *const Tag tag; usize index; *mut bool asList; }
 
-own 'de FieldReader fn field('de string input, *const Tag tag, usize index, *mut bool asList) { return FieldReader { input = input, tag = tag, index = index, asList = asList }; }
+own FieldReader<'de> fn field(string<'de> input, *const Tag tag, usize index, *mut bool asList) { return FieldReader { input = input, tag = tag, index = index, asList = asList }; }
 
 impl FieldReader { *const Tag fn one(this) { unsafe { return &raw const (*this.tag).inside[this.index]; } } }
 

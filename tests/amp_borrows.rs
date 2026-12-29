@@ -315,7 +315,7 @@ fn borrows_of_structs() {
          void fn text(string s) { println(\"{0}\", s); }
          impl Pl { void fn add(mut this, i32 n) { this.hp += n; } }
          impl<T> Slot<T> { void fn set(mut this, own T v) { *this.r = own v; } }
-         'a &Pl fn best('a &Pl a, 'a &Pl b) { return a.hp > b.hp ? a : b; }",
+         &'a Pl fn best(&'a Pl a, &'a Pl b) { return a.hp > b.hp ? a : b; }",
         r#"
     mut a := own Pl { hp = 1 }; mut b := own Pl { hp = 50 };
     heal(&mut a);
@@ -603,4 +603,24 @@ fn borrows_of_local_consts() {
     wrong("&mut i32 fn f() { const i32 K = 3; return &mut K; }", "", &["cannot return a borrow of a temporary value"]);
     wrong("&i32 fn f(usize i) { const i32[2] L = [1, 2]; return &L[i]; }", "", &["cannot return a borrow of a temporary value"]);
     wrong("&List<i32> fn f() { const List<i32> L = own List<i32>::new(); return &L; }", "", &["cannot return a borrow of a temporary value"]);
+}
+
+/// A slice is a borrow already, so it fits `&'a T[]` without another `&`.
+#[test]
+fn slice_where_a_borrow_of_a_slice_is_wanted() {
+    let out = run_both(r#"struct O<'a> { &'a u8[] d; }
+const u8[] L = [1, 2, 3];
+&'static u8[] fn l() { return L; }
+&'static i32[] fn lit() { const i32[] D = [1, 7]; return D; }
+&'a u8[] fn part(&'a u8[] x) { return x[0..<1]; }
+u8[] fn same(u8[] x) { return x; }
+&'a u8[] fn p2(string<'a> x) { return x.bytes(); }
+
+void fn main() { u8[3] a = [1, 2, 3]; s := a[0..1]; o := own O { d = s }; p := own O { d = a[0..1] }; q := own O { d = same(a) };
+ println("{0} {1} {2} {3} {4} {5} {6} {7} {8}", o.d, p.d, q.d, part(s), l(), l()[1], l()[1..$], p2("ab"), lit()); r := l(); println("{0} {1}", r.len, r[1..2]); foreach (x in l()) { println("{0}", x); } }
+"#);
+    assert_eq!(out, "[1, 2] [1, 2] [1, 2, 3] [1] [1, 2, 3] 2 [2, 3] [97, 98] [1, 7]\n3 [2, 3]\n1\n2\n3\n");
+    // It borrows what the slice borrows.
+    check_err(r#"struct O<'a> { &'a u8[] d; }  &'static u8[] fn f() { u8[2] a = [1, 2]; s := a[0..1]; return s; } void fn main() { mut u8[3] a = [1, 2, 3]; s := a[0..1]; o := own O { d = s }; a[0] = 5; println("{0}", o.d); }
+"#, &["cannot return a borrow of the local variable `a`", "cannot change `a` because it is borrowed"]);
 }

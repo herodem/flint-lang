@@ -424,7 +424,7 @@ struct Ctx {
     structs: RefCell<HashMap<String, (bool, Vec<(String, Ty)>)>>,
     /// The closures by the name of their struct type.
     closures: RefCell<HashMap<String, ClosureDef>>,
-    /// Fields that keep a borrow (`'a Player p;`): stored as the address.
+    /// Fields that keep a borrow (`&'a Player p;`): stored as the address.
     borrow_fields: HashSet<(String, String)>,
     /// Unions (without type arguments).
     unions: HashSet<String>,
@@ -758,7 +758,7 @@ impl Ctx {
         if *t == Ty::Void { "{}".into() } else { self.ll(t) }
     }
 
-    /// The type of data in a variant: data that keeps a borrow (`'a mut Player`) is an address.
+    /// The type of data in a variant: data that keeps a borrow (`&'a mut Player`) is an address.
     fn data_ty(&self, t: &Spanned<TypeExpr>, env: &[(String, Ty)]) -> Ty {
         let ty = self.ty_in(&t.0, env).unwrap_or(Ty::Void);
         if self.borrow_types.contains(&(t.1.start, t.1.end)) {
@@ -2264,7 +2264,7 @@ impl<'a> Gen<'a> {
                         self.replace_at(&addr, &v, &var.t);
                     }
                 } else if self.info.kept_borrows.contains(&(value.1.start, value.1.end)) {
-                    // `e.p = mut other;` with `'a mut Player p;`: the field borrows `other` now.
+                    // `e.p = mut other;` with `&'a mut Player p;`: the field borrows `other` now.
                     let place = match &value.0 {
                         Expr::MutOf(x) => (**x).clone(),
                         _ => value.clone(),
@@ -4324,7 +4324,7 @@ impl<'a> Gen<'a> {
     /// The address of field `name` of the struct or tuple at `base`.
     fn field_addr(&mut self, base: &str, t: &Ty, name: &Spanned<String>) -> R<(String, Ty)> {
         let (a, ft, kept) = self.field_gep(base, t, name)?;
-        // A field that keeps a borrow (`'a Player p;`): the borrowed value.
+        // A field that keeps a borrow (`&'a Player p;`): the borrowed value.
         if let (true, Ty::Ptr(inner)) = (kept, &ft) {
             if let Ty::Slice(_) = **inner {
                 // (a slice is kept in the field itself)
@@ -4906,13 +4906,13 @@ impl<'a> Gen<'a> {
                 });
                 for (f, v) in fields {
                     let ft = decl0.as_ref().and_then(|d| d.iter().find(|(n, _)| *n == f.0).map(|(_, t)| t.clone()));
-                    // `View { p = pl }` with `'a Player p;`: the address of `pl`.
+                    // `View { p = pl }` with `&'a Player p;`: the address of `pl`.
                     if self.info.kept_borrows.contains(&(v.1.start, v.1.end)) {
                         let place = match &v.0 {
                             Expr::MutOf(x) => (**x).clone(),
                             _ => v.clone(),
                         };
-                        // `Image { data = s }` with `'a u8[] data;`: the slice itself.
+                        // `Image { data = s }` with `&'a u8[] data;`: the slice itself.
                         let slice = match &ft {
                             Some(Ty::Slice(_)) => ft.clone(),
                             Some(Ty::Ptr(t)) if matches!(**t, Ty::Slice(_)) => Some((**t).clone()),

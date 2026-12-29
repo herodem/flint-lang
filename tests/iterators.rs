@@ -188,7 +188,7 @@ fn generic_methods() {
 struct Box2 { i32 v; }
 
 impl Box2 {
-    'a T fn pick<T>(this, 'a T a, 'a T b) where T : Comparable {
+    &'a T fn pick<T>(this, &'a T a, &'a T b) where T : Comparable {
         return this.v > 0 ? a : b;
     }
     own Box2 fn make<T>(T x) where T : Printable {
@@ -199,8 +199,8 @@ impl Box2 {
 
 void fn main() {
     b := own Box2::make("hi");
-    println("{0}", b.pick(3, 4));
-    println("{0}", b.pick("x", "y"));
+    println("{0}", b.pick(&3, &4));
+    println("{0}", b.pick(&"x", &"y"));
 }
 "#,
     );

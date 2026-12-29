@@ -746,8 +746,8 @@ void fn main() {
 fn an_own_guard_borrows_like_the_one_of_std() {
     let src = |body: &str| format!(r#"
 struct Mx {{ i32 v; }}
-struct Guard {{ 'a Mx m; }}
-impl Mx {{ own Result<Guard, i32> fn lock(this) {{ return Ok(own Guard {{ m = this }}); }} }}
+struct Guard {{ &'a Mx m; }}
+impl Mx {{ own Result<Guard, i32> fn lock(this) {{ return Ok(own Guard {{ m = &this }}); }} }}
 void fn eat(own Mx m) {{ }}
 {body}
 "#);

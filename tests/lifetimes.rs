@@ -280,7 +280,7 @@ void fn main() {
 fn written_lifetime_ties_the_result_to_one_parameter() {
     let out = run_both(
         r#"
-'a string fn pick('a string text, string sep) { return text; }
+string<'a> fn pick(string<'a> text, string sep) { return text; }
 void fn main() {
     s := own String::from("ahoj");
     mut sep := own String::from(",");
@@ -294,7 +294,7 @@ void fn main() {
     assert_eq!(out, "ahoj\n");
     check_err(
         r#"
-'a string fn pick('a string text, string sep) { return text; }
+string<'a> fn pick(string<'a> text, string sep) { return text; }
 void fn main() {
     s := own String::from("ahoj");
     t := pick(s, ",");
@@ -305,17 +305,17 @@ void fn main() {
         &["cannot give away `s` because it is borrowed"],
     );
     check_err(
-        "'a string fn pick('a string text, string sep) { return sep; }\nvoid fn main() { }",
-        &["the result of this function cannot borrow from `sep`", "`'a`"],
+        "string<'a> fn pick(string<'a> text, string sep) { return sep; }\nvoid fn main() { }",
+        &["the result of this function cannot borrow from `sep`", "`string<'a> sep`"],
     );
     let out = run_ok(
         r#"
 struct Pt { i32 x; }
-'a mut Pt fn first('a mut Pt a, mut Pt b) { return a; }
+&'a mut Pt fn first(&'a mut Pt a, mut Pt b) { return a; }
 void fn main() {
     mut p := own Pt { x = 1 };
     mut q := own Pt { x = 2 };
-    r := mut first(mut p, mut q);
+    r := first(&mut p, mut q);
     q.x = 5;
     r.x = 3;
     println("{0}", p.x);
@@ -330,7 +330,7 @@ fn lifetime_of_a_struct_field() {
     let src = |sig: &str| {
         format!(
             r#"
-struct Lexer {{ 'src string text; i32 pos; }}
+struct Lexer {{ string<'src> text; i32 pos; }}
 impl Lexer {{
     {sig} fn next(mut this) {{
         if (this.pos > 0) {{ return None; }}
@@ -351,14 +351,14 @@ void fn main() {{
         )
     };
     // The tokens borrow the text, not the lexer, which can go on.
-    assert_eq!(run_both(&src("Option<'src string>")), "Some(let x)\nNone\n");
+    assert_eq!(run_both(&src("Option<string<'src>>")), "Some(let x)\nNone\n");
     // Without it the result is tied to `this` (Rust's elision).
     check_err(&src("Option<string>"), &["cannot lend `lx` for changing because it is already lent for changing"]);
     // What the method gives must really come from the text.
     check_err(
         r#"
-struct L { String buf; 'src string text; }
-impl L { Option<'src string> fn bad(this) { return Some(view(this.buf)); } }
+struct L { String buf; string<'src> text; }
+impl L { Option<string<'src>> fn bad(this) { return Some(view(this.buf)); } }
 string fn view(string s) { return s; }
 void fn main() { }
 "#,
@@ -370,16 +370,16 @@ void fn main() { }
 fn several_borrowed_parameters_need_a_lifetime() {
     check_err(
         "string fn longer(string a, string b) { return a; }\nvoid fn main() { }",
-        &["it is not clear which parameter the result borrows from: `a`, `b`", "'a string fn longer('a string a, 'a string b)"],
+        &["it is not clear which parameter the result borrows from: `a`, `b`", "string<'a> fn longer(string<'a> a, string<'a> b)"],
     );
     check_err(
         "struct P { i32 x; }\nmut P fn pick(mut P a, mut P b) { return a; }\nvoid fn main() { }",
-        &["it is not clear which parameter", "'a mut P fn pick('a mut P a, 'a mut P b)"],
+        &["it is not clear which parameter", "&'a mut P fn pick(&'a mut P a, &'a mut P b)"],
     );
     // Only text that lives for the whole program: `'static`.
     let out = run_both(
         r#"
-Result<i32, 'static string> fn sum(string a, string b) {
+Result<i32, string<'static>> fn sum(string a, string b) {
     if (a == "") { return Err("empty"); }
     return Ok(1);
 }
@@ -391,7 +391,7 @@ void fn main() {
     );
     assert_eq!(out, "-1\n1\n");
     check_err(
-        "Result<i32, 'static string> fn f(string a, string b) { return Err(a); }\nvoid fn main() { }",
+        "Result<i32, string<'static>> fn f(string a, string b) { return Err(a); }\nvoid fn main() { }",
         &["the result of this function cannot borrow from `a`"],
     );
     // A result that borrows nothing needs no lifetime.
@@ -400,13 +400,13 @@ void fn main() {
 
 #[test]
 fn lifetime_mistakes() {
-    check_err("'b string fn one('b string x, 'c string y) { return x; }\nvoid fn main() { }", &["the lifetime `'c` is used only once in this signature"]);
-    check_err("'a i32 fn num('a string x) { return 1; }\nvoid fn main() { }", &["the lifetime `'a` stands on `i32`, which borrows nothing"]);
-    check_err("struct P { 'a i32 x; }\nvoid fn main() { }", &["the lifetime `'a` stands on `i32`, which borrows nothing"]);
-    check_err("struct Pt { i32 x; }\nvoid fn f(mut 'a Pt p) { }\nvoid fn main() { }", &["write the lifetime before `mut`", "`'a mut Pt`"]);
-    check_err("struct Pt { string s; }\n'a own Pt fn g('a string s) { return Pt { s = s }; }\nvoid fn main() { }", &["write the lifetime after `own`: `own 'a Pt`"]);
+    check_err("string<'b> fn one(string<'b> x, string<'c> y) { return x; }\nvoid fn main() { }", &["the lifetime `'c` is used only once in this signature"]);
+    check_err("i32<'a> fn num(string<'a> x) { return 1; }\nvoid fn main() { }", &["the lifetime `'a` stands on `i32`, which borrows nothing"]);
+    check_err("struct P { i32<'a> x; }\nvoid fn main() { }", &["the lifetime `'a` stands on `i32`, which borrows nothing"]);
+    check_err("struct Pt { i32 x; }\nvoid fn f(mut 'a Pt p) { }\nvoid fn main() { }", &["a lifetime is written behind `&` or in `<>`", "`&'a Pt`"]);
+    check_err("struct Pt { string s; }\n'a own Pt fn g(string<'a> s) { return Pt { s = s }; }\nvoid fn main() { }", &["a lifetime is written behind `&` or in `<>`", "`own Pt<'a>`"]);
     // A local may name a lifetime too; `'a'` stays a character.
-    let out = run_ok("void fn main() { mut 'a string s = \"x\"; c := 'a'; println(\"{0}\", s); println(\"{0}\", c); }");
+    let out = run_ok("void fn main() { mut string<'a> s = \"x\"; c := 'a'; println(\"{0}\", s); println(\"{0}\", c); }");
     assert_eq!(out, "x\na\n");
 }
 
@@ -534,7 +534,7 @@ void fn main() { }
     assert_eq!(err.matches("cannot lend `s` for changing because it is borrowed").count(), 21, "{err}");
     // A struct in a struct that keeps a borrow of a struct.
     check_err(
-        "struct Pl { i32 x; }\nstruct Ho { 'a Pl p; }\nstruct Du { Ho h; i32 n; }\nvoid fn main() { mut s := own Pl { x = 1 }; v := own Du { h = Ho { p = s }, n = 2 }; s.x = 23; println(\"{0}\", v.h.p.x); }",
+        "struct Pl { i32 x; }\nstruct Ho { &'a Pl p; }\nstruct Du { Ho h; i32 n; }\nvoid fn main() { mut s := own Pl { x = 1 }; v := own Du { h = Ho { p = &s }, n = 2 }; s.x = 23; println(\"{0}\", v.h.p.x); }",
         &["cannot change `s` because it is borrowed"],
     );
     check_err(
@@ -651,7 +651,7 @@ void fn main() {
     assert_eq!(out, "12 12 12 !\n");
 }
 
-/// `'a this`: the result borrows the value the method is called on, also through a trait.
+/// `&'a this`: the result borrows the value the method is called on, also through a trait.
 #[test]
 fn lifetime_of_this() {
     let out = run_both(r#"use std::heap::{String, List};
@@ -660,10 +660,10 @@ struct BagIter { &Bag bag; usize i; }
 impl Iterable for Bag { type Iter = BagIter; own BagIter fn iter(this) { return BagIter { bag = &this, i = 0 }; } }
 impl Iterator for BagIter { type Item = usize; Option<usize> fn next(mut this) { if (this.i >= this.bag.v.len()) { return None; } this.i++; return Some(this.bag.v[this.i - 1].len()); } }
 void fn own2<T>(T t) where T : Iterable { it := own t.iter(); }
-trait Lend { 'a string fn text('a this, string other); }
+trait Lend { string<'a> fn text(&'a this, string other); }
 impl Lend for Bag { string fn text(this, string other) { return this.v[0]; } }
 struct Two { String a; }
-impl Two { 'a string fn pick('a this, string other) { return this.a; } }
+impl Two { string<'a> fn pick(&'a this, string other) { return this.a; } }
 void fn main() {
     b := own Bag { v = own List<String>::of([own String::from("abc"), own String::from("x")]) };
     foreach (x in b) { println("{0}", x); }
@@ -681,18 +681,18 @@ void fn main() {
 void fn main() { }
 "#, &["cannot return a borrow of the local variable `t`"]);
     check_err(r#"use std::heap::String;
-trait Lend { 'a string fn text('a this, string other); }
+trait Lend { string<'a> fn text(&'a this, string other); }
 struct A { String x; }
 impl Lend for A { string fn text(this, string other) { return other; } }
 void fn main() { }
 "#, &["the result of this function cannot borrow from `other`"]);
     check_err(r#"struct A { i32 x; }
-impl A { i32 fn f('a this) { return 1; } void fn g() { } }
+impl A { i32 fn f(&'a this) { return 1; } void fn g() { } }
 void fn main() { }
 "#, &["the lifetime `'a` is used only once in this signature"]);
     check_err(r#"use std::heap::String;
 struct A { String x; }
-impl A { 'a string fn f('a this, string o) { return this.x; } }
+impl A { string<'a> fn f(&'a this, string o) { return this.x; } }
 void fn main() { mut string s = ""; { a := own A { x = own String::from("q") }; s = a.f("z"); } println("{0}", s); }
 "#, &["`s` borrows `a`, which no longer exists"]);
 }

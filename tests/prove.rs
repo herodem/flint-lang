@@ -374,7 +374,7 @@ fn refuses_values_changed_elsewhere() {
 void fn set(mut usize x) { x = 100; }
 void fn setP(mut usize x) req true { x = 100; }
 struct W { usize i; }
-struct H { 'a mut W w; }
+struct H { &'a mut W w; }
 i32 fn a1(i32[10] a) req true { mut usize i = 0; setP(mut i); return a[i]; } // NO: cannot prove
 i32 fn a2(i32[10] a) req true { mut W w = own W { i = 0 }; mut W v = mut w; v.i = 50; return a[w.i]; } // NO: cannot prove
 i32 fn a3(i32[10] a) req true { mut usize i = 0; mut usize j = 0; while (j < 5) { j++; i = i + 3; } return a[i]; } // NO: cannot prove

@@ -365,7 +365,7 @@ impl Equatable for Money {
     }
 }
 
-'a T fn biggest<T>('a T a, 'a T b) where T : Comparable {
+own T fn biggest<T>(own T a, own T b) where T : Comparable {
     if (a > b) { return a; }
     return b;
 }

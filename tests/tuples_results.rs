@@ -325,12 +325,12 @@ fn match_uses_up_the_result() {
 #[test]
 fn try_passes_the_error_on() {
     let out = run_ok(r#"
-        Result<i32, 'static string> fn sum(string a, string b) {
+        Result<i32, string<'static>> fn sum(string a, string b) {
             x := try i32::parse(a);
             y := try i32::parse(b);
             return Ok(x + y);
         }
-        Result<i32, 'static string> fn total(string a, string b, string c) {
+        Result<i32, string<'static>> fn total(string a, string b, string c) {
             s := try sum(a, b);
             return Ok(s + try i32::parse(c));
         }

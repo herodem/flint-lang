@@ -366,7 +366,7 @@ fn generic_instances_in_several_modules() {
     }
     let dir = project(&[
         ("main.fl", "use util;\nuse other;\nvoid fn main() { println(\"{0}\", util::biggest(3, 9)); println(\"{0}\", other::run()); }\n"),
-        ("util.fl", "pub 'a T fn biggest<T>('a T a, 'a T b) where T : Comparable { return a > b ? a : b; }\n"),
+        ("util.fl", "pub own T fn biggest<T>(own T a, own T b) where T : Comparable { return a > b ? a : b; }\n"),
         ("other.fl", "use util;\npub i32 fn run() { return util::biggest(4, 2) + util::biggest(1, 1); }\n"),
     ]);
     let (code, out, err) = build(&dir);

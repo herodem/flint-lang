@@ -191,6 +191,18 @@ impl TokenStream {
         return this.tokens[0].span.join(this.tokens[$].span);
     }
 
+    /// The same code with every lifetime except `'static` written as `name` (`"'de"`):
+    /// `string<'a>` becomes `string<'de>`.
+    pub own TokenStream fn withLifetime(this, string name) {
+        mut out := own this.copy();
+        for (mut usize i = 0; i < out.tokens.len(); i++) {
+            if (out.tokens[i].kind == Kind::Literal && isLifetime(out.tokens[i].text) && out.tokens[i].text != "'static") {
+                out.tokens[i].text = own String::from(name);
+            }
+        }
+        return out;
+    }
+
     /// The code as text, for messages (the spaces are not those of the source).
     pub own String fn source(this) {
         mut out := own String::new();
@@ -203,6 +215,9 @@ impl TokenStream {
         return out;
     }
 }
+
+/// `'a`, not the character `'a'`.
+bool fn isLifetime(string t) { return t.startsWith("'") && !t.endsWith("'"); }
 
 bool fn tightBefore(string t) {
     return t == "," || t == ";" || t == ")" || t == "]" || t == "(" || t == "[" || t == "<" || t == ">" || t == "::" || t == ".";
@@ -720,6 +735,8 @@ impl Attribute {
 
 /// The type parameters of a struct or enum, with their `where`.
 pub struct Generics {
+    /// The declared lifetimes: `'a`, `'b`.
+    pub List<Literal> lifetimes;
     /// `T`, `usize N`: how each is declared.
     List<TokenStream> decls;
     List<Ident> names;
@@ -730,12 +747,20 @@ pub struct Generics {
 }
 
 impl Generics {
-    pub bool fn isEmpty(this) { return this.names.len() == 0; }
+    /// Whether there are no type parameters and no lifetimes.
+    pub bool fn isEmpty(this) { return this.names.len() == 0 && this.lifetimes.len() == 0; }
 
-    /// `<T, usize N>`, to write after `impl`.
+    /// The same type parameters without the lifetimes.
+    pub own Generics fn withoutLifetimes(this) {
+        mut out := own this.copy();
+        out.lifetimes = own List<Literal>::new();
+        return out;
+    }
+
+    /// `<T, usize N>`, to write after `impl` (lifetimes are not declared there).
     pub own TokenStream fn params(this) {
         mut out := own TokenStream::new();
-        if (this.isEmpty()) { return out; }
+        if (this.names.len() == 0) { return out; }
         for (mut usize i = 0; i < this.decls.len(); i++) {
             if (i > 0) { out.add(Punct::new(",")); }
             out.add(this.decls[i]);
@@ -743,12 +768,16 @@ impl Generics {
         return quote { < #(out) > };
     }
 
-    /// `<T, N>`, to write after the name of the type.
+    /// `<'a, T, N>`, to write after the name of the type.
     pub own TokenStream fn args(this) {
         mut out := own TokenStream::new();
         if (this.isEmpty()) { return out; }
+        foreach (l in this.lifetimes) {
+            if (!out.isEmpty()) { out.add(Punct::new(",")); }
+            out.add(l);
+        }
         for (mut usize i = 0; i < this.names.len(); i++) {
-            if (i > 0) { out.add(Punct::new(",")); }
+            if (!out.isEmpty()) { out.add(Punct::new(",")); }
             out.add(this.names[i]);
         }
         return quote { < #(out) > };
@@ -780,7 +809,7 @@ impl Generics {
 pub struct Field {
     pub List<Attribute> attributes;
     pub bool isPub;
-    /// As it is written: `List<i32>`, `'a mut Player`.
+    /// As it is written: `List<i32>`, `&'a mut Player`.
     pub TokenStream ty;
     pub Ident name;
 }
@@ -866,6 +895,7 @@ pub own Result<Item, Error> fn parseItem(TokenStream input) {
     p.at++;
     name := try p.ident();
     mut generics := own Generics {
+        lifetimes = own List<Literal>::new(),
         decls = own List<TokenStream>::new(), names = own List<Ident>::new(), isType = own List<bool>::new(), bounds = own List<TokenStream>::new(),
     };
     if (p.eat("<")) {
@@ -919,8 +949,12 @@ pub own Result<Item, Error> fn parseItem(TokenStream input) {
     return Ok(Item::Struct(StructDef { attributes = own attributes, name = own name, generics = own generics, fields = own fields }));
 }
 
-/// One type parameter: `T`, `usize N`.
+/// One lifetime (`'a`) or type parameter: `T`, `usize N`.
 own Result<void, Error> fn param(mut Parser d, mut Generics out) {
+    if (d.peek().startsWith("'")) {
+        out.lifetimes.push(try d.literal());
+        return Ok();
+    }
     decl := own d.rest();
     n := decl.tokens.len();
     if (n == 0) { return Err(own d.error("expected a type parameter")); }
