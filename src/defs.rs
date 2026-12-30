@@ -368,6 +368,9 @@ impl Walker<'_> {
     }
 
     fn name_use(&mut self, name: &str, at: &Span) {
+        if crate::assoc_consts::is_const_name(name) {
+            return; // `Player::MAX_HP`: see `collect`
+        }
         let d = self.local(name).or_else(|| self.idx.items.get(name).cloned());
         self.link(at, d);
     }
@@ -532,7 +535,12 @@ impl Walker<'_> {
                 }
             }
             Expr::Field { base, .. } => self.expr(base),
-            Expr::MethodCall { recv, method, targs, args, path } => {
+            Expr::MethodCall { recv, method, targs, args, path, of } => {
+                if let Some(c) = of {
+                    let d = self.type_name(&c.name.0);
+                    self.link(&c.name.1, d);
+                    c.args.iter().for_each(|t| self.ty(t));
+                }
                 targs.iter().for_each(|t| self.ty(t));
                 match &recv.0 {
                     Expr::Var(tn) if *path && self.local(tn).is_none() => {
@@ -608,6 +616,13 @@ pub fn collect(program: &Program) -> Refs {
             if d.start < d.end {
                 pairs.push((at.clone(), d));
             }
+        }
+    }
+    // Constants of types: `Player` and `MAX_HP` of `Player::MAX_HP`.
+    for (ty_at, ty, at, decl) in &program.consts.uses {
+        pairs.push((at.clone(), decl.clone()));
+        if let Some(d) = idx.items.get(ty).filter(|d| d.start < d.end) {
+            pairs.push((ty_at.clone(), d.clone()));
         }
     }
     // A method of `impl Trait for Type` also leads to the method of the trait.

@@ -359,3 +359,71 @@ void fn main() { all().unwrap(); }
     );
     assert_eq!(out, "D1 Some(D2)\n");
 }
+
+#[test]
+fn format_for_every_type_that_writes_text() {
+    // Like Rust's `core::fmt::Write`: who says how to send text gets `format`.
+    let out = run_ok(r#"
+use std::fmt;
+struct Upper { usize pieces; usize room; }
+impl fmt::Write for Upper {
+    Result<void, fmt::Error> fn writeText(mut this, string text) {
+        if (this.room == 0) { return Err(fmt::Error { }); }
+        this.room--;
+        this.pieces++;
+        print("{0}", text.toAsciiUppercase());
+        return Ok();
+    }
+}
+Result<void, fmt::Error> fn hello<W>(mut W out, string name) where W : fmt::Write {
+    try out.format("hello {0,-5}|{1:X}\n", name, 255);
+    return out.writeText("bye\n");
+}
+void fn main() {
+    mut up := own Upper { pieces = 0, room = 100 };
+    hello(mut up, "eva").unwrap();
+    up.format("{0} {1}\n", (1, 'x'), 2.5).unwrap();
+    println("{0}", up.pieces > 2);
+    up.room = 0;
+    println("{0} {1}", up.format("{0}", 1).isErr(), hello(mut up, "x").isErr());
+}
+"#);
+    assert_eq!(out, "HELLO EVA  |FF\nBYE\n(1, X) 2.5\ntrue\ntrue true\n");
+}
+
+#[test]
+fn format_of_a_trait_is_checked_at_compile_time() {
+    let err = check_err(r#"
+use std::fmt;
+struct Out { }
+impl fmt::Write for Out { Result<void, fmt::Error> fn writeText(mut this, string text) { return Ok(); } }
+void fn g<W>(mut W o) where W : fmt::Write { o.format("{1}", 5).unwrap(); }
+void fn main() {
+    mut o := own Out { };
+    o.format("a", 1).unwrap();
+    g(mut o);
+}
+"#);
+    assert!(err.contains("2 error(s) found") && err.contains(":5:") && err.contains(":8:"), "{err}");
+}
+
+#[test]
+fn variadic_default_method_of_a_trait() {
+    let out = run_ok(r#"
+trait Log {
+    void fn line(mut this, string text);
+    void fn all<Args...>(mut this, const string mark, Args... args) where Args : Printable {
+        foreach (a in args) { this.line(string::format("{0}{1}", mark, a)); }
+    }
+}
+struct Con { i32 n; }
+impl Log for Con { void fn line(mut this, string text) { this.n++; println("{0}: {1}", this.n, text); } }
+void fn twice<L>(mut L log) where L : Log { log.all("- ", 1, "two"); log.all("+ "); }
+void fn main() {
+    mut c := own Con { n = 0 };
+    c.all("* ", 2.5, true);
+    twice(mut c);
+}
+"#);
+    assert_eq!(out, "1: * 2.5\n2: * true\n3: - 1\n4: - two\n");
+}

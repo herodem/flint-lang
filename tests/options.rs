@@ -448,7 +448,7 @@ void fn main() {
         &["`impl A for E` is missing the method `a`"],
     );
     // The method of the type and the default of the trait are both there, as in Rust.
-    let out = run_ok("trait A { i32 fn b(this) { return 1; } } enum E { X } impl E { i32 fn b(this) { return 2; } } impl A for E { } void fn main() { println(\"{0} {1}\", E::X.b(), A::b(E::X)); }");
+    let out = run_ok("trait A { i32 fn b(this) { return 1; } } enum E { X } impl E { i32 fn b(this) { return 2; } } impl A for E { } void fn main() { println(\"{0} {1}\", E::X.b(), (E::X as A).b()); }");
     assert_eq!(out, "2 1\n");
     check_err("trait A { i32 fn b(this) { return \"x\"; } } void fn main() {}", &["expected `i32`, found `string`"]);
     check_err(

@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 use crate::ast::*;
 use crate::checker::{ConstArg, EmptyShape, ConstCall, EnumRt, Info, Kept, KeptPart};
 use crate::error::Diag;
-use crate::types::{parse_float_literal, parse_int_literal, Shape, Type};
+use crate::types::{parse_float_literal, parse_int_literal, size_param, Shape, Type, SIZE_MARK};
 
 const MAX_CALL_DEPTH: usize = 10_000;
 
@@ -295,6 +295,13 @@ struct Interpreter<'a> {
     next_env: Option<HashMap<String, i128>>,
     /// What the closure called next keeps: names and values for the scope of its body.
     next_captures: Vec<(String, Value)>,
+    /// Globals whose value cannot be computed, and why.
+    failed: HashMap<String, Diag>,
+    /// What `Info::generic_args` says in the value of the global that is computed now.
+    global_args: Option<&'a HashMap<(usize, usize), Vec<(String, ConstArg)>>>,
+    program: &'a Program,
+    /// The sizes of types (`mem::sizeOf<T>()`), when the program asks for one.
+    sizes: std::cell::OnceCell<crate::native::TypeSizes>,
 }
 
 /// Elements `start .. start + len` of the array at `path` in a slot.
@@ -302,7 +309,7 @@ type Window = (Slot, Vec<usize>, usize, usize);
 
 /// Runs `main` and returns the process exit code (`void fn main()` gives 0).
 pub fn run(program: &Program, info: &Info, options: HeapOptions, report: &dyn Fn(&Diag)) -> Result<i32, Diag> {
-    let mut it = interpreter(program, info, options)?;
+    let mut it = interpreter(program, info, options, false)?;
     it.report = Some(report);
     let main = *it.funcs.get(crate::checker::MAIN_EXIT).or(it.funcs.get("main")).expect("checker guarantees `main`");
     let result = it.call_func(main, None, Vec::new(), &main.name.1);
@@ -326,7 +333,7 @@ static GENERATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Runs functions `own Writer fn name()` and gives the texts they made, or the number
 /// of the one that failed.
 pub fn run_generators(program: &Program, info: &Info, names: &[String]) -> Result<Vec<String>, (usize, Diag)> {
-    let mut it = interpreter(program, info, HeapOptions::default()).map_err(|d| (0, d))?;
+    let mut it = interpreter(program, info, HeapOptions::default(), false).map_err(|d| (0, d))?;
     let before = GENERATING.swap(true, std::sync::atomic::Ordering::Relaxed);
     let mut run = || {
         let mut out = Vec::new();
@@ -345,8 +352,9 @@ pub fn run_generators(program: &Program, info: &Info, names: &[String]) -> Resul
     result
 }
 
-/// An interpreter for the program, with its globals set.
-fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -> Result<Interpreter<'a>, Diag> {
+/// An interpreter for the program, with its globals set. A value that cannot be computed
+/// is an error, or goes to `failed` with `keep_failed`.
+fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, keep_failed: bool) -> Result<Interpreter<'a>, Diag> {
     let mut funcs: HashMap<String, &Func> = program
         .funcs
         .iter()
@@ -464,6 +472,10 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         pack_type: vec![None],
         next_env: None,
         next_captures: Vec::new(),
+        failed: info.no_values.clone(),
+        global_args: None,
+        program,
+        sizes: std::cell::OnceCell::new(),
     };
     // The globals get their values (known when compiling) before `main`, each
     // after the ones it uses.
@@ -471,7 +483,17 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions) -
         let g = &program.globals[i];
         let value = g.value.as_ref().expect("checker orders only globals with a value");
         it.scopes = vec![Scope::default()];
-        let v = it.eval(value)?;
+        it.global_args = info.global_args.get(&g.name.0);
+        let v = it.eval(value);
+        it.global_args = None;
+        let v = match v {
+            Ok(v) => v,
+            Err(d) if keep_failed => {
+                it.failed.insert(g.name.0.clone(), d);
+                continue;
+            }
+            Err(d) => return Err(d),
+        };
         // (a slice of an array that is a global itself)
         let v = match (&g.ty, v) {
             (Some((TypeExpr::Array { len: None, .. }, _)), Value::Ref(s, path)) => {
@@ -558,7 +580,7 @@ fn local_consts<'b>(block: &'b Block, out: &mut Vec<(&'b str, &'b Spanned<Expr>)
 /// (or another runtime error) in one is a compile error at the call.
 pub fn const_checks(program: &Program, info: &Info) -> Vec<Diag> {
     let mut errs = Vec::new();
-    let mut it = match interpreter(program, info, HeapOptions::default()) {
+    let mut it = match interpreter(program, info, HeapOptions::default(), true) {
         Ok(it) => it,
         Err(_) => return errs,
     };
@@ -581,6 +603,123 @@ pub fn const_checks(program: &Program, info: &Info) -> Vec<Diag> {
             it.visit_consts(k, Vec::new(), 0, None, &mut seen, &mut errs, 0);
         }
     }
+    errs
+}
+
+/// A value of a global that native code can keep as data.
+#[derive(Debug, Clone, Copy)]
+pub enum Scalar {
+    /// A whole number (its bits), a `bool` or a `char`.
+    Bits(u128),
+    Float(f64),
+}
+
+/// A use of a constant whose value depends on a type (`T::ANGLE`), with the types it has there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConstUse {
+    /// The function that gives the value (see assoc_consts.rs).
+    pub func: String,
+    /// The type parameters and the names of their types.
+    pub env: Vec<(String, String)>,
+    pub at: (usize, usize),
+}
+
+/// Computes the values of all constants when compiling, like Rust: a value that cannot
+/// be computed (a division by zero, a `panic`...) is a compile error. A constant of a
+/// type (`Square::ANGLE`) counts only when the program uses it, also as in Rust; `uses`
+/// are those that depend on a type. The ones that have no value and are not used go to
+/// `Info::no_values`.
+pub fn compute_consts(program: &Program, info: &mut Info, uses: &[ConstUse]) -> Vec<Diag> {
+    // What only this interpreter cannot do is not an error of the program.
+    let real = |d: &Diag| !["interpreter", "fixed address", "passed on by"].iter().any(|t| d.msg.contains(t));
+    let mut errs: Vec<Diag> = Vec::new();
+    let mut add = |name: &str, d: &Diag, used: Option<(&Span, String)>| {
+        if !real(d) || errs.iter().any(|e| e.span == d.span) {
+            return;
+        }
+        let mut e = d.clone();
+        e.msg = format!("the value of `{name}` cannot be computed: {}", d.msg.trim_start_matches("panic: "));
+        if let Some((at, text)) = used.filter(|u| *u.0 != d.span) {
+            e.note(at.clone(), text);
+        }
+        errs.push(e);
+    };
+    let mut none = HashMap::new();
+    let mut values = HashMap::new();
+    {
+        let Ok(mut it) = interpreter(program, info, HeapOptions::default(), true) else { return errs };
+        for &i in &info.global_order {
+            let g = &program.globals[i];
+            let v = it.globals.get(&g.name.0).and_then(|s| match &*s.borrow() {
+                Value::Int(v, _) => Some(Scalar::Bits(*v as u128)),
+                Value::UInt(v, _) => Some(Scalar::Bits(*v)),
+                Value::Bool(v) => Some(Scalar::Bits(*v as u128)),
+                Value::Char(v) => Some(Scalar::Bits(*v as u128)),
+                Value::Float(v, _) => Some(Scalar::Float(*v)),
+                _ => None,
+            });
+            values.extend(v.map(|v| (g.name.0.clone(), v)));
+            let Some(d) = it.failed.get(&g.name.0) else { continue };
+            if program.consts.made.contains(&g.name.0) {
+                match program.consts.used.get(&g.name.0) {
+                    Some(at) => add(&g.name.0, d, Some((at, "it is used here".to_string()))),
+                    None if real(d) => {
+                        none.insert(g.name.0.clone(), d.clone());
+                    }
+                    None => {}
+                }
+            } else {
+                // (an error inside a function that the value calls)
+                let far = g.value.as_ref().is_some_and(|v| d.span.start < v.1.start || d.span.end > v.1.end);
+                add(&g.name.0, d, far.then(|| (&g.name.1, "in the value of this global".to_string())));
+            }
+        }
+        // `const`s inside functions. (Generic code can use its parameters in them.)
+        let methods = program.impls.iter().filter(|i| i.generics.is_empty()).flat_map(|i| i.methods.iter().map(|m| &m.func));
+        for f in program.funcs.iter().chain(methods).filter(|f| f.generics.is_empty() && !f.params.iter().any(|p| p.pack || p.const_span.is_some())) {
+            let mut consts = Vec::new();
+            local_consts(&f.body, &mut consts);
+            let mut known: Vec<(String, Slot)> = Vec::new();
+            for (name, value) in consts {
+                if known.iter().any(|k| k.0 == name) {
+                    break; // two blocks with a `const` of one name
+                }
+                let mut frame = Scope::default();
+                known.iter().for_each(|(n, s)| frame.insert(n.clone(), s.clone()));
+                it.scopes = vec![frame];
+                let v = it.eval(value);
+                it.scopes.clear();
+                match v {
+                    Ok(v) => {
+                        known.push((name.to_string(), slot(deref(v))));
+                    }
+                    Err(d) => {
+                        let far = d.span.start < value.1.start || d.span.end > value.1.end;
+                        add(name, &d, far.then(|| (&value.1, "in this value".to_string())));
+                        break;
+                    }
+                }
+            }
+        }
+        for u in uses {
+            let env: HashMap<String, i128> = u.env.iter().map(|(n, t)| (n.clone(), t.parse().unwrap_or_else(|_| it.rt_number(t)))).collect();
+            let at = u.at.0..u.at.1;
+            it.next_env = Some(env);
+            it.scopes = vec![Scope::default()];
+            let r = it.call_value(Value::Func(FnRef::Named(u.func.clone())), None, &[], &at);
+            it.scopes.clear();
+            if let Err(d) = r {
+                let (owner, name) = u.func.rsplit_once("::").unwrap_or(("", &u.func));
+                let this = u.env.iter().find(|(n, _)| n.starts_with("Self") || n == owner).map(|(_, t)| t.clone());
+                let args: Vec<&str> = u.env.iter().filter(|(n, _)| n != "Self").map(|(_, t)| t.as_str()).collect();
+                let owner = this.unwrap_or_else(|| if args.is_empty() { owner.to_string() } else { format!("{owner}<{}>", args.join(", ")) });
+                add(&format!("{owner}::{name}"), &d, Some((&at, "it is used here".to_string())));
+            }
+        }
+    }
+    info.global_order.retain(|&i| !none.contains_key(&program.globals[i].name.0));
+    info.no_values = none;
+    info.values = values;
     errs
 }
 
@@ -1032,14 +1171,15 @@ impl<'a> Interpreter<'a> {
         let mut env = self.next_env.take().unwrap_or_default();
         let captures = std::mem::take(&mut self.next_captures);
         let of_trait = self.trait_params.get(&(f as *const Func)).filter(|_| self.info.trait_calls.contains(&(call_span.start, call_span.end)));
-        if let Some(list) = self.info.generic_args.get(&(call_span.start, call_span.end)) {
+        let key = (call_span.start, call_span.end);
+        if let Some(list) = self.global_args.and_then(|a| a.get(&key)).or_else(|| self.info.generic_args.get(&key)) {
             for (n, a) in list {
                 if !self.knows_arg(a) {
                     continue;
                 }
                 let v = self.const_value(a);
                 // `visitMap<A>` of the trait is `visitMap<M>` in this impl (also `A::Error`).
-                let (name, rest) = n.split_at(n.find("::").unwrap_or(n.len()));
+                let (name, rest) = n.split_at(n.find("::").or(n.find(SIZE_MARK)).unwrap_or(n.len()));
                 let n = match of_trait.and_then(|names| names.iter().find(|(_, t)| t == name)) {
                     Some((here, _)) => format!("{here}{rest}"),
                     None => n.clone(),
@@ -1115,6 +1255,7 @@ impl<'a> Interpreter<'a> {
         }
         if f.intrinsic {
             let env = self.genv.pop();
+            let size_type = env.as_ref().and_then(|e| known_param(e, &size_param("T")));
             // The bytes of one `T` (`alloc<T>`), when they are counted.
             let elem = env.and_then(|e| self.info.rt_sizes.get(self.info.rt_enums.get(*e.get("T")? as usize)?).copied());
             self.depth -= 1;
@@ -1131,6 +1272,15 @@ impl<'a> Interpreter<'a> {
             }
             if f.name.0.starts_with("std::alloc::") {
                 return self.alloc_intrinsic(name, args, elem, call_span);
+            }
+            if f.name.0 == "std::mem::sizeOf" {
+                let t = size_type.map(|id| self.rt_name(id)).unwrap_or_default();
+                let sizes = self.sizes.get_or_init(|| crate::native::TypeSizes::new(self.program, self.info));
+                return match sizes.size_of(&t) {
+                    Some(n) => Ok(Value::UInt(n as u128, Type::Usize)),
+                    None if t.is_empty() => Err(runtime_error(call_span, "the interpreter does not know the type here; the native compiler does (`flint run`)".to_string())),
+                    None => Err(runtime_error(call_span, format!("the interpreter does not know the size of `{t}`; the native compiler does (`flint run`)"))),
+                };
             }
             if f.name.0.starts_with("std::ptr::") {
                 return self.ptr_intrinsic(name, args, call_span);
@@ -1204,10 +1354,10 @@ impl<'a> Interpreter<'a> {
     fn const_value(&self, a: &ConstArg) -> i128 {
         match a {
             ConstArg::Value(v) => *v,
-            ConstArg::Param(p) => self.genv.last().and_then(|e| e.get(p)).copied().unwrap_or(0),
+            ConstArg::Param(p) => self.genv.last().and_then(|e| known_param(e, p)).unwrap_or(0),
             ConstArg::Type(name, types, lens) => {
                 let env = self.genv.last();
-                let get = |n: &String| env.and_then(|e| e.get(n)).copied().unwrap_or(0);
+                let get = |n: &String| env.and_then(|e| known_param(e, n)).unwrap_or(0);
                 let values: Vec<(&String, String)> = types.iter().map(|n| (n, self.rt_name(get(n)))).chain(lens.iter().map(|n| (n, get(n).to_string()))).collect();
                 self.rt_number(&replace_words(name, |w| values.iter().find(|(n, _)| *n == w).map(|v| v.1.as_str())))
             }
@@ -1216,7 +1366,7 @@ impl<'a> Interpreter<'a> {
 
     /// Whether the current function knows the parameters an argument is made of.
     fn knows_arg(&self, a: &ConstArg) -> bool {
-        let has = |p: &String| self.genv.last().is_some_and(|e| e.contains_key(p));
+        let has = |p: &String| self.genv.last().is_some_and(|e| known_param(e, p).is_some());
         match a {
             ConstArg::Value(_) => true,
             ConstArg::Param(p) => has(p),
@@ -1395,6 +1545,9 @@ impl<'a> Interpreter<'a> {
                     if let Some(t) = &tname {
                         if let Some(id) = self.genv.last().and_then(|e| e.get(&format!("{t}#{k}"))).copied() {
                             self.genv.last_mut().unwrap().insert(t.clone(), id);
+                        }
+                        if let Some(id) = self.genv.last().and_then(|e| e.get(&size_param(&format!("{t}#{k}")))).copied() {
+                            self.genv.last_mut().unwrap().insert(size_param(t), id);
                         }
                     }
                     if let Some(f) = self.run_round(&var.0, v, body)? {
@@ -1837,6 +1990,11 @@ impl<'a> Interpreter<'a> {
         self.scopes.iter().rev().find_map(|s| s.get(name)).cloned()
     }
 
+    /// The error in the value of a global that could not be computed.
+    fn has_value(&self, name: &str) -> RResult<()> {
+        self.failed.get(name).map_or(Ok(()), |d| Err(d.clone()))
+    }
+
     fn slot_of(&self, name: &str) -> Slot {
         self.find_slot(name)
             .expect("checker guarantees the variable exists")
@@ -1972,6 +2130,7 @@ impl<'a> Interpreter<'a> {
 
     /// Location of a place (`x`, `p.x`, `a[i]`); through a borrow it is the borrowed data.
     fn place_ref(&mut self, place: &Place) -> RResult<(Slot, Vec<usize>)> {
+        self.has_value(&place.root.0)?;
         let mut loc = follow(self.slot_of(&place.root.0));
         for seg in &place.path {
             loc = match seg {
@@ -1990,6 +2149,7 @@ impl<'a> Interpreter<'a> {
     fn expr_ref(&mut self, (e, span): &Spanned<Expr>) -> RResult<(Slot, Vec<usize>)> {
         Ok(match e {
             Expr::Var(name) => {
+                self.has_value(name)?;
                 follow(self.slot_of(name))
             }
             Expr::Field { base, field } => {
@@ -2493,6 +2653,7 @@ impl<'a> Interpreter<'a> {
                 Ok(v)
             }
             Expr::Var(name) => {
+                self.has_value(name)?;
                 Ok(self.lookup(name))
             }
             // `own p.name` and `return p.name` take the field out; `p` no longer cleans it up.
@@ -3290,6 +3451,9 @@ impl<'a> Interpreter<'a> {
                         if let Some(v) = self.genv.last().and_then(|e| e.get(&format!("{outer}#{k}"))).copied() {
                             env.insert(format!("{inner}#{k}"), v);
                         }
+                        if let Some(v) = self.genv.last().and_then(|e| e.get(&size_param(&format!("{outer}#{k}")))).copied() {
+                            env.insert(size_param(&format!("{inner}#{k}")), v);
+                        }
                     }
                     self.next_env = Some(env);
                 }
@@ -3391,7 +3555,19 @@ impl<'a> Interpreter<'a> {
                 }
                 self.next_env = Some(env);
             }
-            let name = format!("{base}::{}", method.0);
+            let mut name = format!("{base}::{}", method.0);
+            if !self.funcs.contains_key(name.as_str()) || self.plain_method(&method.0, span) == Some(false) {
+                // A function of a generic trait (`code[f64]`) or of a blanket impl (`T::code`).
+                if let Some((key, own)) = self.method_variant(&base, &method.0, span) {
+                    let env = self.next_env.get_or_insert_with(HashMap::new);
+                    if let Some((owner, _)) = crate::ast::split_method(&key).filter(|o| self.info.blanket_methods.get(o.1).is_some_and(|x| x == o.0)) {
+                        env.insert(owner.to_string(), id);
+                    }
+                    let own: Vec<_> = own.into_iter().map(|(n, t)| { let v = t.parse().unwrap_or_else(|_| self.rt_number(&t)); (n, v) }).collect();
+                    self.next_env.get_or_insert_with(HashMap::new).extend(own);
+                    name = key;
+                }
+            }
             return self.call_value(Value::Func(FnRef::Named(name)), None, args, span);
         }
         if self.info.builtins.contains(&(span.start, span.end)) {
@@ -4228,6 +4404,12 @@ fn replace_word(text: &str, from: &str, to: &str) -> String {
     replace_words(text, |w| (w == from).then_some(to))
 }
 
+/// The type parameter `p` in `env`. The type for `sizeOf` (`size_param`) may be known
+/// only under the plain name (`Self` of a trait, the types of a constant).
+fn known_param(env: &HashMap<String, i128>, p: &str) -> Option<i128> {
+    env.get(p).or_else(|| env.get(p.strip_suffix(SIZE_MARK)?)).copied()
+}
+
 /// `text` with the whole words for which `new` gives a text replaced by it.
 fn replace_words<'t>(text: &str, new: impl Fn(&str) -> Option<&'t str>) -> String {
     let mut out = String::new();
@@ -4265,8 +4447,11 @@ impl Interpreter<'_> {
     /// The `Writer` functions of `std::fmt` (a `Writer` is a text being built).
     fn fmt_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
         let mut args = args.into_iter();
-        if name == "writerNew" || name == "writerOut" {
+        if matches!(name, "writerNew" | "writerOut" | "writerTo") {
             return Ok(Value::Str(String::new()));
+        }
+        if name == "writerKeeps" {
+            return Ok(Value::Bool(true));
         }
         let out = args.next().expect("checker guarantees the writer");
         let text = |v: &Value| match deref(v.clone()) {
@@ -4285,6 +4470,7 @@ impl Interpreter<'_> {
                 }
                 Ok(Value::Void)
             }
+            "writerText" => Ok(Value::Str(text(&out))),
             "writerLen" => Ok(Value::UInt(text(&out).len() as u128, Type::Usize)),
             "writerAlign" | "writeValue" => {
                 let piece = if name == "writeValue" {

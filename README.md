@@ -125,6 +125,7 @@ The [examples](examples) folder has a small program for each part of the languag
 | [c_import](examples/c_import), [native_c](examples/native_c) | calling C code |
 | [esp32_blink](examples/esp32_blink) | bare-metal LED blink on ESP32 / ESP32-C3, no SDK |
 | [esp32_reaction](examples/esp32_reaction) | reaction time game on the same boards: button, text over USB, clock |
+| [esp32_guess](examples/esp32_guess) | guess the number, played with the computer's keyboard: formatted text and reading lines over USB |
 
 ### ESP32 blink
 
@@ -140,8 +141,9 @@ espflash flash --monitor esp32_blink.elf
 ```
 
 [examples/esp32_reaction](examples/esp32_reaction) is a game for the same boards: press the BOOT
-button when the LED lights and the board sends your time to the computer. Build it the same way in
-its folder; it uses the board modules of `esp32_blink`.
+button when the LED lights and the board sends your time to the computer. [examples/esp32_guess](examples/esp32_guess)
+is a guess-the-number game that you play in `espflash flash --monitor` with the keyboard. Build them
+the same way in their folders; they use the board modules of `esp32_blink`.
 
 ESP32-C3 (RISC-V) works with a normal clang. The classic ESP32 (Xtensa) needs Espressif's clang
 (set `FLINT_CLANG` to it).

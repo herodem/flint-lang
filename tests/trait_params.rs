@@ -606,7 +606,7 @@ void fn pair(bool a, bool b) { println("{0} {1}", a, b); }
     b := own Bag<i32> { item = 3 };
     println("{0} {1} {2}", b.alike<A>(), Bag<i32>::of<A>(3), Bag::of<B>(3));
     println("{0} {1}", Shape::kind<A>(), (Shape::Dot).me<B>());
-    println("{0} {1} {2}", useIt(w), deep<Wire, B>(w).v, Source::get<A>(w).v);
+    println("{0} {1} {2}", useIt(w), deep<Wire, B>(w).v, (w as Source).get<A>().v);
     if (w.who<A>() == "A") { println("yes"); }
     // Comparisons stay comparisons.
     c := own Cmp { a = 1, size = 2 };

@@ -128,6 +128,12 @@ pub struct Info {
     /// Calls of functions with `const` parameters or a pack, for the `const { }`
     /// blocks that run when compiling (see `interp::const_checks`).
     pub const_calls: Vec<ConstCall>,
+    /// Constants of types whose value cannot be computed and which nothing uses
+    /// (see `interp::compute_consts`). They are not in `global_order`.
+    pub no_values: HashMap<String, Diag>,
+    /// The values of the globals that are a number, a `bool` or a `char`, computed when
+    /// compiling (see `interp::compute_consts`).
+    pub values: HashMap<String, crate::interp::Scalar>,
     /// Automatic dereference (`b.name` on a `Box<Player>`): by the span of the
     /// field or method name, the `deref` calls to make on the value before it,
     /// in order (`true` = `derefMut`).
@@ -195,6 +201,9 @@ pub struct Info {
     /// Values of the constant parameters (`i32 N`) of calls of generic
     /// functions, by the span of the call.
     pub generic_args: HashMap<(usize, usize), Vec<(String, ConstArg)>>,
+    /// The same for the calls in the values of the globals made from constants of
+    /// types, by the name of the global.
+    pub global_args: HashMap<String, HashMap<(usize, usize), Vec<(String, ConstArg)>>>,
     /// The types of the values given to a pack (a call of a variadic function), by the span of the value.
     pub pack_types: HashMap<(usize, usize), Type>,
     /// Calls of generic code → its type parameters with the types found for them
@@ -968,6 +977,8 @@ struct Checker {
     counts: HashMap<(usize, usize), usize>,
     /// How many `unsafe { }` blocks enclose the code being checked.
     unsafe_depth: usize,
+    /// The program uses `sizeOf<T>()` (see `Program::asks_sizes`).
+    asks_sizes: bool,
     /// Checking the result of `out(reg) x` of `asm` (written as `x = undefined`).
     asm_out: bool,
     asm_out_ty: Option<Type>,
@@ -1038,6 +1049,10 @@ struct Checker {
     /// `impl<T> Convert<T> for Wrap<T>`: trait, type (template), the impl's
     /// parameters (in the order of the type's) and the trait's arguments.
     impl_trait_args: Vec<(String, usize, Vec<crate::types::GArg>, Vec<Type>)>,
+    /// The same by the place of the impl in the program: its parameters and the arguments.
+    impl_args_at: HashMap<usize, (Vec<crate::types::GArg>, Vec<Type>)>,
+    /// `(h as Pilot).fly()`: the trait, by the place of the method's name.
+    chosen_trait: HashMap<(usize, usize), String>,
     /// The parameters of impls that only the trait's arguments use (`T` and `N` of
     /// `impl<T, usize N> Equatable<List<T, N>> for Text`): they stand for any type
     /// (that fits their `where`) in the arguments above.
@@ -1052,6 +1067,7 @@ struct Checker {
     /// Methods of blanket impls: name -> (trait, the impl's target as written).
     blanket_methods: HashMap<String, (String, String)>,
     generic_args: HashMap<(usize, usize), Vec<(String, ConstArg)>>,
+    global_args: HashMap<String, HashMap<(usize, usize), Vec<(String, ConstArg)>>>,
     call_types: HashMap<(usize, usize), Vec<(String, TypeExpr)>>,
     variant_types: HashMap<(usize, usize), TypeExpr>,
     pack_types: HashMap<(usize, usize), Type>,
@@ -1088,6 +1104,8 @@ struct Checker {
     derefs: HashMap<(usize, usize), Vec<bool>>,
     /// Methods of one name that a type has from several traits (see same_names.rs).
     same_names: crate::same_names::SameNames,
+    /// The result types of the functions of constants (see assoc_consts.rs).
+    const_rets: HashSet<(usize, usize)>,
     /// See `generics::static_params`.
     static_params: HashSet<(String, usize)>,
     /// The trait of each impl of the program.
@@ -1215,6 +1233,20 @@ pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     Ok((program, info))
 }
 
+/// `T::ORIGIN`, `Buffer<u8>::EMPTY`: a constant whose value a function gives (see assoc_consts.rs).
+fn is_const_call(e: &Expr) -> bool {
+    let name = match e {
+        Expr::Call(callee, _) => match &callee.0 {
+            Expr::Path { name, .. } | Expr::GenericFn { name, .. } => &name.0,
+            _ => return false,
+        },
+        Expr::MethodCall { method, path: true, .. } => &method.0,
+        Expr::Variant { variant, .. } => &variant.0,
+        _ => return false,
+    };
+    crate::assoc_consts::is_const_name(name)
+}
+
 fn check_program(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     let info = check_hinted(&program, true)?;
     if info.op_uses.is_empty() && info.coercions.is_empty() {
@@ -1258,7 +1290,7 @@ fn add_main_exit(program: &mut Program) {
     if matches!(&main.ret.0, TypeExpr::Named { mark: Mode::Own, .. } | TypeExpr::Generic { mark: Mode::Own, .. } | TypeExpr::Tuple { mark: Mode::Own, .. } | TypeExpr::Array { mark: Mode::Own, .. }) {
         value = (Expr::Own(Box::new(value)), at(0, 3));
     }
-    let report = Expr::MethodCall { recv: Box::new(value), method: ("report".to_string(), at(1, 2)), args: Vec::new(), targs: Vec::new(), path: false };
+    let report = Expr::MethodCall { recv: Box::new(value), method: ("report".to_string(), at(1, 2)), args: Vec::new(), targs: Vec::new(), path: false, of: None };
     let mut exit = main.clone();
     exit.name = (MAIN_EXIT.to_string(), at(2, 3));
     exit.ret = (TypeExpr::Named { name: "i32".to_string(), mark: Mode::Read, legacy: None }, at(2, 4));
@@ -1406,6 +1438,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         local_const_ints: HashMap::new(),
         counts: HashMap::new(),
         unsafe_depth: 0,
+        asks_sizes: program.asks_sizes,
         asm_out: false,
         asm_out_ty: None,
         ptr_slices: HashSet::new(),
@@ -1442,12 +1475,15 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         bound_assoc: HashMap::new(),
         impl_assoc: Vec::new(),
         impl_trait_args: Vec::new(),
+        impl_args_at: HashMap::new(),
+        chosen_trait: program.consts.chosen.clone(),
             impl_extras: Vec::new(),
         method_impl: HashMap::new(),
         tuple_impls: Vec::new(),
         tuple_owners: Vec::new(),
         blanket_methods: HashMap::new(),
         generic_args: HashMap::new(),
+        global_args: HashMap::new(),
         pack_types: HashMap::new(),
             call_types: HashMap::new(),
             variant_types: HashMap::new(),
@@ -1470,6 +1506,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         derefs: HashMap::new(),
         op_uses: HashMap::new(),
         same_names: program.same_names.clone(),
+        const_rets: program.consts.rets.clone(),
         static_params: generics::static_params(program),
         impl_traits: program.impls.iter().map(|i| i.trait_name.as_ref().map(|t| t.0.clone())).collect(),
         kept_consts: Default::default(),
@@ -1593,7 +1630,10 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             .collect();
         return Ok(Info {
             const_calls: c.const_calls,
+            no_values: HashMap::new(),
+            values: HashMap::new(),
             generic_args: c.generic_args,
+            global_args: c.global_args,
             pack_types: c.pack_types,
             call_types: c.call_types,
             variant_types: c.variant_types,
@@ -1603,14 +1643,22 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             value_results: c.value_results,
             ref_rets: c.ref_rets,
             amp_uses: c.amp_uses,
-            default_methods: c.default_methods,
+            default_methods: c.default_methods.clone(),
             variant_params: variant_params(program),
             iter_calls: c.iter_calls,
             slice_methods: c.slice_methods,
             slice_owners: c.slice_owners,
             tuple_owners: c.tuple_owners.iter().map(|(o, t, ps)| (o.clone(), crate::types::Shape::of(*t, ps))).collect(),
             recv_params: c.recv_params,
-            blanket_methods: c.blanket_methods.into_iter().map(|(k, (_, o))| (k, o)).collect(),
+            // (with the default bodies the blanket impls did not write)
+            blanket_methods: c
+                .default_methods
+                .iter()
+                .filter_map(|(m, _)| crate::ast::split_method(m))
+                .filter(|(o, _)| program.impls.iter().any(|i| i.target.0 == *o && i.generics.iter().any(|g| g.name.0 == *o)))
+                .map(|(o, m)| (m.to_string(), o.to_string()))
+                .chain(c.blanket_methods.into_iter().map(|(k, (_, o))| (k, o)))
+                .collect(),
             type_params: c.generic_structs.iter().map(|(n, g)| (n.clone(), g.params.iter().map(|p| p.0.clone()).collect())).chain(c.generic_enums.iter().map(|(n, g)| (n.clone(), g.params.iter().map(|p| p.0.clone()).collect()))).collect(),
             rt_enums: c.rt_enums,
             rt_sizes: c.rt_sizes,
@@ -3135,6 +3183,8 @@ impl Checker {
                 if t.is_copy() {
                     match mark {
                         Mode::Read => {}
+                        // (the function of a constant is written `own T` for every type)
+                        Mode::Own if self.const_rets.contains(&(span.start, span.end)) => {}
                         Mode::Own => {
                             self.err(span, format!("`own` is not needed: `{}` is always returned as a copy", t.base))
                                 .help("remove `own`");
@@ -5053,6 +5103,28 @@ impl Checker {
         r
     }
 
+    /// `ICON[0]` with `const u8[] ICON = ...;`: the place is not in the `const` itself but in
+    /// what it borrows. That is stored once in the program, so it has an address.
+    fn behind_const(&self, id: usize, place: &Place) -> bool {
+        let mut t = self.vars[id].ty.base;
+        for seg in &place.path {
+            t = match (t, seg) {
+                (Type::Slice(_), _) => return true,
+                (t, _) if t.amp().is_some() => return true,
+                (Type::Struct(s), Seg::Field(f)) => match self.field_ty(s, &f.0) {
+                    Some(f) => f.base,
+                    None => return false,
+                },
+                (Type::Array(_), Seg::Index(..)) => match t.elem() {
+                    Some(e) => e,
+                    None => return false,
+                },
+                _ => return false,
+            };
+        }
+        false
+    }
+
     /// Resolves a place like `p.x` or `r.pos.y`, reporting errors.
     fn resolve_place(&mut self, place: &Place) -> Option<PlaceInfo> {
         let (name, span) = &place.root;
@@ -6399,7 +6471,7 @@ impl Checker {
             return unknown();
         };
         if let Some(id) = self.lookup(&place.root.0) {
-            if self.vars[id].global == Some(GlobalKind::Const) {
+            if self.vars[id].global == Some(GlobalKind::Const) && !self.behind_const(id, &place) {
                 self.err(span, format!("`{}` is a `const`, so it has no address", place.root.0))
                     .help("a `const` is put in at every use; declare a `static` to store the value once and take its address");
                 return unknown();
@@ -7552,7 +7624,7 @@ impl Checker {
         for t in &program.traits {
             for m in &t.methods {
                 let own: Vec<String> = t.lts.iter().map(|l| l.0.clone()).collect();
-                if let Some(tie) = self.tie_of(&m.func, &own, &Self::names_of_trait(t)) {
+                if let Some(tie) = self.tie_of(&m.func, &own, &self.names_of_trait(t)) {
                     self.ties.insert(format!("{}::{}", t.name.0, m.func.name.0), tie);
                 }
             }
@@ -7609,9 +7681,11 @@ impl Checker {
         f.params.iter().enumerate().filter(|(_, p)| of(&p.ty.0).iter().any(|n| ret.contains(n))).fold(this, |m, (i, _)| m | 1u64 << (i + 1).min(31))
     }
 
-    /// The names in the signatures of a trait that belong to the type that has it.
-    fn names_of_trait(t: &TraitDecl) -> Vec<String> {
-        std::iter::once("Self".to_string()).chain(t.assoc.iter().map(|a| a.0.clone())).chain(t.generics.iter().map(|g| g.name.0.clone())).collect()
+    /// The names in the signatures of a trait that belong to the type that has it (the
+    /// associated types also from the supertraits).
+    fn names_of_trait(&self, t: &TraitDecl) -> Vec<String> {
+        let inherited = self.with_supers(&t.name.0).into_iter().filter_map(|s| self.traits.get(&s)).flat_map(|s| s.assoc.clone());
+        std::iter::once("Self".to_string()).chain(inherited).chain(t.generics.iter().map(|g| g.name.0.clone())).collect()
     }
 
     /// The traits whose values may hold borrows: their methods tie a result of a type of
@@ -7698,7 +7772,7 @@ impl Checker {
         };
         let holds = sig.params.iter().enumerate().filter(|(_, p)| of_trait(p.base)).fold(1, |m, (i, _)| m | 1u64 << (i + 1).min(31));
         let decl = program.traits.iter().find(|t| t.name.0 == tr);
-        let shared = decl.and_then(|t| Some(Self::shared(&t.methods.iter().find(|m| m.func.name.0 == method)?.func, &Self::names_of_trait(t))));
+        let shared = decl.and_then(|t| Some(Self::shared(&t.methods.iter().find(|m| m.func.name.0 == method)?.func, &self.names_of_trait(t))));
         let holds = holds | shared.unwrap_or(0);
         Some(TraitRet { name, tie, holds })
     }
@@ -9614,9 +9688,12 @@ impl Checker {
         let wants_ref = std::mem::take(&mut self.mut_wants_ref);
         let (t, o) = match &e.0 {
             Expr::Call(callee, args) => self.call(callee, args, &e.1),
-            Expr::MethodCall { recv, method, targs, args, path } => {
+            Expr::MethodCall { recv, method, targs, args, path, of } => {
                 let expected = self.call_expected.take();
-                let out = self.method_call(recv, method, targs, args, *path, &e.1, expected);
+                let out = match of {
+                    Some(of) => self.trait_method_call(of, recv, method, targs, args, &e.1, expected),
+                    None => self.method_call(recv, method, targs, args, *path, &e.1, expected),
+                };
                 // (after another error the call has no type)
                 if let (Some(a), false) = (targs.first(), out.0.is_unknown() || self.targs_used.contains(&(method.1.start, method.1.end))) {
                     self.no_targs(&a.1, &format!("method `{}`", crate::ast::base_method_name(&method.0)), &method.0);
@@ -9667,6 +9744,9 @@ impl Checker {
         match marker {
             None => {
                 if optional {
+                } else if gives_new && is_const_call(&e.0) {
+                    // `x := T::ORIGIN;`: like every `const`, it is a new value without `own`.
+                    self.op_uses.insert((e.1.start, e.1.end), op_traits::OpUse::OwnConst);
                 } else if gives_new {
                     self.err(&e.1, format!("`{text}` gives a new value, so the call must be marked `own`"))
                         .label("a new value is kept here")
@@ -10411,13 +10491,20 @@ impl Checker {
                 .help(format!("write `{}::{}`", ty.0, name.0));
         }
         let Some(sid) = self.path_owner(&ty.0) else {
+            if self.traits.contains_key(&ty.0) {
+                let shown = ty.0.rsplit("::").next().unwrap_or(&ty.0).to_string();
+                self.err(&ty.1, format!("`{shown}` is a trait: it is not clear whose `{}` is meant", name.0))
+                    .help(format!("call a method on a value: `(value as {shown}).{0}(...)`, or a function on a type: `(MyType as {shown})::{0}(...)`", name.0));
+                return unknown();
+            }
             self.err(&ty.1, format!("cannot find struct `{}`", ty.0));
             return unknown();
         };
         self.check_method_vis(&ty.0, name);
         match self.methods.get(&(sid, name.0.clone())).map(|m| m.receiver) {
             None => {
-                self.err(&name.1, format!("`{}` has no function `{}`", ty.0, name.0));
+                let what = if self.in_callee { "function" } else { "constant or function" };
+                self.err(&name.1, format!("`{}` has no {what} `{}`", ty.0, name.0));
                 unknown()
             }
             Some(Some(_)) => {
@@ -10582,7 +10669,7 @@ impl Checker {
     /// same_names.rs): its name in the program, recorded for the rewriting.
     /// `None`: there is nothing to choose.
     fn pick_same(&mut self, t: Type, method: &Spanned<String>, through: bool) -> Option<Spanned<String>> {
-        if !self.same_names.contains_key(&method.0) {
+        if !self.same_names.contains_key(&method.0) || self.chosen_trait.contains_key(&(method.1.start, method.1.end)) {
             return None;
         }
         let mut cur = t;
@@ -10601,9 +10688,9 @@ impl Checker {
             let short = |t: &str| t.rsplit("::").next().unwrap_or(t).to_string();
             let traits: Vec<String> = found.iter().map(|(_, t)| format!("`{t}`")).collect();
             let help = if through {
-                format!("say which one is meant: `{}::{}(...)` with the value as the first argument", short(&found[0].1), method.0)
+                format!("say which one is meant: `(value as {}).{}(...)`", short(&found[0].1), method.0)
             } else {
-                format!("call it where only one of the traits is known: in a function with `where T : {}`", short(&found[0].1))
+                format!("say which one is meant: `({cur} as {})::{}(...)`", short(&found[0].1), method.0)
             };
             self.err(&method.1, format!("`{cur}` has a method `{}` from several traits: {}", method.0, traits.join(", ")))
                 .label("it is not clear which one is meant")
@@ -10618,82 +10705,106 @@ impl Checker {
         Some((first, method.1.clone()))
     }
 
-    /// `Pilot::fly(h)`: the method of the trait `Pilot`, whatever other methods of
-    /// that name the value has (like in Rust).
+    /// `(h as Pilot).fly()`: the method of the trait `Pilot`, whatever other methods of
+    /// that name the value has (Rust's `Pilot::fly(&h)`).
     #[allow(clippy::too_many_arguments)]
-    fn trait_method_call(&mut self, tr: &str, recv: &Spanned<Expr>, method: &Spanned<String>, targs: &[Spanned<TypeExpr>], args: &[Spanned<Expr>], span: &Span, expected: Option<Ty>) -> (Ty, Vec<Origin>) {
-        let name = self.same_names.get(&method.0).and_then(|l| l.iter().find(|(_, t)| t == tr)).map(|(n, _)| n.clone()).unwrap_or(method.0.clone());
-        let Some(sig) = self.traits.get(tr).and_then(|t| t.methods.iter().find(|(n, _)| *n == name)).map(|m| m.1.clone()) else {
-            self.err(&method.1, format!("trait `{tr}` has no method `{}`", method.0));
-            self.check_args_read(args);
-            return unknown();
+    fn trait_method_call(&mut self, of: &Chosen, recv: &Spanned<Expr>, method: &Spanned<String>, targs: &[Spanned<TypeExpr>], args: &[Spanned<Expr>], span: &Span, expected: Option<Ty>) -> (Ty, Vec<Origin>) {
+        let tr = of.name.0.clone();
+        let shown = tr.rsplit("::").next().unwrap_or(&tr).to_string();
+        let name = crate::same_names::plain(&method.0);
+        let fail = |c: &mut Self| {
+            c.check_args_read(args);
+            unknown()
         };
-        let shown = match &recv.0 {
-            Expr::Var(n) => n.rsplit("::").next().unwrap_or(n).to_string(),
-            _ => tr.to_string(),
-        };
-        let Some(mode) = sig.receiver else {
-            self.err(span, format!("`{shown}::{}` does not take `this`, so it is not clear for which type it is called", method.0))
-                .help(format!("call it through the type: `MyType::{0}(...)`, or `T::{0}(...)` in a function with `where T : {shown}`", method.0));
-            self.check_args_read(args);
-            return unknown();
-        };
-        let Some((this, rest)) = args.split_first() else {
-            self.err(span, format!("`{shown}::{}` needs the value as its first argument", method.0))
-                .help(format!("write `{shown}::{}(value)`", method.0));
-            return unknown();
-        };
-        let value = strip_marker(this);
-        let mut t = self.peek_type(&value).base;
-        let given = t;
-        while let Some(inner) = Self::ref_depth(t).and_then(|_| t.amp()) {
-            t = inner.0;
+        if !self.traits.contains_key(&tr) || self.find_gscope(&tr).is_some() {
+            self.err(&of.name.1, format!("`{shown}` is not a trait"))
+                .label("behind `as` stands the name of a trait")
+                .help("`(value as Trait).method()` says which trait the method is from".to_string());
+            return fail(self);
         }
+        let Some(sig) = self.traits[&tr].methods.iter().find(|(n, _)| *n == crate::ast::base_method_name(&method.0)).map(|m| m.1.clone()) else {
+            self.err(&method.1, format!("trait `{shown}` has no method `{name}`"));
+            return fail(self);
+        };
+        if sig.receiver.is_none() {
+            self.err(&method.1, format!("`{name}` of the trait `{shown}` does not take `this`, so it is a function of the type"))
+                .help(format!("call it on the type: `(MyType as {shown})::{name}(...)`"));
+            return fail(self);
+        }
+        // The arguments of the trait; the declaration with them has a name of its own
+        // when they have defaults (see trait_defaults.rs).
+        let marked = format!("{tr}{}", crate::types::TRAIT_MARK);
+        let with_args = if self.traits.contains_key(&marked) { marked } else { tr.clone() };
+        let params = self.traits[&with_args].params.len();
+        let mut want: Vec<Type> = Vec::new();
+        if !of.args.is_empty() {
+            if of.args.len() != params {
+                self.err(&of.name.1, match params {
+                    0 => format!("trait `{shown}` takes no type arguments"),
+                    n => format!("trait `{shown}` has {n} type argument(s), but {} were given", of.args.len()),
+                });
+                return fail(self);
+            }
+            for a in &of.args {
+                let Some(t) = self.resolve_type(a, false, false) else { return fail(self) };
+                want.push(t.base);
+            }
+        }
+        if let Expr::Var(n) = &recv.0 {
+            if self.lookup(n).is_none() && (self.find_gscope(n).is_some() || Type::from_name(n).is_some() || self.struct_ids.contains_key(n) || self.enum_ids.contains_key(n)) {
+                self.err(&recv.1, format!("`{n}` is a type, but `.` needs a value"))
+                    .help(format!("a method is called on a value: `(value as {shown}).{name}(...)`; a function of the type is `({n} as {shown})::...`"));
+                return fail(self);
+            }
+        }
+        let mut t = self.peek_type(&strip_marker(recv)).base;
+        if t == Type::Unknown {
+            // (the error is in the value itself)
+            self.check_expr(recv, None, Ctx::Read);
+            self.take_origins();
+            return fail(self);
+        }
+        let given = t;
+        let has = |c: &mut Self, t: Type| match want.is_empty() {
+            true => crate::types::implements(t, &tr) || crate::types::implements(t, &with_args),
+            false => c.trait_args_of(t, &with_args).iter().any(|h| c.fit_args(h, &want).is_some()),
+        };
         for _ in 0..deref_check::MAX_DEREFS {
-            if t == Type::Unknown || crate::types::implements(t, tr) {
+            if has(self, t) {
                 break;
             }
-            t = match self.method_step(t) {
+            let inner = match Self::ref_depth(t).and_then(|_| t.amp()) {
+                Some(i) => Some(i.0),
+                None => self.method_step(t),
+            };
+            t = match inner {
                 Some(n) => n,
                 None => break,
             };
         }
-        if t != Type::Unknown && !crate::types::implements(t, tr) {
-            self.err(&this.1, format!("`{given}` does not have the trait `{tr}`"))
-                .help(format!("add `impl {shown} for ... {{ ... }}`"));
-            self.check_args_read(args);
-            return unknown();
+        if !has(self, t) {
+            let full = if want.is_empty() { shown.clone() } else { format!("{shown}<{}>", want.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")) };
+            let e = self.err(&recv.1, format!("`{given}` does not have the trait `{full}`"));
+            match given {
+                Type::Param(p) => e.help(format!("ask for it: `where {} : {full}`", crate::types::param_name(p))),
+                _ => e.help(format!("add `impl {full} for {given} {{ ... }}`")),
+            };
+            return fail(self);
         }
-        // The value is marked like any other argument.
-        let marker = match &this.0 {
-            Expr::MutRef(_) | Expr::MutOf(_) => Mode::Mut,
-            Expr::Own(_) => Mode::Own,
-            _ => Mode::Read,
-        };
-        let text = expr_text(&value.0).unwrap_or_else(|| "value".to_string());
-        let free = mode == Mode::Own && marker == Mode::Read && (t.is_copy() || self.is_new_value(&value));
-        if marker != mode && !free {
-            let want = match mode {
-                Mode::Mut => format!("mut {text}"),
-                Mode::Own => format!("own {text}"),
-                Mode::Read => text,
-            };
-            let takes = match mode {
-                Mode::Mut => "mut this",
-                Mode::Own => "own this",
-                Mode::Read => "this",
-            };
-            self.err(&this.1, format!("`{shown}::{}` takes `{takes}`", method.0)).help(format!("write `{want}`"));
+        let mut chosen = method.0.clone();
+        // (a program that was already lowered has the name of the chosen impl)
+        if let (false, false, true) = (want.is_empty(), matches!(t, Type::Param(_)), self.op_sugar) {
+            if let Some(v) = self.variant_of(t, &with_args, &method.0, &want) {
+                chosen = v;
+            }
         }
-        let result = self.method_call(&value, &(name.clone(), method.1.clone()), targs, rest, false, span, expected);
-        if self.op_sugar {
-            // (the call may have chosen one impl of a generic trait: `convert[f64]`)
-            let at = (method.1.start, method.1.end);
-            let name = match self.op_uses.remove(&at) {
-                Some(OpUse::Rename(n)) => n,
-                _ => name,
-            };
-            self.op_uses.insert(at, OpUse::OfTrait(name));
+        let at = (method.1.start, method.1.end);
+        let bound = if want.is_empty() && crate::types::implements(t, &tr) { tr } else { with_args };
+        self.chosen_trait.insert(at, bound);
+        let result = self.method_call(recv, &(chosen.clone(), method.1.clone()), targs, args, false, span, expected);
+        // (the call may have chosen one impl of a generic trait itself: `convert[f64]`)
+        if self.op_sugar && chosen != method.0 {
+            self.op_uses.entry(at).or_insert(OpUse::Rename(chosen));
         }
         result
     }
@@ -10713,7 +10824,20 @@ impl Checker {
             if let Expr::Var(tn) = &recv.0 {
                 if self.lookup(tn).is_none() {
                     if self.traits.contains_key(tn) && self.find_gscope(tn).is_none() {
-                        return self.trait_method_call(tn, recv, method, targs, args, span, expected);
+                        // `Pilot::fly(h)` of Rust: one way to choose a trait is enough.
+                        let shown = tn.rsplit("::").next().unwrap_or(tn).to_string();
+                        let takes = self.traits[tn].methods.iter().find(|(n, _)| crate::same_names::plain(n) == method.0).map(|m| m.1.receiver.is_some());
+                        let e = self.err(span, format!("a trait is chosen with `as`, not with `{shown}::`"));
+                        match (takes, args.split_first()) {
+                            (Some(false), _) => e.help(format!("write the type: `(MyType as {shown})::{}(...)`", method.0)),
+                            (_, Some((this, rest))) => {
+                                let value = expr_text(&strip_marker(this).0).unwrap_or_else(|| "value".to_string());
+                                e.help(format!("write `({value} as {shown}).{}({})`", method.0, if rest.is_empty() { "" } else { "..." }))
+                            }
+                            _ => e.help(format!("write `(value as {shown}).{}(...)`", method.0)),
+                        };
+                        self.check_args_read(args);
+                        return unknown();
                     }
                     let t = match Type::from_name(tn) {
                         Some(t) => Some(t),
@@ -10886,6 +11010,10 @@ impl Checker {
                             return self.enum_builtin_static(&src, t, method, args, span, is_param);
                         }
                     }
+                }
+                if let (true, Some(GScope::Type(Type::Param(p)))) = (crate::assoc_consts::is_const_name(&method.0), self.find_gscope(tn)) {
+                    self.param_method_missing(p as usize, method);
+                    return unknown();
                 }
                 if path {
                     self.err(&recv.1, format!("`{tn}` is not a type"))
@@ -11065,7 +11193,10 @@ impl Checker {
         let found = match (sid, b) {
             (Some(t), _) => self.type_method(t, method, span),
             (None, Type::Param(p)) => {
-                self.bound_choice = self.pick_bound(p, &method.0, args);
+                self.bound_choice = match self.chosen_trait.get(&(method.1.start, method.1.end)) {
+                    Some(tr) => Some(tr.clone()),
+                    None => self.pick_bound(p, &method.0, args),
+                };
                 let mut s = self.param_method(p, &method.0, span);
                 if self.may_be_tuple(p) {
                     self.recv_params.insert((method.1.start, method.1.end), crate::types::param_name(p));
@@ -11079,6 +11210,11 @@ impl Checker {
                             self.op_uses.insert((method.1.start, method.1.end), op_traits::OpUse::Rename(only.clone()));
                         }
                     }
+                }
+                // `this.read(...)` of `own Result<usize, Self::Error> fn read(mut this, ...)`: the
+                // result may keep what `this` holds, but it does not borrow `this` itself.
+                if s.as_ref().is_some_and(|s| !s.ret.is_ref() && !shows_borrow(s.ret.base) && carries_borrow(s.ret.base)) {
+                    self.content_results.insert((span.start, span.end));
                 }
                 if let Some(h) = self.variant_hints.get(&(span.start, span.end)).cloned() {
                     self.variant_hints.insert((method.1.start, method.1.end), h);
@@ -11152,7 +11288,12 @@ impl Checker {
         };
         // A variadic method (`out.format("{0}", x)`): the values after the fixed
         // parameters go to its pack, like in a call of a variadic function.
-        let mkey = sid.map(|t| format!("{}::{}", self.method_owner(t, &method.0), method.0));
+        let mkey = match (sid, b) {
+            (Some(t), _) => Some(format!("{}::{}", self.method_owner(t, &method.0), method.0)),
+            // In generic code: the method of the trait (`out.format(...)` with `where W : fmt::Write`).
+            (None, Type::Param(p)) => self.param_trait(p, &method.0).map(|tr| format!("{tr}::{}", method.0)),
+            _ => None,
+        };
         let mut packed: Option<Vec<Spanned<Expr>>> = None;
         if let (Some(gp), Some(pi)) = (&own_gp, mkey.as_ref().and_then(|k| self.fn_packs.get(k).copied())) {
             let key = mkey.clone().unwrap_or_default();
@@ -11165,7 +11306,9 @@ impl Checker {
                 }
             }
             self.check_const_args(&key, args);
-            self.const_calls.push(ConstCall { caller: self.cur_fn.clone(), callee: key.clone(), args: args.to_vec(), span: span.clone() });
+            // (the calls in a default body are noted under the name of the trait's method)
+            let callee = self.default_methods.iter().find(|(m, _)| *m == key).map_or_else(|| key.clone(), |(_, d)| d.clone());
+            self.const_calls.push(ConstCall { caller: self.cur_fn.clone(), callee, args: args.to_vec(), span: span.clone() });
             let scope = sid.and_then(|t| self.method_key(t, &method.0)).and_then(|k| self.method_generics.get(&(k, method.0.clone()))).map(|g| g.1.clone()).unwrap_or_default();
             let g = GenericFn { params: gp.clone(), scope, sig: sig.params.clone(), ret: sig.ret };
             self.targs_used.insert((method.1.start, method.1.end));
@@ -12013,7 +12156,7 @@ impl Checker {
                 // The type parameters of the method itself.
                 self.generic_scope.push(Self::params_scope(own.get(&m.func.name.0).map(|g| &g[..]).unwrap_or_default()));
                 self.ret_trait = self.trait_rets.get(&format!("{}::{}", t.name.0, m.func.name.0)).cloned();
-                self.this_names = Self::names_of_trait(t);
+                self.this_names = self.names_of_trait(t);
                 self.run_body(&m.func, this, sig.params.clone(), sig.ret);
                 self.generic_scope.pop();
             }
@@ -12205,6 +12348,15 @@ impl Checker {
                     self.check_args_read(args);
                     return unknown();
                 };
+                // `(X as Trait)::f(...)`: the type arguments of `f` itself may come from the arguments.
+                if name.0.ends_with(OF_TRAIT) && targs.len() < g.params.len() && !self.fn_packs.contains_key(&name.0) {
+                    let Some(gargs) = self.resolve_targs(&g.params[..targs.len()], targs, span, &format!("`{}`", name.0), false) else {
+                        self.check_args_read(args);
+                        return unknown();
+                    };
+                    self.given_env = Some(Self::env_of(&g.params[..targs.len()], &gargs));
+                    return self.generic_call(&g, None, args, span, expected, format!("`{}`", name.0), name.0.clone());
+                }
                 return self.generic_call(&g, Some(targs), args, span, expected, format!("`{}`", name.0), name.0.clone());
             }
             Expr::Path { ty, targs, name, fn_targs } if self.generic_structs.contains_key(&ty.0) => {
@@ -13245,7 +13397,8 @@ impl Checker {
     fn const_call(&mut self, key: Option<&str>, span: &Span, what: &str) {
         let Some(ctx) = self.const_ctx else { return };
         match key {
-            Some(k) if self.effects.contains_key(k) && !self.const_fns.contains(k) => {
+            // (the value of a constant is checked where it is declared)
+            Some(k) if self.effects.contains_key(k) && !self.const_fns.contains(k) && !crate::assoc_consts::is_const_name(k) => {
                 let short = k.rsplit("::").next().unwrap_or(k);
                 self.err(span, format!("{what} is not a `const fn`, so it cannot be called in {ctx}"))
                     .label("called here")
@@ -13353,7 +13506,15 @@ impl Checker {
             if ty.is_unknown() {
                 self.check_expr(value, None, Ctx::Read);
             } else {
+                // The value of a constant of a type may stand in several globals
+                // (`Square::BYTES`, `Circle::BYTES`): each has its own type arguments.
+                let made = program.consts.made.contains(&g.name.0);
+                let outer = if made { std::mem::take(&mut self.generic_args) } else { HashMap::new() };
                 self.check_const_expr(value, ty.base);
+                if made {
+                    let own = std::mem::replace(&mut self.generic_args, outer);
+                    self.global_args.insert(g.name.0.clone(), own);
+                }
             }
             self.const_ctx = None;
             self.take_origins();
@@ -13620,6 +13781,7 @@ impl Checker {
                     targs: Vec::new(),
                     args: Vec::new(),
                     path: false,
+                    of: None,
                 });
                 call_ok(self, eff, format!("`{}`", method.0), deps, problem);
             }

@@ -5,6 +5,8 @@
 //
 // A placeholder is `{index[,width][:format]}`: `{0}`, `{1,8}`, `{0,-8}`,
 // `{0:F2}`, `{1,10:N0}`; `{{` and `}}` are the characters `{` and `}`.
+//
+// The trait `Write` gives `format` to anything that can send a text (`use std::fmt;`).
 
 /// One placeholder of a format text.
 pub copy struct Hole {
@@ -150,9 +152,25 @@ pub void fn writeFormat<Args...>(mut Writer out, string fmt, Args... args) where
                     i += 2;
                 } else {
                     h := parseHole(fmt, i);
-                    start := writerLen(mut out);
-                    writeArg(mut out, h, args...);
-                    if (h.width != 0) { writerAlign(mut out, start, h.width); }
+                    if (h.width == 0) {
+                        writeArg(mut out, h, args...);
+                    } else if (writerKeeps()) {
+                        start := writerLen(mut out);
+                        writeArg(mut out, h, args...);
+                        writerAlign(mut out, start, h.width);
+                    } else {
+                        // What was sent cannot be moved: measure first, then send.
+                        mut counter := own Counter { chars = 0 };
+                        {
+                            mut m := own writerTo(countPiece, (*mut void)&raw mut counter);
+                            writeArg(mut m, h, args...);
+                        }
+                        wide := (usize)(h.width < 0 ? -h.width : h.width);
+                        pad := wide > counter.chars ? wide - counter.chars : 0;
+                        if (h.width > 0) { writeSpaces(mut out, pad); }
+                        writeArg(mut out, h, args...);
+                        if (h.width < 0) { writeSpaces(mut out, pad); }
+                    }
                     i = h.end;
                 }
                 lit = i;
@@ -162,6 +180,26 @@ pub void fn writeFormat<Args...>(mut Writer out, string fmt, Args... args) where
         }
         if (lit < n) { out.write(textSlice(fmt, lit, n)); }
     }
+}
+
+/// Counts the characters of a value that is sent piece by piece.
+struct Counter { usize chars; }
+
+void fn countPiece(*mut void data, string text) {
+    unsafe {
+        n := textLen(text);
+        mut usize i = 0;
+        while (i < n) {
+            // (the other bytes of a character are 10xxxxxx)
+            if ((textByte(text, i) & 0xC0) != 0x80) { (*(*mut Counter)data).chars += 1; }
+            i++;
+        }
+    }
+}
+
+void fn writeSpaces(mut Writer out, usize count) {
+    mut usize k = 0;
+    while (k < count) { out.write(" "); k++; }
 }
 
 /// Writes value number `h.index` in its format.
@@ -189,7 +227,69 @@ impl WriteFormat for Writer {
     }
 }
 
+/// What can go wrong when text is written: only that it could not be written
+/// (like Rust's `fmt::Error`). Who wants to say more keeps it in its own type.
+pub copy struct Error { }
+
+impl Printable for Error {
+    void fn write(this, mut Writer out) { out.write("an error occurred when formatting a value"); }
+}
+
+/// Where text can be written: a serial line, a display, a buffer (like Rust's
+/// `core::fmt::Write`). Whoever says how a piece of text is sent gets `format`:
+///
+///     impl fmt::Write for Display {
+///         Result<void, fmt::Error> fn writeText(mut this, string text) { ... }
+///     }
+///     display.format("{0} C", temperature).unwrap();
+pub trait Write {
+    /// Sends a piece of text.
+    Result<void, Error> fn writeText(mut this, string text);
+
+    /// Sends the text with the values in its placeholders (like Rust's `write!`), in one
+    /// or more pieces. It needs no heap in a `#![noStd]` program. The text is checked
+    /// when compiling. After the first error nothing more is sent.
+    Result<void, Error> fn format<Args...>(mut this, const string fmt, Args... args) where Args : Printable {
+        const { checkFormat(fmt, args.len); }
+        return sendFormat(mut this, fmt, args...);
+    }
+}
+
+/// Where the pieces of one `format` go.
+struct Sink<W> {
+    *mut W to;
+    bool failed;
+}
+
+Result<void, Error> fn sendFormat<W, Args...>(mut W to, string fmt, Args... args) where W : Write where Args : Printable {
+    unsafe {
+        mut sink := own Sink<W> { to = &raw mut to, failed = false };
+        void fn(*mut void, string) send = void fn(*mut void data, string text) => {
+            unsafe {
+                s := (*mut Sink<W>)data;
+                if (!(*s).failed) {
+                    (*s).failed = (*(*s).to).writeText(text).isErr();
+                }
+            }
+        };
+        mut out := own writerTo(send, (*mut void)&raw mut sink);
+        writeFormat(mut out, fmt, args...);
+        if (writerKeeps() && writerLen(mut out) > 0) { return to.writeText(writerText(out)); }
+        if (sink.failed) { return Err(Error { }); }
+        return Ok();
+    }
+}
+
 // What the compiler provides (only inside `unsafe { }`).
+
+/// A new `Writer` for `send(data, text)`. In a `#![noStd]` program (no heap) every
+/// piece of text is sent at once. Elsewhere (`writerKeeps()`) it is a buffer like
+/// `writerNew()`: who made it sends its `writerText` at the end.
+pub unsafe extern own Writer fn writerTo(void fn(*mut void, string) send, *mut void data);
+/// Whether a `Writer` keeps what is written (all but in a `#![noStd]` program).
+pub unsafe extern bool fn writerKeeps();
+/// What the `Writer` keeps.
+pub unsafe extern string fn writerText(Writer out);
 
 /// A new empty `Writer` (its text is on the heap, or in a buffer without it).
 pub unsafe extern own Writer fn writerNew();

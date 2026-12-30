@@ -4,7 +4,7 @@
 // Registers from the ESP32 Technical Reference Manual (Rust PAC `esp32` 0.39).
 // The bootloader runs the CPU at 80 MHz.
 
-use hal::{OutputPin, InputPin, Write, Clock, DelayNs};
+use hal::{OutputPin, InputPin, ErrorType, Read, ReadReady, Write, Terminal, Clock, DelayNs};
 use espidf;
 
 const u32 LED_PIN = 2;
@@ -37,6 +37,12 @@ const u32 MCU_SEL_GPIO = 2;                   // IO_MUX function "GPIO"
 const *mut u32 UART0_FIFO = (*mut u32)0x60000000;
 const *mut u32 UART0_STATUS = (*mut u32)0x3FF4001C;       // bits 16-23: bytes waiting, 24-27: 0 = idle
 const u32 UART_FIFO_SIZE = 128;
+// Received bytes are read at the FIFO's other address, also like ESP-IDF does.
+const *mut u32 UART0_FIFO_IN = (*mut u32)0x3FF40000;
+const *mut u32 UART0_INT_RAW = (*mut u32)0x3FF40004;
+const *mut u32 UART0_INT_CLR = (*mut u32)0x3FF40010;
+const *mut u32 UART0_MEM_RX_STATUS = (*mut u32)0x3FF40060; // bits 2-12: read position, 13-23: write position
+const u32 UART_RX_OVERFLOW = 1 << 4;
 
 // Timer 0 of TIMG0: 64 bits, runs from the 80 MHz APB clock
 const *mut u32 TIMG0_T0_CONFIG = (*mut u32)0x3FF5F000;
@@ -81,11 +87,55 @@ impl InputPin for Button {
     }
 }
 
-/// Text to the computer over the USB cable (`espflash monitor` shows it).
+/// Text to and from the computer over the USB cable (`espflash monitor` shows
+/// it and sends the pressed keys). The chip keeps 128 received bytes; when more
+/// come before the program reads them, all of them are lost.
 pub struct Serial { }
 
-impl Write for Serial {
+impl ErrorType for Serial {
     type Error = Infallible;
+}
+
+/// Whether a received byte waits. The count in UART0_STATUS alone is not
+/// reliable on this chip (ESP-IDF compares the positions too).
+bool fn uartHasByte() {
+    unsafe {
+        u32 rx = UART0_MEM_RX_STATUS.readVolatile();
+        return (rx >> 2 & 0x7FF) != (rx >> 13 & 0x7FF) || (UART0_STATUS.readVolatile() & 0xFF) != 0;
+    }
+}
+
+/// After an overflow the received bytes are mixed up: throws them away.
+void fn dropOverflow() {
+    unsafe {
+        if ((UART0_INT_RAW.readVolatile() & UART_RX_OVERFLOW) == 0) { return; }
+        while (uartHasByte()) { UART0_FIFO_IN.readVolatile(); }
+        UART0_INT_CLR.writeVolatile(UART_RX_OVERFLOW);
+    }
+}
+
+impl Read for Serial {
+    Result<usize, Infallible> fn read(mut this, mut u8[] buf) {
+        if (buf.len == 0) { return Ok(0); }
+        dropOverflow();
+        while (!uartHasByte()) { }
+        mut usize count = 0;
+        while (count < buf.len && uartHasByte()) {
+            unsafe { buf[count] = (u8)(UART0_FIFO_IN.readVolatile() & 0xFF); }
+            count++;
+        }
+        return Ok(count);
+    }
+}
+
+impl ReadReady for Serial {
+    Result<bool, Infallible> fn readReady(mut this) {
+        dropOverflow();
+        return Ok(uartHasByte());
+    }
+}
+
+impl Write for Serial {
     Result<usize, Infallible> fn write(mut this, u8[] buf) {
         if (buf.len == 0) { return Ok(0); }
         unsafe {
@@ -100,6 +150,8 @@ impl Write for Serial {
         return Ok();
     }
 }
+
+impl Terminal for Serial { }
 
 /// The time since `init`, from a hardware timer.
 pub struct Timer { }

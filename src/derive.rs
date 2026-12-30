@@ -243,6 +243,8 @@ impl Loader<'_> {
             let after_type = match out.last() {
                 Some((Token::Ident(_) | Token::RBracket, _)) => true,
                 Some((Token::Gt, _)) => !self.after_impl_params(&out),
+                // `(Human as Pilot)::make()`
+                Some((Token::RParen, _)) => ends_with_as(&out),
                 _ => false,
             };
             if t[k].0 != Token::ColonColon || after_type || !matches!(t.get(k + 1), Some((Token::Ident(_), _))) {
@@ -817,6 +819,7 @@ impl Loader<'_> {
         use std::sync::atomic::Ordering::Relaxed;
         let flags = [&NO_STD, &NO_MAIN, &NO_HEAP, &HEAP_SIZES];
         let saved: Vec<bool> = flags.iter().map(|f| f.swap(false, Relaxed)).collect();
+        let triple = crate::cfg::TRIPLE.lock().ok().and_then(|mut t| t.take());
         let entry = self.root.join("derive.fl#");
         let mut active = self.active.clone();
         active.extend(targets.iter().map(|t| t.0.clone()));
@@ -838,6 +841,9 @@ impl Loader<'_> {
         };
         for (f, v) in flags.iter().zip(saved) {
             f.store(v, Relaxed);
+        }
+        if let Ok(mut t) = crate::cfg::TRIPLE.lock() {
+            *t = triple;
         }
         let (diags, job) = match done {
             Ok(codes) => return Ok(codes),
@@ -990,4 +996,22 @@ impl Origin {
     pub fn offset(&self, at: usize) -> usize {
         self.place(&(at..at + 1)).0.start
     }
+}
+
+/// Whether the last `)` closes `(Type as Trait)`.
+fn ends_with_as(t: &[(Token, Span)]) -> bool {
+    let mut depth = 0i32;
+    for (tok, _) in t.iter().rev() {
+        match tok {
+            Token::RParen => depth += 1,
+            Token::LParen => depth -= 1,
+            Token::As if depth == 1 => return true,
+            Token::Semi | Token::LBrace | Token::RBrace => return false,
+            _ => {}
+        }
+        if depth == 0 {
+            return false;
+        }
+    }
+    false
 }

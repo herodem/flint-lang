@@ -3,7 +3,7 @@
 //! ```text
 //! impl Pilot  for Human { void fn fly(this) { ... } }
 //! impl Wizard for Human { void fn fly(this) { ... } }
-//! Pilot::fly(h);      // `h.fly()` alone is not clear
+//! (h as Pilot).fly();      // `h.fly()` alone is not clear
 //! ```
 //!
 //! The rest of the compiler finds a method by its type and its name. Where some
@@ -15,7 +15,7 @@
 //! The traits of `std::core` keep their names, because the language itself calls
 //! their methods (`foreach`, operators); the other method gets the new name.
 
-use crate::ast::{base_method_name, Program};
+use crate::ast::{base_method_name, Expr, Program};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Stands before the name of the trait in the new name of a method.
@@ -47,6 +47,25 @@ pub fn plain(text: &str) -> String {
         }
     }
     out
+}
+
+struct Chosen<'a>(&'a SameNames, HashMap<(usize, usize), String>);
+
+impl crate::assoc_consts::Rewrite for Chosen<'_> {
+    fn expr(&mut self, e: &mut crate::ast::Spanned<Expr>) {
+        let (name, tr) = match &mut e.0 {
+            Expr::MethodCall { method, of: Some(of), .. } => (method, of.name.0.clone()),
+            Expr::MethodCall { method: name, path: true, .. } | Expr::Path { name, .. } | Expr::Variant { variant: name, .. } => match self.1.get(&(name.1.start, name.1.end)) {
+                Some(tr) => (name, tr.clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        let base = base_method_name(&name.0);
+        if let Some((n, _)) = self.0.get(base).and_then(|l| l.iter().find(|(_, t)| *t == plain_trait(&tr))) {
+            name.0 = format!("{n}{}", &name.0[base.len()..]);
+        }
+    }
 }
 
 /// Gives the methods that would meet in one type names of their own.
@@ -106,5 +125,7 @@ pub fn apply(p: &mut Program) -> SameNames {
         }
     }
     out.values_mut().for_each(|l| l.sort());
+    // `(h as Pilot).fly()` says which one it is.
+    crate::assoc_consts::walk_program(&mut Chosen(&out, p.consts.chosen.clone()), p);
     out
 }

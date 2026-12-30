@@ -36,8 +36,6 @@ pub enum OpUse {
     /// `v.scale(2.0)` where the type has several impls of a generic trait:
     /// the method of the chosen impl (`scale[f64]`).
     Rename(String),
-    /// `Pilot::fly(h)`: `h.fly()` with the method (by its name) of the trait `Pilot`.
-    OfTrait(String),
     /// `text[a..b]` on a type with `impl Index<Range>`: `text[Range { start = a, end = b + 1 }]`.
     RangeIndex,
     /// `$` inside `x[...]` of a type with an indexer: `x.len() - 1`.
@@ -60,6 +58,8 @@ pub enum OpUse {
     /// `5` of `&5`, `MAX` of `&MAX` (recorded under the value): the value is
     /// stored once for the whole program, in a hidden `static` of this type.
     Promote(Type),
+    /// `x := T::ORIGIN;`: `own` before the call of the function of the constant.
+    OwnConst,
 }
 
 /// `const`s declared inside functions that a kept value (`Promote`) uses, by the
@@ -177,7 +177,7 @@ pub fn iter_loop(var: &Spanned<String>, iter: &Spanned<Expr>, body: &Block, via_
     }
     if via_iter {
         value = (
-            Expr::MethodCall { recv: Box::new(value), method: ("iter".to_string(), at(11)), args: Vec::new(), targs: Vec::new(), path: false },
+            Expr::MethodCall { recv: Box::new(value), method: ("iter".to_string(), at(11)), args: Vec::new(), targs: Vec::new(), path: false, of: None },
             iter.1.start..e + 11,
         );
     }
@@ -187,7 +187,7 @@ pub fn iter_loop(var: &Spanned<String>, iter: &Spanned<Expr>, body: &Block, via_
         value = (Expr::Own(Box::new(value)), iter.1.start..e + 12);
     }
     let next = (
-        Expr::MethodCall { recv: Box::new((Expr::Var(name.clone()), at(4))), method: ("next".to_string(), at(5)), args: Vec::new(), targs: Vec::new(), path: false },
+        Expr::MethodCall { recv: Box::new((Expr::Var(name.clone()), at(4))), method: ("next".to_string(), at(5)), args: Vec::new(), targs: Vec::new(), path: false, of: None },
         at(3),
     );
     let arms = vec![
@@ -818,6 +818,7 @@ fn call(recv: Spanned<Expr>, method: &str, name_span: Span, args: Vec<Spanned<Ex
             targs: Vec::new(),
             args,
             path: false,
+            of: None,
         },
         span,
     )
@@ -1093,6 +1094,13 @@ impl Lower<'_> {
                 *e = as_slice(inner, mutable);
                 return;
             }
+            Some(OpUse::OwnConst) => {
+                self.sub(e);
+                let call = std::mem::replace(e, (Expr::Undefined, 0..0));
+                let span = call.1.start..call.1.end + 37;
+                *e = (Expr::Own(Box::new(call)), span);
+                return;
+            }
             Some(OpUse::ThisRef(mutable)) => {
                 let inner = std::mem::replace(e, (Expr::Undefined, 0..0));
                 *e = this_ref(inner, mutable);
@@ -1127,7 +1135,7 @@ impl Lower<'_> {
                     }
                     // `own` needs a span of its own: the call gets the operator's.
                     let at = if own { name.clone() } else { span.clone() };
-                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], targs: Vec::new(), path: false }, at);
+                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], targs: Vec::new(), path: false, of: None }, at);
                     *e = if own { (Expr::Own(Box::new(c)), span) } else { c };
                     return;
                 }
@@ -1141,7 +1149,7 @@ impl Lower<'_> {
                     let name = l.1.end..r.1.start;
                     // (`!` needs a span of its own, see `Binary`)
                     let at = if differ { name.clone() } else { span.clone() };
-                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], targs: Vec::new(), path: false }, at);
+                    let c = (Expr::MethodCall { recv: l, method: (m, name), args: vec![*r], targs: Vec::new(), path: false, of: None }, at);
                     *e = if differ { (Expr::Unary(UnOp::Not, Box::new(c)), span) } else { c };
                     return;
                 }
@@ -1154,7 +1162,7 @@ impl Lower<'_> {
                     let name = span.start..inner.1.start;
                     // `own` needs a span of its own: the call gets the operator's.
                     let at = if own { name.clone() } else { span.clone() };
-                    let c = (Expr::MethodCall { recv: inner, method: (m, name), args: Vec::new(), targs: Vec::new(), path: false }, at);
+                    let c = (Expr::MethodCall { recv: inner, method: (m, name), args: Vec::new(), targs: Vec::new(), path: false, of: None }, at);
                     *e = if own { (Expr::Own(Box::new(c)), span) } else { c };
                     return;
                 }
@@ -1227,7 +1235,7 @@ impl Lower<'_> {
                 let to_end = *inclusive && matches!(hi.0, Expr::Dollar);
                 if to_end {
                     let d = hi.1.clone();
-                    hi.0 = Expr::MethodCall { recv: Box::new((**base).clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), targs: Vec::new(), path: false };
+                    hi.0 = Expr::MethodCall { recv: Box::new((**base).clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), targs: Vec::new(), path: false, of: None };
                 }
                 let inclusive = *inclusive && !to_end;
                 put_len(lo, base);
@@ -1256,14 +1264,9 @@ impl Lower<'_> {
             }
             Expr::StructLit { fields, .. } => fields.iter_mut().for_each(|(_, v)| self.expr(v)),
             Expr::Field { base, .. } => self.expr(base),
-            Expr::MethodCall { recv, args, method, path, .. } => {
+            Expr::MethodCall { recv, args, method, .. } => {
                 match self.op(&method.1) {
                     Some(OpUse::Rename(n)) => method.0 = n,
-                    Some(OpUse::OfTrait(n)) => {
-                        method.0 = n;
-                        **recv = super::strip_marker(&args.remove(0));
-                        *path = false;
-                    }
                     _ => {}
                 }
                 self.expr(recv);
@@ -1289,7 +1292,7 @@ fn put_len(e: &mut Spanned<Expr>, base: &Spanned<Expr>) {
         Expr::Dollar => {
             let d = e.1.clone();
             let call = (
-                Expr::MethodCall { recv: Box::new(base.clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), targs: Vec::new(), path: false },
+                Expr::MethodCall { recv: Box::new(base.clone()), method: ("len".to_string(), d.start..d.start), args: Vec::new(), targs: Vec::new(), path: false, of: None },
                 d.clone(),
             );
             let one = (Expr::Int("1".to_string()), d.end..d.end);

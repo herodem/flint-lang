@@ -216,6 +216,8 @@ pub enum Token {
     Hash,
     #[token("(")]
     LParen,
+    /// The `(` of `(Type as Trait)::name`: the parser puts it there (see `mark_of_trait`).
+    LParenAs,
     #[token(")")]
     RParen,
     #[token("{")]
@@ -416,7 +418,7 @@ impl fmt::Display for Token {
             Token::Amp => "`&`",
             Token::At => "`@`",
             Token::Hash => "`#`",
-            Token::LParen => "`(`",
+            Token::LParen | Token::LParenAs => "`(`",
             Token::RParen => "`)`",
             Token::LBrace => "`{`",
             Token::RBrace => "`}`",

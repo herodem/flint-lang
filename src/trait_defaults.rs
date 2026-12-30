@@ -77,6 +77,13 @@ fn complete(params: &Params, tr: &str, args: &mut Vec<Spanned<TypeExpr>>, this: 
     params.iter().all(|p| p.1.is_some()).then(|| format!("{tr}{TRAIT_MARK}"))
 }
 
+/// The declaration that `Equatable<X>` in `(this as Equatable<X>)::name` means, with all
+/// its arguments; `marked` is the one with the parameters.
+pub fn choose(marked: &TraitDecl, tr: &str, args: &mut Vec<Spanned<TypeExpr>>, this: &TypeExpr, span: &Span) -> String {
+    let params: Params = marked.generics.iter().map(|g| (g.name.0.clone(), g.default.clone())).collect();
+    complete(&params, tr, args, this, span).unwrap_or_else(|| tr.to_string())
+}
+
 fn wheres(traits: &HashMap<String, Params>, list: &mut [WhereClause]) {
     for w in list {
         let this = named(&w.param.0, w.param.1.clone()).0;

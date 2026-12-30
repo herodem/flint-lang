@@ -294,3 +294,40 @@ void fn main() { v := own V { x = 1 }; println("{0}", v.name()); }
     assert!(err.contains("already has `impl Name<i32>`"), "{err}");
     assert!(err.contains("has `name` from several impls"), "{err}");
 }
+
+#[test]
+fn associated_type_of_a_supertrait_in_a_field() {
+    let out = run_ok(r#"trait Base { type Error; }
+trait Wr : Base {
+    own Result<i32, Error> fn put(mut this, i32 x);
+    own Result<i32, Error> fn twice(mut this, i32 x) {
+        mut out := own Ad<Self> { inner = &mut this, error = None };
+        out.go(x);
+        match (own out.error) { Some(e) => { return Err(own e); } None => { return Ok(x); } }
+    }
+}
+struct Ad<'a, W> where W : Wr { &'a mut W inner; Option<W::Error> error; }
+trait Go { void fn go(mut this, i32 x); }
+impl<W> Go for Ad<W> where W : Wr {
+    void fn go(mut this, i32 x) { match (this.inner.put(x)) { Ok(v) => { } Err(e) => { this.error = own Some(own e); } } }
+}
+struct S { i32 n; }
+impl Base for S { type Error = i32; }
+impl Wr for S { Result<i32, i32> fn put(mut this, i32 x) { this.n += x; if (x > 3) { return Err(x * 2); } return Ok(x); } }
+void fn main() {
+    mut s := own S { n = 0 };
+    println("{0} {1} {2}", s.twice(2).unwrap(), s.twice(5).isErr(), s.n);
+}
+"#);
+    assert_eq!(out, "2 true 7\n");
+    let out = run_ok(r#"trait Base { type Error; }
+struct S { i32 n; }
+impl Base for S { type Error = i64; }
+enum Why<W> where W : Base { Bad(W::Error), Fine }
+void fn main() {
+    Why<S> w = own Why::Bad(7);
+    match (w) { Why::Bad(e) => { println("{0}", e); } Why::Fine => { println("fine"); } }
+}
+"#);
+    assert_eq!(out, "7\n");
+}

@@ -231,7 +231,7 @@ string fn size(i32 n) { return n > 10 ? "velký" : "malý"; }   // literál jde 
 - Funkce vracející `string` smí vrátit parametr (nebo jeho část) nebo literál / `const` (žije po celou dobu běhu programu).
 - `==`, `!=`, `<`, `>` porovnají libovolné dva texty (`s == "abc"`); `print` a `string::format` je vypíšou.
 - **Části a bajty, jako v Rustu:** `s.len()` je délka v **bajtech** UTF-8 (`"světe".len()` je 6). `s[a..b]`, `s[a..<b]` a `s[a..$]` dají část textu (`string`, který si půjčuje stejný text); `s[i]` dá bajt jako `u8`. Indexy počítají bajty. Část, která začíná nebo končí uprostřed znaku (`"světe"[0..2]` rozpůlí `ě`), ukončí program chybou *„byte 3 is inside a character"*, index mimo text chybou *„out of bounds"*. Nic z toho není zabudované v překladači: std::core píše `impl Len for string`, `impl Index<Range<usize>> for string` (a ostatní rozsahy) a `impl Index<usize> for string` jako obyčejný kód; `s[a..b]` je `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` je `s[Range { start = a, end = s.len() }]`. Chyba ukazuje do std/core.fl (Flint zatím nemá `#[track_caller]`).
-- **Metody textu** (jako `str` v Rustu), napsané ve std jako `impl string` (fungují i na `String` a `String<N>` přes `Deref`): `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, jeden impl pro každý druh rozsahu; `Option<string>`: `None` mimo text nebo uprostřed znaku, bez pádu), `find(p)` (`Option<usize>`, index bajtu), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (bílé znaky Unicode, jako Rust), `splitAt(i)` (`(string, string)`, uprostřed znaku spadne). `toAsciiUppercase()` / `toAsciiLowercase()` (ve std::heap) dají nový `String` (mění se jen písmena ASCII, jako `to_ascii_uppercase` v Rustu). Znaky (`impl char`): `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` a `chars()` přijdou s iterátory.
+- **Metody textu** (jako `str` v Rustu), napsané ve std jako `impl string` (fungují i na `String` a `String<N>` přes `Deref`): `string::fromUtf8(bajty)` (opak `bytes()`: `Result<string, Utf8Error>`, půjčuje si bajty, jako `str::from_utf8`), `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, jeden impl pro každý druh rozsahu; `Option<string>`: `None` mimo text nebo uprostřed znaku, bez pádu), `find(p)` (`Option<usize>`, index bajtu), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (bílé znaky Unicode, jako Rust), `splitAt(i)` (`(string, string)`, uprostřed znaku spadne). `toAsciiUppercase()` / `toAsciiLowercase()` (ve std::heap) dají nový `String` (mění se jen písmena ASCII, jako `to_ascii_uppercase` v Rustu). Znaky (`impl char`): `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` a `chars()` přijdou s iterátory.
 - `String` je **v prelude** (§17.2, bez `use`), kromě `--no-heap`; soubor, který deklaruje nebo importuje vlastní `String` (např. `use std::heapless::String;`), používá ten svůj. Hlášky ho nazývají jen `String`.
 - **Bez haldy** (`--no-heap`) jsou `toString()`, `string::format` a `+` na textu chyby (potřebují haldu); hodnoty vypište přímo přes `println("{0} a {1}", a, b)` nebo použijte `String<N>`. Ani hodnota `const`/`static` nemůže vytvořit nový text (při překladu žádná halda není); může držet literál: `const string NAME = "Flint";`.
 
@@ -300,9 +300,9 @@ void fn main() {
 
 - **Každé použití `const` je nová hodnota**, jako by tam byl napsaný literál (jako `const` v Rustu): `h := own H { s = NAME }`, `mut s := NAME;` vlastní svůj text; `own NAME` není potřeba. `const` nemá vlastní adresu (`&NAME` si půjčí novou hodnotu, §7.5) a nikdy se nemění.
 - **Hodnota známá při překladu** smí používat literály, operátory, přetypování, pole, n-tice, struktury, hodnoty výčtů, jiné `const` a `static` (v libovolném pořadí, ale ne v kruhu) a volání funkcí **`const fn`** a vestavěných funkcí (`T::parse`, `copy`, ...; ne `toString`, `string::format` ani `+` na textu, které potřebují haldu, §4.5). Proměnná, `static mut`, `print`, lambda, funkce jako hodnota nebo `try` tam je chyba při překladu.
-- **Délky polí a počty** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) potřebují celočíselnou `const` spočítanou z čísel a jiných celočíselných `const` (volání `const fn` se pro délky zatím nepočítá). V typu je dovolené jen číslo nebo jméno (`i32[MAX]`, ne `i32[MAX * 2]`). `static` nebo obyčejná proměnná jako délka je chyba s nápovědou na `const`.
+- **Délky polí a počty** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) potřebují celočíselnou `const` spočítanou z čísel a jiných celočíselných `const` (volání `const fn` se pro délky zatím nepočítá). V typu je dovolené jen číslo nebo jméno (`i32[MAX]`, `i32[Player::SLOTS]`, ne `i32[MAX * 2]`). `static` nebo obyčejná proměnná jako délka je chyba s nápovědou na `const`.
 - **`const fn`** (`const i32 fn f(...)`, i metody `const i32 fn sum(this)`, `pub const ...`) je funkce, která smí běžet při překladu. Její tělo smí volat jen jiné `const fn` a vestavěné funkce a nesmí vypisovat, používat `static mut` (číst ani zapisovat), volat funkci předanou jako hodnotu ani volat metody traitů u typového parametru kromě vestavěných `compare` / `equals` / `toString`. Smí používat cykly, lokální proměnné (i `mut`), `const`, `static` a `panic`. `const fn` jde volat i normálně za běhu programu. Funkce z `std::math` jsou `const fn`.
-- Interpret hodnoty známé při překladu spočítá při startu programu, před `main`; celočíselná `const`, která se nevejde do svého typu (`const u8 X = 200 + 100;`), je chyba při překladu. **[OTEVŘENÉ]** nativní překladač by je počítal při překladu.
+- **Hodnoty se počítají při překladu programu**, jako v Rustu: hodnota, která se nevejde do svého typu, dělení nulou, index mimo meze nebo `panic` v hodnotě `const` nebo `static` je chyba překladu, která ukáže místo (*„the value of `A` cannot be computed: division by zero“*). Ve funkci bez typových parametrů to platí i pro její místní `const`.
 
 - **Parametry `const`** (`void fn say<Args...>(const string fmt, Args... args)`): argument musí být známý při překladu – literál, `const` nebo `const` parametr funkce kolem (`f(fmt)` ho předá dál). Typ je číslo, `bool`, `char` nebo `string`; takový parametr se jen čte (ne `mut`/`own`). Za běhu je to obyčejný parametr.
 - **Bloky `const { ... }`** (inline `const` z Rustu) běží při překladu, jednou pro každé volání s hodnotami `const` parametrů a počtem hodnot balíku (`args.len`, §16.9), i přes volání, která je předávají dál (`inner(fmt, args...)`). Smí používat `const` hodnoty, `const` parametry, `args.len` a volat `const fn`; hodnota běžícího programu, `return`, `break` nebo `continue` (ven z bloku) je chyba. `panic` (nebo jiná chyba za běhu) uvnitř je **chyba při překladu u volání** (`a check of `say` that runs when compiling fails: ...`) s poznámkou, kde selhala. V běžícím programu blok nedělá nic. Intrinsiky textu `textLen` a `textByte` (§17) jsou `const`, takže `const fn` umí číst text (např. zkontrolovat formátovací text):
@@ -356,7 +356,7 @@ void fn tick() {
 - **Globální proměnné vždy vlastní svou hodnotu.** `own NAME` a uložení `static` přesouvacího typu jinam (`take(own W)`, `H { s = W }`, `return W` z funkce vracející výpůjčku) jsou chyby: použij `NAME.copy()`. `g = hodnota;` do `static mut` potřebuje vlastněnou hodnotu, stejně jako pole struktury. Lokální proměnná ani parametr se nesmí jmenovat jako globální proměnná, globální proměnná ne jako funkce nebo typ.
 - **`static mut` potřebuje `unsafe`** (jako v Rustu): každé čtení nebo změna `static mut` mimo `unsafe { }` je chyba při překladu s nápovědou na `unsafe`. Jen adresu (`&raw mut st`) jde vzít kdekoli. Každá funkce a každé vlákno ji může kdykoli změnit, takže programátor označí místa, kde ověřil, že je to v pořádku. Bezpečný sdílený stav pro vlákna (atomické typy, mutex, hodnota nastavená jednou) je v `std::sync` (§17.8). `static` a `const` bez `mut` se nemění a `unsafe` nepotřebují; protože `static` vidí všechna vlákna, musí mít jeho typ trait `Sync` (§16.7).
 - **`static mut` se nikdy nepůjčuje** (jako v Rustu 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (přesouvací typ) a metody (`cur.grow()`, `cur.get()`) jsou chyby při překladu. Uvnitř `unsafe` se její hodnota čte a zapisuje přímo – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (kopie kopírovacího typu), `println("{0}", buf)` – nebo přes ukazatel: `p := &raw mut st; (*p).grow();`. `&st` a `&mut st` (i `&buf[i]`, `&st.x`) jsou chyby i uvnitř `unsafe`: napiš `&raw const` / `&raw mut` (§15.8). Protože ji nic nemůže držet půjčenou, nemůže se `static mut` změnit pod výpůjčkou.
-- **Globální slice** (`const T[] A = ...;`, `static T[] A = ...;`) si půjčuje pole, které žije po celý běh programu: pole napsané přímo tam (uloží se jednou), jiné globální pole nebo slice, část `static` (`S[0..1]`), nebo `includeBytes`. Funkce ho může vrátit jako `&'static T[] fn`. Slice, který vrátí volaná funkce, použít nejde a `static mut` nemůže být slice (zatím).
+- **Globální slice** (`const T[] A = ...;`, `static T[] A = ...;`) si půjčuje pole, které žije po celý běh programu: pole napsané přímo tam (uloží se jednou), jiné globální pole nebo slice, část `static` (`S[0..1]`), nebo `includeBytes`. Funkce ho může vrátit jako `&'static T[] fn`. Pole má adresu, i když je slice `const` (`&A[0]`, `*const T p = &A[0];`), protože při každém použití se vloží jen slice sám; totéž platí za `const &T`. Slice, který vrátí volaná funkce, použít nejde a `static mut` nemůže být slice (zatím).
 - **Výpůjčka `&T` jako globální hodnota** funguje jako v Rustu: `const &i32[3] A = &[1, 2, 3];` uloží hodnotu jednou pro celý program (i hodnotu z `const fn`: `&make()`), `const &Config C = &DEFAULTS;` si půjčí jiný `static`. `&JMENO` u `static mut` a `&mut` jsou tu chyby.
 - Zatím ne: `static` uvnitř funkcí, vracení výpůjčky globální proměnné z funkce, lambda jako hodnota globální proměnné.
 
@@ -376,6 +376,22 @@ Překladač soubor přečte a jeho obsah uloží do programu (v Rustu `include_s
 - Cesta musí být **textový literál**: proměnná nebo `const` je chyba, protože se soubor čte dřív, než má cokoli hodnotu.
 - Chybějící nebo nečitelný soubor je chyba při překladu. Změněný soubor se vloží znovu při dalším `flint build` / `flint run`.
 - Jsou to slova jazyka (jako `asm`), ne funkce ze `std`: každý program i knihovna je používá stejně a nic jiného se tak jmenovat nemůže.
+
+### 5.5 Pro co se program překládá: `cfg(...)`
+
+```
+const string SEP = cfg(targetOs = "windows") ? "\\" : "/";
+
+if (cfg(all(unix, not(targetOs = "macos")))) { ... }
+```
+
+`cfg(...)` je `bool` známý při překladu (v Rustu `cfg!(...)`, tady bez `!` jako `includeStr`). Může stát všude, kde může stát `true`, i v hodnotě `const`, v `const fn` a v `const { }`.
+
+- Podmínky: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, krátké `windows` a `unix`, a `all(...)`, `any(...)`, `not(...)`. Hodnoty jsou stejná slova jako v Rustu; čip bez systému má `targetOs = "none"`.
+- **Odpovídá podle cíle překladu**, ne podle počítače, který překládá: `flint build --target ...` nebo `[target]` ve `flint.toml` (§18.4), podle kterého se řídí i `flint check`. `flint run` a interpret jsou pro tento počítač.
+- Jako v Rustu se u `cfg(windows) ? a : b` kontrolují a překládají obě větve, takže obě musí být správně na každém systému. Atribut `#[cfg(...)]`, který vynechá celou funkci nebo modul, zatím není.
+- Hodnota, kterou žádný systém nemá (`targetOs = "Windows"`), je varování, jako v Rustu. Neznámá podmínka (`target_os`) je chyba; Rust tam jen varuje, protože jeho programy si mohou přidat vlastní podmínky.
+- Bere se jen `cfg(`: `cfg` může být jméno proměnné nebo pole, ale ne funkce.
 
 ---
 
@@ -937,6 +953,25 @@ impl Person {
 - Pole, které obsahuje funkci, se volá jako metoda: `button.on_click()`.
 - Metoda a pole jedné struktury se nesmí jmenovat stejně.
 - Strukturu jde vypsat a porovnat, jakmile implementuje `Printable`, `Equatable` nebo `Comparable` (kapitola 16).
+
+**Konstanty typu** (v Rustu „associated constants“) se píšou také do `impl` a používají se jako `Typ::JMENO`, uvnitř `impl` i jako `Self::JMENO`:
+
+```
+impl Player {
+    pub const i32 MAX_HP = 100;
+    const usize SLOTS = 4;                              // bez `pub`: jen pro tento soubor
+    const Player HERO = Player { hp = Self::MAX_HP };   // hodnota libovolného typu
+}
+
+p := own Player { hp = Player::MAX_HP };
+i32[Player::SLOTS] items = [0; Player::SLOTS];          // i jako délka
+```
+
+- Pro hodnotu platí pravidla každé `const` (§5.2): je známá při překladu, každé použití je nová hodnota a smí používat jiné konstanty v libovolném pořadí. `static` v `impl` je chyba, jako v Rustu.
+- Mohou je mít struktury, enumy i generické typy (`Buffer<u8, 4>::SIZE`); funguje i přes alias typu. Varianta enumu má přednost před konstantou stejného jména.
+- V generickém `impl` smí hodnota používat typové parametry (`impl<T, usize N> Ring<T, N> { const usize BYTES = N * 2; }`). Jako v Rustu je taková konstanta počtem nebo délkou jen tam, kde jsou typy známé (`[0; Ring<u8, 4>::BYTES]`, ne `[0; Self::BYTES]` uvnitř `impl`). V typu (`u8[...]`) jí nejdřív dejte jméno: `const usize M = Ring<u8, 4>::BYTES;`.
+- **Hodnota, kterou nejde spočítat, je chyba překladu** (§5.2). Hodnota závislá na typu se počítá pro každý typ, se kterým ji program použije; konstanta typu, kterou nic nepoužívá, se nepočítá, jako v Rustu.
+- Konstanty traitů: §16.6.
 
 ### 9.4 Výčty (enum)
 
@@ -1858,12 +1893,26 @@ trait Wizard { void fn fly(this); }
 impl Pilot  for Human { void fn fly(this) { println("plane"); } }
 impl Wizard for Human { void fn fly(this) { println("broom"); } }
 
-Pilot::fly(h);      // plane
-Wizard::fly(h);     // broom
-h.fly();            // chyba: `Human` má metodu `fly` z více traitů
+(h as Pilot).fly();     // plane
+(h as Wizard).fly();    // broom
+h.fly();                // chyba: `Human` má metodu `fly` z více traitů
 ```
 
-`Trait::metoda(x, ...)` volá metodu toho traitu; `mut this` se předává jako `Pilot::up(mut h, 3)`. Funguje to pro každý trait a typ, i když nic není nejasné. `x.metoda()` bere nejdřív metodu z vlastního `impl` typu. V generickém kódu rozhodují meze: s `where T : Pilot` je `t.fly()` ta pilotova, s oběma traity se musí vypsat. Funkci traitu bez `this` jde volat jen na typu, který má jednu funkci toho jména, nebo přes typový parametr (`T::make()` s `where T : Pilot`); rustovské `<Human as Pilot>::make()` zatím není.
+`(hodnota as Trait).metoda(...)` zavolá metodu toho traitu. Funguje pro každý trait a každou hodnotu, i když nic nejasného není, a hodnota se půjčí nebo předá stejně jako u `hodnota.metoda(...)` (`(h as Pilot).up(3)` potřebuje `mut h`). Pro věci typu je `(Typ as Trait)::jmeno`: funkce bez `this` a konstanta.
+
+```
+(h as Pilot).up(3);                 // metoda, na hodnotě
+own (Human as Pilot)::make()        // funkce bez `this`, na typu
+(Jan as Doctor)::SALARY             // konstanta
+(Jan as Teacher<Math>)::SALARY      // trait s typovými argumenty
+(T as Doctor)::SALARY               // v generickém kódu
+```
+
+- `as` nic nepřevádí, jen říká, který trait se myslí. Stojí proto v závorkách přímo před `.` nebo `::` a `p := h as Pilot;` je chyba. Hodnota se převádí přetypováním `(f64)x` (§12.1); `x as f64` je chyba, která to poradí.
+- Je to jediný způsob, jak vybrat trait. Rust má i `Pilot::fly(&h)`; ve Flintu je to chyba, která v nápovědě ukáže nový zápis. Platí pravidlo: `.` patří k hodnotě, `::` k typu.
+- Trait musí danou věc deklarovat sám; metoda traitu, který vyžaduje (`trait A : B`), se vybírá přes `as B`. Argumenty generického traitu jde vynechat, když o nich rozhodnou argumenty metody nebo když má typ jen jeden impl toho traitu.
+- `x.metoda()` bere nejdřív metodu z vlastního `impl` typu. V generickém kódu rozhodují meze: s `where T : Pilot` je `t.fly()` ta pilotova, s oběma traity se musí trait napsat.
+- `(Human as Pilot)::make` bez `( )` je hodnota funkce jako `Human::make`; u typového parametru, n-tice a generického typu jde jen zavolat. Metoda hodnotou být nemůže.
 
 **Generické traity.** Trait smí mít typové parametry: `trait Convert<T> { ... }`. Impl uvede argumenty (`impl Convert<f64> for Celsius`), stejně tak požadavek (`where X : Convert<f64>`); volání zkontroluje, že impl typu má stejné argumenty (*"`Wrap<i32>` has `Convert<i32>`, but `X` of `twice` needs `Convert<f64>`"*). Typ smí mít generický trait jednou pro každou sadu argumentů, jako v Rustu (`Convert<f64>` a `Convert<i32>` zároveň, `Vec2 * f64` i `Vec2 * Vec2`): volání `x.convert()` nebo operátor vybere impl, jehož parametry sedí na argumenty (přesný typ vyhraje nad literálem, který sedí na víc; když nesedí žádný nebo víc než jeden, je to chyba). Typový parametr ho vyžaduje s jednou sadou argumentů.
 
@@ -1898,6 +1947,24 @@ impl<T> Describe for (T, T) { ... }                              // obě části
 **Metoda může vyžadovat trait parametru svého impl**, jako Rust: `bool fn same<Q>(this, Q q) where T : Borrow<Q> where Q : Equatable` v `impl<T> Box2<T>`. Uvnitř metody `T` ten trait má; volání ho zkontroluje s `T` z příjemce a `Q` z argumentů (*"`same` needs `i32 : Borrow<string>` here"*). Smí to jen metoda s vlastními typovými parametry.
 
 **Metody bez `this`.** Metoda traitu nemusí mít `this` (`own Self fn make();`, `i32 fn size();`); impl ji dá jako každou funkci typu a generický kód ji volá na typovém parametru: `own T fn build<T>() where T : Make { return T::make(); }`. (Ve výchozím těle traitu `Self::make()` zatím nejde.)
+
+**Konstanty traitů.** Trait může po každém typu chtít konstantu, jako v Rustu. Když má hodnotu, je to výchozí hodnota, kterou `impl` smí nahradit:
+
+```
+trait Shape {
+    const u32 SIDES;                        // hodnotu musí dát každý `impl`
+    const u32 CORNERS = Self::SIDES;        // výchozí hodnota
+}
+impl Shape for Square { const u32 SIDES = 4; }
+
+u32 fn both<A, B>() where A : Shape where B : Shape { return A::SIDES + B::SIDES; }
+println("{0} {1}", Square::SIDES, Square::CORNERS);     // 4 4
+```
+
+- `impl` dá konstantu s typem z traitu; chybějící konstanta, konstanta, kterou trait nemá, a jiný typ jsou chyby. `pub` se nepíše: konstanty jsou veřejné stejně jako trait.
+- Generický kód ji čte z typového parametru (`T::SIDES`, i `T::Error::CODE` u asociovaného typu), výchozí metody a hodnoty traitu ze `Self`. Taková hodnota není známá dřív než typ, proto nemůže být délkou (`i32[T::SIDES]` je chyba, jako v Rustu). Počítá se při překladu pro každý použitý typ: s `const u32 ANGLE = 360 / Self::SIDES;` se program přeloží, dokud nic nepoužije `ANGLE` typu, který má `SIDES = 0`.
+- `Typ::JMENO` bere nejdřív konstantu z vlastního `impl` typu, potom z traitu. Když typ dostane konstantu toho jména ze dvou traitů, je to chyba; `(Square as Shape)::SIDES` řekne, která se myslí (v Rustu `<Square as Shape>::SIDES`), i jako délka: `i32[(Square as Shape)::SIDES]`.
+- Konstanty může mít každý typ, který může mít trait: `i32::SIDES`, řezy, n-tice. S `impl<T> Twice for T where T : Shape { const u32 TWICE = T::SIDES * 2; }` má `TWICE` každý typ s `Shape`: `Square::TWICE` a v generickém kódu s `where T : Shape` i `T::TWICE`.
 
 **Asociované typy.** Trait může nechat typ na každém impl, jako Rust: `type Output;` v traitu (jeho metody používají `Output` nebo `Self::Output`), `type Output = Vec2;` v každém impl (povinně, jako v Rustu, i když to už říká návratový typ metody). Generický kód ho píše `T::Output` (z traitu `T`, který ho má; když ho mají dva traity, je `T::Output` chyba).
 
@@ -2014,6 +2081,22 @@ t := own p.toString();        // stejný text jako nový `String`
 ```
 
 `Writer` je vestavěný typ, který existuje jen jako tento parametr; má `out.write(hodnota)` (jakákoli tisknutelná hodnota) a `out.format(text, hodnoty...)` (§12.2). Staré `own string fn toString(this)` v `impl Printable` dá chybu, která vysvětlí `write`.
+
+**`std::fmt::Write`** (v Rustu `core::fmt::Write`) je pro všechno, kam jde poslat text: displej, sériovou linku, log. Typ řekne, jak poslat kus textu, a dostane `format` s pravidly a kontrolou při překladu podle §12.2:
+
+```flint
+use std::fmt;
+
+struct Display { ... }
+impl fmt::Write for Display {
+    Result<void, fmt::Error> fn writeText(mut this, string text) { ...; return Ok(); }
+}
+
+display.format("{0} ms, best {1}", time, best).unwrap();
+void fn report<W>(mut W out, i32 time) where W : fmt::Write { out.format("{0} ms", time).unwrap(); }
+```
+
+`format` je výchozí metoda, takže funguje na každém typu s tímto traitem, i v generickém kódu (Rust: `write!(display, ...)`). Nepotřebuje heap: v programu `#![noStd]` (§18.5) jde každý kousek hned do `writeText` a text může být libovolně dlouhý; v ostatních programech se text nejdřív složí a `writeText` ho dostane celý. Když `writeText` vrátí chybu, nic dalšího se neposílá a `format` ji vrátí. `fmt::Error` říká jen to, že zápis selhal, jako v Rustu.
 
 **`Clone`** říká, jak `own x.copy()` vyrobí další hodnotu. U obyčejných typů ho nikdo psát nemusí: typ ho má, když ho mají všechny jeho části (Rust potřebuje `#[derive(Clone)]`, tady je to automatické). Typ s `Drop` ho nemá, protože dvě kopie by uklidily totéž dvakrát; dostane ho z vlastního `impl`, který zkopíruje to, co hodnota vlastní:
 
@@ -2360,7 +2443,7 @@ Všechny funkce `std::math` jsou `const fn`, takže je jde použít v hodnotách
 | `std::term` | `start()` (klávesy bez Enteru a bez vypisování, skrytý kurzor; na Windows zapne ANSI barvy a UTF-8), `stop()` (stane se i samo na konci programu, po chybě nebo Ctrl+C), `readKey()` → `Key` (nikdy nečeká: `Key::None`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Escape`, `Space`, `Backspace`, `Tab`, `Char(u8)`), `clear()`, `moveTo(col, row)` (od 0), `write(text)` (bez nového řádku), `flush()`, `color(fg, bg)` s `Color::Default`, `Black` … `White`, `Gray`, `BrightRed` … `BrightWhite`, `resetColor()`, `showCursor(bool)` |
 | `std::time` | `sleep(ms)`, `now()` → `i64` milisekundy hodin, které nikdy nejdou zpět; `Duration`, `SystemTime`, `UNIX_EPOCH` (§17.12) |
 | `std::hash` | `Hash`, `Hasher`, `DefaultHasher` (SipHash-1-3, jako Rust) (§17.13) |
-| `std::env` | `args()`, `var(name)`, `vars()`, `setVar`, `removeVar` (§17.11) |
+| `std::env` | `args()`, `var(name)`, `vars()`, `setVar`, `removeVar`; `std::env::consts`: `OS` (§17.11) |
 | `std::net` | `TcpStream`, `TcpListener`, `UdpSocket`, IP adresy a adresy socketů (§17.15) |
 | `std::random` | `below(n)` → `0 .. n-1`, `between(lo, hi)` (obě včetně), `chance()` → `bool`, `seed(i64)` (pokaždé stejná čísla; bez něj se začíná od hodin). Park–Miller, napsaný ve Flintu; ne pro kryptografii |
 
@@ -2819,6 +2902,8 @@ Každý parametr s cestou je generický, `P path where P : AsRef<Path>`, takže 
 | `vars()` | iterátor dvojic `(String, String)`, stav v okamžiku volání |
 | `unsafe setVar(name, value)`, `unsafe removeVar(name)` | změní prostředí programu; `unsafe`, protože mimo Windows nesmí prostředí zároveň číst jiné vlákno. Špatné jméno (prázdné, s `=`) program zastaví. |
 
+**`std::env::consts`**: `OS`, konstanta se jménem systému, pro který se program překládá, stejnými slovy jako v Rustu: `"windows"`, `"linux"`, `"macos"`, `"android"`, `"freebsd"` …: `const bool ON_WINDOWS = consts::OS == "windows";`. Je složená z `cfg(...)` (§5.5).
+
 Argumenty se píšou za `--`: `flint run main.fl -- --host 7777`. `main` zůstává bez parametrů.
 
 ### 17.12 Čas: `Duration`, `SystemTime`
@@ -2904,7 +2989,7 @@ foreach (item in l.incoming()) {
 - Adresy jsou kopírovací typy s `==`, `<`, `Hash` a `Printable`; čtou se a vypisují přesně jako v Rustu.
 - `connect`, `bind` a `sendTo` berou cokoli s `trait ToSocketAddrs { own Result<SocketAddrs, Error> fn toSocketAddrs(this); }`: `string` nebo `String` `"host:port"` (jméno vyhledá systém), n-tici `(host, port)`, třeba `("example.com", 80)`, kde host je `string`, `String`, `IpAddr`, `Ipv4Addr` nebo `Ipv6Addr`, `SocketAddr`, `SocketAddrV4`, `SocketAddrV6`, řez `SocketAddr[]`. Má-li jméno víc adres, použije se první funkční. Trait mohou implementovat i vlastní typy (`SocketAddrs::of(own list)`).
 - Po vypršení času dá `read` druh chyby `WouldBlock` (na Windows `TimedOut`), jako v Rustu.
-- **Rozdíly proti Rustu**, protože jazyk danou věc zatím nemá: `Ipv4Addr::parse(text)` místo `text.parse()` (není `FromStr`, stejně jako `i32::parse`), `Ipv4Addr::localhost()` místo konstanty `Ipv4Addr::LOCALHOST` (v `impl` nejsou konstanty) a `toSocketAddrs` dává vždy typ `SocketAddrs` (v Rustu libovolný iterátor, `type Iter`).
+- **Rozdíly proti Rustu**, většinou proto, že jazyk danou věc zatím nemá: `Ipv4Addr::parse(text)` místo `text.parse()` (není `FromStr`, stejně jako `i32::parse`), `Ipv4Addr::localhost()` místo konstanty `Ipv4Addr::LOCALHOST` (knihovna vznikla dřív, než typy mohly mít konstanty, §9.3) a `toSocketAddrs` dává vždy typ `SocketAddrs` (v Rustu libovolný iterátor, `type Iter`).
 
 ### 17.16 Hodnoty do formátů a zpět: `std::serde`
 
@@ -3055,6 +3140,10 @@ void fn main() {
 - Ukazatele, které nikam neukazují, jako `std::ptr` v Rustu: `use std::ptr;` a pak `ptr::null<T>()` (`*const T`) a `ptr::nullMut<T>()` (`*mut T`); typ jde vynechat tam, kde je známý (`*mut u8 p = ptr::nullMut();`, argument). `p.isNull()` řekne, jestli ukazatel takový je (i v interpretu).
 - `ptr::read(p)` dá hodnotu na `p`, aniž by ji odtud vzal (bitová kopie, `ptr::read` v Rustu), `ptr::write(p, own v)` tam dá hodnotu, aniž by uklidil tu starou (`ptr::write` v Rustu). Jen uvnitř `unsafe`: pak smí být použita nebo uklizena právě jedna z obou kopií. `ptr::copy(from, to, count)` přenese víc hodnot najednou, `ptr::dropInPlace(p, count)` je uklidí na místě (§15.10). Stejně jako atomické funkce je dodává překladač; všechno ostatní je napsané nad nimi.
 - `std::mem` (`use std::mem;`), obyčejný Flint nad `ptr::read`/`ptr::write` jako v Rustu: `mem::swap(mut a, mut b)` prohodí dvě hodnoty, `mem::replace(mut místo, own v)` tam dá `v` a vrátí starou hodnotu, `mem::take(mut místo)` vrátí hodnotu a nechá tam `T::default()` (`T : Default`). `mem::forget(own x)` se hodnoty vzdá bez úklidu. `ManuallyDrop<T>` a `MaybeUninit<T>`: §15.7.
+- **`mem::sizeOf<T>()`** (v Rustu `mem::size_of::<T>()`): kolik bajtů zabere hodnota typu `T`, jako `usize`, i s nevyužitými bajty kvůli zarovnání, takže je to zároveň vzdálenost dvou sousedů v poli. Bez `unsafe`, pro každý typ (`mem::sizeOf<Player>()`, `mem::sizeOf<(u8, i64)>()`), i pro typový parametr v generickém kódu. Je to `const fn`: `const usize HEADER = mem::sizeOf<Header>();`; jako žádné volání `const fn` zatím nemůže být délkou pole (§5.2) a v bloku `const { }` není známé `T` generického kódu.
+  - Velikost platí pro cíl překladu, i v `const` (`*const u8` má na ESP32 4 bajty a na PC 8; `flint run` bere tento počítač). `usize` má všude 8 bajtů (§4), takže `string` a `&u8[]` mají 16 bajtů i na 32bitovém čipu.
+  - Na co hodnota jen ukazuje, se nepočítá: `List<u8>` je stejně velký prázdný i plný.
+  - Pole struktury leží v pořadí, v jakém jsou napsaná, a enum má místo pro data všech svých variant za sebou, takže velikosti mohou být větší než v Rustu, který si pole řadí sám a varianty nechá sdílet místo (`Option<Box<T>>` má na PC 16 bajtů, v Rustu 8).
 - **Volatile přístup** (registry čipu), jako `p.read_volatile()` / `p.write_volatile(v)` v Rustu: `unsafe { GPIO_OUT.writeVolatile(1 << 8); u32 v = GPIO_IN.readVolatile(); }`. Každé volání je právě jedno čtení nebo zápis, které optimalizace nikdy nevynechá, nezopakuje ani nesloučí. Pro čísla, `bool` a ukazatele; `writeVolatile` potřebuje ukazatel `*mut`. Jen uvnitř `unsafe`.
 - `extern "C" struct` a `extern "C" union` (i s `copy`): pole jen čísla, `bool`, ukazatele, pevná pole a jiné struktury a uniony `extern "C"`, v pořadí a zarovnání jako v C.
 - Text: `s.cText()` u `String` dá `*const u8` na jeho bajty, za kterými je bajt 0 (platí, dokud se `String` nezmění nebo nezanikne); `String::fromC(p)` (jen v `unsafe`) zkopíruje text z C ukončený bajtem 0 do nového `String`.
@@ -3146,11 +3235,12 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 ```
 
 - **Vnitřní atributy** `#![...]` stojí úplně na začátku souboru a patří jemu (`#[...]` patří položce za ním).
-- **`#![noStd]` v libovolném modulu**: modul nepotřebuje nic kromě `std::core` a jiných modulů `#![noStd]`: jeho prelude je `std::core`, nemůže `print`, nemá heap (`std::heap`, `String`, `Box`, `List`) a smí `use` jen moduly, které samy začínají `#![noStd]` (Flint nemá crate, proto se značí po souborech; ze std jsou označené `core`, `mem`, `ptr` a `math`). Program se standardní knihovnou moduly `#![noStd]` používat smí.
-- **`#![noStd]` v hlavním souboru**: program se sestaví bez C runtime a knihovny C (`-nostdlib`) jako soubor ELF (`main.elf`) pro čip (např. `espflash flash main.elf`). Potřebuje `#![noMain]` (nic nevolá `main`; program exportuje svůj vstupní bod) a právě jeden panic handler. Statiky musí mít hodnoty, které jdou uložit jako data v obrazu (před vstupním bodem neběží žádný kód). `flint run` ho odmítne spustit. Přilinkuje se malý samostatný runtime: hlášení paniky, `memcpy`/`memmove`/`memset`/`memcmp` (LLVM je může volat), zámek pro široké atomiky.
+- **`#![noStd]` v libovolném modulu**: modul nepotřebuje nic kromě `std::core` a jiných modulů `#![noStd]`: jeho prelude je `std::core`, nemůže `print`, nemá heap (`std::heap`, `String`, `Box`, `List`) a smí `use` jen moduly, které samy začínají `#![noStd]` (Flint nemá crate, proto se značí po souborech; ze std jsou označené `core`, `fmt`, `mem`, `ptr` a `math`). Program se standardní knihovnou moduly `#![noStd]` používat smí.
+- **`#![noStd]` v hlavním souboru**: program se sestaví bez C runtime a knihovny C (`-nostdlib`) jako soubor ELF (`main.elf`) pro čip (např. `espflash flash main.elf`). Potřebuje `#![noMain]` (nic nevolá `main`; program exportuje svůj vstupní bod) a právě jeden panic handler. Konstanty a statiky musí mít hodnoty, které jdou uložit jako data v obrazu (před vstupním bodem neběží žádný kód); číslo, `bool` nebo `char` může dát i `const fn` (`const usize N = mem::sizeOf<Header>();`), která se spustí při překladu. `flint run` ho odmítne spustit. Přilinkuje se malý samostatný runtime: hlášení paniky, `memcpy`/`memmove`/`memset`/`memcmp` (LLVM je může volat), dělení 64bitových čísel, zámek pro široké atomiky.
+- **Formátovaný text** funguje bez heapu přes `std::fmt::Write` (§16.7): `serial.format("{0} ms\r\n", time)`. Funguje i `panic(text, hodnoty...)`; zpráva se skládá v pevném bufferu 256 bajtů a delší se ořízne. Desetinná čísla (`f32`, `f64`) tu zatím nejde formátovat ani parsovat, je to chyba při překladu.
 - **`#![noMain]`** (jen v hlavním souboru): `main` není potřeba a nikdo ji nevolá.
 - **`#[panicHandler] void fn jmeno(PanicInfo info) { ... }`** (v Rustu `#[panic_handler]`; ne `unsafe`): volá se při každé panice (přetečení, špatný index, `panic(...)`, `unwrap` ničeho). Nesmí se nikdy vrátit (žádné `return`, končí nekonečnou smyčkou). Jen v programech `#![noStd]`, právě jeden. `PanicInfo` je struktura z `std::core` s `string message`, `string file`, `u32 line`, `u32 column`; **známá výjimka**: tento typ knihovny vyplňuje kompilátor (jako lang item v Rustu), je na seznamu k revizi takových výjimek.
-- **Příklad:** `examples/esp32_blink` bliká LEDkou na ESP32 (Xtensa) nebo ESP32-C3 (RISC-V) bez ESP-IDF. `hal.fl` má traity jako Rustový `embedded-hal` (`OutputPin`, `InputPin`, `Write`, `Clock`, `DelayNs`), `boards/esp32.fl` a `boards/esp32c3.fl` je implementují přes registry a `flint.toml` vybírá desku (`[modules] board = ...`) a cíl. Bootloader ESP-IDF (přidá ho `espflash`) nemaže `.bss`, proto příznaky obsahují `-fno-zero-initialized-in-bss` a linker skripty v `.bss` nic nepovolí. `examples/esp32_reaction` je hra na postřeh nad stejnými moduly desek: tlačítko (`InputPin`), výpis do počítače (`Write`) a čas (`Clock`).
+- **Příklad:** `examples/esp32_blink` bliká LEDkou na ESP32 (Xtensa) nebo ESP32-C3 (RISC-V) bez ESP-IDF. `hal.fl` má traity jako Rustový `embedded-hal` a `embedded-io` (`OutputPin`, `InputPin`, `Read`, `ReadReady`, `Write`, `Clock`, `DelayNs`), `boards/esp32.fl` a `boards/esp32c3.fl` je implementují přes registry a `flint.toml` vybírá desku (`[modules] board = ...`) a cíl. Bootloader ESP-IDF (přidá ho `espflash`) nemaže `.bss`, proto příznaky obsahují `-fno-zero-initialized-in-bss` a linker skripty v `.bss` nic nepovolí. `examples/esp32_reaction` je hra na postřeh nad stejnými moduly desek: tlačítko (`InputPin`), výpis do počítače (`Write`) a čas (`Clock`). `examples/esp32_guess` je hra „uhodni číslo“ hraná z klávesnice počítače: `b.serial.format(...)`, `b.serial.readReady()` (čeká nějaký bajt?), `readLine(&mut buf)` (čeká na Enter; příliš dlouhý řádek nebo text, který není UTF-8, je chyba) a `readTyped(&mut buf)` (totéž, ale navíc ukazuje psané znaky a rozumí Backspace, protože `espflash monitor` neumí ani jedno). Přerušení se nepoužívají: ESP32 si pamatuje 128 přijatých bajtů, a když jich přijde víc, než je program přečte, ztratí se.
 
 ---
 

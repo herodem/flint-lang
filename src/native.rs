@@ -22,7 +22,7 @@ use std::process::Command;
 use crate::ast::*;
 use crate::error::{Diag, Span};
 use crate::checker::{Info, Kept};
-use crate::modules::Project;
+use crate::modules::{Project, SourceFile};
 use crate::types::{fn_trait, parse_float_literal, parse_int_literal, Type};
 
 /// Changes whenever the generated code changes, so old caches are not reused.
@@ -30,11 +30,12 @@ use crate::types::{fn_trait, parse_float_literal, parse_int_literal, Type};
 mod sync_native;
 #[path = "unwind_native.rs"]
 mod unwind_native;
+use crate::interp::ConstUse;
 use unwind_native::{Cleanup, Unwind};
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-83";
+const CODEGEN_VERSION: &str = "flint-native-86";
 
 pub struct Options {
     /// Where the executable goes.
@@ -63,13 +64,10 @@ pub struct Options {
 }
 
 impl Options {
-    /// The size of a pointer of the target in bytes.
-    fn ptr_size(&self) -> u64 {
+    /// The sizes and alignments that depend on the target.
+    fn layout(&self) -> crate::cfg::Layout {
         let from_flags = || self.target_flags.iter().find_map(|f| f.strip_prefix("--target="));
-        let Some(t) = self.target.as_deref().or_else(from_flags) else { return if cfg!(target_pointer_width = "32") { 4 } else { 8 } };
-        let arch = t.split('-').next().unwrap_or(t);
-        let small = ["riscv32", "xtensa", "arm", "thumb", "i386", "i486", "i586", "i686", "wasm32", "mips"];
-        if small.iter().any(|a| arch.starts_with(a)) && !arch.starts_with("arm64") && !arch.starts_with("mips64") { 4 } else { 8 }
+        crate::cfg::Layout::of(self.target.as_deref().or_else(from_flags))
     }
 
     /// The clang options for compiling one file.
@@ -237,6 +235,8 @@ fn type_text(t: &Ty) -> String {
     let list = |ts: &[Ty]| ts.iter().map(type_text).collect::<Vec<_>>().join(", ");
     match t {
         Ty::Tuple(ts) => format!("({})", list(ts)),
+        // (`*i32[3]` would be a pointer to an array)
+        Ty::Array(e, n) if matches!(**e, Ty::Ptr(_)) => format!("({})[{n}]", type_text(e)),
         Ty::Array(e, n) => format!("{}[{n}]", type_text(e)),
         Ty::Slice(e) => format!("{}[]", type_text(e)),
         Ty::Enum(n, a) if !a.is_empty() => format!("{n}<{}>", list(a)),
@@ -430,10 +430,12 @@ struct Ctx {
     unions: HashSet<String>,
     /// Structs with `impl NoDrop` (without type arguments).
     no_drop: HashSet<String>,
-    /// The size of a pointer of the target in bytes.
-    ptr_size: u64,
+    /// The sizes and alignments that depend on the target.
+    target: crate::cfg::Layout,
     /// How functions are left after a panic.
     unwind: Unwind,
+    /// `#![noStd]`: no heap, so a `Writer` sends its text on piece by piece (`writerTo`).
+    no_std: bool,
     /// Structs marked `#[packed]` (without type arguments).
     packed: HashSet<String>,
     /// `#[align(N)]` of structs and enums (without type arguments).
@@ -549,9 +551,9 @@ fn const_array(items: &[(String, String)], elem: &str) -> (String, String) {
     (format!("[{} x {t}]", items.len()), format!("[{}]", values.join(", ")))
 }
 
-/// Size and alignment of the LLVM type `t` as LLVM lays it out (`ptr` = size of a pointer).
-fn ll_layout(t: &str, ptr: u64) -> (u64, u64) {
-    fn part(t: &mut &str, ptr: u64) -> (u64, u64) {
+/// Size and alignment of the LLVM type `t` as LLVM lays it out for the target.
+fn ll_layout(t: &str, target: &crate::cfg::Layout) -> (u64, u64) {
+    fn part(t: &mut &str, target: &crate::cfg::Layout) -> (u64, u64) {
         let packed = t.starts_with("<{");
         if packed || t.starts_with('{') {
             *t = &t[if packed { 2 } else { 1 }..];
@@ -562,7 +564,7 @@ fn ll_layout(t: &str, ptr: u64) -> (u64, u64) {
                     *t = if packed { &rest[1..] } else { rest };
                     return (size.next_multiple_of(align), align);
                 }
-                let (s, a) = part(t, ptr);
+                let (s, a) = part(t, target);
                 let a = if packed { 1 } else { a };
                 size = size.next_multiple_of(a) + s;
                 align = align.max(a);
@@ -573,7 +575,7 @@ fn ll_layout(t: &str, ptr: u64) -> (u64, u64) {
             let (n, rest) = t[1..].split_once(" x ").expect("an array type");
             let n: u64 = n.parse().expect("the length of an array");
             *t = rest;
-            let (s, a) = part(t, ptr);
+            let (s, a) = part(t, target);
             *t = &t[1..];
             return if vector { (n * s, n * s) } else { (n * s, a) };
         }
@@ -582,13 +584,108 @@ fn ll_layout(t: &str, ptr: u64) -> (u64, u64) {
         *t = &t[end..];
         let n = match word {
             "float" => 4,
-            "double" => 8,
-            "ptr" => ptr,
+            "double" => return (8, target.f64_align),
+            "i64" => return (8, target.i64_align),
+            "i128" => return (16, target.i128_align),
+            "ptr" => target.ptr,
             _ => word[1..].parse::<u64>().expect("an integer type").div_ceil(8).next_power_of_two(),
         };
         (n, n)
     }
-    part(&mut &*t, ptr)
+    part(&mut &*t, target)
+}
+
+/// The sizes of types for the interpreter (`mem::sizeOf<T>()`, also in constants): the
+/// same as in the compiled program for the target.
+pub struct TypeSizes {
+    ctx: Ctx,
+}
+
+impl TypeSizes {
+    pub fn new(program: &Program, info: &Info) -> TypeSizes {
+        // (which file a type comes from makes no difference here)
+        let whole = SourceFile { name: String::new(), path: PathBuf::new(), module: String::new(), src: String::new(), base: 0, origin: None };
+        let project = Project { files: vec![whole], links: Vec::new() };
+        TypeSizes { ctx: program_ctx(program, &project, info, &HashSet::from([0]), &mut Vec::new()) }
+    }
+
+    /// The size of the type with this name at run time (`Checker::rt_full_name`, `type_text`).
+    pub fn size_of(&self, name: &str) -> Option<u64> {
+        let t = self.named(name)?;
+        Some(ll_layout(&self.ctx.ll_field(&t), &self.ctx.target).0)
+    }
+
+    fn named(&self, name: &str) -> Option<Ty> {
+        let name = name.trim();
+        // Where the signs outside of all brackets are.
+        let mut depth = 0;
+        let mut top = Vec::new();
+        for (i, c) in name.char_indices() {
+            if depth == 0 {
+                top.push(i);
+            }
+            match c {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        let list = |text: &str| -> Option<Vec<Ty>> {
+            let mut parts = vec![String::new()];
+            let mut depth = 0;
+            for c in text.chars() {
+                match c {
+                    '<' | '(' | '[' => depth += 1,
+                    '>' | ')' | ']' => depth -= 1,
+                    _ => {}
+                }
+                if c == ',' && depth == 0 { parts.push(String::new()) } else { parts.last_mut()?.push(c) }
+            }
+            parts.iter().filter(|p| !p.trim().is_empty()).map(|p| p.trim().parse().map(Ty::Num).ok().or_else(|| self.named(p))).collect()
+        };
+        let address = || Ty::Ptr(Box::new(Ty::Void));
+        // (what a closure keeps is not in this name)
+        if name.starts_with("closure ") {
+            return None;
+        }
+        let last = *top.last()?;
+        if name.ends_with(')') && top.iter().any(|&i| name[i..].starts_with(" fn(")) {
+            return Some(address());
+        }
+        if let Some(to) = ["*const ", "*mut ", "* const ", "* mut ", "&mut ", "&", "*"].iter().find_map(|m| name.strip_prefix(m)) {
+            // A pointer to a slice is the slice itself.
+            let slice = self.named(to).filter(|t| matches!(t, Ty::Slice(_)));
+            return Some(slice.unwrap_or_else(address));
+        }
+        // A borrow for changing (`mut Player`).
+        if name.starts_with("mut ") {
+            return Some(address());
+        }
+        let inside = || &name[last + 1..name.len() - 1];
+        if name.ends_with(']') {
+            let elem = self.named(&name[..last])?;
+            let n = inside();
+            return Some(if n.is_empty() { Ty::Slice(Box::new(elem)) } else { Ty::Array(Box::new(elem), n.parse().ok()?) });
+        }
+        if name.starts_with('(') && name.ends_with(')') && last == 0 {
+            let mut parts = list(inside())?;
+            // `(*mut i32)`: only brackets around the type
+            return if parts.len() == 1 && !name.ends_with(",)") { parts.pop() } else { Some(Ty::Tuple(parts)) };
+        }
+        if name.ends_with('>') {
+            let (base, mut args) = (&name[..last], list(inside())?);
+            if base == "Result" && args.len() == 2 {
+                let err = args.pop()?;
+                return Some(Ty::Result(Box::new(args.pop()?), Box::new(err)));
+            }
+            if self.ctx.gstructs.contains_key(base) {
+                return self.ctx.instance(base, args);
+            }
+            let (decl, ..) = self.ctx.enums.get(base)?;
+            return (decl.generics.len() == args.len()).then(|| Ty::Enum(base.to_string(), args));
+        }
+        self.ctx.ty_of(&TypeExpr::Named { name: name.to_string(), mark: Mode::Read, legacy: None })
+    }
 }
 
 /// One variant of an enum as laid out in memory.
@@ -621,7 +718,7 @@ impl Ctx {
                 let (mut size, mut align) = (0, 1);
                 for (_, t) in self.sfields(n) {
                     let t = self.ll_field(&t);
-                    let (s, a) = ll_layout(&t, self.ptr_size);
+                    let (s, a) = ll_layout(&t, &self.target);
                     size = size.max(s);
                     if !packed {
                         align = align.max(a);
@@ -711,7 +808,8 @@ impl Ctx {
             Ty::Array(e, _) => self.needs_drop(e),
             Ty::Result(a, b) => self.needs_drop(a) || self.needs_drop(b),
             Ty::Enum(..) => self.layout(t).1.iter().any(|v| v.fields.iter().any(|(_, t)| self.needs_drop(t))),
-            Ty::Writer => true,
+            // (without the heap it owns nothing)
+            Ty::Writer => !self.no_std,
             _ => false,
         }
     }
@@ -813,6 +911,8 @@ impl Ctx {
         let inst = format!("{name}<{}>", args.iter().map(mangle).collect::<Vec<_>>().join(","));
         if !self.has_struct(&inst) {
             let env: Vec<(String, Ty)> = decl.generics.iter().map(|g| g.name.0.clone()).zip(args.iter().cloned()).collect();
+            // (a field `Option<W::Error>` with `where W : Write`)
+            let env = self.add_assoc(&decl.wheres, env);
             let fields: Vec<(String, Ty)> = decl.fields.iter().map(|f| self.ty_in(&f.ty.0, &env).map(|t| (f.name.0.clone(), self.field_ty(name, &f.name.0, t)))).collect::<Option<_>>()?;
             self.structs.borrow_mut().insert(inst.clone(), (decl.copy, fields));
             self.insts.borrow_mut().insert(inst.clone(), (name.to_string(), args));
@@ -825,6 +925,7 @@ impl Ctx {
         let Ty::Enum(name, args) = t else { unreachable!("an enum") };
         let (decl, tag, values) = &self.enums[name];
         let env: Vec<(String, Ty)> = decl.generics.iter().map(|g| g.name.0.clone()).zip(args.iter().cloned()).collect();
+        let env = self.add_assoc(&decl.wheres, env);
         let mut first = 1;
         let mut out = Vec::new();
         for (i, v) in decl.variants.iter().enumerate() {
@@ -1047,6 +1148,10 @@ struct ModState {
     lambdas: BTreeMap<String, (Func, Vec<(String, Ty)>, Option<String>)>,
     /// `#[trackCaller]` functions used as values: name → the function in between.
     values: BTreeMap<String, String>,
+    /// Uses of constants whose value depends on a type (see `const_uses`).
+    const_uses: BTreeSet<ConstUse>,
+    /// The code made now gives a constant its value: what it uses is part of that value.
+    in_const: bool,
 }
 
 impl ModState {
@@ -1327,12 +1432,25 @@ impl<'a> Gen<'a> {
             // A method of a blanket impl (`impl<T> Borrow<T> for T`), with `T` = this type.
             let owner = self.info.blanket_methods.get(method)?;
             let key = format!("{owner}::{method}");
-            let g = self.ctx.gfns.get(&key)?;
+            let Some(g) = self.ctx.gfns.get(&key) else {
+                // (the default body of the trait)
+                return self.named_method_target(t, method, owner.clone(), Some(owner.clone()));
+            };
             let mut env = Vec::new();
             if let Some(o) = &g.owner {
                 unify(self.ctx, o, t, &g.params, &mut env);
             }
             Some((key, env))
+        })
+    }
+
+    /// The function `T::name()` means for the type `t`: also the one of a generic trait
+    /// with the arguments the checker knew (`code[f64]`).
+    fn static_target(&self, t: &Ty, name: &str, span: &Span) -> Option<(String, Vec<(String, Ty)>)> {
+        let plain = self.plain_method(name, span);
+        self.method_target(t, name).filter(|_| plain != Some(false)).or_else(|| {
+            let v = self.method_variant(t, name, span)?;
+            self.method_target(t, &v)
         })
     }
 
@@ -1343,7 +1461,12 @@ impl<'a> Gen<'a> {
                 k.rsplit_once("]::").is_some_and(|(o, m)| {
                     o.contains('[') && !o.ends_with('[') && (m == method || m.strip_prefix(method).is_some_and(|r| r.starts_with('[')))
                 })
-            })?;
+            });
+            let Some(key) = key else {
+                // The default body of a trait method.
+                let owner = self.ctx.defaults.keys().find_map(|k| k.strip_suffix(method)?.strip_suffix("::").filter(|o| o.ends_with(']') && !o.ends_with("[]")))?;
+                return self.named_method_target(t, method, owner.to_string(), Some(owner.to_string()));
+            };
             let g = &self.ctx.gfns[key];
             let mut env = Vec::new();
             if let Some(o) = &g.owner {
@@ -1455,6 +1578,14 @@ impl<'a> Gen<'a> {
 
     /// The name and signature of the function to call; generic code gets an
     /// instance in this module.
+    /// Notes a call of the function of a constant (`T::SIDES`).
+    fn note_const(&mut self, key: &str, env: &[(String, Ty)], span: &Span) {
+        if !self.st.in_const && crate::assoc_consts::is_const_name(key) {
+            let env = self.with_assoc(key, env.to_vec()).iter().map(|(n, t)| (n.clone(), type_text(t))).collect();
+            self.st.const_uses.insert(ConstUse { func: key.to_string(), env, at: (span.start, span.end) });
+        }
+    }
+
     fn resolve(&mut self, key: &str, env: Vec<(String, Ty)>) -> Option<(String, Sig)> {
         let env = self.with_assoc(key, env);
         let sig = self.peek_sig(key, &env)?;
@@ -1774,7 +1905,7 @@ impl<'a> Gen<'a> {
                     return Some((whole, v));
                 }
                 // The value instead of the bytes, and unused bytes up to the size of the union.
-                let (size, used) = (ll_layout(&whole, self.ctx.ptr_size).0, ll_layout(&vt, self.ctx.ptr_size).0);
+                let (size, used) = (ll_layout(&whole, &self.ctx.target).0, ll_layout(&vt, &self.ctx.target).0);
                 let packed = whole.starts_with('<');
                 let empty = if packed { Vec::new() } else { self.ctx.sfields(n).iter().map(|(_, f)| format!("[0 x {}]", self.ll(f))).collect::<Vec<_>>() };
                 let mut parts: Vec<(String, String)> = empty.into_iter().map(|t| (t, "zeroinitializer".to_string())).collect();
@@ -1816,6 +1947,20 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         v.map(|v| (self.ll(t), v))
+    }
+
+    /// The value of a global that calls a function (`const usize N = mem::sizeOf<Head>();`)
+    /// as data: computed when compiling.
+    fn computed(&self, name: &str, t: &Ty) -> Option<(String, String)> {
+        use crate::interp::Scalar;
+        let v = match (t, self.info.values.get(name)?) {
+            (Ty::Int(bits, _), Scalar::Bits(v)) => Self::int_const(*v, *bits),
+            (Ty::Bool, Scalar::Bits(v)) => (*v != 0).to_string(),
+            (Ty::Char, Scalar::Bits(v)) => v.to_string(),
+            (Ty::F32 | Ty::F64, Scalar::Float(v)) => Self::float_const(*v, t),
+            _ => return None,
+        };
+        Some((self.ll(t), v))
     }
 
     fn int_const(v: u128, bits: u32) -> String {
@@ -3279,8 +3424,8 @@ impl<'a> Gen<'a> {
 
     /// An empty `String` (in this function's frame).
     fn new_text(&mut self) -> String {
-        let t = self.string_ty();
-        let a = self.alloca(&t, "text");
+        // (a `#![noStd]` program has no `String`, whose memory is the same)
+        let a = self.alloca(&Ty::Writer, "text");
         self.emit(&format!("store {{ ptr, i64, i64 }} zeroinitializer, ptr {a}"));
         a
     }
@@ -3342,6 +3487,17 @@ impl<'a> Gen<'a> {
         r
     }
 
+    /// The small runtime of a `#![noStd]` program cannot write numbers with decimals yet.
+    fn no_std_float<T>(&mut self, t: &Ty, span: &Span) -> R<T> {
+        // The value in the call of `format` when there is one, not the place in std/fmt.fl.
+        let floats = self.info.pack_types.iter().filter(|(_, t)| matches!(t, crate::types::Type::F32 | crate::types::Type::F64));
+        let given = floats.map(|(s, _)| s.0..s.1).filter(|s| !self.loc(s).starts_with("std/")).min_by_key(|s| s.start);
+        let mut d = Diag::new(given.unwrap_or(span.clone()), format!("a `#![noStd]` program cannot write numbers with decimals yet, and a value of its `format` is `{}`", mangle(t)));
+        d.help("write whole numbers instead, e.g. hundredths: `format(\"{0}.{1:D2}\", c / 100, c % 100)`");
+        self.errs.push(d);
+        Err(())
+    }
+
     /// Adds the text of a value (like `print` shows it) to the `String` at `out`.
     fn write_value(&mut self, out: &str, v: &str, t: &Ty, span: &Span) -> R<()> {
         match t {
@@ -3361,6 +3517,7 @@ impl<'a> Gen<'a> {
                 self.rt("declare void @flint_str_u64(ptr, i64)");
                 self.emit(&format!("call void @flint_str_u64(ptr {out}, i64 {x})"));
             }
+            Ty::F32 | Ty::F64 if self.ctx.no_std => return self.no_std_float(t, span),
             Ty::F32 | Ty::F64 => {
                 let x = self.cast(v, t, &Ty::F64);
                 self.rt("declare void @flint_str_f64(ptr, double, i32)");
@@ -3771,6 +3928,7 @@ impl<'a> Gen<'a> {
                 let x = self.load(&out, &I64);
                 (c, self.cast(&x, &I64, &t))
             }
+            Ty::F32 | Ty::F64 if self.ctx.no_std => return self.fail(span, "reading a number with decimals in a `#![noStd]` program"),
             Ty::F32 | Ty::F64 => {
                 let out = self.alloca(&Ty::F64, "x");
                 self.rt("declare i32 @flint_parse_float(ptr, i64, i1, ptr)");
@@ -4058,6 +4216,27 @@ impl<'a> Gen<'a> {
             "writerNew" => {
                 self.emit("store { ptr, i64, i64 } zeroinitializer, ptr %ret");
                 self.term("ret void");
+            }
+            "writerTo" => {
+                // `#![noStd]`: `data` and `send` stand in the places of the text and its
+                // capacity; the runtime calls `send` for every piece.
+                self.emit("store { ptr, i64, i64 } zeroinitializer, ptr %ret");
+                if self.ctx.no_std {
+                    let (f, c) = (self.tmp(), self.heap_field("%ret", 2));
+                    self.emit("store ptr %a.data, ptr %ret");
+                    self.emit(&format!("{f} = ptrtoint ptr %a.send to i64"));
+                    self.emit(&format!("store i64 {f}, ptr {c}"));
+                }
+                self.term("ret void");
+            }
+            "writerKeeps" => self.term(&format!("ret i1 {}", !self.ctx.no_std)),
+            "writerText" => {
+                let (v, t) = self.expr(&var("out"))?;
+                let (p, l) = self.text_parts(&v, &t).ok_or(())?;
+                let (a, b) = (self.tmp(), self.tmp());
+                self.emit(&format!("{a} = insertvalue {{ ptr, i64 }} undef, ptr {p}, 0"));
+                self.emit(&format!("{b} = insertvalue {{ ptr, i64 }} {a}, i64 {l}, 1"));
+                self.term(&format!("ret {{ ptr, i64 }} {b}"));
             }
             "writerOut" => {
                 // The buffer of the standard output of this thread, kept from line to line.
@@ -5366,7 +5545,7 @@ impl<'a> Gen<'a> {
             Expr::MethodCall { method, args, .. } if self.info.trait_statics.contains_key(&(e.1.start, e.1.end)) => {
                 // `T::make()`: the function of the type `T` is here.
                 let param = &self.info.trait_statics[&(e.1.start, e.1.end)];
-                let (key, env) = self.method_target(&self.env.iter().find(|(n, _)| n == param)?.1, &method.0)?;
+                let (key, env) = self.static_target(&self.env.iter().find(|(n, _)| n == param)?.1, &method.0, &e.1)?;
                 self.method_args_env(key, env, args, Some(&e.1))
             }
             Expr::MethodCall { recv, method, path, args, .. } => match self.method_target_of(recv, method, *path, args, &e.1) {
@@ -5560,6 +5739,7 @@ impl<'a> Gen<'a> {
                     Some((key, env)) if targs.is_empty() && self.named_ty(&ty.0).is_none() => {
                         // A function of a generic struct; its type arguments come from the place the result goes to.
                         let (key, env) = self.method_args_env(key, env, args, Some(span));
+                        self.note_const(&key, &env, span);
                         let Some((fname, sig)) = self.resolve(&key, env) else { return self.fail(span, "this call") };
                         let mut vals = Vec::new();
                         for (a, (m, t)) in args.iter().zip(&sig.params) {
@@ -5598,6 +5778,7 @@ impl<'a> Gen<'a> {
             let (f, ft) = self.expr(callee)?;
             return self.call_value(&callee.1, &f, &ft, args, span);
         };
+        self.note_const(&key, &env, span);
         let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this call") };
         let mut vals = Vec::new();
         for (a, (m, t)) in args.iter().zip(&sig.params) {
@@ -5661,8 +5842,9 @@ impl<'a> Gen<'a> {
                 return self.fail(span, "this function of a type parameter");
             };
             // Any type: a struct, an instance of a generic one (`List<i32>`), a number, an array.
-            let Some((key, env)) = self.method_target(&t, &method.0) else { return self.fail(span, "this function of a type parameter") };
+            let Some((key, env)) = self.static_target(&t, &method.0, span) else { return self.fail(span, "this function of a type parameter") };
             let (key, env) = self.method_args_env(key, env, args, Some(span));
+            self.note_const(&key, &env, span);
             let Some((fname, sig)) = self.resolve(&key, env) else { return self.fail(span, "this function of a type parameter") };
             let mut vals = Vec::new();
             for (a, (m, t)) in args.iter().zip(&sig.params) {
@@ -6882,6 +7064,7 @@ fn emit_fn(
     closure: Option<&str>,
     linkage: &str,
 ) -> (String, Vec<Diag>) {
+    st.in_const = crate::assoc_consts::is_const_name(name);
     let mut g = new_gen(project, info, ctx, file, st, externs, sig, env);
     let mut params = Vec::new();
     if sig.how == Ret::Sret {
@@ -6940,6 +7123,9 @@ fn emit_fn(
         let _ = g.fmt_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), &f.name.1);
     } else if f.intrinsic && f.name.0.starts_with("std::alloc::") {
         g.alloc_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), sig);
+    } else if f.intrinsic && f.name.0 == "std::mem::sizeOf" {
+        let size = g.env.iter().find(|(n, _)| n == "T").map(|(_, t)| g.size_of(t));
+        g.term(&format!("ret i64 {}", size.unwrap_or("0".to_string())));
     } else if f.intrinsic && name.starts_with("std::ptr::") {
         g.ptr_intrinsic(f.name.0.rsplit("::").next().unwrap_or(""), sig);
     } else if f.intrinsic && f.name.0.starts_with("std::core::") && f.name.0.ends_with("WithOverflow") {
@@ -7006,8 +7192,8 @@ fn small_fns<'p>(program: &'p Program, project: &Project, file: usize) -> Vec<(S
 
 /// LLVM IR of one module: its functions, the instances of generic code it
 /// uses, and declarations of the functions of other modules it calls.
-fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, file: usize, inline: &HashMap<String, SmallFn>) -> Result<String, Vec<Diag>> {
-    let mut st = ModState::default();
+fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, file: usize, inline: &HashMap<String, SmallFn>, uses: &mut BTreeSet<ConstUse>) -> Result<String, Vec<Diag>> {
+    let mut st = ModState { in_const: true, ..ModState::default() };
     let mut externs: BTreeMap<String, String> = BTreeMap::new();
     let mut body = String::new();
     let mut errs = Vec::new();
@@ -7025,12 +7211,15 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     {
         let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None, req_only: false };
         let mut g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
+        let stored = crate::modules::NO_STD.load(std::sync::atomic::Ordering::Relaxed);
         for &i in &mine {
             let decl = &program.globals[i];
             let (t, _) = &ctx.globals[&decl.name.0];
             if let Some(v) = decl.value.as_ref().and_then(|v| g.const_value(v, t, &decls, 0)) {
                 data.insert(decl.name.0.clone(), v);
-            } else if crate::modules::NO_STD.load(std::sync::atomic::Ordering::Relaxed) {
+            } else if let Some(v) = (stored || decl.section.is_some()).then(|| g.computed(&decl.name.0, t)).flatten() {
+                data.insert(decl.name.0.clone(), v);
+            } else if stored {
                 errs.push(unsupported(decl.value.as_ref().map(|v| v.1.clone()).unwrap_or(decl.name.1.clone()), "in a `#![noStd]` program (no code runs before the entry point), this value of a static (it must be stored as data)"));
             } else if decl.section.is_some() {
                 errs.push(unsupported(decl.value.as_ref().map(|v| v.1.clone()).unwrap_or(decl.name.1.clone()), "this value of a static in a section (it must be stored as data)"));
@@ -7186,6 +7375,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
             Err(d) => errs.push(d),
         }
     }
+    uses.append(&mut st.const_uses);
     if !errs.is_empty() {
         return Err(errs);
     }
@@ -7217,6 +7407,8 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
 /// `std::core::PanicInfo` and calls the program's `#[panicHandler]`.
 fn nostd_bridge(program: &Program, ctx: &Ctx) -> String {
     let mut out = format!("; Flint panic bridge ({CODEGEN_VERSION})\n\n");
+    // Gives a piece of text to the `send` of a `Writer` (`writerTo`).
+    out.push_str("define void @flint_nostd_send(ptr %send, ptr %data, ptr %p, i64 %n) {\nentry:\n  %a = insertvalue { ptr, i64 } undef, ptr %p, 0\n  %t = insertvalue { ptr, i64 } %a, i64 %n, 1\n  call void %send(ptr %data, { ptr, i64 } %t)\n  ret void\n}\n\n");
     let Some(h) = program.funcs.iter().find(|f| f.panic_handler) else { return out };
     let info = Ty::Struct("std::core::PanicInfo".into());
     let ll = ctx.ll(&info);
@@ -7248,7 +7440,10 @@ fn nostd_bridge(program: &Program, ctx: &Ctx) -> String {
 /// functions LLVM may call.
 const NOSTD_C: &str = r#"typedef __INT64_TYPE__ int64_t;
 typedef __INT32_TYPE__ int32_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __UINT32_TYPE__ uint32_t;
 typedef __SIZE_TYPE__ size_t;
+int memcmp(const void *x, const void *y, size_t n);
 
 void flint_nostd_panic(const char *m, int64_t ml, const char *f, int64_t fl, int32_t line, int32_t col) __attribute__((noreturn));
 
@@ -7300,6 +7495,225 @@ int32_t flint_str_cmp(const char *a, int64_t an, const char *b, int64_t bn) {
     for (int64_t i = 0; i < n; i++)
         if (a[i] != b[i]) return (unsigned char)a[i] < (unsigned char)b[i] ? -1 : 1;
     return an < bn ? -1 : an > bn ? 1 : 0;
+}
+
+/* 64-bit division for chips that have only the 32-bit one (compiler-rt has these). */
+static uint64_t divide(uint64_t n, uint64_t d, uint64_t *rest) {
+    if ((n >> 32) == 0 && (d >> 32) == 0) {
+        *rest = (uint32_t)n % (uint32_t)d;
+        return (uint32_t)n / (uint32_t)d;
+    }
+    uint64_t q = 0, r = 0;
+    for (int i = 63; i >= 0; i--) {
+        uint64_t top = r >> 63;
+        r = r << 1 | (n >> i & 1);
+        if (top || r >= d) { r -= d; q |= (uint64_t)1 << i; }
+    }
+    *rest = r;
+    return q;
+}
+#define FL_WEAK __attribute__((weak))
+FL_WEAK uint64_t __udivdi3(uint64_t a, uint64_t b) { uint64_t r; return divide(a, b, &r); }
+FL_WEAK uint64_t __umoddi3(uint64_t a, uint64_t b) { uint64_t r; divide(a, b, &r); return r; }
+static uint64_t size_of_number(int64_t a) { return a < 0 ? (uint64_t)0 - (uint64_t)a : (uint64_t)a; }
+FL_WEAK int64_t __divdi3(int64_t a, int64_t b) {
+    uint64_t r, q = divide(size_of_number(a), size_of_number(b), &r);
+    return (int64_t)((a < 0) != (b < 0) ? (uint64_t)0 - q : q);
+}
+FL_WEAK int64_t __moddi3(int64_t a, int64_t b) {
+    uint64_t r;
+    divide(size_of_number(a), size_of_number(b), &r);
+    return (int64_t)(a < 0 ? (uint64_t)0 - r : r);
+}
+
+/* ----- text: a `Writer` without the heap ----- */
+
+/* `send` != 0: every piece goes to `flint_nostd_send(send, data, ...)` (`writerTo` of std::fmt).
+   `send` == 0: the text of a `panic` with values, in one fixed buffer; a longer text is cut. */
+typedef struct { char *data; int64_t len; int64_t send; } FlStr;
+void flint_nostd_send(void *send, void *data, const char *p, int64_t n);
+#define PANIC_TEXT 256
+static char panic_text[PANIC_TEXT] = { 0 };
+
+void flint_str_push(FlStr *s, const char *p, int64_t n) {
+    if (n <= 0) return;
+    if (s->send) {
+        flint_nostd_send((void *)(size_t)s->send, s->data, p, n);
+        s->len += n;
+        return;
+    }
+    s->data = panic_text;
+    if (n > PANIC_TEXT - s->len) {
+        n = PANIC_TEXT - s->len;
+        while (n > 0 && (p[n] & 0xC0) == 0x80) n--;   /* whole characters only */
+    }
+    for (int64_t i = 0; i < n; i++) panic_text[s->len + i] = p[i];
+    s->len += n;
+}
+static void push_c(FlStr *s, const char *p) { flint_str_push(s, p, text_len(p)); }
+static void push_rep(FlStr *s, char c, int64_t n) { for (int64_t i = 0; i < n; i++) flint_str_push(s, &c, 1); }
+
+/* The digits of a 128-bit number; returns their count. Parts of 16 bits are divided
+   by 10^4, which needs only 32-bit division. */
+static int number_digits(uint64_t hi, uint64_t lo, char *b) {
+    uint32_t w[8];
+    for (int i = 0; i < 4; i++) { w[i] = (uint32_t)(hi >> (48 - 16 * i)) & 0xFFFF; w[4 + i] = (uint32_t)(lo >> (48 - 16 * i)) & 0xFFFF; }
+    char t[44];
+    int n = 0, first = 0;
+    do {
+        uint32_t r = 0;
+        while (first < 7 && w[first] == 0) first++;
+        for (int i = first; i < 8; i++) { r = r << 16 | w[i]; w[i] = r / 10000; r %= 10000; }
+        for (int i = 0; i < 4; i++) { t[n++] = (char)('0' + r % 10); r /= 10; }
+    } while (first < 7 || w[7]);
+    while (n > 1 && t[n - 1] == '0') n--;
+    for (int i = 0; i < n; i++) b[i] = t[n - 1 - i];
+    b[n] = 0;
+    return n;
+}
+void flint_str_u128(FlStr *s, uint64_t hi, uint64_t lo) { char b[44]; flint_str_push(s, b, number_digits(hi, lo, b)); }
+void flint_str_i128(FlStr *s, uint64_t hi, uint64_t lo) {
+    if (hi >> 63) { flint_str_push(s, "-", 1); lo = (uint64_t)0 - lo; hi = ~hi + (lo == 0); }
+    flint_str_u128(s, hi, lo);
+}
+void flint_str_u64(FlStr *s, uint64_t v) { flint_str_u128(s, 0, v); }
+void flint_str_i64(FlStr *s, int64_t v) { flint_str_i128(s, v < 0 ? ~(uint64_t)0 : 0, (uint64_t)v); }
+void flint_str_bool(FlStr *s, _Bool v) { push_c(s, v ? "true" : "false"); }
+void flint_str_pushz(FlStr *s, const char *p) { push_c(s, p); }
+/* A `char` as UTF-8. */
+void flint_str_char(FlStr *s, uint32_t c) {
+    char b[4];
+    int n;
+    if (c < 0x80) { b[0] = (char)c; n = 1; }
+    else if (c < 0x800) { b[0] = (char)(0xC0 | (c >> 6)); b[1] = (char)(0x80 | (c & 0x3F)); n = 2; }
+    else if (c < 0x10000) { b[0] = (char)(0xE0 | (c >> 12)); b[1] = (char)(0x80 | ((c >> 6) & 0x3F)); b[2] = (char)(0x80 | (c & 0x3F)); n = 3; }
+    else { b[0] = (char)(0xF0 | (c >> 18)); b[1] = (char)(0x80 | ((c >> 12) & 0x3F)); b[2] = (char)(0x80 | ((c >> 6) & 0x3F)); b[3] = (char)(0x80 | (c & 0x3F)); n = 4; }
+    flint_str_push(s, b, n);
+}
+/* Pads the end of the text of a `panic` (a text that is sent on is measured first: std/fmt.fl). */
+void flint_str_align(FlStr *s, int64_t start, int64_t width) {
+    if (s->send) return;
+    int64_t chars = 0, w = width < 0 ? -width : width;
+    for (int64_t i = start; i < s->len; i++) if ((panic_text[i] & 0xC0) != 0x80) chars++;
+    if (chars >= w) return;
+    int64_t pad = w - chars, old = s->len;
+    push_rep(s, ' ', pad);
+    if (width < 0 || s->len - old < pad) return;
+    for (int64_t i = old - 1; i >= start; i--) panic_text[i + pad] = panic_text[i];
+    for (int64_t i = 0; i < pad; i++) panic_text[start + i] = ' ';
+}
+
+/* `{0:X8}`, `{0:N0}`...: like the function of the same name in the big runtime. */
+void flint_str_fmt_int(FlStr *s, uint64_t hi, uint64_t lo, int is_signed, int bits, int letter, int digits) {
+    int neg = is_signed && hi >> 63;
+    uint64_t mag = neg ? (uint64_t)0 - lo : lo;
+    uint64_t mag_hi = neg ? ~hi + (mag == 0) : hi;
+    char d[44];
+    int up = letter & 0xDF;
+    if (up == 'X') {
+        if (bits < 64) lo &= ((uint64_t)1 << bits) - 1;
+        if (bits <= 64) hi = 0;
+        char h[32];
+        int n = 0;
+        do {
+            int x = (int)(lo & 15);
+            h[31 - n++] = (char)(x < 10 ? '0' + x : (letter == 'X' ? 'A' : 'a') + x - 10);
+            lo = lo >> 4 | hi << 60;
+            hi >>= 4;
+        } while (lo || hi);
+        push_rep(s, '0', digits - n);
+        flint_str_push(s, h + 32 - n, n);
+        return;
+    }
+    int n = number_digits(mag_hi, mag, d);
+    if (up == 'E') {
+        /* d.ddd E+0nn, rounded half to even */
+        int prec = digits < 0 ? 6 : digits, exp = n - 1;
+        if (n > prec + 1) {
+            int k = prec + 1, more = 0;
+            for (int i = k + 1; i < n; i++) more |= d[i] != '0';
+            if (d[k] > '5' || (d[k] == '5' && (more || ((d[k - 1] - '0') & 1)))) {
+                int i = k;
+                while (i > 0 && d[i - 1] == '9') d[--i] = '0';
+                if (i > 0) d[i - 1]++; else { d[0] = '1'; exp++; }
+            }
+            n = k;
+        }
+        if (neg) push_c(s, "-");
+        flint_str_push(s, d, 1);
+        if (prec > 0) push_c(s, ".");
+        flint_str_push(s, d + 1, n - 1);
+        push_rep(s, '0', prec - (n - 1));
+        char e[5] = { (char)letter, '+', '0', (char)('0' + exp / 10), (char)('0' + exp % 10) };
+        flint_str_push(s, e, 5);
+        return;
+    }
+    if (neg) push_c(s, "-");
+    if (up == 'D') push_rep(s, '0', digits - n);
+    if (up == 'D' || up == 'G') { flint_str_push(s, d, n); return; }
+    /* F, N, P */
+    if (up == 'P' && (mag | mag_hi)) { d[n++] = '0'; d[n++] = '0'; }
+    for (int i = 0; i < n; i++) {
+        if (up != 'F' && i > 0 && (n - i) % 3 == 0) push_c(s, ",");
+        flint_str_push(s, d + i, 1);
+    }
+    int prec = digits < 0 ? 2 : digits;
+    if (prec > 0) { push_c(s, "."); push_rep(s, '0', prec); }
+    if (up == 'P') push_c(s, " %");
+}
+
+/* ----- `i32::parse(text)`, `bool::parse(text)` ----- */
+static void trim(const char **p, int64_t *n) {
+    while (*n > 0 && (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r' || **p == '\f' || **p == '\v')) { (*p)++; (*n)--; }
+    while (*n > 0) {
+        char c = (*p)[*n - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') (*n)--; else break;
+    }
+}
+int32_t flint_parse_int(const char *p, int64_t n, int32_t bits, _Bool is_signed, int64_t *out) {
+    trim(&p, &n);
+    int neg = n > 0 && p[0] == '-';
+    const char *d = p; int64_t dn = n;
+    if (dn > 0 && (d[0] == '+' || d[0] == '-')) { d++; dn--; }
+    if (dn == 0) return 1;
+    for (int64_t i = 0; i < dn; i++) if (d[i] < '0' || d[i] > '9') return 1;
+    if (!is_signed && neg) return 3;
+    uint64_t limit = is_signed ? ((uint64_t)1 << (bits - 1)) - (neg ? 0 : 1) : (bits >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << bits) - 1);
+    uint64_t v = 0;
+    for (int64_t i = 0; i < dn; i++) {
+        unsigned digit = (unsigned)(d[i] - '0');
+        if (v > (limit - digit) / 10) return 2;
+        v = v * 10 + digit;
+    }
+    *out = neg ? (int64_t)((uint64_t)0 - v) : (int64_t)v;
+    return 0;
+}
+int32_t flint_parse_int128(const char *p, int64_t n, _Bool is_signed, uint64_t *out) {
+    trim(&p, &n);
+    int neg = n > 0 && p[0] == '-';
+    const char *d = p; int64_t dn = n;
+    if (dn > 0 && (d[0] == '+' || d[0] == '-')) { d++; dn--; }
+    if (dn == 0) return 1;
+    for (int64_t i = 0; i < dn; i++) if (d[i] < '0' || d[i] > '9') return 1;
+    if (!is_signed && neg) return 3;
+    uint32_t w[4] = { 0, 0, 0, 0 };
+    for (int64_t i = 0; i < dn; i++) {
+        uint64_t c = (uint64_t)(d[i] - '0');
+        for (int k = 0; k < 4; k++) { c += (uint64_t)w[k] * 10; w[k] = (uint32_t)c; c >>= 32; }
+        if (c) return 2;
+    }
+    uint64_t lo = (uint64_t)w[1] << 32 | w[0], hi = (uint64_t)w[3] << 32 | w[2];
+    if (is_signed && hi >> 63 && !(neg && hi << 1 == 0 && lo == 0)) return 2;
+    if (neg) { lo = (uint64_t)0 - lo; hi = ~hi + (lo == 0); }
+    out[0] = lo;
+    out[1] = hi;
+    return 0;
+}
+int32_t flint_parse_bool(const char *p, int64_t n, _Bool *out) {
+    trim(&p, &n);
+    if (n == 4 && memcmp(p, "true", 4) == 0) { *out = 1; return 0; }
+    if (n == 5 && memcmp(p, "false", 5) == 0) { *out = 0; return 0; }
+    return 1;
 }
 
 /* Wide atomics without atomic instructions: a spin lock (one core, no interrupts sharing it). */
@@ -7400,8 +7814,9 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
         },
         unions: program.structs.iter().filter(|s| s.union).map(|s| s.name.0.clone()).collect(),
         no_drop: program.impls.iter().filter(|i| i.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::NoDrop")).map(|i| i.target.0.clone()).collect(),
-        ptr_size: 8,
+        target: crate::cfg::Layout::current(),
         unwind: Unwind::None,
+        no_std: false,
         packed: program.structs.iter().filter(|s| s.packed).map(|s| s.name.0.clone()).collect(),
         borrow_fields: info.borrow_fields.clone(),
         borrow_types: info.borrow_types.clone(),
@@ -9530,13 +9945,29 @@ pub fn find_clang() -> String {
 }
 
 /// Compiles the changed modules and links the executable.
+/// The constants of types that the program uses and whose value depends on a type
+/// (`T::ANGLE` with `T` = `Square`), for `interp::compute_consts`. As in Rust, only code
+/// made for known types can tell; what this compiler does not support yet is left out.
+pub fn const_uses(program: &Program, project: &Project, info: &Info) -> BTreeSet<ConstUse> {
+    let mut uses = BTreeSet::new();
+    let mods = project.reachable(0);
+    let mut errs = Vec::new();
+    let mut ctx = program_ctx(program, project, info, &mods, &mut errs);
+    ctx.no_std = crate::modules::NO_STD.load(std::sync::atomic::Ordering::Relaxed);
+    for i in (0..project.files.len()).filter(|i| mods.contains(i)) {
+        let _ = emit_module(program, project, info, &ctx, i, &HashMap::new(), &mut uses);
+    }
+    uses
+}
+
 pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) -> Result<Report, Failure> {
     // What the main file reaches through `use` and the prelude.
     let mods = project.reachable(0);
     let mut errs = check_items(program, project, &mods);
     let mut ctx = program_ctx(program, project, info, &mods, &mut errs);
-    ctx.ptr_size = opts.ptr_size();
+    ctx.target = opts.layout();
     ctx.unwind = opts.unwind();
+    ctx.no_std = opts.no_std;
     // The vectors behind `#[align(N)]` (`Ctx::align_mark`): on 32-bit ARM LLVM
     // places those of 16 bytes only at multiples of 8.
     if opts.target.as_deref().is_some_and(|t| t.starts_with("arm") || t.starts_with("thumb")) {
@@ -9551,7 +9982,7 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
     let mut code = HashMap::new();
     let small: HashMap<String, SmallFn> = if opts.release { (0..n).filter(|i| mods.contains(i)).flat_map(|i| small_fns(program, project, i)).collect() } else { HashMap::new() };
     for i in (0..n).filter(|i| mods.contains(i)) {
-        match emit_module(program, project, info, &ctx, i, &small) {
+        match emit_module(program, project, info, &ctx, i, &small, &mut BTreeSet::new()) {
             Ok(c) => {
                 code.insert(i, c);
             }

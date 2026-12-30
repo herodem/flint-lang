@@ -231,7 +231,7 @@ string fn size(i32 n) { return n > 10 ? "big" : "small"; }   // a literal can be
 - A function returning `string` may return a parameter (or a part of it) or a literal / `const` / `static` (it lives as long as the program).
 - `==`, `!=`, `<`, `>` compare any two texts (`s == "abc"`); `print` and `string::format` show them.
 - **Parts and bytes, like Rust:** `s.len()` is the length in **bytes** of UTF-8 (`"světe".len()` is 6). `s[a..b]`, `s[a..<b]` and `s[a..$]` give a part of the text (a `string` borrowing the same text); `s[i]` gives the byte as `u8`. Indexes count bytes. A part that starts or ends inside a character (`"světe"[0..2]` cuts `ě` in half) stops the program with *"byte 3 is inside a character"*, an index outside the text with *"out of bounds"*. None of this is built into the compiler: std::core writes `impl Len for string`, `impl Index<Range<usize>> for string` (and the other ranges) and `impl Index<usize> for string` as ordinary code; `s[a..b]` is `s[RangeInclusive { start = a, end = b }]`, `s[a..$]` is `s[Range { start = a, end = s.len() }]`. The error points into std/core.fl (Flint has no `#[track_caller]` yet).
-- **Methods of text** (like Rust's `str`), written in std as `impl string` (they work on `String` and `String<N>` too, through `Deref`): `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, one impl per kind of range; `Option<string>`: `None` outside the text or inside a character, no panic), `find(p)` (`Option<usize>`, a byte index), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (Unicode white space, like Rust), `splitAt(i)` (`(string, string)`, panics inside a character). `toAsciiUppercase()` / `toAsciiLowercase()` (in std::heap) give a new `String` (only ASCII letters change, like Rust's `to_ascii_uppercase`). Characters (`impl char`): `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` and `chars()` come with iterators.
+- **Methods of text** (like Rust's `str`), written in std as `impl string` (they work on `String` and `String<N>` too, through `Deref`): `string::fromUtf8(bytes)` (the opposite of `bytes()`: `Result<string, Utf8Error>`, borrows the bytes, like `str::from_utf8`), `isEmpty()`, `bytes()` (`u8[]`), `isCharBoundary(i)`, `get(1..3)`, `get(2..)` … (trait `TextGet<R>`, one impl per kind of range; `Option<string>`: `None` outside the text or inside a character, no panic), `find(p)` (`Option<usize>`, a byte index), `contains(p)`, `startsWith(p)`, `endsWith(p)`, `trim()`, `trimStart()`, `trimEnd()` (Unicode white space, like Rust), `splitAt(i)` (`(string, string)`, panics inside a character). `toAsciiUppercase()` / `toAsciiLowercase()` (in std::heap) give a new `String` (only ASCII letters change, like Rust's `to_ascii_uppercase`). Characters (`impl char`): `isWhitespace()`, `isAsciiDigit()`, `isAsciiAlphabetic()`, `isAsciiUppercase()`, `isAsciiLowercase()`, `toAsciiUppercase()`, `toAsciiLowercase()`, `lenUtf8()`. `split()` and `chars()` come with iterators.
 - `String` is **in the prelude** (§17.2, no `use` needed), except with `--no-heap`; a file that declares or imports its own `String` (e.g. `use std::heapless::String;`) uses that one. Messages call it just `String`.
 - **Without the heap** (`--no-heap`) `toString()`, `string::format` and `+` on text are errors (they need the heap); print values directly with `println("{0} and {1}", a, b)` or use `String<N>`. A `const`/`static` value cannot make new text either (there is no heap while compiling); it can hold a literal: `const string NAME = "Flint";`.
 
@@ -300,9 +300,9 @@ void fn main() {
 
 - **Each use of a `const` is a new value**, like a literal written there (Rust's `const`): `h := own H { s = NAME }`, `mut s := NAME;` owns its text; `own NAME` is not needed. A `const` has no address of its own (`&NAME` borrows a new value, §7.5) and never changes.
 - **A compile-time value** may use literals, operators, casts, arrays, tuples, structs, enum values, other `const`s and `static`s (in any order, but not in a cycle) and calls of **`const fn`** functions and of built-in functions (`T::parse`, `copy`, ...; not `toString`, `string::format` or `+` on text, which need the heap, §4.5). A variable, a `static mut`, `print`, a lambda, a function value or `try` there is a compile error.
-- **Array lengths and counts** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) need an integer `const` computed from numbers and other integer `const`s (calls of `const fn` are not evaluated for lengths yet). Inside a type only a number or a name is allowed (`i32[MAX]`, not `i32[MAX * 2]`). A `static` or a normal variable as a length is an error that suggests `const`.
+- **Array lengths and counts** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) need an integer `const` computed from numbers and other integer `const`s (calls of `const fn` are not evaluated for lengths yet). Inside a type only a number or a name is allowed (`i32[MAX]`, `i32[Player::SLOTS]`, not `i32[MAX * 2]`). A `static` or a normal variable as a length is an error that suggests `const`.
 - **`const fn`** (`const i32 fn f(...)`, also methods `const i32 fn sum(this)`, `pub const ...`) is a function that may run while compiling. Its body may only call other `const fn` functions and built-in functions, and it may not print, use a `static mut` (read or write), call a function value, or call trait methods of a type parameter other than the built-in `compare` / `equals` / `toString`. It may use loops, local variables (also `mut`), `const`s, `static`s and `panic`. A `const fn` can also be called normally while the program runs. The functions of `std::math` are `const fn`.
-- In the interpreter compile-time values are computed when the program starts, before `main`; an integer `const` that does not fit its type (`const u8 X = 200 + 100;`) is a compile error. **[OPEN]** a native compiler would compute them while compiling.
+- **The values are computed when the program is compiled**, like in Rust: a value that does not fit its type, a division by zero, an index out of bounds or a `panic` in the value of a `const` or `static` is a compile error that shows the place (*"the value of `A` cannot be computed: division by zero"*). In a function without type parameters this holds for its local `const`s too.
 
 - **`const` parameters** (`void fn say<Args...>(const string fmt, Args... args)`): the argument must be known when compiling – a literal, a `const` or a `const` parameter of the function around (`f(fmt)` passes it on). The type is a number, `bool`, `char` or `string`; such a parameter is read (not `mut`/`own`). At run time it is an ordinary parameter.
 - **`const { ... }` blocks** (Rust's inline `const`) run when the program is compiled, once for every call with the values of the `const` parameters and the number of values of a pack (`args.len`, §16.9), also through calls that pass them on (`inner(fmt, args...)`). They may use `const` values, `const` parameters, `args.len` and call `const fn` functions; a value of the running program, `return`, `break` or `continue` (out of the block) is an error. A `panic` (or another runtime error) inside is a **compile error at the call** (`a check of `say` that runs when compiling fails: ...`) with a note where it failed. In the running program the block does nothing. The text intrinsics `textLen` and `textByte` (§17) are `const`, so a `const fn` can read text (e.g. check a format text):
@@ -356,7 +356,7 @@ void fn tick() {
 - **Globals always own their values.** `own NAME` and storing a move-type `static` somewhere (`take(own W)`, `H { s = W }`, `return W` from a function returning a borrow) are errors: use `NAME.copy()`. `g = value;` on a `static mut` needs an owned value, like a struct field. A local variable or a parameter cannot have the name of a global, a global not the name of a function or a type.
 - **`static mut` needs `unsafe`** (like Rust): reading or changing a `static mut` outside `unsafe { }` is a compile error that suggests `unsafe`. Only its address (`&raw mut st`) may be taken anywhere. Any function and any thread can change it at any time, so the programmer marks the places where they have checked that this is fine. Safe shared state for threads (atomics, a mutex, a value set once) is in `std::sync` (§17.8). `static` and `const` without `mut` never change and need no `unsafe`; because every thread sees a `static`, its type must have the trait `Sync` (§16.7).
 - **A `static mut` is never borrowed** (like Rust 2024): `s := buf[0..2]`, `m := mut buf`, `f(mut buf)`, `foreach (mut x in buf)`, `w := W` (a move type), and methods (`cur.grow()`, `cur.get()`) are compile errors. Inside `unsafe` its value is read and written directly – `counter++`, `buf[i] = 1`, `x := buf[i]`, `st.x = 5`, `st = S { ... }`, `snap := buf` (a copy of a copy type), `println("{0}", buf)` – or through a pointer: `p := &raw mut st; (*p).grow();`. `&st` and `&mut st` (also `&buf[i]`, `&st.x`) are errors inside `unsafe` too: write `&raw const` / `&raw mut` (§15.8). Because nothing can hold a borrow of it, a `static mut` can never change under a borrow.
-- **A global slice** (`const T[] A = ...;`, `static T[] A = ...;`) borrows an array that lives as long as the program: an array written there (stored once), another global array or slice, a part of a `static` (`S[0..1]`), or `includeBytes`. A function may return it as `&'static T[] fn`. What a function call gives cannot be borrowed when it is itself a slice, and a `static mut` cannot be a slice (yet).
+- **A global slice** (`const T[] A = ...;`, `static T[] A = ...;`) borrows an array that lives as long as the program: an array written there (stored once), another global array or slice, a part of a `static` (`S[0..1]`), or `includeBytes`. A function may return it as `&'static T[] fn`. The array has an address also when the slice is a `const` (`&A[0]`, `*const T p = &A[0];`), because only the slice itself is put in at every use; the same holds behind a `const &T`. What a function call gives cannot be borrowed when it is itself a slice, and a `static mut` cannot be a slice (yet).
 - **A borrow `&T` as a global** works as in Rust: `const &i32[3] A = &[1, 2, 3];` stores the value once for the whole program (also a value from a `const fn`: `&make()`), `const &Config C = &DEFAULTS;` borrows another `static`. `&NAME` of a `static mut` and `&mut` are errors here.
 - Not yet: `static` inside functions, returning a borrow of a global from a function, a lambda as the value of a global.
 
@@ -376,6 +376,22 @@ The compiler reads the file and stores its content in the program (Rust's `inclu
 - The path must be **a text literal**: a variable or a `const` is an error, because the file is read before anything has a value.
 - A file that is missing or cannot be read is a compile error. A changed file is compiled in again by the next `flint build` / `flint run`.
 - They are words of the language (like `asm`), not functions of `std`: every program and library uses them the same way, and nothing else can have these names.
+
+### 5.5 What the program is compiled for: `cfg(...)`
+
+```
+const string SEP = cfg(targetOs = "windows") ? "\\" : "/";
+
+if (cfg(all(unix, not(targetOs = "macos")))) { ... }
+```
+
+`cfg(...)` is a `bool` known while compiling (Rust's `cfg!(...)`, without the `!` like `includeStr`). It can stand wherever `true` can, also in the value of a `const`, in a `const fn` and in `const { }`.
+
+- Conditions: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, the short `windows` and `unix`, and `all(...)`, `any(...)`, `not(...)`. The values are the same words as in Rust; a chip without a system has `targetOs = "none"`.
+- **It answers for the target of the build**, not for the computer that compiles: `flint build --target ...` or `[target]` in `flint.toml` (§18.4), which `flint check` uses too. `flint run` and the interpreter are for this computer.
+- As in Rust, both ways of `cfg(windows) ? a : b` are checked and compiled, so both must be right on every system. The attribute `#[cfg(...)]`, which leaves out a whole function or module, is not there yet.
+- A value that no system has (`targetOs = "Windows"`) is a warning, like in Rust. An unknown condition (`target_os`) is an error; Rust only warns there, because its programs can add conditions of their own.
+- Only `cfg(` is taken: `cfg` can be the name of a variable or a field, but not of a function.
 
 ---
 
@@ -937,6 +953,25 @@ impl Person {
 - A field holding a function is called like a method: `button.on_click()`.
 - A method and a field of a struct cannot have the same name.
 - A struct can be printed and compared once it implements `Printable`, `Equatable` or `Comparable` (section 16).
+
+**Constants of a type** (Rust's associated constants) are written in `impl` too and used as `Type::NAME`, inside the `impl` also as `Self::NAME`:
+
+```
+impl Player {
+    pub const i32 MAX_HP = 100;
+    const usize SLOTS = 4;                              // without `pub`: only for this file
+    const Player HERO = Player { hp = Self::MAX_HP };   // a value of any type
+}
+
+p := own Player { hp = Player::MAX_HP };
+i32[Player::SLOTS] items = [0; Player::SLOTS];          // also as a length
+```
+
+- The value follows the rules of every `const` (§5.2): it is known when compiling, each use is a new value, and it may use other constants in any order. `static` in an `impl` is an error, as in Rust.
+- Structs, enums and generic types can have them (`Buffer<u8, 4>::SIZE`); an alias of the type works as well. A variant of an enum comes before a constant of the same name.
+- In a generic `impl` the value may use the type parameters (`impl<T, usize N> Ring<T, N> { const usize BYTES = N * 2; }`). Like in Rust, such a constant is a count or a length only where the types are known (`[0; Ring<u8, 4>::BYTES]`, not `[0; Self::BYTES]` inside the `impl`). In a type (`u8[...]`) give it a name first: `const usize M = Ring<u8, 4>::BYTES;`.
+- **A value that cannot be computed is a compile error** (§5.2). One that depends on a type is computed for every type the program uses it with; a constant of a type that nothing uses is not computed, as in Rust.
+- Constants of traits: §16.6.
 
 ### 9.4 Enums
 
@@ -1858,12 +1893,26 @@ trait Wizard { void fn fly(this); }
 impl Pilot  for Human { void fn fly(this) { println("plane"); } }
 impl Wizard for Human { void fn fly(this) { println("broom"); } }
 
-Pilot::fly(h);      // plane
-Wizard::fly(h);     // broom
-h.fly();            // error: `Human` has a method `fly` from several traits
+(h as Pilot).fly();     // plane
+(h as Wizard).fly();    // broom
+h.fly();                // error: `Human` has a method `fly` from several traits
 ```
 
-`Trait::method(x, ...)` calls the method of that trait; `mut this` is given as `Pilot::up(mut h, 3)`. It works for every trait and type, also where nothing is unclear. `x.method()` takes the method of the type's own `impl` first. In generic code the bounds decide: with `where T : Pilot` the call `t.fly()` is the pilot's, with both traits it must be written out. A trait function without `this` can be called only on a type that has one function of that name, or through a type parameter (`T::make()` with `where T : Pilot`); Rust's `<Human as Pilot>::make()` does not exist yet.
+`(value as Trait).method(...)` calls the method of that trait. It works for every trait and value, also where nothing is unclear, and the value is lent or given away as in `value.method(...)` (`(h as Pilot).up(3)` needs a `mut h`). For things of a type there is `(Type as Trait)::name`: a function without `this` and a constant.
+
+```
+(h as Pilot).up(3);                 // a method, on a value
+own (Human as Pilot)::make()        // a function without `this`, on a type
+(Jan as Doctor)::SALARY             // a constant
+(Jan as Teacher<Math>)::SALARY      // a trait with type arguments
+(T as Doctor)::SALARY               // in generic code
+```
+
+- `as` converts nothing, it only says which trait is meant. So it stands in parentheses directly before `.` or `::`, and `p := h as Pilot;` is an error. A value is converted with a cast, `(f64)x` (§12.1); `x as f64` is an error that says so.
+- This is the only way to choose a trait. Rust also has `Pilot::fly(&h)`; in Flint that is an error with the new form in the help. The rule is: `.` is for a value, `::` for a type.
+- The trait must declare the thing itself; a method of a trait it asks for (`trait A : B`) is chosen with `as B`. The arguments of a generic trait may be left out when a method's arguments decide, or when the type has only one impl of the trait.
+- `x.method()` takes the method of the type's own `impl` first. In generic code the bounds decide: with `where T : Pilot` the call `t.fly()` is the pilot's, with both traits it must be written out.
+- `(Human as Pilot)::make` without `( )` is a function value like `Human::make`; for a type parameter, a tuple or a generic type it can only be called. A method cannot be a value.
 
 **Generic traits.** A trait may have type parameters: `trait Convert<T> { ... }`. An impl names the arguments (`impl Convert<f64> for Celsius`), a bound too (`where X : Convert<f64>`); a call checks that the type's impl has the same arguments (*"`Wrap<i32>` has `Convert<i32>`, but `X` of `twice` needs `Convert<f64>`"*). A type may have a generic trait once for each list of arguments, like Rust (`Convert<f64>` and `Convert<i32>` together, `Vec2 * f64` and `Vec2 * Vec2`): a call `x.convert()` or an operator picks the impl whose parameters fit the arguments (an exact type wins over a literal that fits several; when none or more than one fits, it is an error). A type parameter needs the trait with one set of arguments.
 
@@ -1898,6 +1947,24 @@ impl<T> Describe for (T, T) { ... }                              // both parts o
 **A method may require a trait of its impl's parameter**, like Rust: `bool fn same<Q>(this, Q q) where T : Borrow<Q> where Q : Equatable` in `impl<T> Box2<T>`. Inside the method `T` has the trait; a call checks it with `T` from the receiver and `Q` from the arguments (*"`same` needs `i32 : Borrow<string>` here"*). Only a method with type parameters of its own may do this.
 
 **Methods without `this`.** A trait method may have no `this` (`own Self fn make();`, `i32 fn size();`); an impl gives it like any function of the type, and generic code calls it on the type parameter: `own T fn build<T>() where T : Make { return T::make(); }`. (Inside a trait's default body `Self::make()` is not supported yet.)
+
+**Constants of traits.** A trait may ask every type for a constant, like Rust. With a value it is the default, which an `impl` may replace:
+
+```
+trait Shape {
+    const u32 SIDES;                        // every `impl` must give a value
+    const u32 CORNERS = Self::SIDES;        // the default
+}
+impl Shape for Square { const u32 SIDES = 4; }
+
+u32 fn both<A, B>() where A : Shape where B : Shape { return A::SIDES + B::SIDES; }
+println("{0} {1}", Square::SIDES, Square::CORNERS);     // 4 4
+```
+
+- The `impl` gives the constant with the type from the trait; a missing one, one the trait does not have and another type are errors. `pub` is not written: the constants are as public as the trait.
+- Generic code reads it from the type parameter (`T::SIDES`, also `T::Error::CODE` of an associated type), a trait's default methods and values from `Self`. Such a value is not known before the type is, so it cannot be a length (`i32[T::SIDES]` is an error, as in Rust). It is computed when compiling for every type that is used: with `const u32 ANGLE = 360 / Self::SIDES;` the program compiles as long as nothing uses `ANGLE` of a type with `SIDES = 0`.
+- `Type::NAME` takes the constant of the type's own `impl` first, then the one of a trait. When two traits give the type a constant of that name, it is an error; `(Square as Shape)::SIDES` says which one is meant (Rust's `<Square as Shape>::SIDES`), also as a length: `i32[(Square as Shape)::SIDES]`.
+- Every type that can have the trait can have its constants: `i32::SIDES`, slices, tuples. With `impl<T> Twice for T where T : Shape { const u32 TWICE = T::SIDES * 2; }` every type with `Shape` has `TWICE`: `Square::TWICE`, and `T::TWICE` in generic code with `where T : Shape`.
 
 **Associated types.** A trait may leave a type to each impl, like Rust: `type Output;` in the trait (its methods use `Output` or `Self::Output`), `type Output = Vec2;` in every impl (required, like Rust, also when the method's return type already says it). Generic code names it `T::Output` (from the trait of `T` that has it; when two of its traits have `Output`, `T::Output` is an error).
 
@@ -2014,6 +2081,22 @@ t := own p.toString();        // the same text as a new `String`
 ```
 
 `Writer` is a built-in type that only exists as this parameter; it has `out.write(value)` (any printable value) and `out.format(text, values...)` (§12.2). An old `own string fn toString(this)` in an `impl Printable` gives an error that explains `write`.
+
+**`std::fmt::Write`** (Rust's `core::fmt::Write`) is for everything text can be sent to: a display, a serial line, a log. The type says how to send a piece of text and gets `format` with the rules and the compile-time check of §12.2:
+
+```flint
+use std::fmt;
+
+struct Display { ... }
+impl fmt::Write for Display {
+    Result<void, fmt::Error> fn writeText(mut this, string text) { ...; return Ok(); }
+}
+
+display.format("{0} ms, best {1}", time, best).unwrap();
+void fn report<W>(mut W out, i32 time) where W : fmt::Write { out.format("{0} ms", time).unwrap(); }
+```
+
+`format` is a default method, so it works on any type with the trait, also in generic code (Rust: `write!(display, ...)`). It needs no heap: in a `#![noStd]` program (§18.5) every piece goes to `writeText` at once and the text can be any length; in other programs the text is put together first and `writeText` gets it whole. When `writeText` gives an error, nothing more is sent and `format` returns it. `fmt::Error` says only that writing failed, as in Rust.
 
 **`Clone`** says how `own x.copy()` makes another value. Nobody has to write it for ordinary types: a type has it when all its parts do (Rust needs `#[derive(Clone)]`; here it is automatic). A type with `Drop` has none, because two copies would clean up the same thing twice; it gets it from its own `impl`, which copies what the value owns:
 
@@ -2360,7 +2443,7 @@ All functions of `std::math` are `const fn`, so they can be used in `const` and 
 | `std::term` | `start()` (keys without Enter and without echo, cursor hidden; on Windows ANSI colors and UTF-8 on), `stop()` (also done when the program ends, after an error or Ctrl+C), `readKey()` → `Key` (never waits: `Key::None`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Escape`, `Space`, `Backspace`, `Tab`, `Char(u8)`), `clear()`, `moveTo(col, row)` (from 0), `write(text)` (no new line), `flush()`, `color(fg, bg)` with `Color::Default`, `Black` … `White`, `Gray`, `BrightRed` … `BrightWhite`, `resetColor()`, `showCursor(bool)` |
 | `std::time` | `sleep(ms)`, `now()` → `i64` milliseconds of a clock that never goes back; `Duration`, `SystemTime`, `UNIX_EPOCH` (§17.12) |
 | `std::hash` | `Hash`, `Hasher`, `DefaultHasher` (SipHash-1-3, like Rust) (§17.13) |
-| `std::env` | `args()`, `var(name)`, `vars()`, `setVar`, `removeVar` (§17.11) |
+| `std::env` | `args()`, `var(name)`, `vars()`, `setVar`, `removeVar`; `std::env::consts`: `OS` (§17.11) |
 | `std::net` | `TcpStream`, `TcpListener`, `UdpSocket`, IP and socket addresses (§17.15) |
 | `std::random` | `below(n)` → `0 .. n-1`, `between(lo, hi)` (both included), `chance()` → `bool`, `seed(i64)` (the same numbers every run; without it the numbers start from the clock). Park–Miller, written in Flint; not for cryptography |
 
@@ -2819,6 +2902,8 @@ Every path parameter is generic, `P path where P : AsRef<Path>`, so a `string`, 
 | `vars()` | an iterator of pairs `(String, String)`, as they are at the call |
 | `unsafe setVar(name, value)`, `unsafe removeVar(name)` | change the environment of the program; `unsafe` because on systems other than Windows no other thread may read it at that time. A wrong name (empty, with `=`) stops the program. |
 
+**`std::env::consts`**: `OS`, a constant with the name of the system the program is compiled for, in the same words as Rust's: `"windows"`, `"linux"`, `"macos"`, `"android"`, `"freebsd"` …: `const bool ON_WINDOWS = consts::OS == "windows";`. It is made with `cfg(...)` (§5.5).
+
 Arguments are written after `--`: `flint run main.fl -- --host 7777`. `main` still has no parameters.
 
 ### 17.12 Time: `Duration`, `SystemTime`
@@ -2904,7 +2989,7 @@ foreach (item in l.incoming()) {
 - Addresses are copy types with `==`, `<`, `Hash` and `Printable`; they are read and printed exactly like in Rust.
 - `connect`, `bind` and `sendTo` take anything with `trait ToSocketAddrs { own Result<SocketAddrs, Error> fn toSocketAddrs(this); }`: a `string` or `String` `"host:port"` (a name is looked up by the system), a tuple `(host, port)` like `("example.com", 80)` whose host is a `string`, `String`, `IpAddr`, `Ipv4Addr` or `Ipv6Addr`, `SocketAddr`, `SocketAddrV4`, `SocketAddrV6`, a slice `SocketAddr[]`. A name with several addresses: the first that works. Own types can implement it (`SocketAddrs::of(own list)`).
 - After a timeout `read` gives the kind `WouldBlock` (on Windows `TimedOut`), like in Rust.
-- **Differences from Rust**, because the language does not have the feature yet: `Ipv4Addr::parse(text)` instead of `text.parse()` (no `FromStr`, like `i32::parse`), `Ipv4Addr::localhost()` instead of the constant `Ipv4Addr::LOCALHOST` (no constants in `impl`), and `toSocketAddrs` always gives the type `SocketAddrs` (Rust: any iterator, `type Iter`).
+- **Differences from Rust**, mostly because the language does not have the feature yet: `Ipv4Addr::parse(text)` instead of `text.parse()` (no `FromStr`, like `i32::parse`), `Ipv4Addr::localhost()` instead of the constant `Ipv4Addr::LOCALHOST` (the library was written before types could have constants, §9.3), and `toSocketAddrs` always gives the type `SocketAddrs` (Rust: any iterator, `type Iter`).
 
 ### 17.16 Values to formats and back: `std::serde`
 
@@ -2970,7 +3055,7 @@ println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Fli
 
 - The compiler is written in Rust and uses the libraries `logos` (lexer), `chumsky` (parser), `ariadne` (error messages) and `clap` (command line).
 - Phases: lexer → module loader (reads the files named by `use`, gives names their module) → parser → checker (names, types, mutability, moves, borrows) → interpreter.
-- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), methods of the same name from several traits (`tests/same_names.rs`), `#[derive]` and generators (`tests/derive.rs`), `std::serde` and JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
+- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), methods of the same name from several traits and `(x as Trait)` (`tests/same_names.rs`), `#[derive]` and generators (`tests/derive.rs`), `std::serde` and JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
 - `flint run` compiles the program to a native executable (like `cargo run`, see 18.1) and runs it; `flint run --interp` runs it in the **tree-walking interpreter**. When clang or the linker is missing, the build fails, or the program uses something the native compiler cannot do yet, `flint run` prints a note on stderr and runs the program in the interpreter. The heap options `--heap-stats`/`--heap-limit` always use the interpreter.
 
 ```
@@ -3055,6 +3140,10 @@ void fn main() {
 - Pointers to nothing, like Rust's `std::ptr`: `use std::ptr;` then `ptr::null<T>()` (a `*const T`) and `ptr::nullMut<T>()` (a `*mut T`); the type may be left out where it is known (`*mut u8 p = ptr::nullMut();`, an argument). `p.isNull()` tells whether a pointer is one (also in the interpreter).
 - `ptr::read(p)` gives the value at `p` without taking it out (a bitwise copy, Rust's `ptr::read`), `ptr::write(p, own v)` puts a value there without cleaning up the old one (Rust's `ptr::write`). Only inside `unsafe`: afterwards exactly one of the two copies may be used or cleaned up. `ptr::copy(from, to, count)` moves more values at once, `ptr::dropInPlace(p, count)` cleans them up in their places (§15.10). Like the atomic functions, these are provided by the compiler; everything else is written over them.
 - `std::mem` (`use std::mem;`), plain Flint over `ptr::read`/`ptr::write` like in Rust: `mem::swap(mut a, mut b)` exchanges two values, `mem::replace(mut place, own v)` puts `v` there and gives back the old value, `mem::take(mut place)` gives the value back and leaves `T::default()` there (`T : Default`). `mem::forget(own x)` gives a value up without cleaning it up. `ManuallyDrop<T>` and `MaybeUninit<T>`: §15.7.
+- **`mem::sizeOf<T>()`** (Rust's `mem::size_of::<T>()`): how many bytes a value of type `T` takes, as `usize`, with the unused bytes that alignment needs, so it is also the distance of two neighbours in an array. No `unsafe`, for every type (`mem::sizeOf<Player>()`, `mem::sizeOf<(u8, i64)>()`), also for a type parameter in generic code. It is a `const fn`: `const usize HEADER = mem::sizeOf<Header>();`; like every call of a `const fn` it cannot be the length of an array yet (§5.2), and `T` of generic code is not known in a `const { }` block.
+  - The size is the one on the target of the build, also in a `const` (`*const u8` has 4 bytes on an ESP32 and 8 on a PC; `flint run` takes this computer). `usize` has 8 bytes everywhere (§4), so a `string` and a `&u8[]` have 16 bytes on a 32-bit chip as well.
+  - What a value only points to is not counted: a `List<u8>` has the same size empty and full.
+  - Fields lie in the order they are written and an enum has room for the data of all its variants one after another, so sizes may be larger than in Rust, which orders fields itself and lets variants share their room (`Option<Box<T>>` has 16 bytes on a PC, 8 in Rust).
 - **Volatile access** (registers of a chip), like Rust's `p.read_volatile()` / `p.write_volatile(v)`: `unsafe { GPIO_OUT.writeVolatile(1 << 8); u32 v = GPIO_IN.readVolatile(); }`. Each call is exactly one load or store that the optimizer never leaves out, repeats or merges. For numbers, `bool` and pointers; `writeVolatile` needs a `*mut` pointer. Only inside `unsafe`.
 - `extern "C" struct` and `extern "C" union` (also with `copy`): fields only numbers, `bool`, pointers, fixed arrays and other `extern "C"` structs and unions, in the C order and alignment.
 - Text: `s.cText()` of a `String` gives `*const u8` to its bytes followed by a 0 byte (valid until the `String` changes or is dropped); `String::fromC(p)` (only in `unsafe`) copies C text that ends with a 0 byte into a new `String`.
@@ -3146,11 +3235,12 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 ```
 
 - **Inner attributes** `#![...]` stand at the very start of a file and belong to it (`#[...]` belongs to the item after it).
-- **`#![noStd]` in any module**: the module needs nothing beyond `std::core` and other `#![noStd]` modules: its prelude is `std::core`, it cannot `print`, has no heap (`std::heap`, `String`, `Box`, `List`), and may `use` only modules that start with `#![noStd]` themselves (Flint has no crates, so it is marked per file; std's `core`, `mem`, `ptr` and `math` are marked). A program with the standard library may use `#![noStd]` modules.
-- **`#![noStd]` in the main file**: the program is built without the C runtime and the C library (`-nostdlib`), as an ELF file (`main.elf`) for the chip (e.g. `espflash flash main.elf`). It needs `#![noMain]` (nothing calls `main`; the program exports its entry point) and exactly one panic handler. Statics must have values that can be data in the image (no code runs before the entry point). `flint run` refuses to run it. A tiny freestanding runtime is linked in: panic reporting, `memcpy`/`memmove`/`memset`/`memcmp` (LLVM may call them), a lock for wide atomics.
+- **`#![noStd]` in any module**: the module needs nothing beyond `std::core` and other `#![noStd]` modules: its prelude is `std::core`, it cannot `print`, has no heap (`std::heap`, `String`, `Box`, `List`), and may `use` only modules that start with `#![noStd]` themselves (Flint has no crates, so it is marked per file; std's `core`, `fmt`, `mem`, `ptr` and `math` are marked). A program with the standard library may use `#![noStd]` modules.
+- **`#![noStd]` in the main file**: the program is built without the C runtime and the C library (`-nostdlib`), as an ELF file (`main.elf`) for the chip (e.g. `espflash flash main.elf`). It needs `#![noMain]` (nothing calls `main`; the program exports its entry point) and exactly one panic handler. Constants and statics must have values that can be data in the image (no code runs before the entry point); a number, a `bool` or a `char` may also come from a `const fn` (`const usize N = mem::sizeOf<Header>();`), which runs when compiling. `flint run` refuses to run it. A tiny freestanding runtime is linked in: panic reporting, `memcpy`/`memmove`/`memset`/`memcmp` (LLVM may call them), division of 64-bit numbers, a lock for wide atomics.
+- **Formatted text** works without a heap through `std::fmt::Write` (§16.7): `serial.format("{0} ms\r\n", time)`. `panic(text, values...)` works too; the message is put together in a fixed buffer of 256 bytes and a longer one is cut. Numbers with decimals (`f32`, `f64`) cannot be formatted or parsed here yet, which is a compile error.
 - **`#![noMain]`** (only in the main file): no `main` is needed or called.
 - **`#[panicHandler] void fn name(PanicInfo info) { ... }`** (Rust's `#[panic_handler]`; not `unsafe`): called on every panic (overflow, bad index, `panic(...)`, `unwrap` of nothing). It must never return (no `return`, end with a loop that never ends). Only in `#![noStd]` programs, exactly one. `PanicInfo` is a struct of `std::core` with `string message`, `string file`, `u32 line`, `u32 column`; **known exception**: the compiler fills in this library type (like Rust's lang item), listed for the revision of such exceptions.
-- **Example:** `examples/esp32_blink` blinks an LED on an ESP32 (Xtensa) or ESP32-C3 (RISC-V) without ESP-IDF. `hal.fl` has traits like Rust's `embedded-hal` (`OutputPin`, `InputPin`, `Write`, `Clock`, `DelayNs`), `boards/esp32.fl` and `boards/esp32c3.fl` implement them with registers, and `flint.toml` picks the board (`[modules] board = ...`) and the target. ESP-IDF's bootloader (added by `espflash`) does not clear `.bss`, so the flags include `-fno-zero-initialized-in-bss` and the linker scripts refuse anything in `.bss`. `examples/esp32_reaction` is a reaction time game that uses the same board modules: a button (`InputPin`), text to the computer (`Write`) and time (`Clock`).
+- **Example:** `examples/esp32_blink` blinks an LED on an ESP32 (Xtensa) or ESP32-C3 (RISC-V) without ESP-IDF. `hal.fl` has traits like Rust's `embedded-hal` and `embedded-io` (`OutputPin`, `InputPin`, `Read`, `ReadReady`, `Write`, `Clock`, `DelayNs`), `boards/esp32.fl` and `boards/esp32c3.fl` implement them with registers, and `flint.toml` picks the board (`[modules] board = ...`) and the target. ESP-IDF's bootloader (added by `espflash`) does not clear `.bss`, so the flags include `-fno-zero-initialized-in-bss` and the linker scripts refuse anything in `.bss`. `examples/esp32_reaction` is a reaction time game that uses the same board modules: a button (`InputPin`), text to the computer (`Write`) and time (`Clock`). `examples/esp32_guess` is a guess-the-number game played with the computer's keyboard: `b.serial.format(...)`, `b.serial.readReady()` (is there a byte?), `readLine(&mut buf)` (waits for Enter; a line that is too long or not UTF-8 is an error) and `readTyped(&mut buf)` (the same, but it also shows the typed characters and understands Backspace, because `espflash monitor` does neither). There are no interrupts: the ESP32 keeps 128 received bytes and when more come before the program reads them, they are lost.
 
 ---
 

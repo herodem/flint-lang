@@ -24,6 +24,11 @@ pub struct Program {
     pub globals: Vec<GlobalDecl>,
     /// `asm("...", ...);` outside functions (Rust's `global_asm!`): the lines and where they are written.
     pub global_asm: Vec<(String, Span)>,
+    /// What the loader found that is allowed but probably not meant.
+    pub warnings: Vec<crate::error::Diag>,
+    /// The program asks for sizes of types (`mem::sizeOf<T>()`): the interpreter then
+    /// passes the type of every type parameter along.
+    pub asks_sizes: bool,
     /// What is `pub`, and which module (file) every part of the program comes from.
     pub vis: Visibility,
     /// Lifetimes written on types (`&'a Player`, `string<'a>`), by the place of the
@@ -32,6 +37,8 @@ pub struct Program {
     pub lifetimes: HashMap<(usize, usize), LtNote>,
     /// Methods of one name that a type has from several traits (see same_names.rs).
     pub same_names: crate::same_names::SameNames,
+    /// What assoc_consts.rs made of the constants of `impl`s and traits.
+    pub consts: crate::assoc_consts::Lowered,
 }
 
 /// How an operand of `asm(...)` is used (Rust's `asm!` operands).
@@ -213,8 +220,21 @@ pub struct TraitDecl {
     pub supers: Vec<Spanned<String>>,
     /// The methods; a method without a default body has `has_body == false`.
     pub methods: Vec<Method>,
+    /// `const u32 SIDES;`, `const u32 SIDES = 4;`: constants each impl has (see assoc_consts.rs).
+    pub consts: Vec<AssocConst>,
     /// `unsafe trait`: who writes an `impl` of it guarantees what the compiler cannot check.
     pub is_unsafe: bool,
+}
+
+/// `const i32 MAX_HP = 100;` inside an `impl` or a trait.
+#[derive(Debug, Clone)]
+pub struct AssocConst {
+    pub ty: Spanned<TypeExpr>,
+    pub name: Spanned<String>,
+    /// `None` for `const u32 SIDES;` (each impl of the trait gives the value).
+    pub value: Option<Spanned<Expr>>,
+    /// Span of `pub` when written (other modules may use the constant).
+    pub pub_span: Option<Span>,
 }
 
 /// `[copy] enum Name [: type] { Variant, Variant = 2, Variant(T, U), Variant { T a, U b }, } [= Variant;]`
@@ -299,6 +319,8 @@ pub struct ImplBlock {
     pub methods: Vec<Method>,
     /// `type Output = Vec2;`: the associated types of the trait.
     pub assoc: Vec<(Spanned<String>, Spanned<TypeExpr>)>,
+    /// `const i32 MAX_HP = 100;`: constants of the type (see assoc_consts.rs).
+    pub consts: Vec<AssocConst>,
     /// `unsafe` in `unsafe impl Send for Handle { }`.
     pub unsafe_at: Option<Span>,
 }
@@ -1052,6 +1074,8 @@ pub enum Expr {
         args: Vec<Spanned<Expr>>,
         /// Written `Type::name(args)` (`i32::parse(s)`, `E::count()`), not `value.name(args)`.
         path: bool,
+        /// `(h as Pilot).fly()`: the trait whose method is meant, with its type arguments.
+        of: Option<Box<Chosen>>,
     },
     /// `i++`, `++i`, `p.x--` – changes an integer place by one. Postfix
     /// returns the old value, prefix the new one.
@@ -1108,6 +1132,17 @@ pub enum Expr {
         targs: Vec<Spanned<TypeExpr>>,
     },
 }
+
+/// The trait in `(value as Trait<Args>).method()`.
+#[derive(Debug, Clone)]
+pub struct Chosen {
+    pub name: Spanned<String>,
+    pub args: Vec<Spanned<TypeExpr>>,
+}
+
+/// Ends the name in `Expr::Path { ty: Trait, targs: [Type, Args...], name }`, which the
+/// parser makes of `(Type as Trait<Args>)::name`; assoc_consts.rs resolves it.
+pub const OF_TRAIT: &str = "\u{2BA}as";
 
 /// A type as written (for names made from types, e.g. `index[string]`).
 pub fn type_expr_text(t: &TypeExpr) -> String {

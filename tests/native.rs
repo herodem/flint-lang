@@ -1359,10 +1359,9 @@ fn default_methods_of_a_trait_in_another_module() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r", ""), "8\nnegative\n45\n");
 }
 
-/// examples/esp32_reaction uses the board modules of ../esp32_blink ([modules]
-/// in flint.toml): a button, text to the computer and the clock.
-#[test]
-fn reaction_example_builds_for_esp32c3() {
+/// Builds a game for the ESP32-C3 with the board modules of `examples/esp32_blink`; its
+/// program holds `text`.
+fn game_builds_for_esp32c3(name: &str, text: &[u8]) {
     let riscv = Command::new("clang").args(["--print-targets"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("riscv32")).unwrap_or(false);
     if !riscv || Command::new("ld.lld").arg("--version").output().is_err() {
         return;
@@ -1370,22 +1369,237 @@ fn reaction_example_builds_for_esp32c3() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let dir = project(&[]);
     std::fs::create_dir_all(dir.join("esp32_blink").join("boards")).unwrap();
-    std::fs::create_dir_all(dir.join("esp32_reaction")).unwrap();
-    for f in ["esp32_reaction/main.fl", "esp32_blink/hal.fl", "esp32_blink/boards/esp32c3.fl", "esp32_blink/boards/espidf.fl", "esp32_blink/boards/esp32c3.ld"] {
+    std::fs::create_dir_all(dir.join(name)).unwrap();
+    for f in [&format!("{name}/main.fl"), "esp32_blink/hal.fl", "esp32_blink/boards/esp32c3.fl", "esp32_blink/boards/espidf.fl", "esp32_blink/boards/esp32c3.ld"] {
         std::fs::copy(src.join(f), dir.join(f)).unwrap();
     }
-    let game = dir.join("esp32_reaction");
+    let game = dir.join(name);
     std::fs::write(
         game.join("flint.toml"),
-        "[project]\nname = \"esp32_reaction\"\nmain = \"main.fl\"\n[modules]\nhal = \"../esp32_blink/hal.fl\"\nboard = \"../esp32_blink/boards/esp32c3.fl\"\n\
-         espidf = \"../esp32_blink/boards/espidf.fl\"\n[target]\ntriple = \"riscv32-unknown-none-elf\"\n\
-         flags = [\"-march=rv32imc\", \"-mabi=ilp32\", \"-fno-zero-initialized-in-bss\"]\nlinkerScript = \"../esp32_blink/boards/esp32c3.ld\"\n",
+        format!(
+            "[project]\nname = \"{name}\"\nmain = \"main.fl\"\n[modules]\nhal = \"../esp32_blink/hal.fl\"\nboard = \"../esp32_blink/boards/esp32c3.fl\"\n\
+             espidf = \"../esp32_blink/boards/espidf.fl\"\n[target]\ntriple = \"riscv32-unknown-none-elf\"\n\
+             flags = [\"-march=rv32imc\", \"-mabi=ilp32\", \"-fno-zero-initialized-in-bss\"]\nlinkerScript = \"../esp32_blink/boards/esp32c3.ld\"\n"
+        ),
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("build").current_dir(&game).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let elf = std::fs::read(game.join("esp32_reaction.elf")).unwrap();
-    assert!(elf.windows(10).any(|w| w == b"Too soon!\r"));
+    let elf = std::fs::read(game.join(format!("{name}.elf"))).unwrap();
+    assert!(elf.windows(text.len()).any(|w| w == text));
+}
+
+/// The reaction time game: button, text and clock of the board modules.
+#[test]
+fn reaction_example_builds_for_esp32c3() {
+    game_builds_for_esp32c3("esp32_reaction", b"Too soon!\r");
+}
+
+/// Guess the number: formatted text out, typed lines in.
+#[test]
+fn guess_example_builds_for_esp32c3() {
+    game_builds_for_esp32c3("esp32_guess", b"=== Guess the number ===");
+}
+
+/// `Read::readLine`, `Terminal::readTyped` and `Write::format` of `examples/esp32_blink/hal.fl`
+/// with a keyboard made in the program.
+#[test]
+fn hal_reads_lines_and_writes_formatted_text() {
+    let hal = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/esp32_blink/hal.fl");
+    let dir = project(&[("main.fl", r###"use hal::{ErrorType, Read, Write, Terminal, ReadLineError};
+use std::fmt;
+
+enum Broken { Broken }
+
+/// The keys pressed on a keyboard; `write` is broken after `room` bytes.
+struct Keys { u8[64] keys; usize count; usize at; usize room; }
+
+impl ErrorType for Keys { type Error = Broken; }
+impl Read for Keys {
+    Result<usize, Broken> fn read(mut this, mut u8[] buf) {
+        if (this.at == this.count) { return Ok(0); }
+        buf[0] = this.keys[this.at];
+        this.at++;
+        return Ok(1);
+    }
+}
+impl Write for Keys {
+    Result<usize, Broken> fn write(mut this, u8[] buf) {
+        if (this.room == 0) { return Err(Broken::Broken); }
+        this.room--;
+        c := buf[0];
+        if (c == 8) { print("<"); } else if (c == b'\r') { print("~"); } else if (c < 128) { print("{0}", (char)c); } else { print("^"); }
+        return Ok(1);
+    }
+    Result<void, Broken> fn flush(mut this) { return Ok(); }
+}
+impl Terminal for Keys { }
+
+own Keys fn keys(u8[] text) {
+    mut k := own Keys { keys = [0; 64], count = text.len, at = 0, room = 1000 };
+    foreach (i in 0..<text.len) { k.keys[i] = text[i]; }
+    return k;
+}
+
+void fn show(own Result<string, ReadLineError<Broken>> r) {
+    match (r) {
+        Ok(line) => { println("[{0}]", line); }
+        Err(e) => {
+            match (e) {
+                ReadLineError::TooLong => { println("too long"); }
+                ReadLineError::NotUtf8 => { println("not text"); }
+                ReadLineError::UnexpectedEof => { println("end"); }
+                ReadLineError::Other(b) => { println(" broken"); }
+            }
+        }
+    }
+}
+
+void fn main() {
+    mut u8[6] buf = [0; 6];
+    mut a := own keys("ab\r\n\r123456\n1234567\rž\nx\r".bytes());
+    foreach (i in 0..<8) { show(own a.readLine(&mut buf)); }
+    mut b := own keys([0xFF, b'\r', b'o', b'k', b'\n']);
+    foreach (i in 0..<2) { show(own b.readLine(&mut buf)); }
+    mut c := own keys("\u{8}abž\u{7f}c\u{1b}\r\n12345ž6\r1234567\u{8}\r".bytes());
+    foreach (i in 0..<4) { show(own c.readTyped(&mut buf)); }
+    mut d := own keys("abc\r".bytes());
+    d.room = 2;
+    show(own d.readTyped(&mut buf));
+    d.room = 5;
+    println(" {0}", d.format("{0}-{1}", 12, "3456").isErr());
+    d.room = 100;
+    d.format("{0,5}|{1}\r\n", 12, true).unwrap();
+}
+"###)]);
+    std::fs::copy(hal, dir.join("hal.fl")).unwrap();
+    let want = "[ab]\n[]\n[123456]\ntoo long\n[ž]\n[x]\nend\nend\nnot text\n[ok]\nab^^< <c~\n[abc]\n123456~\n[123456]\n123456< <~\n[12345]\nend\nab broken\n12-34 true\n   12|true~\n";
+    let (code, out, err) = flint_run(&dir, &["--interp"]);
+    assert_eq!((code, out.as_str()), (0, want), "{err}");
+    if have_clang() {
+        let (code, out, err) = flint_run(&dir, &[]);
+        assert_eq!((code, out.as_str()), (0, want), "{err}");
+        assert!(!err.contains("not yet supported"), "{err}");
+    }
+}
+
+const SHOW_FORMATS: &str = r###"#![noStd]
+use std::fmt;
+
+pub struct Point { pub i32 x; pub i32 y; }
+impl Printable for Point { void fn write(this, mut Writer out) { out.format("({0}, {1,3})", this.x, this.y); } }
+pub enum Kind { Small, Big(u8) }
+pub enum Level { Low, High }
+
+pub void fn show<W>(mut W o) where W : fmt::Write {
+    o.format("plain {{}} žluť\n").unwrap();
+    o.format("{0} {1} {0}|{2}|{3}\n", 5, "text", true, 'ž').unwrap();
+    o.format("[{0,8}] [{0,-8}] [{1,6}] [{1,-6}]\n", -42, "žlu").unwrap();
+    p := own Point { x = 3, y = -7 };
+    o.format("{0} [{0,14}] [{0,-14}] [{0,2}]\n", p).unwrap();
+    i64 min = -9223372036854775807 - 1;
+    u64 max = 18446744073709551615;
+    o.format("{0} {1} {2}\n", min, max, (u8)255).unwrap();
+    u128 big = 340282366920938463463374607431768211455;
+    i128 low = -170141183460469231731687303715884105728;
+    o.format("{0} {1} {2} {3} {4}\n", big, low, (u128)10000, (u128)65536, (u64)0).unwrap();
+    o.format("{0:X} {0:x8} {1:X} {2:X4} {3:X} {4:X}\n", 48879, -1, (u8)10, big, low).unwrap();
+    o.format("{0:D5} {1:D5} {0:N0} {2:N} {2:F1} {3:P0} {4:P} {2:G}\n", 42, -42, 1234567, 5, 0).unwrap();
+    o.format("{0:E} {0:e2} {1:E0} {2:E3} {3:E1} {4:E}\n", 1234567, 25, -99999, 0, max).unwrap();
+    o.format("{0} {1} {2} {3}\n", [1, 2, 3], (1, "a"), Kind::Big(7), Level::High).unwrap();
+    o.format("{0,12}|{1,-12}|{2,8}\n", [1, 2], Kind::Small, Some(5)).unwrap();
+    o.format("{0}\n", 1000000).unwrap();
+}
+"###;
+
+/// `impl fmt::Write` and `out.format(...)` give the same text in a `#![noStd]` program
+/// (no heap, no C library) as in a normal one, and a panic shows its values.
+#[test]
+fn no_std_format_matches_the_normal_one() {
+    let host = "use std::fmt;\nuse show;\nstruct Out { }\n\
+        impl fmt::Write for Out { Result<void, fmt::Error> fn writeText(mut this, string text) { print(\"{0}\", text); return Ok(); } }\n\
+        void fn main() { mut o := own Out { }; show::show(mut o); }\n";
+    let dir = project(&[("main.fl", host), ("show.fl", SHOW_FORMATS)]);
+    let (code, want, err) = flint_run(&dir, &["--interp"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(want.contains("[     -42] [-42     ] [   žlu] [žlu   ]\n"), "{want}");
+    assert!(want.contains("340282366920938463463374607431768211455 -170141183460469231731687303715884105728 10000 65536 0\n"), "{want}");
+    if !have_clang() {
+        return;
+    }
+    let (code, out, err) = flint_run(&dir, &[]);
+    assert_eq!((code, &out), (0, &want), "{err}");
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || Command::new("ld.lld").arg("--version").output().is_err() {
+        return;
+    }
+    let bare = project(&[("main.fl", r###"#![noStd]
+#![noMain]
+use std::fmt;
+use show;
+asm(".globl _start", "_start:", "  call app_main", "  ud2");
+unsafe void fn put(string text) {
+    unsafe {
+        b := text.bytes();
+        mut u64 r = 1; mut u64 c = 0; mut u64 d = 0;
+        *const u8 p = &b[0];
+        asm("syscall", inout("rax") r, in("rdi") 1, in("rsi") p, in("rdx") b.len, lateout("rcx") c, lateout("r11") d);
+    }
+}
+#[panicHandler]
+void fn onPanic(PanicInfo info) {
+    unsafe { put("panic: "); put(info.message); put("\n"); asm("syscall", in("rax") 60, in("rdi") 7); }
+    while (true) { }
+}
+struct Out { i32 left; }
+impl fmt::Write for Out {
+    Result<void, fmt::Error> fn writeText(mut this, string text) {
+        if (this.left == 0) { return Err(fmt::Error { }); }
+        this.left--;
+        unsafe { put(text); }
+        return Ok();
+    }
+}
+#[unsafe(export)]
+extern "C" void fn app_main() {
+    mut o := own Out { left = 100000 };
+    show::show(mut o);
+    mut few := own Out { left = 2 };
+    r := few.format("a{0}b{0}c{0}", 1);
+    o.format("\nfailed: {0}\n", r.isErr()).unwrap();
+    n := i32::parse(" 123 ").unwrap();
+    panic("value {0,6} {1} is ž too long", n, show::Point { x = 1, y = 2 });
+}
+"###), ("show.fl", SHOW_FORMATS)]);
+    let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("build").arg(bare.join("main.fl")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(bare.join("main.elf")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{want}a1\nfailed: true\npanic: value    123 (1,   2) is ž too long\n"));
+    assert_eq!(out.status.code(), Some(7));
+}
+
+/// Decimal numbers cannot be formatted in a `#![noStd]` program yet; the error is at the value.
+#[test]
+fn no_std_format_has_no_decimal_numbers() {
+    if !have_clang() {
+        return;
+    }
+    let dir = project(&[("main.fl", r###"#![noStd]
+#![noMain]
+use std::fmt;
+#[panicHandler]
+void fn onPanic(PanicInfo info) { while (true) { } }
+struct Out { }
+impl fmt::Write for Out { Result<void, fmt::Error> fn writeText(mut this, string text) { return Ok(); } }
+#[unsafe(export)]
+extern "C" void fn app_main() {
+    mut o := own Out { };
+    o.format("{0}\n", 1.5).unwrap();
+}
+"###)]);
+    let out = Command::new(env!("CARGO_BIN_EXE_flint")).arg("build").arg(dir.join("main.fl")).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("cannot write numbers with decimals yet") && err.contains("main.fl:11:"), "{err}");
 }
 
 /// Unused functions and their data are left out of the program (sections +

@@ -696,3 +696,52 @@ impl A { string<'a> fn f(&'a this, string o) { return this.x; } }
 void fn main() { mut string s = ""; { a := own A { x = own String::from("q") }; s = a.f("z"); } println("{0}", s); }
 "#, &["`s` borrows `a`, which no longer exists"]);
 }
+
+#[test]
+fn error_type_of_a_supertrait_keeps_what_this_holds() {
+    // The result has `'a` for the text, and its error may keep what `this` holds.
+    let out = run_both(r#"trait Base { type Error; }
+enum Why<E> { Bad, Other(E) }
+trait Rd : Base {
+    own Result<usize, Error> fn rd(mut this);
+    own Result<string<'a>, Why<Error>> fn line(mut this, &'a u8[] b) {
+        match (this.rd()) { Ok(n) => { return Ok(string::fromUtf8(b[0..<n]).unwrap()); } Err(e) => { return Err(Why::Other(own e)); } }
+    }
+}
+struct S<'t> { string<'t> msg; bool ok; }
+impl Base for S { type Error = string; }
+impl Rd for S { Result<usize, string> fn rd(mut this) { if (this.ok) { return Ok(2); } return Err(this.msg); } }
+void fn main() {
+    u8[3] b = [b'a', b'b', b'c'];
+    String m = own String::from("oh");
+    mut s := own S { msg = m, ok = true };
+    first := own s.line(&b);
+    s.ok = false;
+    match (first) { Ok(t) => { println("{0}", t); } Err(e) => { println("bad"); } }
+    match (s.line(&b)) { Ok(t) => { } Err(why) => { match (why) { Why::Other(e) => { println("{0}", e); } Why::Bad => { } } } }
+}
+"#);
+    assert_eq!(out, "ab\noh\n");
+    check_err(r#"trait Base { type Error; }
+enum Why<E> { Bad, Other(E) }
+trait Rd : Base {
+    own Result<usize, Error> fn rd(mut this);
+    own Result<string<'a>, Why<Error>> fn line(mut this, &'a u8[] b) {
+        match (this.rd()) { Ok(n) => { return Ok(string::fromUtf8(b[0..<n]).unwrap()); } Err(e) => { return Err(Why::Other(own e)); } }
+    }
+}
+struct S<'t> { string<'t> msg; bool ok; }
+impl Base for S { type Error = string; }
+impl Rd for S { Result<usize, string> fn rd(mut this) { if (this.ok) { return Ok(2); } return Err(this.msg); } }
+void fn main() {
+    u8[3] b = [b'a', b'b', b'c'];
+    mut Result<string, Why<string>> last = own Ok("");
+    {
+        String m = own String::from("oh");
+        mut s := own S { msg = m, ok = false };
+        last = own s.line(&b);
+    }
+    match (last) { Ok(t) => { println("{0}", t); } Err(e) => { println("bad"); } }
+}
+"#, &["`last` borrows `m`, which no longer exists"]);
+}

@@ -1,0 +1,100 @@
+#![noStd]
+#![noMain]
+// Guess the number, played with the keyboard of the computer over the USB cable:
+//
+//     espflash flash --monitor esp32_guess.elf
+//
+// The game only uses the traits of `hal`, so it is the same for every board.
+
+use hal::{OutputPin, Read, ReadReady, Write, Terminal, Clock, DelayNs};
+use board;
+
+const u32 MAX = 100;
+
+#[panicHandler]
+void fn onPanic(PanicInfo info) {
+    unsafe {
+        mut out := own board::stealSerial();
+        out.format("\r\npanic: {0} ({1}:{2})\r\n", info.message, info.file, info.line).unwrap();
+        out.flush().unwrap();
+    }
+    while (true) { }
+}
+
+void fn setLed(mut board::Board b, bool lit) {
+    if (lit == board::LED_LIGHTS_HIGH) { b.led.setHigh().unwrap(); }
+    else { b.led.setLow().unwrap(); }
+}
+
+/// Blinks until something comes from the keyboard: `readReady` does not wait.
+void fn blinkUntilKey(mut board::Board b) {
+    mut bool lit = false;
+    while (!b.serial.readReady().unwrap()) {
+        lit = !lit;
+        setLed(mut b, lit);
+        b.delay.delayMs(200);
+    }
+    setLed(mut b, false);
+}
+
+/// Asks until the answer is a number from 1 to MAX.
+u32 fn askNumber(mut board::Board b, u32 turn) {
+    mut u8[16] buf = [0; 16];
+    while (true) {
+        b.serial.format("{0,2}. guess: ", turn).unwrap();
+        match (b.serial.readTyped(&mut buf)) {
+            Ok(line) => {
+                match (u32::parse(line)) {
+                    Ok(n) => {
+                        if (n >= 1 && n <= MAX) { return n; }
+                        b.serial.format("{0} is not from 1 to {1}.\r\n", n, MAX).unwrap();
+                    }
+                    Err(why) => { b.serial.format("\"{0}\": {1}.\r\n", line, why).unwrap(); }
+                }
+            }
+            Err(e) => { b.serial.writeText("I did not understand that.\r\n").unwrap(); }
+        }
+    }
+}
+
+/// One game; gives the number of guesses.
+u32 fn play(mut board::Board b) {
+    // Nobody presses Enter at the same microsecond twice, so the clock is random enough.
+    u32 secret = (u32)(b.clock.nowUs() % (u64)MAX) + 1;
+    u64 begin = b.clock.nowUs();
+    b.serial.format("I am thinking of a number from 1 to {0}.\r\n", MAX).unwrap();
+
+    mut u32 turn = 1;
+    while (true) {
+        guess := askNumber(mut b, turn);
+        if (guess == secret) { break; }
+        b.serial.format("My number is {0} than {1}.\r\n", secret > guess ? "greater" : "less", guess).unwrap();
+        turn++;
+    }
+    u64 tenths = (b.clock.nowUs() - begin) / 100000;
+    b.serial.format("Yes, {0}! Guesses: {1}, time: {2}.{3} s\r\n", secret, turn, tenths / 10, tenths % 10).unwrap();
+    return turn;
+}
+
+// The second-stage bootloader (added by espflash) jumps here.
+#[unsafe(export)]
+extern "C" void fn app_main() {
+    mut b := own board::init();
+    mut u8[16] buf = [0; 16];
+    b.serial.writeText("\r\n=== Guess the number ===\r\n").unwrap();
+
+    mut Option<u32> best = None;
+    while (true) {
+        b.serial.writeText("\r\nPress Enter to start.\r\n").unwrap();
+        blinkUntilKey(mut b);
+        b.serial.readLine(&mut buf).isOk();          // whatever it was, the game starts
+
+        turns := play(mut b);
+        if (best.isNone() || turns < best.unwrap()) {
+            best = Some(turns);
+            b.serial.writeText("That is your best game!\r\n").unwrap();
+        } else {
+            b.serial.format("Your best game: {0}\r\n", best.unwrap()).unwrap();
+        }
+    }
+}

@@ -258,8 +258,18 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .or(paren.map(Base::Paren));
         // `[3]` / `[]` after a type: an array / a slice.
         // The length is a number or the name of a global constant (`i32[MAX]`).
+        // ... or of a constant of a type (`i32[Player::MAX]`).
         let dim = select! { Token::Int(v) => v.clone(), Token::Ident(v) => v.clone() }
-            .map_with_span(|v, span| (v, span))
+            .then(just(Token::ColonColon).ignore_then(ident()).or_not())
+            .map_with_span(|(v, of), span| (of.map_or(v.clone(), |(c, _)| format!("{v}::{c}")), span))
+            // `i32[(Jan as Doctor)::SLOTS]`: written `JanʺDoctor::SLOTS` in the tree.
+            .or(ident()
+                .then_ignore(just(Token::As))
+                .then(ident())
+                .delimited_by(just(Token::LParenAs), just(Token::RParen))
+                .then_ignore(just(Token::ColonColon))
+                .then(ident())
+                .map_with_span(|(((of, _), (tr, _)), (c, _)), span| (format!("{of}{}{tr}::{c}", crate::same_names::SAME_MARK), span)))
             .or_not()
             .delimited_by(just(Token::LBracket), just(Token::RBracket))
             .map_with_span(|len, span: Span| (len, span));
@@ -845,6 +855,61 @@ fn lt_type_args() -> impl Parser<Token, (Vec<Spanned<String>>, Option<Vec<Spanne
 /// The error for the old `Point.origin()`, `Color.Red`, `i32.parse(s)`.
 const TYPE_DOT_MSG: &str = "Flint uses `::` for things of a type (`.` is for values)";
 
+/// Marks the `(` of every `(Type as Trait)::name`, so that the parser looks for a type only
+/// there: trying one behind each `(` would take very long in nested parentheses.
+fn mark_of_trait(tokens: &mut [(Token, Span)]) {
+    // The open parentheses, with whether `as` stands directly inside.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    for i in 0..tokens.len() {
+        match tokens[i].0 {
+            Token::LParen => open.push((i, false)),
+            Token::As => {
+                if let Some(o) = open.last_mut() {
+                    o.1 = true;
+                }
+            }
+            Token::RParen => {
+                if let (Some((start, true)), Some((Token::ColonColon, _))) = (open.pop(), tokens.get(i + 1)) {
+                    tokens[start].0 = Token::LParenAs;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `x as i32`, `p := h as Pilot;`: `as` only chooses a trait, in front of `.` or `::`.
+const AS_MSG: &str = "`as` only chooses a trait, directly before `.` or `::`";
+
+/// The trait `Pilot`, `Teacher<Math>` behind `as`.
+fn chosen_trait(t: Spanned<TypeExpr>) -> Option<(Spanned<String>, Vec<Spanned<TypeExpr>>)> {
+    match t.0 {
+        TypeExpr::Lifetime { inner, .. } => chosen_trait(*inner),
+        TypeExpr::Named { name, mark: Mode::Read, .. } if crate::types::Type::from_name(&name).is_none() => Some(((name, t.1), Vec::new())),
+        TypeExpr::Generic { name, args, mark: Mode::Read } => Some(((name, t.1), args)),
+        _ => None,
+    }
+}
+
+/// The error for `value as T` (what it could mean depends on the type).
+fn wrong_as(value: Spanned<Expr>, ty: Spanned<TypeExpr>, enums: &HashSet<String>) -> Spanned<Expr> {
+    let span = value.1.start..ty.1.end;
+    let text = match &value.0 {
+        Expr::Var(n) | Expr::Int(n) | Expr::Float(n) => n.clone(),
+        _ => "(...)".to_string(),
+    };
+    let to_enum = matches!(&ty.0, TypeExpr::Named { name, .. } if enums.contains(name));
+    if to_enum || chosen_trait(ty.clone()).is_none() {
+        let e = (Expr::Cast { ty: (crate::ast::type_expr_text(&ty.0), ty.1.clone()), inner: Box::new(value) }, span.clone());
+        let help = format!("a value is converted with the type in front of it: `({}){text}`", type_expr_text(&ty.0));
+        return (legacy("`as` does not convert values", help, e), span);
+    }
+    let shown = type_expr_text(&ty.0);
+    let help = format!("write `({text} as {shown}).method(...)` for a value, or `(Type as {shown})::NAME` for a type; `as` makes no new value that could be kept");
+    let inner = (Expr::PtrCast { ty, inner: Box::new(value) }, span.clone());
+    (legacy(AS_MSG, help, inner), span)
+}
+
 fn legacy(msg: &str, help: String, inner: Spanned<Expr>) -> Expr {
     Expr::Legacy {
         msg: msg.to_string(),
@@ -1291,7 +1356,7 @@ where
     let index = just(Token::Dot).ignore_then(tuple_index()).map(Suffix::TupleIndex);
     // `::name`, `::name(args)`
     let type_member = just(Token::ColonColon)
-        .ignore_then(named_call)
+        .ignore_then(named_call.clone())
         .map(|(name, targs, call)| Suffix::Path(name, targs, call));
     // `[i]`, `[lo..hi]`, `[lo..<hi]`
     let range_op = just(Token::DotDot).to(true).or(just(Token::DotDotLt).to(false));
@@ -1300,6 +1365,27 @@ where
         .then(range_op.then(expr.clone()).or_not())
         .delimited_by(just(Token::LBracket), just(Token::RBracket))
         .map_with_span(|(i, range), span: Span| Suffix::Bracket(i, range, span));
+    // `(Human as Pilot)::make()`, `(Jan as Doctor)::SALARY`: things of the trait `Pilot` that
+    // the type has. (a value in front of `as` is an expression, see `wrong_as`)
+    let of_trait = type_expr()
+        .then_ignore(just(Token::As))
+        .then(type_expr())
+        .delimited_by(just(Token::LParenAs), just(Token::RParen))
+        .then_ignore(just(Token::ColonColon))
+        .then(named_call)
+        .try_map(|((of, tr), (name, fn_targs, call)), span: Span| {
+            let Some((tr, args)) = chosen_trait(tr) else {
+                return Err(Simple::custom(span, "behind `as` stands the name of a trait: `(Type as Trait)::NAME`"));
+            };
+            let at = span.start..name.1.end;
+            let end = call.as_ref().map_or(name.1.end, |c| c.1.end);
+            let name = (format!("{}{}", name.0, crate::ast::OF_TRAIT), name.1);
+            let path = (Expr::Path { ty: tr, targs: std::iter::once(of).chain(args).collect(), name, fn_targs }, at);
+            Ok(match call {
+                None => path,
+                Some((a, _)) => (Expr::Call(Box::new(path), a), span.start..end),
+            })
+        });
     let suffix = args
         .map(|(a, span)| Suffix::Call(a, span))
         .or(index)
@@ -1309,9 +1395,30 @@ where
 
     let enums_post = enums.clone();
     let structs_post = structs.clone();
-    let postfix = atom
+    let postfix = of_trait
+        .or(atom)
         .then(suffix.repeated())
         .foldl(move |base: Spanned<Expr>, suffix: Suffix| {
+            // `(h as Pilot).fly()`: the method of this trait.
+            let base = match base {
+                (Expr::Legacy { msg, help, inner }, at) if msg == AS_MSG => {
+                    let (Expr::PtrCast { ty, inner: value }, ispan) = *inner else { unreachable!("made by `wrong_as`") };
+                    // (the parentheses are not in the place)
+                    let start = ispan.start.saturating_sub(1);
+                    match (&suffix, chosen_trait(ty.clone())) {
+                        (Suffix::Member(name, false, targs, Some((args, end))), Some((name_of, of_args))) => {
+                            let of = Some(Box::new(crate::ast::Chosen { name: name_of, args: of_args }));
+                            return (Expr::MethodCall { recv: value, method: name.clone(), targs: targs.clone(), args: args.clone(), path: false, of }, start..end.end);
+                        }
+                        (Suffix::Member(name, false, ..), Some(_)) => {
+                            let help = format!("a trait has methods, no fields; a method is called: `.{}(...)`", name.0);
+                            return (legacy("only a method can be chosen with `as`", help, *value), at);
+                        }
+                        _ => (Expr::Legacy { msg, help, inner: Box::new((Expr::PtrCast { ty, inner: value }, ispan)) }, at),
+                    }
+                }
+                other => other,
+            };
             let start = base.1.start;
             // `Some(x)` – a value of the built-in `Option`.
             if let (Expr::Var(n), Suffix::Call(a, span)) = (&base.0, &suffix) {
@@ -1375,7 +1482,7 @@ where
                     // or a name that is no type – the checker explains that.
                     match &call {
                         None => Expr::Path { ty, targs: Vec::new(), name: name.clone(), fn_targs: Vec::new() },
-                        Some((a, _)) => Expr::MethodCall { recv: Box::new(base.clone()), method: name.clone(), targs: fn_targs, args: a.clone(), path: true },
+                        Some((a, _)) => Expr::MethodCall { recv: Box::new(base.clone()), method: name.clone(), targs: fn_targs, args: a.clone(), path: true, of: None },
                     }
                 };
                 if old {
@@ -1388,7 +1495,14 @@ where
             if let (Suffix::Path(name, fn_targs, Some((a, end))), Expr::Path { ty, targs, name: of, .. }) = (&suffix, &base.0) {
                 if targs.is_empty() {
                     let recv = (Expr::Var(format!("{}::{}", ty.0, of.0)), base.1.clone());
-                    return (Expr::MethodCall { recv: Box::new(recv), method: name.clone(), targs: fn_targs.clone(), args: a.clone(), path: true }, start..end.end);
+                    return (Expr::MethodCall { recv: Box::new(recv), method: name.clone(), targs: fn_targs.clone(), args: a.clone(), path: true, of: None }, start..end.end);
+                }
+            }
+            // `S::Error::CODE`: a constant of an associated type of a type parameter.
+            if let (Suffix::Path(name, _, None), Expr::Path { ty, targs, name: of, .. }) = (&suffix, &base.0) {
+                if targs.is_empty() && !structs_post.contains(&ty.0) && !enums_post.contains(&ty.0) {
+                    let ty = (format!("{}::{}", ty.0, of.0), base.1.clone());
+                    return (Expr::Path { ty, targs: Vec::new(), name: name.clone(), fn_targs: Vec::new() }, start..name.1.end);
                 }
             }
             // `p.pos::x` – `::` only follows the name of a type or a module.
@@ -1397,7 +1511,7 @@ where
                 let help = format!("for a value write `.{}`", name.0);
                 let e = match call {
                     None => Expr::Field { base: Box::new(base), field: name.clone() },
-                    Some((a, _)) => Expr::MethodCall { recv: Box::new(base), method: name.clone(), targs: fn_targs.clone(), args: a.clone(), path: false },
+                    Some((a, _)) => Expr::MethodCall { recv: Box::new(base), method: name.clone(), targs: fn_targs.clone(), args: a.clone(), path: false, of: None },
                 };
                 return (legacy("`::` goes only after the name of a type or a module", help, (e, start..end)), start..end);
             }
@@ -1477,6 +1591,7 @@ where
                             targs,
                             args,
                             path: false,
+                            of: None,
                         },
                         start..span.end,
                     );
@@ -1507,6 +1622,7 @@ where
     // `(i32)` in front of a value is always a cast, never a value in parentheses.
     // `(Status)n` – a cast to an enum (its name is known from the declarations).
     let enums_cast = enums.clone();
+    let enums_as = enums.clone();
     let cast = select! { Token::Ident(name) => name.clone() }
         .try_map(move |name, span: Span| {
             if crate::types::Type::from_name(&name).is_some() || enums_cast.contains(&name) {
@@ -1614,6 +1730,9 @@ where
                 ),
             }
         })
+        // `x as i32`, `h as Pilot`
+        .then(just(Token::As).ignore_then(type_expr()).repeated())
+        .foldl(move |value, ty| wrong_as(value, ty, &enums_as))
         .boxed();
 
     let product = unary
@@ -2626,6 +2745,33 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
             m
         });
+    // `const i32 MAX_HP = 100;` in an `impl`, `const u32 SIDES;` in a trait.
+    let assoc_const = just(Token::Pub)
+        .map_with_span(|_, span: Span| span)
+        .or_not()
+        .then(const_kw().to(None).or(just(Token::Static).map_with_span(|_, span: Span| Some(span))))
+        .then(type_expr())
+        .then(ident())
+        .then(just(Token::Eq).ignore_then(expr.clone()).or_not())
+        .then_ignore(end_semi())
+        .validate(|((((pub_span, is_static), mut ty), name), value), _span, emit| {
+            ty.0.mark_ptr_slot(false);
+            if let Some(at) = is_static {
+                emit(Simple::custom(at, format!("a `static` cannot stand inside an `impl` or a trait: write `const` here, or declare `static {} {} = ...;` outside", ty.0, name.0)));
+            }
+            match take_mark(&mut ty.0) {
+                Mode::Read => {}
+                Mode::Mut => emit(Simple::custom(ty.1.start..ty.1.start + 3, format!("a `const` never changes, so it cannot be `mut`: write `const {} {}`", ty.0, name.0))),
+                Mode::Own => emit(Simple::custom(ty.1.start..ty.1.start + 3, format!("a constant always owns its value; write `const {} {}` without `own`", ty.0, name.0))),
+            }
+            AssocConst { ty, name, value, pub_span }
+        });
+    // What stands in an `impl` or a trait: a method, `type Output ...;`, a constant.
+    enum Member<M, T> {
+        Method(M),
+        Type(T),
+        Const(AssocConst),
+    }
     // `impl Name`, `impl<T> Pair<T>`, `impl Trait for Name`, `impl<T> Trait for Pair<T>`
     // `impl AsBytes for u8[]`: a slice is named `u8[]`.
     // `impl<T, usize N> AsRef<T[]> for T[N]`: every array, named `T[N]`.
@@ -2674,8 +2820,9 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
                 .then_ignore(just(Token::Eq))
                 .then(type_expr())
                 .then_ignore(just(Token::Semi))
-                .map(Err)
-                .or(method.map(Ok))
+                .map(Member::Type)
+                .or(method.map(Member::Method))
+                .or(assoc_const.clone().map(Member::Const))
                 .repeated()
                 .delimited_by(just(Token::LBrace), just(Token::RBrace)),
         )
@@ -2694,10 +2841,12 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             }
             let mut methods = Vec::new();
             let mut assoc = Vec::new();
+            let mut consts = Vec::new();
             for it in items {
                 match it {
-                    Ok(m) => methods.push(m),
-                    Err(a) => assoc.push(a),
+                    Member::Method(m) => methods.push(m),
+                    Member::Type(a) => assoc.push(a),
+                    Member::Const(c) => consts.push(c),
                 }
             }
             let (trait_name, trait_lts, trait_args) = match trait_name {
@@ -2729,6 +2878,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             wheres,
             methods,
             assoc,
+            consts,
             unsafe_at,
         }});
 
@@ -2787,8 +2937,9 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
                 .ignore_then(ident())
                 .then(just(Token::Colon).ignore_then(bounds()).or_not())
                 .then_ignore(just(Token::Semi))
-                .map(Err)
-                .or(trait_method.map(Ok))
+                .map(Member::Type)
+                .or(trait_method.map(Member::Method))
+                .or(assoc_const.map(Member::Const))
                 .repeated()
                 .delimited_by(just(Token::LBrace), just(Token::RBrace)),
         )
@@ -2796,17 +2947,19 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             let mut methods = Vec::new();
             let mut assoc = Vec::new();
             let mut assoc_bounds = Vec::new();
+            let mut consts = Vec::new();
             for it in items {
                 match it {
-                    Ok(m) => methods.push(m),
-                    Err((a, b)) => {
+                    Member::Method(m) => methods.push(m),
+                    Member::Const(c) => consts.push(c),
+                    Member::Type((a, b)) => {
                         assoc_bounds.extend(b.map(|b| where_clause(a.clone(), b)));
                         assoc.push(a);
                     }
                 }
             }
             let (lts, generics) = generics.unwrap_or_default();
-            TraitDecl { name, lts, generics, assoc, assoc_bounds, supers: supers.unwrap_or_default(), methods, is_unsafe: unsafe_at.is_some() }
+            TraitDecl { name, lts, generics, assoc, assoc_bounds, supers: supers.unwrap_or_default(), methods, consts, is_unsafe: unsafe_at.is_some() }
         });
 
     // `type Name = Target;`
@@ -2975,6 +3128,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
     .map(|items| {
         let mut program = Program {
             same_names: Default::default(),
+            consts: Default::default(),
             aliases: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
@@ -2983,6 +3137,8 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             funcs: Vec::new(),
             globals: Vec::new(),
             global_asm: Vec::new(),
+            asks_sizes: false,
+            warnings: Vec::new(),
             vis: Visibility::default(),
             lifetimes: std::collections::HashMap::new(),
         };
@@ -3037,7 +3193,7 @@ pub fn parse(tokens: Vec<(Token, Span)>, src_len: usize) -> Result<Program, Vec<
 
 /// Parses one file; `end` is the offset just after its last byte. The built-in
 /// `Option` is not added (the module loader adds it once).
-pub fn parse_module(tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) -> Result<Program, Vec<Diag>> {
+pub fn parse_module(mut tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) -> Result<Program, Vec<Diag>> {
     let enums: HashSet<String> = tokens
         .windows(2)
         .filter_map(|w| match (&w[0].0, &w[1].0) {
@@ -3070,6 +3226,7 @@ pub fn parse_module(tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNames) 
         .chain(extra.structs.iter().cloned())
         .collect();
     let methods: HashSet<String> = generics.iter().chain(&extra.methods).cloned().collect();
+    mark_of_trait(&mut tokens);
     let stream = Stream::from_iter(end..end + 1, tokens.into_iter());
     program(Rc::new(enums), Rc::new(generics), Rc::new(structs), Rc::new(methods))
         .parse(stream)

@@ -1790,6 +1790,15 @@ pub fn builtin_op_trait_args(t: Type, tr: &str) -> Vec<Vec<Type>> {
     vec![vec![t]]
 }
 
+/// The name under which the interpreter keeps the type of the parameter `T` for
+/// `mem::sizeOf<T>()` (see `Checker::size_name`).
+pub fn size_param(name: &str) -> String {
+    format!("{name}{SIZE_MARK}")
+}
+
+/// At the end of the names `size_param` makes. No program can write it.
+pub const SIZE_MARK: char = '\u{2BB}';
+
 /// Ends the name of the declaration with parameters of a trait whose
 /// parameters all have a default (see trait_defaults.rs).
 pub const TRAIT_MARK: char = '\u{2B9}';

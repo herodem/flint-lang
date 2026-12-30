@@ -4,6 +4,16 @@
 
 use std::ptr;
 
+/// How many bytes a value of type `T` takes (Rust's `mem::size_of`), with the
+/// unused bytes that alignment needs: the distance of two neighbours in a `T[]`.
+/// It is the size on the target of the build (a pointer has 4 bytes on a 32-bit
+/// chip), also in a `const`. What a value only points to is not counted: a
+/// `List<u8>` has the same size empty and full.
+///
+///     println("{0}", mem::sizeOf<Player>());
+///     const usize HEADER = mem::sizeOf<Header>();
+pub const extern usize fn sizeOf<T>();
+
 /// Ends the value now: it is taken over (`own`), so its `Drop` runs here
 /// (a `MutexGuard` unlocks, a `Box` frees its memory) and the variable cannot
 /// be used any more. `drop(own g);`

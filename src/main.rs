@@ -1,8 +1,10 @@
 //! Flint – compiler front end and interpreter (v0.2).
 
+mod assoc_consts;
 mod ast;
 mod checker;
 mod capture_parts;
+mod cfg;
 mod cimport;
 mod defs;
 mod error;
@@ -251,6 +253,16 @@ fn main() -> ExitCode {
             }
         }
     }
+    // What `cfg(...)` answers for: the target of the build; a program that is run is for this computer.
+    let triple = match &build_out {
+        Some((_, _, t)) => t.clone(),
+        None if run => None,
+        None => config.as_ref().and_then(|c| c.triple.clone()),
+    };
+    let from_flags = || config.as_ref().filter(|_| build_out.is_some() || !run)?.target_flags.iter().find_map(|f| f.strip_prefix("--target=").map(str::to_string));
+    if let Ok(mut t) = cfg::TRIPLE.lock() {
+        *t = triple.or_else(from_flags);
+    }
     modules::NO_HEAP.store(no_heap, std::sync::atomic::Ordering::Relaxed);
     modules::HEAP_SIZES.store(heap.stats || heap.limit.is_some(), std::sync::atomic::Ordering::Relaxed);
 
@@ -338,8 +350,12 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let found = program.warnings.clone();
     let (program, mut info) = match checker::check(program) {
-        Ok(l) => l,
+        Ok((p, mut i)) => {
+            i.warnings.splice(0..0, found);
+            (p, i)
+        }
         Err(diags) => {
             report_all(&diags);
             return ExitCode::from(1);
@@ -352,6 +368,19 @@ fn main() -> ExitCode {
 
     // (The proofs follow whole variables, so only now.)
     let program = capture_parts::split(program, &mut info);
+
+    // The values of constants, computed now: a value that has an error stops the compiler.
+    let uses: Vec<_> = if program.consts.calls { native::const_uses(&program, &project, &info).into_iter().collect() } else { Vec::new() };
+    let errors = std::thread::scope(|s| {
+        let compute = || interp::compute_consts(&program, &mut info, &uses);
+        std::thread::Builder::new().stack_size(INTERPRETER_STACK).spawn_scoped(s, compute).expect("failed to start the interpreter thread").join()
+    });
+    if let Ok(errors) = errors {
+        if !errors.is_empty() {
+            report_all(&errors);
+            return ExitCode::from(1);
+        }
+    }
 
     if !run && json {
         println!("{}", json_for(&project, focus, &info.warnings, "warning"));

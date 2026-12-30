@@ -382,3 +382,51 @@ void fn main() {
     let e = errors("still_lent", &[], "void fn main() { mut u8[2] a = [1, 2]; &u8[2] r = &a; u8[] w = r; a[1] = 3; print(\"{0}\", w); }");
     assert!(e.contains("cannot change `a` because it is borrowed"), "{e}");
 }
+
+/// What a `const` slice or a `const &T` borrows is stored once, so it has an address.
+#[test]
+fn address_behind_a_const() {
+    let dir = folder("address");
+    std::fs::write(dir.join("a.bin"), b"abc").unwrap();
+    std::fs::write(dir.join("icons.fl"), "pub const u8[] FAR = [7, 8, 9];\npub bool fn same(*const u8 p) { return p == &FAR[0]; }\n").unwrap();
+    std::fs::write(
+        dir.join("main.fl"),
+        r#"use icons;
+struct P { i32 x; i32 y; }
+struct S { &'static u8[] data; i32 n; }
+struct Holder { &'static u8 b; }
+const u8[] ICON = includeBytes("a.bin");
+const P[] PS = [P { x = 1, y = 2 }, P { x = 3, y = 4 }];
+const &i32[3] A = &[1, 2, 3];
+const &P B = &P { x = 4, y = 5 };
+const S C = S { data = &[5, 6], n = 1 };
+const &'static u8 Z = &ICON[1];
+&'static u8 fn first() { return &ICON[0]; }
+own Holder fn hold() { return Holder { b = &ICON[2] }; }
+i32 fn look(&i32 x) { return *x; }
+void fn main() {
+    *const u8 p = &ICON[0];
+    *const u8 q = &raw const ICON[1];
+    unsafe { println("{0} {1} {2}", *p, *(p + 2), *q); }
+    h := own hold();
+    println("{0} {1} {2}", *first(), *Z, *h.b);
+    *const P s = &PS[1];
+    *const i32 a = &A[2];
+    *const i32 b = &B.x;
+    *const u8 c = &C.data[1];
+    unsafe { println("{0} {1} {2} {3}", (*s).y, *a, *b, *c); }
+    println("{0} {1} {2}", look(&PS[0].y), look(&A[0]), look(&B.y));
+    const u8[] LOCAL = [4, 5];
+    println("{0}", *&LOCAL[1]);
+    println("{0} {1}", *&icons::FAR[2], icons::same(&icons::FAR[0]));
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(run_both(&dir), "97 99 98\n97 98 99\n4 3 4 6\n2 1 5\n5\n9 true\n");
+    let bad = |line: &str| errors("address_bad", &[], &format!("const u8[] A = [1];\nconst u8[2] ARR = [1, 2];\nvoid fn main() {{ {line} }}"));
+    // The `const` never changes, and an array in it is put in at every use.
+    assert!(bad("p := &mut A[0];").contains("`A` is a `const`"));
+    assert!(bad("*mut u8 p = &mut A[0];").contains("`A` is a `const`"));
+    assert!(bad("*const u8 p = &ARR[0];").contains("`ARR` is a `const`, so it has no address"));
+}

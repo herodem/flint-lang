@@ -765,7 +765,74 @@ bool fn bytesAt(string text, usize at, string pattern) {
 }
 
 /// Methods of text (like Rust's `str`). Indexes are byte indexes (UTF-8).
+/// Bytes that are not valid UTF-8 (like Rust's `Utf8Error`).
+pub copy struct Utf8Error {
+    usize valid;
+}
+
+impl Utf8Error {
+    /// How many bytes from the start are valid UTF-8.
+    pub usize fn validUpTo(this) {
+        return this.valid;
+    }
+}
+
+impl Printable for Utf8Error {
+    void fn write(this, mut Writer out) {
+        out.format("invalid utf-8 sequence from index {0}", this.valid);
+    }
+}
+
+/// The index of the first byte that is not valid UTF-8, or the length.
+usize fn utf8ErrorAt(u8[] b) {
+    mut usize i = 0;
+    n := b.len;
+    while (i < n) {
+        c := b[i];
+        if (c < 0x80) {
+            i += 1;
+            continue;
+        }
+        mut usize need = 0;
+        mut u8 lo = 0x80;
+        mut u8 hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) {
+            need = 1;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            need = 2;
+            if (c == 0xE0) { lo = 0xA0; }
+            if (c == 0xED) { hi = 0x9F; }
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            need = 3;
+            if (c == 0xF0) { lo = 0x90; }
+            if (c == 0xF4) { hi = 0x8F; }
+        } else {
+            return i;
+        }
+        if (n - i <= need) {
+            return i;
+        }
+        mut usize k = 1;
+        while (k <= need) {
+            d := b[i + k];
+            if (k == 1 && (d < lo || d > hi)) { return i; }
+            if (k > 1 && (d < 0x80 || d > 0xBF)) { return i; }
+            k += 1;
+        }
+        i += need + 1;
+    }
+    return n;
+}
+
 impl string {
+    /// The text in UTF-8 bytes, which stay where they are (like Rust's `str::from_utf8`);
+    /// bytes that are not valid UTF-8 give `Err` with the place of the first bad one.
+    pub Result<string, Utf8Error> fn fromUtf8(u8[] bytes) {
+        bad := utf8ErrorAt(bytes);
+        if (bad < bytes.len) { return Err(Utf8Error { valid = bad }); }
+        unsafe { return Ok(textFromBytes(bytes)); }
+    }
+
     /// Whether the text has no bytes.
     pub bool fn isEmpty(this) { return this.len() == 0; }
 

@@ -1,0 +1,26 @@
+// std::env::consts – what the program is compiled for (like Rust's
+// `std::env::consts`).
+//
+//     use std::env::consts;
+//
+//     println("{0}", consts::OS);
+//     const bool ON_WINDOWS = consts::OS == "windows";
+//
+// It is the target of the build, not the computer that compiles. To choose
+// between two pieces of code use `cfg(targetOs = "windows")`.
+
+/// The name of the system, the same words as Rust's `OS`: `linux`, `windows`,
+/// `macos`, `ios`, `android`, `freebsd`, `netbsd`, `openbsd`, `dragonfly`,
+/// `solaris`; empty when it is none of them.
+pub const string OS =
+    cfg(targetOs = "linux") ? "linux"
+    : cfg(targetOs = "windows") ? "windows"
+    : cfg(targetOs = "macos") ? "macos"
+    : cfg(targetOs = "ios") ? "ios"
+    : cfg(targetOs = "android") ? "android"
+    : cfg(targetOs = "freebsd") ? "freebsd"
+    : cfg(targetOs = "netbsd") ? "netbsd"
+    : cfg(targetOs = "openbsd") ? "openbsd"
+    : cfg(targetOs = "dragonfly") ? "dragonfly"
+    : cfg(targetOs = "solaris") ? "solaris"
+    : "";

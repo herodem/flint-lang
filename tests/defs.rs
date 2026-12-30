@@ -146,3 +146,20 @@ fn references_of_a_field() {
     // the declaration, `this.side` twice, `side = 2.0`, `q.side`
     assert_eq!(out.matches("\"file\"").count(), 5, "{out}");
 }
+
+#[test]
+fn constants_of_types() {
+    let src = "trait Shape {\n    const u32 SIDES;\n}\nstruct Sq { i32 a; }\nimpl Shape for Sq {\n    const u32 SIDES = 4;\n}\n\
+        impl Sq {\n    const usize MAX = 3;\n}\nu32 fn f<T>() where T : Shape { return T::SIDES + 1; }\n\
+        void fn main() { i32[Sq::MAX] a = [0; 3]; println(\"{0} {1}\", Sq::MAX * 2, Sq::SIDES); }\n";
+    assert_eq!(def_line(src, "SIDES + 1", 0), Some(1));
+    assert_eq!(def_line(src, "SIDES);", 0), Some(5));
+    assert_eq!(def_line(src, "Sq::SIDES", 0), Some(3));
+    assert_eq!(def_line(src, "MAX * 2", 0), Some(8));
+    assert_eq!(def_line(src, "MAX] a", 0), Some(8));
+    // the declaration, the length, `Sq::MAX * 2`
+    let out = ask("refs", src, "MAX = 3", 0);
+    assert_eq!(out.matches("\"file\"").count(), 3, "{out}");
+    let out = ask("def", src, "MAX * 2", 0);
+    assert!(out.contains("const usize MAX = 3"), "{out}");
+}

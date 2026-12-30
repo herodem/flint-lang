@@ -327,3 +327,22 @@ void fn main() {
     );
     assert_eq!(out, "2\nx\n");
 }
+
+#[test]
+fn string_from_utf8_checks_the_bytes() {
+    let out = run_both(
+        r#"
+use std::heap::Utf8Error;
+Result<string, Utf8Error> fn word(u8[] bytes) { return string::fromUtf8(bytes); }
+void fn main() {
+    u8[8] b = [b'a', b'b', b'c', 0xC5, 0xBE, 0, 0, 0xFF];
+    t := string::fromUtf8(b[0..<5]).unwrap();
+    println("{0} {1}", t, t.len());
+    println("{0}", word("žluť".bytes()).unwrap());
+    match (word(b)) { Ok(x) => { } Err(e) => { println("{0} {1}", e, e.validUpTo()); } }
+    match (own String::fromUtf8(b)) { Ok(x) => { } Err(e) => { println("{0}", e.validUpTo()); } }
+}
+"#,
+    );
+    assert_eq!(out, "abcž 5\nžluť\ninvalid utf-8 sequence from index 7 7\n7\n");
+}

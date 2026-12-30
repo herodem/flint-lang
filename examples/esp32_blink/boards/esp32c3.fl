@@ -6,7 +6,7 @@
 // boards with a USB-UART chip instead, like DevKitM-1, need UART0 here).
 // Registers from the ESP32-C3 Technical Reference Manual (Rust PAC `esp32c3` 0.31).
 
-use hal::{OutputPin, InputPin, Write, Clock, DelayNs};
+use hal::{OutputPin, InputPin, ErrorType, Read, ReadReady, Write, Terminal, Clock, DelayNs};
 use espidf;
 
 const u32 LED_PIN = 8;
@@ -44,10 +44,11 @@ const *mut u32 SYSTIMER_UNIT0_LO = (*mut u32)0x60023044;
 const u32 TIMER_MHZ = 16;
 
 // USB Serial/JTAG
-const *mut u32 USB_EP1 = (*mut u32)0x60043000;            // a byte to send
+const *mut u32 USB_EP1 = (*mut u32)0x60043000;            // a byte to send, a received byte
 const *mut u32 USB_EP1_CONF = (*mut u32)0x60043004;
 const u32 USB_WR_DONE = 1 << 0;               // write 1: send what was written
 const u32 USB_FREE = 1 << 1;                  // there is room for a byte
+const u32 USB_HAS_BYTE = 1 << 2;              // a received byte waits
 const u32 USB_WAIT_TICKS = 50000 * TIMER_MHZ; // 50 ms
 
 /// The level on the LED pin that lights the LED.
@@ -81,8 +82,9 @@ impl InputPin for Button {
     }
 }
 
-/// Text to the computer over the USB cable (`espflash monitor` shows it).
-/// When nobody reads it there, it is thrown away after a short wait.
+/// Text to and from the computer over the USB cable (`espflash monitor` shows
+/// it and sends the pressed keys). When nobody reads it there, it is thrown away
+/// after a short wait. What comes is not lost: USB waits until it is read.
 pub struct Serial { bool nobodyReads; }
 
 bool fn usbHasRoom() {
@@ -104,8 +106,32 @@ impl Serial {
     }
 }
 
-impl Write for Serial {
+impl ErrorType for Serial {
     type Error = Infallible;
+}
+
+bool fn usbHasByte() {
+    unsafe { return (USB_EP1_CONF.readVolatile() & USB_HAS_BYTE) != 0; }
+}
+
+impl Read for Serial {
+    Result<usize, Infallible> fn read(mut this, mut u8[] buf) {
+        if (buf.len == 0) { return Ok(0); }
+        while (!usbHasByte()) { }
+        mut usize count = 0;
+        while (count < buf.len && usbHasByte()) {
+            unsafe { buf[count] = (u8)(USB_EP1.readVolatile() & 0xFF); }
+            count++;
+        }
+        return Ok(count);
+    }
+}
+
+impl ReadReady for Serial {
+    Result<bool, Infallible> fn readReady(mut this) { return Ok(usbHasByte()); }
+}
+
+impl Write for Serial {
     Result<usize, Infallible> fn write(mut this, u8[] buf) {
         if (buf.len == 0) { return Ok(0); }
         if (!this.waitForRoom()) { return Ok(buf.len); }
@@ -122,6 +148,8 @@ impl Write for Serial {
         return Ok();
     }
 }
+
+impl Terminal for Serial { }
 
 /// The time since the chip started, from the system timer.
 pub struct Timer { }

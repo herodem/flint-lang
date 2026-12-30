@@ -286,11 +286,11 @@ impl Checker {
     }
 
     /// Whether `&e` borrows a value that is not stored anywhere (`&5`, `&count()`),
-    /// or a `const`, which is a new value at every use.
+    /// or a `const`, which is a new value at every use (what the `const` borrows is stored).
     pub(super) fn no_place(&self, e: &Spanned<Expr>) -> bool {
         match expr_to_place(e) {
             None => !is_deref_place(&e.0),
-            Some(p) => self.lookup(&p.root.0).is_some_and(|id| self.vars[id].global == Some(GlobalKind::Const)),
+            Some(p) => self.lookup(&p.root.0).is_some_and(|id| self.vars[id].global == Some(GlobalKind::Const) && !self.behind_const(id, &p)),
         }
     }
 

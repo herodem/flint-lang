@@ -3,6 +3,8 @@
 // which chip it is. The same traits as Rust's `embedded-hal` 1.0.
 // Board modules (boards/*.fl) implement them for their chip.
 
+use std::fmt;
+
 /// A pin that drives an output: an LED, a relay... (`embedded_hal::digital::OutputPin`)
 pub trait OutputPin {
     /// What can go wrong; `Infallible` when nothing can.
@@ -21,11 +23,14 @@ pub trait InputPin {
     own Result<bool, Error> fn isLow(mut this);
 }
 
-/// Where bytes are sent: a serial line, USB... (`embedded_io::Write`)
-pub trait Write {
-    /// What can go wrong; `Infallible` when nothing can.
+/// What can go wrong when bytes are read or written; `Infallible` when nothing
+/// can. One type for both directions. (`embedded_io::ErrorType`)
+pub trait ErrorType {
     type Error;
+}
 
+/// Where bytes are sent: a serial line, USB... (`embedded_io::Write`)
+pub trait Write : ErrorType {
     /// Sends some of `buf` and returns how many bytes were taken (at least one,
     /// unless `buf` is empty).
     own Result<usize, Error> fn write(mut this, u8[] buf);
@@ -44,7 +49,21 @@ pub trait Write {
         return Ok();
     }
 
-    // Not in `embedded_io`: Rust has `write!(out, "{} ms", n)` for these two.
+    /// Sends a text with values, without the heap (Rust: `write!(out, "{} ms", n)`):
+    ///
+    ///     serial.format("{0} ms, best {1}\r\n", time, best).unwrap();
+    ///
+    /// The text is checked when compiling, like that of `println`.
+    own Result<void, WriteFmtError<Error>> fn format<Args...>(mut this, const string text, Args... args) where Args : Printable {
+        mut out := own Adapter<Self> { inner = &mut this, error = None };
+        if (out.format(text, args...).isOk()) { return Ok(); }
+        match (own out.error) {
+            Some(e) => { return Err(WriteFmtError::Other(own e)); }
+            None => { return Err(WriteFmtError::FmtError); }
+        }
+    }
+
+    // Not in `embedded_io`:
 
     /// Sends a text.
     own Result<void, Error> fn writeText(mut this, string text) {
@@ -64,6 +83,139 @@ pub trait Write {
         return this.writeAll(digits[first..<digits.len]);
     }
 }
+
+/// Why `format` failed. (`embedded_io::WriteFmtError`)
+pub enum WriteFmtError<E> {
+    /// A value could not be written as text.
+    FmtError,
+    /// The error of the `Write` itself.
+    Other(E),
+}
+
+/// A `Write` of bytes as a `fmt::Write` of text. It keeps the error, because
+/// `fmt::Error` says only that there was one.
+struct Adapter<'a, W> where W : Write {
+    &'a mut W inner;
+    Option<W::Error> error;
+}
+
+impl<W> fmt::Write for Adapter<W> where W : Write {
+    Result<void, fmt::Error> fn writeText(mut this, string text) {
+        match (this.inner.writeAll(text.bytes())) {
+            Ok(v) => { return Ok(); }
+            Err(e) => {
+                this.error = own Some(own e);
+                return Err(fmt::Error { });
+            }
+        }
+    }
+}
+
+/// Where bytes come from: a serial line, USB... (`embedded_io::Read`)
+pub trait Read : ErrorType {
+    /// Waits until there is at least one byte, puts what is there into `buf` and
+    /// returns how many bytes that was (0: nothing will come any more, or `buf`
+    /// is empty).
+    own Result<usize, Error> fn read(mut this, mut u8[] buf);
+
+    /// Not in `embedded_io`: waits for a whole line and gives it without its end.
+    /// The text stays in `buf`, so `buf` says how long a line can be.
+    ///
+    ///     mut u8[32] buf = [0; 32];
+    ///     line := serial.readLine(&mut buf).unwrap();
+    ///
+    /// The line ends with `\r`, `\n` or both. A longer line, or one that is not
+    /// UTF-8, is read to its end and gives an error; the next call reads the next line.
+    own Result<string<'a>, ReadLineError<Error>> fn readLine(mut this, &'a mut u8[] buf) {
+        mut usize count = 0;
+        mut bool tooLong = false;
+        mut u8[1] one = [0];
+        while (true) {
+            match (this.read(mut one)) {
+                Ok(n) => { if (n == 0) { return Err(ReadLineError::UnexpectedEof); } }
+                Err(e) => { return Err(ReadLineError::Other(own e)); }
+            }
+            c := one[0];
+            // Enter sends `\r`, `\n` or `\r\n`: the `\n` at the start belongs to the last line.
+            if (c == b'\n' && count == 0) { continue; }
+            if (c == b'\r' || c == b'\n') { break; }
+            if (count == buf.len) { tooLong = true; continue; }
+            buf[count] = c;
+            count++;
+        }
+        if (tooLong) { return Err(ReadLineError::TooLong); }
+        return lineText(buf, count);
+    }
+}
+
+/// Whether there is something to read. (`embedded_io::ReadReady`)
+pub trait ReadReady : ErrorType {
+    /// `true`: `read` has a byte and does not wait.
+    own Result<bool, Error> fn readReady(mut this);
+}
+
+/// Why `readLine` gave no line.
+pub enum ReadLineError<E> {
+    /// The line does not fit into the buffer.
+    TooLong,
+    /// The bytes are not text in UTF-8.
+    NotUtf8,
+    /// The input ended before the end of the line.
+    UnexpectedEof,
+    /// The error of the `Read` itself.
+    Other(E),
+}
+
+own Result<string, ReadLineError<E>> fn lineText<E>(u8[] buf, usize count) {
+    match (string::fromUtf8(buf[0..<count])) {
+        Ok(line) => { return Ok(line); }
+        Err(e) => { return Err(ReadLineError::NotUtf8); }
+    }
+}
+
+/// A line typed by a person in a terminal (`espflash monitor`), which does not
+/// show the pressed keys itself. A board says `impl Terminal for Serial { }`.
+pub trait Terminal : Read, Write {
+    /// Like `readLine`, but sends the characters back, so that they are seen, and
+    /// understands Backspace. A character that does not fit into `buf` is not taken.
+    own Result<string<'a>, ReadLineError<Error>> fn readTyped(mut this, &'a mut u8[] buf) {
+        mut usize count = 0;
+        mut bool refused = false;
+        mut u8[1] one = [0];
+        while (true) {
+            // What was sent last must be seen before the wait: a question, a character.
+            match (this.flush()) { Ok(v) => { } Err(e) => { return Err(ReadLineError::Other(own e)); } }
+            match (this.read(mut one)) {
+                Ok(n) => { if (n == 0) { return Err(ReadLineError::UnexpectedEof); } }
+                Err(e) => { return Err(ReadLineError::Other(own e)); }
+            }
+            c := one[0];
+            if (c == b'\n' && count == 0) { continue; }
+            if (c == b'\r' || c == b'\n') { break; }
+            mut string shown = "";
+            if (c == 8 || c == 127) {                   // Backspace
+                if (count == 0) { continue; }
+                count--;
+                while (count > 0 && (buf[count] & 0xC0) == 0x80) { count--; }   // the whole character
+                shown = "\u{8} \u{8}";
+            } else {
+                if (c < 32) { continue; }               // other keys that are not text
+                if ((c & 0xC0) != 0x80) {               // the first byte of a character
+                    usize size = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+                    refused = count + size > buf.len;
+                }
+                if (refused || count == buf.len) { continue; }
+                buf[count] = c;
+                count++;
+            }
+            result := shown.len() > 0 ? own this.writeText(shown) : own this.writeAll(one);
+            match (result) { Ok(v) => { } Err(e) => { return Err(ReadLineError::Other(own e)); } }
+        }
+        match (this.writeText("\r\n")) { Ok(v) => { } Err(e) => { return Err(ReadLineError::Other(own e)); } }
+        return lineText(buf, count);
+    }
+}
+
 
 /// Measuring time (not in `embedded-hal` 1.0; `esp-hal` has `Instant::now()`).
 pub trait Clock {

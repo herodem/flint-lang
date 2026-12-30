@@ -204,6 +204,9 @@ struct Loader<'a> {
     by_module: HashMap<String, usize>,
     links: Vec<(usize, Span, usize)>,
     errors: Vec<Diag>,
+    warnings: Vec<Diag>,
+    /// `sizeOf` is written somewhere outside the module that declares it.
+    asks_sizes: bool,
     next_base: usize,
     /// `pub use std::heap::String;` in module `M`: `M::String` → `std::heap::String`.
     reexports: HashMap<String, String>,
@@ -309,6 +312,8 @@ fn load_with(
         by_module: HashMap::new(),
         links: Vec::new(),
         errors: Vec::new(),
+        warnings: Vec::new(),
+        asks_sizes: false,
         next_base: 0,
         reexports: HashMap::new(),
         glob_exports: HashMap::new(),
@@ -402,6 +407,7 @@ impl Loader<'_> {
         let tokens = self.take_generators(i, tokens);
         let tokens = self.root_paths(i, tokens);
         let tokens = self.take_includes(i, tokens);
+        self.asks_sizes |= self.files[self.mods[i].file].module != "std::mem" && tokens.iter().any(|(t, _)| matches!(t, Token::Ident(n) if n == "sizeOf"));
         self.mods[i].tokens.extend(tokens);
         for u in uses {
             self.resolve_use(i, &u);
@@ -458,11 +464,21 @@ impl Loader<'_> {
     /// were written there) and `includeBytes("logo.png")`, like Rust's `include_str!` and
     /// `include_bytes!`. The path starts at the folder of the source file and must be
     /// written out: the file is read before anything else is known about the program.
+    /// Also puts `true` or `false` in the place of `cfg(...)` (see cfg.rs).
     fn take_includes(&mut self, i: usize, tokens: Vec<(Token, Span)>) -> Vec<(Token, Span)> {
         let dir = self.files[self.mods[i].file].path.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut out = Vec::with_capacity(tokens.len());
         let mut k = 0;
         while k < tokens.len() {
+            if crate::cfg::is_cfg(&tokens, k) {
+                let (yes, next) = crate::cfg::answer(&tokens, k, &mut self.errors, &mut self.warnings);
+                if next > k {
+                    let last = &tokens[(next - 1).min(tokens.len() - 1)].1;
+                    out.push((if yes { Token::True } else { Token::False }, tokens[k].1.start..last.end));
+                    k = next;
+                    continue;
+                }
+            }
             let (token, at) = &tokens[k];
             let (text, empty) = match token {
                 Token::IncludeStr => (true, Token::Str(String::new())),
@@ -1152,6 +1168,7 @@ impl Loader<'_> {
 
         let mut out = Program {
             same_names: Default::default(),
+            consts: Default::default(),
             aliases: Vec::new(),
             structs: Vec::new(),
             enums: vec![parser::option_decl(if main_items.contains_key("T") { "Tʹ" } else { "T" })],
@@ -1160,6 +1177,8 @@ impl Loader<'_> {
             funcs: Vec::new(),
             globals: Vec::new(),
             global_asm: Vec::new(),
+            warnings: self.warnings.clone(),
+            asks_sizes: self.asks_sizes,
             vis: Visibility::default(),
             lifetimes: HashMap::new(),
         };
@@ -1212,6 +1231,13 @@ impl Loader<'_> {
                         }
                     }
                 } else {
+                    for c in &imp.consts {
+                        if let Some(s) = &c.pub_span {
+                            let mut d = Diag::new(s.clone(), "constants of a trait are public with the trait; `pub` is not written here");
+                            d.help("remove `pub`");
+                            self.errors.push(d);
+                        }
+                    }
                     for m in &imp.methods {
                         if let Some(s) = &m.pub_span {
                             let mut d = Diag::new(s.clone(), "methods of a trait are public with the trait; `pub` is not written here");
@@ -1235,6 +1261,10 @@ impl Loader<'_> {
             return Err(std::mem::take(&mut self.errors));
         }
         crate::trait_defaults::apply(&mut out);
+        let errors = crate::assoc_consts::apply(&mut out);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
         out.same_names = crate::same_names::apply(&mut out);
         // `#[trackCaller]` on a method of a trait holds for every impl of it (as in Rust).
         let tracked: HashSet<(String, String)> = out.traits.iter().flat_map(|t| t.methods.iter().filter(|m| m.func.track_caller).map(|m| (t.name.0.clone(), m.func.name.0.clone()))).collect();
@@ -1634,6 +1664,22 @@ impl Renamer<'_> {
                 *n = format!("{l}::{rest}");
                 return;
             }
+            // `Player::MAX`, `physics::Player::MAX`: a constant of a type (a length `i32[Player::MAX]`).
+            if let Some((ty, last)) = n.rsplit_once("::") {
+                if let Some(full) = self.names.get(ty) {
+                    *n = format!("{full}::{last}");
+                    return;
+                }
+                if crate::types::Type::from_name(ty).is_some() {
+                    return;
+                }
+                if !self.table.contains_key(n.as_str()) && self.table.contains_key(ty) {
+                    if let Some(d) = item_error(self.table, ty, span, &self.module, self.files, self.by_module) {
+                        self.errors.push(d);
+                    }
+                    return;
+                }
+            }
             // `physics::Body`, made from `physics :: Body` by `merge_paths`.
             if let Some(d) = item_error(self.table, n, span, &self.module, self.files, self.by_module) {
                 self.errors.push(d);
@@ -1677,6 +1723,16 @@ impl Renamer<'_> {
     fn assoc_names(&mut self, assoc: &[Spanned<String>]) {
         if let Some(s) = self.scopes.last_mut() {
             s.extend(assoc.iter().map(|a| (a.0.clone(), a.0.clone())));
+        }
+    }
+
+    /// The constants of an `impl` or a trait.
+    fn consts(&mut self, consts: &mut [crate::ast::AssocConst]) {
+        for c in consts {
+            self.ty(&mut c.ty);
+            if let Some(v) = &mut c.value {
+                self.expr(v);
+            }
         }
     }
 
@@ -1760,6 +1816,7 @@ impl Renamer<'_> {
             }
             self.assoc_names(&t.assoc);
             self.wheres(&mut t.assoc_bounds);
+            self.consts(&mut t.consts);
             for m in &mut t.methods {
                 self.func(&mut m.func, false);
             }
@@ -1787,6 +1844,7 @@ impl Renamer<'_> {
             }
             self.assoc_names(&t.assoc);
             self.wheres(&mut t.assoc_bounds);
+            self.consts(&mut t.consts);
             for m in &mut t.methods {
                 self.func(&mut m.func, false);
             }
@@ -1842,6 +1900,7 @@ impl Renamer<'_> {
                 self.ty(a);
             }
             self.wheres(&mut imp.wheres);
+            self.consts(&mut imp.consts);
             for m in &mut imp.methods {
                 self.func(&mut m.func, false);
             }
@@ -1932,7 +1991,16 @@ impl Renamer<'_> {
                 if let Some(l) = len {
                     if !l.0.starts_with(|c: char| c.is_ascii_digit()) {
                         let s = l.1.clone();
-                        self.name(&mut l.0, &s);
+                        if let Some((of, tr)) = l.0.split_once(crate::same_names::SAME_MARK) {
+                            // `i32[(Jan as Doctor)::SLOTS]`
+                            let (tr, c) = tr.rsplit_once("::").unwrap_or((tr, ""));
+                            let (mut of, mut tr, c) = (of.to_string(), tr.to_string(), c.to_string());
+                            self.name(&mut of, &s);
+                            self.name(&mut tr, &s);
+                            l.0 = format!("{of}{}{tr}::{c}", crate::same_names::SAME_MARK);
+                        } else {
+                            self.name(&mut l.0, &s);
+                        }
                     }
                 }
             }
@@ -2145,8 +2213,13 @@ impl Renamer<'_> {
                 fields.iter_mut().for_each(|f| self.expr(&mut f.1));
             }
             Expr::Field { base, .. } => self.expr(base),
-            Expr::MethodCall { recv, targs, args, .. } => {
+            Expr::MethodCall { recv, targs, args, of, .. } => {
                 self.expr(recv);
+                if let Some(c) = of {
+                    let s = c.name.1.clone();
+                    self.name(&mut c.name.0, &s);
+                    c.args.iter_mut().for_each(|t| self.ty(t));
+                }
                 targs.iter_mut().for_each(|t| self.ty(t));
                 args.iter_mut().for_each(|x| self.expr(x));
             }
