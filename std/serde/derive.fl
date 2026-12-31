@@ -58,8 +58,7 @@ own Result<Settings, Error> fn settings(List<Attribute> attributes, Ident name, 
                 out.hasDefault = true;
                 if (m.value.isSome()) { out.make = own Some(own path(try m.text(), m.name)); }
                 else { try m.plain(); }
-            }
-            else {
+            } else {
                 known := isField ? "`rename`, `default` and `skip`" : canSkip ? "`rename` and `skip`" : "`rename`";
                 return Err(own Error::new(m.name.span(), own string::format("unknown serde attribute `{0}`; here it can be {1}", m.name.asStr(), known)));
             }
@@ -175,7 +174,7 @@ own Result<TokenStream, Error> fn serializeStruct(StructDef s) {
     foreach (p in parts) {
         match (p.field) {
             Some(f) => { if (!p.set.skip) { out.add(quote { try __s.serializeField(#(p.set.name), this.#(f)); }); } }
-            None => {}
+            None => { }
         }
     }
     out.add(quote { return __s.end(); });
@@ -229,7 +228,7 @@ own Result<TokenStream, Error> fn serializeEnum(EnumDef e) {
                             names.add(f);
                             writes.add(quote { try __s.serializeField(#(p.set.name), #(f)); });
                         }
-                        None => {}
+                        None => { }
                     }
                 }
                 if (!names.isEmpty()) { names = own quote { { #(names) } }; }
@@ -354,7 +353,7 @@ own TokenStream fn visitorOf(Ident visitor, TokenStream ty, TokenStream de, Gene
         mut other := own quote { ::std::serde::de::takeOrDefault(mut #(x)) };
         match (p.set.make) {
             Some(f) => { other = own quote { ::std::serde::de::takeOr(mut #(x), #(f)) }; }
-            None => {}
+            None => { }
         }
         optional := p.set.skip || p.set.hasDefault;
         mut seq := own other.copy();

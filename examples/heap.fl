@@ -40,7 +40,7 @@ void fn greet(string name) {
 void fn main() {
     // 2 + 3 * 4
     e := Expr::Add(own Box::new(own Expr::Num(2)),
-                   own Box::new(Expr::Mul(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
+        own Box::new(Expr::Mul(own Box::new(own Expr::Num(3)), own Box::new(own Expr::Num(4)))));
     println("{0}", eval(e));                          // 14
 
     // A list that grows.

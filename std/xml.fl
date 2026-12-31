@@ -318,7 +318,7 @@ impl Items {
                 this.out.append(name);
                 this.out.append(">");
             }
-            None => {}
+            None => { }
         }
         return Ok();
     }
@@ -384,7 +384,7 @@ impl Node {
                 this.out.append(name);
                 this.out.append(">");
             }
-            None => {}
+            None => { }
         }
         return Ok();
     }
@@ -537,7 +537,6 @@ impl ser::SerializeStructVariant for Never {
     own Result<void, Error> fn serializeField<T>(mut this, string key, T value) where T : Serialize { return Ok(); }
     own Result<bool, Error> fn end(own this) { return Ok(false); }
 }
-
 
 // ----- the elements of a text ----------------------------------------------------
 
@@ -844,7 +843,7 @@ impl de::Deserializer for Words {
     own Result<V::Value, Error> fn deserializeAny<V>(own this, own V visitor) where V : Visitor {
         match (whole(this.input, this.pieces)) {
             Some(s) => { return visitor.visitBorrowedStr(s); }
-            None => {}
+            None => { }
         }
         s := try this.all();
         return visitor.visitString(own s);

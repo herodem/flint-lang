@@ -269,7 +269,7 @@ usize fn groupEnd(List<Token> tokens, usize at) {
         match (tokens[i].kind) {
             Open => { depth++; }
             Close => { if (depth > 0) { depth--; } }
-            _ => {}
+            _ => { }
         }
         if (depth == 0) { return i; }
         i++;
@@ -383,7 +383,7 @@ impl<T> ToTokens for Option<T> where T : ToTokens {
     void fn toTokens(this, mut TokenStream out) {
         match (this) {
             Some(v) => { v.toTokens(mut out); }
-            None => {}
+            None => { }
         }
     }
 }
@@ -502,8 +502,7 @@ own String fn unquoted(string t) {
             c := own ((char)(u8)hexValue(t[i..<i + 2])).toString();
             out.append(c);
             i += 2;
-        }
-        else { out.append(t[i - 1..<i]); }
+        } else { out.append(t[i - 1..<i]); }
         start = i;
     }
     out.append(t[start..<b.len]);
@@ -700,7 +699,7 @@ impl Meta {
                     None => { return Err(own Error::new(l.span(), "expected a text in quotes")); }
                 }
             }
-            None => {}
+            None => { }
         }
         m := own string::format("write a value: `{0} = \"...\"`", this.name);
         return Err(own Error::new(this.name.span(), m));

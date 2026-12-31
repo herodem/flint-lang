@@ -17,8 +17,7 @@ pub const extern usize fn sizeOf<T>();
 /// Ends the value now: it is taken over (`own`), so its `Drop` runs here
 /// (a `MutexGuard` unlocks, a `Box` frees its memory) and the variable cannot
 /// be used any more. `drop(own g);`
-pub void fn drop<T>(own T value) {
-}
+pub void fn drop<T>(own T value) { }
 
 /// Gives the value up without ending it (Rust's `mem::forget`): its `Drop` does
 /// not run and its memory is not freed. For a value whose content was already

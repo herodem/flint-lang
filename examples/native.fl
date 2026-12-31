@@ -20,7 +20,8 @@ i32 fn main() {
     f32 y = 0.1;
     println("{0}", y);
     println("{0}", (i32)2.9);
-    i32 w = 300; println("{0}", (u8)w);
+    i32 w = 300;
+    println("{0}", (u8)w);
     println("{0}", (f64)7 / 2.0);
     b := n == 0 && sum > 3 || false;
     println("{0}", b);

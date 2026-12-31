@@ -147,7 +147,7 @@ impl<T> Receiver<T> {
         while (true) {
             match (own q.pop()) {
                 Some(value) => { return Ok(own value); }
-                None => {}
+                None => { }
             }
             if (q.senders == 0) {
                 return Err(RecvError { });
@@ -162,7 +162,7 @@ impl<T> Receiver<T> {
         mut q := own this.channel.queue.lock().unwrap();
         match (own q.pop()) {
             Some(value) => { return Ok(own value); }
-            None => {}
+            None => { }
         }
         return Err(q.senders == 0 ? TryRecvError::Disconnected : TryRecvError::Empty);
     }
@@ -174,7 +174,7 @@ impl<T> Receiver<T> {
         while (true) {
             match (own q.pop()) {
                 Some(value) => { return Ok(own value); }
-                None => {}
+                None => { }
             }
             if (q.senders == 0) {
                 return Err(RecvTimeoutError::Disconnected);

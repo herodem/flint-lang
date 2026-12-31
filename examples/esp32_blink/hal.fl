@@ -216,7 +216,6 @@ pub trait Terminal : Read, Write {
     }
 }
 
-
 /// Measuring time (not in `embedded-hal` 1.0; `esp-hal` has `Instant::now()`).
 pub trait Clock {
     /// Microseconds since the board started. Never goes back.

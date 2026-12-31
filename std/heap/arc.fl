@@ -71,7 +71,7 @@ impl<T> Arc<T> {
     pub own Result<T, Arc<T>> fn tryUnwrap(own this) {
         unsafe {
             match ((*this.data).owners.compareExchange(1, 0, Ordering::AcqRel)) {
-                Ok(_) => {}
+                Ok(_) => { }
                 Err(_) => { return Err(own this); }
             }
             value := own ptr::read(&(*this.data).value);

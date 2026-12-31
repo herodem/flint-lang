@@ -409,7 +409,7 @@ impl<T> Mutex<T> {
     /// (a deadlock), so that panics.
     pub own Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> fn lock(this) {
         match (this.state.compareExchange(OPEN, LOCKED, Ordering::Acquire)) {
-            Ok(_) => {}
+            Ok(_) => { }
             Err(_) => { this.waitForLock(); }
         }
         return this.guard();
@@ -418,7 +418,7 @@ impl<T> Mutex<T> {
     /// Like `lock()`, but it does not wait: `Err(WouldBlock)` when it is locked.
     pub own Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> fn tryLock(this) {
         match (this.state.compareExchange(OPEN, LOCKED, Ordering::Acquire)) {
-            Ok(_) => {}
+            Ok(_) => { }
             Err(_) => { return Err(TryLockError::WouldBlock); }
         }
         match (own this.guard()) {
@@ -436,7 +436,7 @@ impl<T> Mutex<T> {
             if (this.state.load(Ordering::Relaxed) == OPEN) {
                 match (this.state.compareExchange(OPEN, LOCKED, Ordering::Acquire)) {
                     Ok(_) => { return; }
-                    Err(_) => {}
+                    Err(_) => { }
                 }
             }
         }

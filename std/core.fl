@@ -762,7 +762,6 @@ impl<T> Iterable for RangeFrom<T> where T : Copy, Step {
     own RangeFromIter<T> fn iter(this) { return RangeFromIter { cur = this.start }; }
 }
 
-
 impl Step for i8 {
     Option<i8> fn forward(this) { if (this == 127) { return None; } return Some(this + 1); }
     Option<i8> fn backward(this) { if (this == -128) { return None; } return Some(this - 1); }

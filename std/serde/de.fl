@@ -572,7 +572,7 @@ impl Visitor for CharVisitor {
     own Result<char, E> fn visitStr<E>(own this, string v) where E : Error {
         match (onlyChar(v)) {
             Some(c) => { return Ok(c); }
-            None => {}
+            None => { }
         }
         return Err(own E::invalidValue(Unexpected::Str(own String::from(v)), "a character"));
     }
@@ -951,7 +951,7 @@ pub own Result<void, A::Error> fn skipValue<A>(mut A map) where A : MapAccess {
 pub own Result<T, E> fn takeField<T, E>(mut Option<T> slot, string name) where T : Deserialize where E : Error {
     match (mem::replace(mut slot, None)) {
         Some(v) => { return Ok(own v); }
-        None => {}
+        None => { }
     }
     match (T::deserialize(own Missing { })) {
         Ok(v) => { return Ok(own v); }

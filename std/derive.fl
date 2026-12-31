@@ -72,7 +72,7 @@ own TokenStream fn target(TokenStream ty, own TokenStream value) {
 own List<TokenStream> fn types(Fields fields) {
     mut out := own List<TokenStream>::new();
     match (fields) {
-        Unit => {}
+        Unit => { }
         Tuple(all) => { foreach (t in all) { out.push(own t.copy()); } }
         Named(list) => { foreach (f in list) { out.push(own f.ty.copy()); } }
     }
@@ -83,7 +83,7 @@ own List<TokenStream> fn types(Fields fields) {
 own List<Span> fn places(Fields fields) {
     mut out := own List<Span>::new();
     match (fields) {
-        Unit => {}
+        Unit => { }
         Tuple(types) => { foreach (t in types) { out.push(t.span()); } }
         Named(list) => { foreach (f in list) { out.push(f.name.span()); } }
     }
@@ -94,7 +94,7 @@ own List<Span> fn places(Fields fields) {
 own List<Ident> fn slots(string start, Fields fields) {
     mut out := own List<Ident>::new();
     match (fields) {
-        Unit => {}
+        Unit => { }
         Tuple(types) => { for (mut usize i = 0; i < types.len(); i++) { out.push(own slot(start, i, types[i].span())); } }
         Named(list) => { foreach (f in list) { out.push(own f.name.copy()); } }
     }
@@ -124,7 +124,7 @@ own TokenStream fn pattern(EnumDef e, Variant v, List<Ident> names) {
 /// Whether no variant has data: such an enum is copied, and its variants have numbers.
 bool fn isPlain(EnumDef e) {
     foreach (v in e.variants) {
-        match (v.fields) { Unit => {} _ => { return false; } }
+        match (v.fields) { Unit => { } _ => { return false; } }
     }
     return true;
 }
@@ -346,7 +346,7 @@ own Result<TokenStream, Error> fn defaults(TokenStream input) {
                 }
                 if (!here) { continue; }
                 match (v.fields) {
-                    Unit => {}
+                    Unit => { }
                     _ => { return Err(own Error::new(v.name.span(), "a variant with data cannot have `#[default]`; write `impl Default` by hand")); }
                 }
                 found = own Some(own v.name.copy());
@@ -409,7 +409,7 @@ own Result<TokenStream, Error> fn clone(TokenStream input) {
                 mut parts := own TokenStream::new();
                 mut value := own make.copy();
                 match (v.fields) {
-                    Unit => {}
+                    Unit => { }
                     Tuple(_) => {
                         foreach (n in names) { parts.add(quote { try ::std::derive::parts::newCopy(#(n)), }); }
                         value = own quote { #(make)(#(parts)) };
@@ -455,7 +455,7 @@ own Result<TokenStream, Error> fn debug(TokenStream input) {
                 tys := own types(v.fields);
                 mut parts := own quote { __out.write(#(v.name.asStr())); };
                 match (v.fields) {
-                    Unit => {}
+                    Unit => { }
                     Tuple(_) => {
                         mut string before = "(";
                         for (mut usize i = 0; i < names.len(); i++) {

@@ -332,10 +332,10 @@ impl Index<string> for Value {
             Object(map) => {
                 match (map.get(key)) {
                     Some(v) => { return v; }
-                    None => {}
+                    None => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
         return NULL;
     }
@@ -348,7 +348,7 @@ impl Index<usize> for Value {
     Value fn index(this, usize i) {
         match (this) {
             Array(items) => { if (i < items.len()) { return items[i]; } }
-            _ => {}
+            _ => { }
         }
         return NULL;
     }
@@ -672,12 +672,12 @@ impl Parser {
             if (b[start] == b'-') {
                 match (i64::parse(t)) {
                     Ok(n) => { return Ok(Value::Number(Number::NegInt(n))); }
-                    Err(e) => {}
+                    Err(e) => { }
                 }
             } else {
                 match (u64::parse(t)) {
                     Ok(n) => { return Ok(Value::Number(Number::PosInt(n))); }
-                    Err(e) => {}
+                    Err(e) => { }
                 }
             }
         }
@@ -830,7 +830,8 @@ void fn appendUtf8(mut String out, u32 code) {
     mut u8[4] buf = [0; 4];
     mut usize n = 0;
     if (code < 0x80) {
-        buf[0] = (u8)code; n = 1;
+        buf[0] = (u8)code;
+        n = 1;
     } else if (code < 0x800) {
         buf[0] = (u8)(0xC0 | (code >> 6));
         buf[1] = (u8)(0x80 | (code & 0x3F));
@@ -1222,7 +1223,7 @@ impl de::Deserializer<'de> for Reader<'p, 'de> {
         if (c == b'"') {
             match (plainText(mut this.parser)) {
                 Some(s) => { return visitor.visitBorrowedStr(s); }
-                None => {}
+                None => { }
             }
             s := try this.escapedText();
             return visitor.visitString(own s);
