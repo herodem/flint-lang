@@ -170,7 +170,7 @@ names := ["Jan", "Eva"];     // string[2]
 i32[3] c;                    // zatím bez hodnoty: `c = [...]` později (§5.1); výchozí hodnoty nejsou
 ```
 
-- Čárky vyjmenovávají hodnoty; `[hodnota; počet]` jednu hodnotu opakuje. Počet musí být známý při překladu: číslo nebo celočíselná konstanta (`[0; MAX]`, §5.2) a hodnota musí být kopírovací typ: struktury a texty se vypisují čárkami.
+- Čárky vyjmenovávají hodnoty; `[hodnota; počet]` jednu hodnotu opakuje. Počet musí být známý při překladu: číslo, celočíselná konstanta nebo výraz s nimi, i s voláním `const fn` (`[0; MAX * 2]`, `[0; seats(5)]`, §5.2; stejně tak v typu, `i32[seats(5)]`) a hodnota musí být kopírovací typ: struktury a texty se vypisují čárkami.
 - Typ lze napsat (`i32[3] a = ...;`, jako každá deklarace s typem a `=`), nebo odvodit (`a := [1, 2, 3];`). Typ se hledá ve všech hodnotách, takže `[None, Some(3)]` je pole `Option<i32>`. Prázdné pole potřebuje typ, z deklarace (`i32[0] e = [];`) nebo z parametru (`count([])`).
 - **Indexy začínají od 0.** `a[i]` se kontroluje za běhu: index mimo pole zastaví program chybou. Konstantní index mimo rozsah (`a[3]` u `i32[3]`) je chyba při překladu. **Index je `usize`, jako v Rustu**: jiný celočíselný typ se sám nepřevede (`a[(usize)i]` u `i32`, které jinde může být záporné, např. souřadnice); literál nebo proměnná z literálu se přizpůsobí.
 - `a.len` je počet prvků (`usize`, jako každá délka a index, stejně jako v Rustu), vlastnost bez `( )` jako ostatní údaje pole. Nedá se změnit. (Do 2026-12 se jmenovala `.length`; starý název dá chybu s nápovědou.)
@@ -300,7 +300,18 @@ void fn main() {
 
 - **Každé použití `const` je nová hodnota**, jako by tam byl napsaný literál (jako `const` v Rustu): `h := own H { s = NAME }`, `mut s := NAME;` vlastní svůj text; `own NAME` není potřeba. `const` nemá vlastní adresu (`&NAME` si půjčí novou hodnotu, §7.5) a nikdy se nemění.
 - **Hodnota známá při překladu** smí používat literály, operátory, přetypování, pole, n-tice, struktury, hodnoty výčtů, jiné `const` a `static` (v libovolném pořadí, ale ne v kruhu) a volání funkcí **`const fn`** a vestavěných funkcí (`T::parse`, `copy`, ...; ne `toString`, `string::format` ani `+` na textu, které potřebují haldu, §4.5). Proměnná, `static mut`, `print`, lambda, funkce jako hodnota nebo `try` tam je chyba při překladu.
-- **Délky polí a počty** (`i32[MAX]`, `[0; MAX]`, `[0; MAX * 2]`) potřebují celočíselnou `const` spočítanou z čísel a jiných celočíselných `const` (volání `const fn` se pro délky zatím nepočítá). V typu je dovolené jen číslo nebo jméno (`i32[MAX]`, `i32[Player::SLOTS]`, ne `i32[MAX * 2]`). `static` nebo obyčejná proměnná jako délka je chyba s nápovědou na `const`.
+- **Délky polí a počty** mohou být libovolná celočíselná hodnota známá při překladu, jako v Rustu, v hodnotě i v typu: číslo, `const`, výraz (`[0; MAX * 2]`, `i32[MAX * 2]`), volání `const fn` (`[0; seats(5)]`, `i32[seats(5)]`, `u8[mem::sizeOf<Header>()]`) i `const` z čehokoli z toho:
+
+```
+const i32 fn seats(i32 rows) { return rows * 6; }
+const i32 TOTAL = seats(5);
+
+i32[TOTAL] all = [0; TOTAL];          // 30
+i32[seats(2)] front = [0; seats(2)];  // 12, stejný typ jako i32[12]
+struct Bus { bool[seats(8)] taken; }
+```
+
+  Délka se spočítá během kontroly typů. Dva typy se stejnou délkou jsou tentýž typ, ať je délka zapsaná jakkoli. Délka, která je záporná, nevejde se nebo při výpočtu selže (`panic`, dělení nulou), je chyba při překladu na tom místě; stejně tak délka, která potřebuje sama sebe (`const usize A = [0; A].len;`: *"the length of this array depends on itself"*). Proměnná nebo přímo jmenovaný `static` je chyba s nápovědou na `const`. **Typový parametr smí být délkou jen samotný** (`T[N]`, `[v; N]`), jako v Rustu: `[0; N * 2]`, `i32[N + 1]` a `u8[mem::sizeOf<T>()]` jsou chyby.
 - **`const fn`** (`const i32 fn f(...)`, i metody `const i32 fn sum(this)`, `pub const ...`) je funkce, která smí běžet při překladu. Její tělo smí volat jen jiné `const fn` a vestavěné funkce a nesmí vypisovat, používat `static mut` (číst ani zapisovat), volat funkci předanou jako hodnotu ani volat metody traitů u typového parametru kromě vestavěných `compare` / `equals` / `toString`. Smí používat cykly, lokální proměnné (i `mut`), `const`, `static` a `panic`. `const fn` jde volat i normálně za běhu programu. Funkce z `std::math` jsou `const fn`.
 - **Hodnoty se počítají při překladu programu**, jako v Rustu: hodnota, která se nevejde do svého typu, dělení nulou, index mimo meze nebo `panic` v hodnotě `const` nebo `static` je chyba překladu, která ukáže místo (*„the value of `A` cannot be computed: division by zero“*). Ve funkci bez typových parametrů to platí i pro její místní `const`.
 
@@ -3162,7 +3173,7 @@ println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Fli
 
 - Kompilátor je napsaný v Rustu a používá knihovny `logos` (lexer), `chumsky` (parser), `ariadne` (chybové hlášky) a `clap` (příkazová řádka).
 - Fáze: lexer → načtení modulů (přečte soubory z `use`, dá jménům jejich modul) → parser → checker (jména, typy, měnitelnost, přesuny, výpůjčky) → interpret.
-- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), `match` s hodnotou a více vzorů v jedné větvi (`tests/match_expr.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), metody stejného jména z více traitů (`tests/same_names.rs`), `#[derive]` a generátory (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` a JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
+- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), `match` s hodnotou a více vzorů v jedné větvi (`tests/match_expr.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), délky polí spočítané při překladu (`tests/const_lens.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), metody stejného jména z více traitů (`tests/same_names.rs`), `#[derive]` a generátory (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` a JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
 - `flint run` přeloží program do nativního spustitelného souboru (jako `cargo run`, viz 18.1) a spustí ho; `flint run --interp` ho spustí v **interpretu procházejícím strom**. Když chybí clang nebo linker, překlad selže, nebo program používá něco, co nativní překladač ještě neumí, `flint run` vypíše poznámku na stderr a spustí program v interpretu. Přepínače haldy `--heap-stats`/`--heap-limit` vždy používají interpret.
 
 ```
@@ -3247,7 +3258,7 @@ void fn main() {
 - Ukazatele, které nikam neukazují, jako `std::ptr` v Rustu: `use std::ptr;` a pak `ptr::null<T>()` (`*const T`) a `ptr::nullMut<T>()` (`*mut T`); typ jde vynechat tam, kde je známý (`*mut u8 p = ptr::nullMut();`, argument). `p.isNull()` řekne, jestli ukazatel takový je (i v interpretu).
 - `ptr::read(p)` dá hodnotu na `p`, aniž by ji odtud vzal (bitová kopie, `ptr::read` v Rustu), `ptr::write(p, own v)` tam dá hodnotu, aniž by uklidil tu starou (`ptr::write` v Rustu). Jen uvnitř `unsafe`: pak smí být použita nebo uklizena právě jedna z obou kopií. `ptr::copy(from, to, count)` přenese víc hodnot najednou, `ptr::dropInPlace(p, count)` je uklidí na místě (§15.10). Stejně jako atomické funkce je dodává překladač; všechno ostatní je napsané nad nimi.
 - `std::mem` (`use std::mem;`), obyčejný Flint nad `ptr::read`/`ptr::write` jako v Rustu: `mem::swap(mut a, mut b)` prohodí dvě hodnoty, `mem::replace(mut místo, own v)` tam dá `v` a vrátí starou hodnotu, `mem::take(mut místo)` vrátí hodnotu a nechá tam `T::default()` (`T : Default`). `mem::forget(own x)` se hodnoty vzdá bez úklidu. `ManuallyDrop<T>` a `MaybeUninit<T>`: §15.7.
-- **`mem::sizeOf<T>()`** (v Rustu `mem::size_of::<T>()`): kolik bajtů zabere hodnota typu `T`, jako `usize`, i s nevyužitými bajty kvůli zarovnání, takže je to zároveň vzdálenost dvou sousedů v poli. Bez `unsafe`, pro každý typ (`mem::sizeOf<Player>()`, `mem::sizeOf<(u8, i64)>()`), i pro typový parametr v generickém kódu. Je to `const fn`: `const usize HEADER = mem::sizeOf<Header>();`; jako žádné volání `const fn` zatím nemůže být délkou pole (§5.2) a v bloku `const { }` není známé `T` generického kódu.
+- **`mem::sizeOf<T>()`** (v Rustu `mem::size_of::<T>()`): kolik bajtů zabere hodnota typu `T`, jako `usize`, i s nevyužitými bajty kvůli zarovnání, takže je to zároveň vzdálenost dvou sousedů v poli. Bez `unsafe`, pro každý typ (`mem::sizeOf<Player>()`, `mem::sizeOf<(u8, i64)>()`), i pro typový parametr v generickém kódu. Je to `const fn`: `const usize HEADER = mem::sizeOf<Header>();`; může být i délkou pole (`u8[mem::sizeOf<Header>()]`, §5.2), ale ne s typovým parametrem `T` generického kódu, který není známý ani v bloku `const { }`.
   - Velikost platí pro cíl překladu, i v `const` (`*const u8` má na ESP32 4 bajty a na PC 8; `flint run` bere tento počítač). `usize` má všude 8 bajtů (§4), takže `string` a `&u8[]` mají 16 bajtů i na 32bitovém čipu.
   - Na co hodnota jen ukazuje, se nepočítá: `List<u8>` je stejně velký prázdný i plný.
   - Pole struktury leží v pořadí, v jakém jsou napsaná, a enum má místo pro data všech svých variant za sebou, takže velikosti mohou být větší než v Rustu, který si pole řadí sám a varianty nechá sdílet místo (`Option<Box<T>>` má na PC 16 bajtů, v Rustu 8).
@@ -3389,6 +3400,25 @@ flint test --interp           v interpretu; dál --release, --no-heap, -l, -L, -
 
 - Výpis testu (`print`, `eprint`, zpráva `panic`, i z vláken, která spustil) se ukáže, jen když neprojde. Jako v Rustu **běží všechny testy v jednom programu, víc najednou ve vláknech**: `panic` ukončí jen svůj test, ale `static` proměnné, proměnné prostředí a aktuální složku mají testy společné. Pád, který není `panic` (třeba zápis na špatnou adresu v `unsafe`), ukončí celý program; `flint test` pak řekne, které testy zrovna běžely a kolik jich nezačalo. Interpret (`--interp`) vlákna nemá, testy v něm běží po jednom.
 - Test běží na tomto počítači, i když je projekt pro čip: modul s `#![noStd]` jde takhle vyzkoušet bez čipu (`flint test logic.fl`), pokud nesahá na jeho registry.
+
+### 18.7 Formátování: `flint fmt`
+
+`flint fmt` dá zdrojovým souborům jeden pevný vzhled, jako `cargo fmt`. Mění jen mezery, odsazení, zalomení a prázdné řádky, nikdy program. Nic se nenastavuje.
+
+```
+flint fmt                     všechny soubory .fl projektu (složka s flint.toml)
+flint fmt main.fl shapes      tyto soubory a všechny soubory .fl v těchto složkách
+flint fmt --check             nic nemění, jen vypíše soubory, které by se změnily (návratový kód 1, když nějaké jsou)
+flint fmt -                   text ze stdin na stdout (pro editory; --path říká, kde soubor leží)
+```
+
+- Složky `build`, `target`, skryté složky a složky s vlastním `flint.toml` (jiné projekty) se vynechávají. Bez `flint.toml` je potřeba soubory nebo složky jmenovat.
+- **Odsazení** jsou 4 mezery za každou otevřenou závorku; příkaz, který pokračuje na dalším řádku, má o 4 víc. `{` stojí na konci řádku, samotná jen pod řádkem, který začíná `where`, `req` nebo `ens`.
+- **Bloky:** blok napsaný celý na jednom řádku tak zůstane (`if (x) { return 1; }`). V každém jiném bloku má každý příkaz, deklarace a větev `match` vlastní řádek. `else` stojí hned za `}` bloku na více řádcích.
+- **Uvnitř příkazu** zůstává zalomení autora; dlouhé řádky se nelámou a krátké nespojují.
+- **Komentáře** zůstávají na místě. Komentáře za kódem, které stojí pod sebou v jednom sloupci, mají společný sloupec i potom. Zůstane nejvýš jeden prázdný řádek za sebou a žádný za `{` ani před `}`.
+- Konce řádků (`\n` nebo `\r\n`) zůstanou jako na prvním řádku souboru.
+- Soubor s chybou syntaxe se ohlásí a nechá být (návratový kód 1). Výsledek se před zápisem znovu přečte: musí mít stejné tokeny a komentáře.
 
 ---
 

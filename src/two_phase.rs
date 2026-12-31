@@ -4,7 +4,7 @@
 
 use super::*;
 
-impl Checker {
+impl Checker<'_> {
     /// Whether the receiver is reached without a call: a variable, its fields, the
     /// elements of an array or a slice, what a borrow points to. `derefMut` of a wrapper
     /// and `indexMut` run before the arguments, so they borrow for changing at once.

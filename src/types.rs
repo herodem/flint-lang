@@ -1738,7 +1738,7 @@ fn written(t: Type, span: &crate::ast::Span, all: bool) -> Option<crate::ast::Sp
         Type::Tuple(id) => TypeExpr::Tuple { elems: tuple_elems(id).into_iter().map(|e| written(e, span, all)).collect::<Option<_>>()?, mark },
         Type::Array(id) => {
             let (e, n) = array_info(id);
-            TypeExpr::Array { elem: Box::new(written(e, span, all)?), len: Some((len(n)?, span.clone())), mark }
+            TypeExpr::Array { elem: Box::new(written(e, span, all)?), len: Some((len(n)?, span.clone())), calc: None, mark }
         }
         _ if !all => return None,
         Type::Void | Type::Writer => named(t.to_string()),
@@ -1747,7 +1747,7 @@ fn written(t: Type, span: &crate::ast::Span, all: bool) -> Option<crate::ast::Sp
             let (ok, err) = result_types(id);
             TypeExpr::Generic { name: "Result".to_string(), args: vec![written(ok, span, all)?, written(err, span, all)?], mark }
         }
-        Type::Slice(id) => TypeExpr::Array { elem: Box::new(written(slice_elem(id), span, all)?), len: None, mark },
+        Type::Slice(id) => TypeExpr::Array { elem: Box::new(written(slice_elem(id), span, all)?), len: None, calc: None, mark },
         Type::Ptr(id) | Type::Ref(id) => {
             let amp = matches!(t, Type::Ref(_));
             let (e, writable) = if amp { ref_info(id) } else { ptr_info(id) };

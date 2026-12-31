@@ -54,7 +54,7 @@ pub(super) fn check(program: &Program) -> Result<Checked, Vec<Diag>> {
         f.body = vec![conditions(c.req), conditions(c.ens)];
         f.contracts.checking = true;
     }
-    match check_program(copy) {
+    match check_program(copy, Some(program)) {
         Ok((p, info)) if errors.is_empty() => {
             let mut all = HashMap::default();
             let methods = p.impls.into_iter().flat_map(|i| {
@@ -166,7 +166,7 @@ fn only_reads(e: &Spanned<Expr>, out: &mut Vec<Diag>) {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Checks the conditions of `f` (its body, see [`conditions`]) with the parameters
     /// and, in `ens`, with `result`; all of them can only be read.
     pub(super) fn run_contracts(&mut self, f: &Func, this: Option<(Mode, Type, Span)>, params: Vec<Ty>, ret: Ty) {

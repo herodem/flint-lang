@@ -105,6 +105,7 @@ flint test                   # run the functions marked #[test]
 flint build main.fl          # only compile; only changed modules are compiled again (cache in build/)
 flint build --release        # optimized build
 flint check main.fl          # only check for errors
+flint fmt                    # format the source files of the project (--check: only list them)
 ```
 
 Without a file name, `flint` uses `main` from `flint.toml` in the current folder or above it.
@@ -152,7 +153,7 @@ ESP32-C3 (RISC-V) works with a normal clang. The classic ESP32 (Xtensa) needs Es
 ## VS Code
 
 [editors/vscode](editors/vscode) is a VS Code extension for `.fl` files: syntax highlighting,
-errors while typing, Go to Definition, hover, Find All References, snippets and a ▶ Run button.
+errors while typing, code completion, Go to Definition, hover, Find All References, snippets and a ▶ Run button.
 Download `flint-vscode` from the build (see [Download](#download)) or package it yourself:
 
 ```

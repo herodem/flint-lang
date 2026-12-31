@@ -1,5 +1,6 @@
 // Flint for VS Code: runs `flint check --json -` and shows the errors in the editor;
-// `flint def` / `flint refs` answer Go to Definition, hover and Find All References.
+// `flint def` / `flint refs` answer Go to Definition, hover and Find All References,
+// `flint complete` lists the names for code completion, `flint fmt -` answers Format Document.
 'use strict';
 
 const vscode = require('vscode');
@@ -210,7 +211,8 @@ async function runFile(interp) {
 
 /**
  * Asks the compiler about the name at `position`: `flint def` (where it is
- * declared, with hover text) or `flint refs` (all its uses). The unsaved text
+ * declared, with hover text), `flint refs` (all its uses) or `flint complete`
+ * (the names that can be written there). The unsaved text
  * of the document is sent on stdin. Resolves to the parsed JSON, or `null`.
  */
 function query(command, document, position, token) {
@@ -306,6 +308,105 @@ const referenceProvider = {
     }
 };
 
+const KINDS = {
+    field: 'Field', method: 'Method', function: 'Function', variant: 'EnumMember',
+    constant: 'Constant', struct: 'Struct', enum: 'Enum', trait: 'Interface',
+    type: 'Class', module: 'Module', keyword: 'Keyword', variable: 'Variable', parameter: 'Variable'
+};
+
+/** Whether what `insert` adds after the name is already written after the cursor. */
+function alreadyWritten(insert, rest) {
+    if (insert.includes('=>')) {
+        return /^\s*(=>|\(|\{|\|)/.test(rest);
+    }
+    if (insert.endsWith('= $0')) {
+        return /^\s*=/.test(rest);
+    }
+    return insert.includes('(') ? /^\s*\(/.test(rest) : /^\s*\{/.test(rest);
+}
+
+function toCompletion(item, rest) {
+    const c = new vscode.CompletionItem(item.name, vscode.CompletionItemKind[KINDS[item.kind] || 'Text']);
+    c.sortText = `${item.group}${item.name}`;
+    if (item.detail) {
+        c.detail = item.detail;
+    }
+    if (item.doc) {
+        c.documentation = new vscode.MarkdownString(item.doc);
+    }
+    if (item.insert && !alreadyWritten(item.insert, rest)) {
+        c.insertText = new vscode.SnippetString(item.insert);
+    }
+    return c;
+}
+
+const completionProvider = {
+    async provideCompletionItems(document, position, token, context) {
+        if (!config().get('completion.enabled', true)) {
+            return null;
+        }
+        const line = document.lineAt(position.line).text;
+        const before = line.slice(0, position.character);
+        const typed = context && context.triggerCharacter;
+        // One `:` is not a path yet, and `..` is a range.
+        if (typed === ':' && !before.endsWith('::') || typed === '.' && before.endsWith('..')) {
+            return null;
+        }
+        const answer = await query('complete', document, position, token);
+        if (!Array.isArray(answer) || token && token.isCancellationRequested) {
+            return null;
+        }
+        const rest = line.slice(position.character).replace(/^\w+/, '');
+        return answer.map(item => toCompletion(item, rest));
+    }
+};
+
+/** Format Document (and `editor.formatOnSave`): `flint fmt -` with the unsaved text on stdin. */
+const formattingProvider = {
+    provideDocumentFormattingEdits(document, options, token) {
+        return new Promise(resolve => {
+            const exe = compilerPath(document);
+            const file = document.uri.scheme === 'file' ? document.uri.fsPath : null;
+            const args = file ? ['fmt', '--path', file, '-'] : ['fmt', '-'];
+            const text = document.getText();
+            let child;
+            try {
+                child = cp.spawn(exe, args, { cwd: file ? path.dirname(file) : undefined, windowsHide: true });
+            } catch (e) {
+                reportSpawnError(exe, e);
+                resolve([]);
+                return;
+            }
+            const stdout = [];
+            let stderr = '';
+            child.stdout.on('data', chunk => { stdout.push(chunk); });
+            child.stderr.on('data', chunk => { stderr += chunk; });
+            child.on('error', e => {
+                reportSpawnError(exe, e);
+                resolve([]);
+            });
+            child.on('close', code => {
+                // A file with mistakes stays as it is; they are in the Problems panel.
+                if (code !== 0) {
+                    if (stderr) {
+                        output.appendLine(`[fmt] ${stderr.replace(/\x1b\[[0-9;]*m/g, '')}`);
+                    }
+                    resolve([]);
+                    return;
+                }
+                const formatted = Buffer.concat(stdout).toString('utf8');
+                const all = new vscode.Range(document.positionAt(0), document.positionAt(text.length));
+                resolve(formatted === text ? [] : [vscode.TextEdit.replace(all, formatted)]);
+            });
+            if (token) {
+                token.onCancellationRequested(() => child.kill());
+            }
+            child.stdin.on('error', () => { /* handled in 'close' */ });
+            child.stdin.end(text);
+        });
+    }
+};
+
 function activate(context) {
     diagnostics = vscode.languages.createDiagnosticCollection('flint');
     output = vscode.window.createOutputChannel('Flint');
@@ -316,6 +417,8 @@ function activate(context) {
         vscode.languages.registerDefinitionProvider(selector, definitionProvider),
         vscode.languages.registerHoverProvider(selector, hoverProvider),
         vscode.languages.registerReferenceProvider(selector, referenceProvider),
+        vscode.languages.registerCompletionItemProvider(selector, completionProvider, '.', ':'),
+        vscode.languages.registerDocumentFormattingEditProvider({ language: 'flint' }, formattingProvider),
         vscode.commands.registerCommand('flint.run', () => runFile(false)),
         vscode.commands.registerCommand('flint.runInterp', () => runFile(true)),
         vscode.commands.registerCommand('flint.check', () => {

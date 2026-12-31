@@ -6,7 +6,7 @@
 
 use super::*;
 
-impl Checker {
+impl Checker<'_> {
     /// The indexers (`index[K]` methods) of a type.
     pub(super) fn indexers_of(&self, t: Type) -> Vec<String> {
         let keys: Vec<usize> = match t {

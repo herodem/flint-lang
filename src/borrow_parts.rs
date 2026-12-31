@@ -56,7 +56,7 @@ pub(super) fn part_text(name: &str, part: &[String]) -> String {
     out
 }
 
-impl Checker {
+impl Checker<'_> {
     /// The part of its variable that the place `e` is. Empty: the whole variable.
     pub(super) fn part_of(&self, e: &Spanned<Expr>) -> Vec<String> {
         let Some((name, _, steps)) = steps(e) else { return Vec::new() };

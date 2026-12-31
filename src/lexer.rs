@@ -218,6 +218,8 @@ pub enum Token {
     LParen,
     /// The `(` of `(Type as Trait)::name`: the parser puts it there (see `mark_of_trait`).
     LParenAs,
+    /// The `[` of a length `[MAX * 2]` in a type: also from the parser (see `mark_lengths`).
+    LBracketLen,
     #[token(")")]
     RParen,
     #[token("{")]
@@ -375,7 +377,7 @@ impl fmt::Display for Token {
             Token::Ellipsis => "`...`",
             Token::DotDotLt => "`..<`",
             Token::Dollar => "`$`",
-            Token::LBracket => "`[`",
+            Token::LBracket | Token::LBracketLen => "`[`",
             Token::RBracket => "`]`",
             Token::ColonColon => "`::`",
             Token::Arrow => "`->`",
@@ -470,4 +472,25 @@ pub fn lex(src: &str) -> Result<Vec<(Token, Span)>, Vec<Diag>> {
     } else {
         Err(errors)
     }
+}
+
+/// The tokens of a file that is being written (`flint complete`): what is no token is left
+/// out, and a text that is not closed ends with its line.
+pub fn lex_loose(src: &str) -> Vec<(Token, Span)> {
+    let mut tokens = Vec::new();
+    let mut skip = 0;
+    for (tok, span) in Token::lexer(src).spanned() {
+        if span.start < skip {
+            continue;
+        }
+        match tok {
+            Ok(t) => tokens.push((t, span)),
+            Err(()) if src[span.clone()].starts_with('"') => {
+                skip = src[span.start..].find('\n').map_or(src.len(), |i| span.start + i);
+                tokens.push((Token::Str(String::new()), span.start..skip));
+            }
+            Err(()) => {}
+        }
+    }
+    tokens
 }

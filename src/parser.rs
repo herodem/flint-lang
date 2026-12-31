@@ -3,7 +3,7 @@
 use chumsky::error::SimpleReason;
 use chumsky::prelude::*;
 use chumsky::Stream;
-use crate::tables::HashSet;
+use crate::tables::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
@@ -13,6 +13,9 @@ use crate::lexer::Token;
 thread_local! {
     /// Whether the errors of the parser say what they are about.
     static TELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The parser of expressions, for the length in a type (`i32[MAX * 2]`): expressions
+    /// contain types and types contain expressions.
+    static LENGTH: std::cell::RefCell<Option<Recursive<'static, Token, Spanned<Expr>, PErr>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// An error of the parser. Finding out that one form of the grammar does not fit makes an
@@ -60,6 +63,11 @@ impl chumsky::Error<Token> for PErr {
 /// `(Status)n` (a cast) and `Color::Red` (a variant) from other expressions.
 type EnumNames = Rc<HashSet<String>>;
 
+/// `[`, also one that `mark_lengths` marked.
+fn open_bracket() -> impl Parser<Token, Token, Error = PErr> + Clone {
+    just(Token::LBracket).or(just(Token::LBracketLen))
+}
+
 fn ident() -> impl Parser<Token, Spanned<String>, Error = PErr> + Clone {
     select! { Token::Ident(name) => name.clone() }
         .map_with_span(|name, span| (name, span))
@@ -97,7 +105,7 @@ where
         .ignore_then(ident().map(|i| vec![i]).or(tuple_index()))
         .map(|fs| fs.into_iter().map(Seg::Field).collect::<Vec<_>>());
     let index = expr
-        .delimited_by(just(Token::LBracket), just(Token::RBracket))
+        .delimited_by(open_bracket(), just(Token::RBracket))
         .map_with_span(|i, span: Span| vec![Seg::Index(Box::new(i), span)]);
     // `.x` inside `using (p := ...) { }`: the `.` is left for `field`.
     let using_root = just(Token::Dot)
@@ -227,6 +235,8 @@ fn mut_word() -> impl Parser<Token, (), Error = PErr> + Clone {
 
 /// `i32`, `Count`, `own string`, `i32 fn(i32, mut i32)`, `i32 fn(i32) fn(bool)`
 fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
+    // (declared by `program`, which defines it after the types)
+    let length = LENGTH.with_borrow(|l| l.clone()).unwrap_or_else(Recursive::declare);
     recursive(|ty| {
         // `own T` / `mut T` (return types only). `ref T` and `ref mut T` are old
         // syntax, parsed only to report a helpful error.
@@ -315,7 +325,14 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 .then(ident())
                 .map_with_span(|(((of, _), (tr, _)), (c, _)), span| (format!("{of}{}{tr}::{c}", crate::same_names::SAME_MARK), span)))
             .or_not()
-            .delimited_by(just(Token::LBracket), just(Token::RBracket))
+            .delimited_by(open_bracket(), just(Token::RBracket))
+            .map(|len| (len, None))
+            // `i32[MAX * 2]`, `i32[seats(5)]`: a value known when compiling.
+            .or(length
+                .clone()
+                .delimited_by(just(Token::LBracketLen), just(Token::RBracket))
+                // (the loader puts the text of the length there, see `length_texts`)
+                .map(|e: Spanned<Expr>| (Some(("...".to_string(), e.1.clone())), Some(Box::new(e)))))
             .map_with_span(|len, span: Span| (len, span));
         // `i32*`, `i32* mut` – the old postfix pointers, parsed only to explain them.
         let stars = just(Token::Star)
@@ -346,11 +363,12 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 // `i32[2][3]` = 2 arrays of `i32[3]`: the last dimension is the innermost.
                 let mut inner = t;
                 let dims_end = dims.last().map(|d| d.1.end);
-                for (len, _) in dims.into_iter().rev() {
+                for ((len, calc), _) in dims.into_iter().rev() {
                     inner = (
                         TypeExpr::Array {
                             elem: Box::new(inner),
                             len,
+                            calc,
                             mark: Mode::Read,
                         },
                         base_span.start..dims_end.unwrap(),
@@ -927,6 +945,59 @@ fn mark_of_trait(tokens: &mut [(Token, Span)]) {
     }
 }
 
+/// Marks the `[` that can begin the length `[MAX * 2]` of a type, so that the parser looks
+/// for a length only there: every `a[i + 1] = x;` would be read twice otherwise. The mark
+/// is only a hint, for an expression it is an ordinary `[`.
+fn mark_lengths(tokens: &mut [(Token, Span)], types: &[&HashSet<String>]) {
+    // For every bracket the place of its other half.
+    let mut open: Vec<usize> = Vec::new();
+    let mut other: HashMap<usize, usize> = HashMap::default();
+    for (i, t) in tokens.iter().enumerate() {
+        match t.0 {
+            Token::LBracket => open.push(i),
+            Token::RBracket => {
+                if let Some(start) = open.pop() {
+                    other.insert(start, i);
+                    other.insert(i, start);
+                }
+            }
+            _ => {}
+        }
+    }
+    let marked: Vec<usize> = other
+        .iter()
+        .filter(|(start, end)| {
+            // A number or a name is no expression to look for (`i32[MAX]`, `i32[Player::MAX]`).
+            let simple = **end <= **start + 2 || **end == **start + 4 && tokens[**start + 2].0 == Token::ColonColon;
+            if start > end || simple {
+                return false;
+            }
+            // The `[` of an attribute, `#[ignore = "slow"] void fn f()` or `#![..]`, is no length.
+            let before = |n: usize| start.checked_sub(n).map(|b| &tokens[b].0);
+            if before(1) == Some(&Token::Hash) || before(1) == Some(&Token::Bang) && before(2) == Some(&Token::Hash) {
+                return false;
+            }
+            // What stands in front of all the `[ ]` and behind them: `i32[2][MAX * 2] a`.
+            let (mut first, mut last) = (**start, **end);
+            while let Some(&f) = first.checked_sub(1).and_then(|b| other.get(&b)).filter(|f| **f < first) {
+                first = f;
+            }
+            while let Some(&l) = other.get(&(last + 1)).filter(|l| **l > last) {
+                last = l;
+            }
+            let of = match first.checked_sub(1).map(|b| &tokens[b].0) {
+                Some(Token::Ident(n)) => n.starts_with(char::is_uppercase) || crate::types::Type::from_name(n).is_some() || types.iter().any(|t| t.contains(n)),
+                _ => false,
+            };
+            of || matches!(tokens.get(last + 1).map(|t| &t.0), Some(Token::Ident(_) | Token::Fn | Token::Gt))
+        })
+        .map(|(start, _)| *start)
+        .collect();
+    for start in marked {
+        tokens[start].0 = Token::LBracketLen;
+    }
+}
+
 /// `x as i32`, `p := h as Pilot;`: `as` only chooses a trait, in front of `.` or `::`.
 const AS_MSG: &str = "`as` only chooses a trait, directly before `.` or `::`";
 
@@ -1300,7 +1371,7 @@ where
                     .map(Err)),
         )
         .or_not()
-        .delimited_by(just(Token::LBracket), just(Token::RBracket))
+        .delimited_by(open_bracket(), just(Token::RBracket))
         .map(|content| match content {
             None => Expr::Array(Vec::new()),
             Some((value, Ok(counts))) => Expr::ArrayRepeat {
@@ -1421,7 +1492,7 @@ where
     let bracket = expr
         .clone()
         .then(range_op.then(expr.clone()).or_not())
-        .delimited_by(just(Token::LBracket), just(Token::RBracket))
+        .delimited_by(open_bracket(), just(Token::RBracket))
         .map_with_span(|(i, range), span: Span| Suffix::Bracket(i, range, span));
     // `(Human as Pilot)::make()`, `(Jan as Doctor)::SALARY`: things of the trait `Pilot` that
     // the type has. (a value in front of `as` is an expression, see `wrong_as`)
@@ -2497,7 +2568,8 @@ where
 }
 
 fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: EnumNames) -> impl Parser<Token, Program, Error = PErr> {
-    let mut expr: Recursive<'_, Token, Spanned<Expr>, PErr> = Recursive::declare();
+    let mut expr: Recursive<'static, Token, Spanned<Expr>, PErr> = Recursive::declare();
+    LENGTH.set(Some(expr.clone()));
     let mut stmt: Recursive<'_, Token, Spanned<Stmt>, PErr> = Recursive::declare();
 
     let raw_block = stmt
@@ -3418,6 +3490,7 @@ pub fn parse_module(mut tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNam
         .collect();
     let methods: HashSet<String> = generics.iter().chain(&extra.methods).cloned().collect();
     mark_of_trait(&mut tokens);
+    mark_lengths(&mut tokens, &[&enums, &structs]);
     let parser = program(Rc::new(enums), Rc::new(generics), Rc::new(structs), Rc::new(methods));
     let parse = |tokens: Vec<(Token, Span)>| parser.parse(Stream::from_iter(end..end + 1, tokens.into_iter()));
     TELL.set(false);

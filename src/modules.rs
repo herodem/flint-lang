@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::path::{Path, PathBuf};
 
 use crate::ast::*;
+use crate::complete;
 use crate::error::Diag;
 use crate::lexer::{self, Token};
 use crate::parser::{self, ExtraNames};
@@ -241,6 +242,8 @@ struct Loader<'a> {
     generated: Vec<(SourceFile, Option<usize>)>,
     /// The modules whose generators are to run with this program (when it is one for generators).
     active: Vec<String>,
+    /// Stop after the first file is parsed (`syntax_errors`).
+    syntax_only: bool,
     /// One of them is needed for a `#[derive(...)]` in this program.
     cycle: bool,
 }
@@ -319,29 +322,7 @@ fn load_with(
 ) -> (Project, Result<Program, Vec<Diag>>, bool) {
     NO_STD.store(false, std::sync::atomic::Ordering::Relaxed);
     NO_MAIN.store(false, std::sync::atomic::Ordering::Relaxed);
-    let mut l = Loader {
-        root: root.to_path_buf(),
-        std_dir,
-        read,
-        files: Vec::new(),
-        mods: Vec::new(),
-        by_module: HashMap::default(),
-        links: Vec::new(),
-        errors: Vec::new(),
-        warnings: Vec::new(),
-        asks_sizes: false,
-        next_base: 0,
-        reexports: HashMap::default(),
-        glob_exports: HashMap::default(),
-        no_std_modules: HashSet::default(),
-        generator_reexports: HashMap::default(),
-        clashes: Vec::new(),
-        pub_clashes: Vec::new(),
-        scanned: 0,
-        generated: Vec::new(),
-        active,
-        cycle: false,
-    };
+    let mut l = Loader::new(root, std_dir, read, active);
     // A file inside the standard library checked on its own is that module.
     let entry_module = l
         .std_dir
@@ -382,7 +363,51 @@ fn load_with(
     (project, result, l.cycle)
 }
 
-impl Loader<'_> {
+/// The mistakes in the syntax of one file (for `flint fmt`). The files it uses are read
+/// too, because the parser must know their types; when one of them is missing, the file
+/// cannot be judged and nothing is reported.
+pub fn syntax_errors(file: &Path, src: &str, root: &Path) -> Vec<Diag> {
+    let read = |p: &Path| std::fs::read_to_string(p);
+    let mut l = Loader::new(root, find_std(), &read, Vec::new());
+    l.add_file(file.to_path_buf(), String::new(), String::new(), src.to_string());
+    l.scan_new();
+    if !l.errors.is_empty() {
+        return Vec::new();
+    }
+    l.take_derives(0, &mut Vec::new());
+    l.errors.clear();
+    l.syntax_only = true;
+    l.finish(true).err().unwrap_or_default()
+}
+
+impl<'a> Loader<'a> {
+    fn new(root: &Path, std_dir: Option<PathBuf>, read: &'a dyn Fn(&Path) -> std::io::Result<String>, active: Vec<String>) -> Loader<'a> {
+        Loader {
+            root: root.to_path_buf(),
+            std_dir,
+            read,
+            files: Vec::new(),
+            mods: Vec::new(),
+            by_module: HashMap::default(),
+            links: Vec::new(),
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            asks_sizes: false,
+            next_base: 0,
+            reexports: HashMap::default(),
+            glob_exports: HashMap::default(),
+            no_std_modules: HashSet::default(),
+            generator_reexports: HashMap::default(),
+            clashes: Vec::new(),
+            pub_clashes: Vec::new(),
+            scanned: 0,
+            generated: Vec::new(),
+            active,
+            cycle: false,
+            syntax_only: false,
+        }
+    }
+
     fn add_file(&mut self, path: PathBuf, name: String, module: String, src: String) -> usize {
         let base = self.next_base;
         self.next_base += src.len() + 1;
@@ -431,10 +456,32 @@ impl Loader<'_> {
         }
     }
 
+    /// Whether the program is read for `flint complete`: mistakes are passed over. (Not the
+    /// program with the generators, which is compiled as always.)
+    fn loose(&self) -> bool {
+        self.active.is_empty() && complete::active()
+    }
+
+    /// The tokens of the unfinished file `i`, with a mark at the cursor when it is there.
+    fn loose_tokens(&mut self, i: usize) -> Vec<(Token, Span)> {
+        let f = &self.files[i];
+        let mut tokens = lexer::lex_loose(&f.src);
+        if let Some((line, col)) = complete::cursor(&f.path) {
+            let context = complete::place_mark(&mut tokens, &f.src, complete::offset(&f.src, line, col));
+            let module = f.module.clone();
+            complete::with(|s| {
+                s.context = Some(context);
+                s.module = module;
+            });
+        }
+        tokens
+    }
+
     /// Lexes file `i`, reads its `use` declarations and loads the files they name.
     fn scan(&mut self, i: usize) {
         let base = self.files[i].base;
-        let tokens = match lexer::lex(&self.files[i].src) {
+        let lexed = if self.loose() { Ok(self.loose_tokens(i)) } else { lexer::lex(&self.files[i].src) };
+        let tokens = match lexed {
             Ok(t) => t,
             Err(diags) => {
                 for mut d in diags {
@@ -447,6 +494,9 @@ impl Loader<'_> {
         let tokens: Vec<(Token, Span)> = tokens.into_iter().map(|(t, s)| (t, s.start + base..s.end + base)).collect();
         let tokens = self.take_inner_attrs(i, tokens);
         self.add_tokens(i, tokens);
+        if self.loose() && complete::cursor(&self.files[i].path).is_some() {
+            self.cursor_modules(i);
+        }
         // The prelude: every file sees the `pub` names of `std::prelude` (`String`,
         // `drop`...) as if it had `use std::prelude::*;` (with `--no-heap`: `std::preludeNoHeap`,
         // in a `#![noStd]` module: `std::core`).
@@ -970,6 +1020,80 @@ impl Loader<'_> {
         self.errors.push(d);
     }
 
+    /// Before the names are known: the module of `::std::math::` at the cursor of file `i`,
+    /// and the files and folders for `use std::`.
+    fn cursor_modules(&mut self, i: usize) {
+        use complete::Context;
+        let context = complete::with(|s| s.context.clone()).flatten();
+        match context {
+            Some(Context::Path { segs, root: true }) => {
+                let segs: Vec<Spanned<String>> = segs.into_iter().map(|s| (s, 0..0)).collect();
+                if !segs.is_empty() {
+                    self.root_module(i, &segs);
+                }
+            }
+            _ => {}
+        }
+        match complete::with(|s| s.context.clone()).flatten() {
+            Some(Context::Use { path, .. } | Context::Path { segs: path, root: true }) => {
+                let (dir, rest) = match path.first().map(String::as_str) {
+                    Some("std") => (self.std_dir.clone().unwrap_or_default(), &path[1..]),
+                    _ => (self.root.clone(), &path[..]),
+                };
+                let mut found: Vec<(String, String)> = Vec::new();
+                if path.is_empty() {
+                    found.push(("std".into(), "the standard library".into()));
+                    let mapped = MODULE_MAP.lock().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+                    found.extend(mapped.into_iter().map(|m| (m, String::new())));
+                }
+                let entries = std::fs::read_dir(dir.join(rest.join("/"))).into_iter().flatten().filter_map(|e| e.ok());
+                for p in entries.map(|e| e.path()) {
+                    let name = p.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let has_files = |p: &Path| std::fs::read_dir(p).into_iter().flatten().filter_map(|e| e.ok()).any(|e| e.path().extension().is_some_and(|x| x == "fl"));
+                    let module = p.extension().is_some_and(|x| x == "fl") && !same_file(&p, &self.files[0].path) && !same_file(&p, &self.files[i].path);
+                    if module || p.is_dir() && has_files(&p) {
+                        found.push((name, String::new()));
+                    }
+                }
+                complete::with(|s| s.modules = found);
+            }
+            _ => {}
+        }
+    }
+
+    /// Keeps what the names in the file with the cursor (module `i`) stand for.
+    fn cursor_names(&self, i: usize, names: &HashMap<String, String>, own: &HashSet<String>, table: &HashMap<String, ItemInfo>) {
+        use complete::Context;
+        let context = complete::with(|s| s.context.clone()).flatten();
+        let here = self.files[self.mods[i].file].module.clone();
+        let aliases = &self.mods[i].aliases;
+        let module = match &context {
+            Some(Context::Path { segs, root: true }) => Some(segs.join("::")),
+            Some(Context::Path { segs, .. }) => match &segs[..] {
+                [m] => aliases.get(m).map(|a| a.0.clone()),
+                _ => None,
+            },
+            Some(Context::Use { path, .. }) => Some(path.join("::")),
+            _ => None,
+        };
+        let items = |m: &str| -> Vec<String> {
+            table.iter().filter(|(k, v)| v.is_pub && k.rsplit_once("::").is_some_and(|(km, _)| km == m)).map(|(k, _)| k.rsplit_once("::").unwrap().1.to_string()).collect()
+        };
+        let of_module = module.filter(|m| self.by_module.contains_key(m)).map(|m| {
+            let all = glob_names(&m, &self.reexports, &self.glob_exports, &items, &mut HashSet::default());
+            all.into_iter().map(|(n, full)| (n, chase(&self.reexports, &full))).collect::<Vec<_>>()
+        });
+        complete::with(|s| {
+            s.names = names.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+            s.names.extend(own.iter().filter(|n| !names.contains_key(*n)).map(|n| (n.clone(), qualify(&here, n))));
+            if !matches!(context, Some(Context::Use { .. } | Context::Path { root: true, .. })) {
+                s.modules = aliases.iter().map(|(a, m)| (a.clone(), m.0.clone())).collect();
+            }
+            s.of_module = of_module;
+            s.kinds = table.iter().map(|(k, v)| (k.clone(), if v.kind == Kind::Global { "constant" } else { v.kind.word() })).collect();
+        });
+    }
+
     /// Parses all files, checks the names they use and merges them into one program.
     fn finish(&mut self, check_only: bool) -> Result<Program, Vec<Diag>> {
         // Names that the parser of each file must know: structs, enums and
@@ -1006,7 +1130,7 @@ impl Loader<'_> {
             decl_names.push(x);
         }
         let mut to_parse = Vec::new();
-        for i in (0..self.mods.len()).filter(|i| live.contains(i)) {
+        for i in (0..self.mods.len()).filter(|i| if self.syntax_only { *i == 0 } else { live.contains(i) }) {
             let mut extra = ExtraNames::default();
             extra.methods.extend(decl_names.iter().flat_map(|x| x.generics.iter().cloned()));
             for (j, x) in decl_names.iter().enumerate() {
@@ -1069,7 +1193,30 @@ impl Loader<'_> {
             let end = tokens.last().map_or(0, |t| t.1.end).max(f.base + f.src.len());
             to_parse.push((i, tokens, end, extra));
         }
-        for (i, parsed) in parse_all(to_parse) {
+        let parsed = if self.loose() {
+            let mut out = Vec::new();
+            for (i, tokens, end, mut extra) in to_parse {
+                // (the declarations of a file are also parsed one by one)
+                extra.structs.extend(decl_names[i].structs.iter().cloned());
+                extra.enums.extend(decl_names[i].enums.iter().cloned());
+                extra.generics.extend(decl_names[i].generics.iter().cloned());
+                out.push((i, tokens, end, extra));
+            }
+            let texts: Vec<crate::repair::Text> = self.mods.iter().map(|m| &self.files[m.file]).map(|f| crate::repair::Text { src: &f.src, base: f.base }).collect();
+            parse_all(out, &|i, tokens, end, extra| {
+                let r = crate::repair::parse(tokens, end, extra, &texts[i]);
+                Ok((r.program, r.around))
+            })
+        } else {
+            parse_all(to_parse, &|_, tokens, end, extra| parser::parse_module(tokens, end, extra).map(|p| (p, None)))
+        };
+        for (i, parsed) in parsed {
+            let parsed = parsed.map(|(p, around)| {
+                if around.is_some() {
+                    complete::with(|s| s.around = around);
+                }
+                p
+            });
             let f = &self.files[self.mods[i].file];
             match parsed {
                 Ok(mut p) => {
@@ -1088,7 +1235,7 @@ impl Loader<'_> {
                 Err(diags) => self.errors.extend(diags),
             }
         }
-        if !self.errors.is_empty() {
+        if !self.errors.is_empty() && !self.loose() || self.syntax_only {
             return Err(std::mem::take(&mut self.errors));
         }
 
@@ -1163,6 +1310,9 @@ impl Loader<'_> {
                         names.insert(local, full);
                     }
                 }
+            }
+            if self.loose() && complete::cursor(&self.files[self.mods[i].file].path).is_some() {
+                self.cursor_names(i, &names, &own, &table);
             }
             let mut r = Renamer {
                 reexports: &self.reexports,
@@ -1305,12 +1455,20 @@ impl Loader<'_> {
             out.globals.extend(p.globals);
             out.global_asm.extend(p.global_asm);
         }
-        if !self.errors.is_empty() {
+        if !self.errors.is_empty() && !self.loose() {
             return Err(std::mem::take(&mut self.errors));
         }
         crate::trait_defaults::apply(&mut out);
+        if self.loose() {
+            let here = complete::with(|s| s.module.clone()).unwrap_or_default();
+            let module = |n: &str| table.get(n).map(|t| t.module.clone());
+            let of_impls = out.impls.iter().flat_map(|i| i.consts.iter().map(|c| (i.target.0.clone(), c.name.clone(), i.trait_name.is_some() || c.pub_span.is_some() || module(&i.target.0).is_none_or(|m| m == here))));
+            let of_traits = out.traits.iter().flat_map(|t| t.consts.iter().map(|c| (t.name.0.clone(), c.name.clone(), true)));
+            let consts = of_impls.chain(of_traits).collect();
+            complete::with(|s| s.consts = consts);
+        }
         let errors = crate::assoc_consts::apply(&mut out);
-        if !errors.is_empty() {
+        if !errors.is_empty() && !self.loose() {
             return Err(errors);
         }
         out.same_names = crate::same_names::apply(&mut out);
@@ -1334,7 +1492,8 @@ impl Loader<'_> {
 
 /// Parses the files (each with its number, tokens, end and known names), several at a time.
 /// The results are in the order of the files.
-fn parse_all(files: Vec<(usize, Vec<(Token, Span)>, usize, ExtraNames)>) -> Vec<(usize, Result<Program, Vec<Diag>>)> {
+#[allow(clippy::type_complexity)]
+fn parse_all<R: Send>(files: Vec<(usize, Vec<(Token, Span)>, usize, ExtraNames)>, parse: &(dyn Fn(usize, Vec<(Token, Span)>, usize, &ExtraNames) -> R + Sync)) -> Vec<(usize, R)> {
     use std::sync::Mutex;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(files.len());
     let mut order: Vec<usize> = files.iter().map(|f| f.0).collect();
@@ -1346,7 +1505,7 @@ fn parse_all(files: Vec<(usize, Vec<(Token, Span)>, usize, ExtraNames)>) -> Vec<
     let done = Mutex::new(HashMap::default());
     let work = || loop {
         let Some((i, tokens, end, extra)) = todo.lock().unwrap().pop() else { break };
-        let parsed = parser::parse_module(tokens, end, &extra);
+        let parsed = parse(i, tokens, end, &extra);
         done.lock().unwrap().insert(i, parsed);
     };
     std::thread::scope(|s| {
@@ -1975,6 +2134,13 @@ impl Renamer<'_> {
         self.scopes.pop();
     }
 
+    /// The code at a place of this file, for messages.
+    fn text_at(&self, at: &Span) -> String {
+        let file = self.files.iter().rev().find(|f| f.base <= at.start);
+        let text = file.and_then(|f| f.src.get(at.start - f.base..at.end - f.base)).unwrap_or("...");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     /// A use of a name: a local stays, a top-level name gets its full name.
     fn name(&mut self, n: &mut String, span: &Span) {
         if n.contains("::") && self.reexports.contains_key(n.as_str()) {
@@ -2309,9 +2475,12 @@ impl Renamer<'_> {
                 self.name(name, &span);
                 args.iter_mut().for_each(|e| self.ty(e));
             }
-            TypeExpr::Array { elem, len, .. } => {
+            TypeExpr::Array { elem, len, calc, .. } => {
                 self.ty(elem);
-                if let Some(l) = len {
+                if let (Some(l), Some(c)) = (&mut *len, calc) {
+                    l.0 = self.text_at(&c.1);
+                    self.expr(c);
+                } else if let Some(l) = len {
                     if !l.0.starts_with(|c: char| c.is_ascii_digit()) {
                         let s = l.1.clone();
                         if let Some((of, tr)) = l.0.split_once(crate::same_names::SAME_MARK) {

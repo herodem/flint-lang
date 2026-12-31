@@ -10,7 +10,7 @@ use crate::types::has_impl;
 /// Wrappers inside wrappers (`Box<Box<T>>`) are opened at most this many times.
 pub(super) const MAX_DEREFS: usize = 8;
 
-impl Checker {
+impl Checker<'_> {
     /// What `deref()` of a value of this type gives (`None`: no `impl Deref`).
     pub(super) fn deref_target(&mut self, t: Type) -> Option<Type> {
         let Type::Struct(sid) = t else { return None };

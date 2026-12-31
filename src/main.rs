@@ -6,8 +6,11 @@ mod checker;
 mod capture_parts;
 mod cfg;
 mod cimport;
+mod complete;
 mod defs;
 mod error;
+mod fmt;
+mod fmt_files;
 mod format;
 mod interp;
 mod lexer;
@@ -16,6 +19,7 @@ mod native;
 mod parser;
 mod project;
 mod prove;
+mod repair;
 mod report;
 mod same_names;
 mod solver;
@@ -175,6 +179,20 @@ enum Command {
         #[arg(long, conflicts_with = "json")]
         trusted: bool,
     },
+    /// Give source files one fixed look: spaces, indentation, line breaks (the program
+    /// stays the same)
+    Fmt {
+        /// Files or folders (default: the project of `flint.toml` in this folder or
+        /// above); `-` reads the text from stdin and writes the result to stdout
+        #[arg(value_name = "FILE | FOLDER")]
+        paths: Vec<PathBuf>,
+        /// Change nothing, only list the files that would change (exit code 1 if there are any)
+        #[arg(long)]
+        check: bool,
+        /// Where the text read from stdin (`-`) is stored
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
     /// Where the name at a position is declared, as JSON (for editors: Go to
     /// Definition, hover); `-` reads the program from stdin
     Def {
@@ -186,9 +204,15 @@ enum Command {
         #[command(flatten)]
         at: Position,
     },
+    /// The names that can be written at a position, as JSON (for editors: code completion);
+    /// the file may be unfinished
+    Complete {
+        #[command(flatten)]
+        at: Position,
+    },
 }
 
-/// A position in a file, for `flint def` and `flint refs`.
+/// A position in a file, for `flint def`, `flint refs` and `flint complete`.
 #[derive(clap::Args)]
 struct Position {
     file: PathBuf,
@@ -225,6 +249,8 @@ fn main() -> ExitCode {
     let mut native_run: Option<bool> = None;
     // `flint def` / `flint refs`: (line, column, whether references are wanted).
     let mut query: Option<(usize, usize, bool)> = None;
+    // `flint complete`: line and column.
+    let mut completing: Option<(usize, usize)> = None;
     let mut list_trusted = false;
     let mut testing: Option<testing::Options> = None;
     let mut test_interp = false;
@@ -255,9 +281,15 @@ fn main() -> ExitCode {
             testing = Some(testing::Options { filters, exact, ignored, include_ignored, list, no_capture, threads: test_threads, only_in: None });
             (file, true, false, None, no_heap)
         }
+        Command::Fmt { paths, check, path } => return fmt_files::run(&paths, check, path.as_deref()),
         Command::Def { at } => {
             set_includes(at.include);
             query = Some((at.line, at.col, false));
+            (Some(at.file), false, true, at.path, at.no_heap)
+        }
+        Command::Complete { at } => {
+            set_includes(at.include);
+            completing = Some((at.line, at.col));
             (Some(at.file), false, true, at.path, at.no_heap)
         }
         Command::Refs { at } => {
@@ -375,6 +407,12 @@ fn main() -> ExitCode {
         }
     };
 
+    let look_at_cursor = || {
+        if let Some((line, col)) = completing {
+            complete::start(&real, line, col);
+        }
+    };
+    look_at_cursor();
     // `check` of a file of a project (a folder with `main.fl`) checks the
     // whole program, so that the file is checked as the module it is.
     let mut loaded = None;
@@ -404,11 +442,16 @@ fn main() -> ExitCode {
                 Some((root, _)) => root.clone(),
                 None => real.parent().map(Path::to_path_buf).unwrap_or_default(),
             };
+            look_at_cursor();
             let (project, result) = modules::load(&real, &shown, text.clone(), &root, std_dir, &reader, !run);
             (project, result, 0)
         }
     };
 
+    if completing.is_some() {
+        println!("{}", result.map_or("[]".to_string(), |p| complete::answer(&project, &p)));
+        return ExitCode::SUCCESS;
+    }
     if let Some((line, col, refs)) = query {
         println!("{}", answer_query(&project, result, focus, line, col, refs));
         return ExitCode::SUCCESS;
@@ -913,26 +956,7 @@ fn json_location(project: &modules::Project, span: &error::Span) -> String {
 /// UTF-16 column of file `focus`.
 fn offset_of(project: &modules::Project, focus: usize, line: usize, col: usize) -> usize {
     let f = &project.files[focus];
-    let mut start = 0;
-    for _ in 0..line {
-        match f.src[start..].find('\n') {
-            Some(i) => start += i + 1,
-            None => {
-                start = f.src.len();
-                break;
-            }
-        }
-    }
-    let mut units = 0;
-    let mut at = start;
-    for c in f.src[start..].chars() {
-        if units >= col || c == '\n' {
-            break;
-        }
-        units += c.len_utf16();
-        at += c.len_utf8();
-    }
-    f.base + at
+    f.base + complete::offset(&f.src, line, col)
 }
 
 /// The answer of `flint def` (a location with hover text, or `null`) or of

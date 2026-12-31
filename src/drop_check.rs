@@ -6,7 +6,7 @@ use super::*;
 const DROP: &str = "std::core::Drop";
 const NO_DROP: &str = "std::core::NoDrop";
 
-impl Checker {
+impl Checker<'_> {
     /// Whether cleaning up a value of type `t` may use something it borrows: the
     /// type, or a part that is cleaned up with it, has `Drop` and keeps a borrow.
     pub(super) fn drop_reads(&self, t: Type) -> bool {

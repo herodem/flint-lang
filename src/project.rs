@@ -28,6 +28,8 @@ pub const FILE: &str = "flint.toml";
 
 #[derive(Default, Debug)]
 pub struct Config {
+    /// The folder of `flint.toml`.
+    pub dir: PathBuf,
     pub name: Option<String>,
     pub main: PathBuf,
     pub include: Vec<PathBuf>,
@@ -68,7 +70,7 @@ impl Config {
 
     pub fn parse(text: &str, dir: &Path) -> Result<Config, String> {
         let values = parse_toml(text)?;
-        let mut c = Config { main: dir.join("main.fl"), ..Default::default() };
+        let mut c = Config { dir: dir.to_path_buf(), main: dir.join("main.fl"), ..Default::default() };
         let path = |p: &str| {
             let p = Path::new(p);
             if p.is_absolute() { p.to_path_buf() } else { dir.join(p) }

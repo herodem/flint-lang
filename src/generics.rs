@@ -221,7 +221,7 @@ fn params_text(params: &[(String, GP)]) -> String {
     format!("<{}>", names.join(", "))
 }
 
-impl Checker {
+impl Checker<'_> {
     // ----- declarations ------------------------------------------------------
 
     /// The names of the declared traits (the traits of the language are in std/core.fl).
@@ -1503,7 +1503,13 @@ impl Checker {
                                 out.push(GArg::Len(PARAM_LEN + c2));
                                 continue;
                             }
-                            _ if self.global_decls.contains_key(&t) => self.const_len(&t, &a.1),
+                            _ if self.global_decls.contains_key(&t) => match self.const_len(&t, &a.1) {
+                                Length::Number(v) => Some(v),
+                                _ => {
+                                    ok = false;
+                                    continue;
+                                }
+                            },
                             _ => None,
                         },
                         None => None,

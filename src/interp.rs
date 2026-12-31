@@ -674,6 +674,31 @@ fn local_consts<'b>(block: &'b Block, out: &mut Vec<(&'b str, &'b Spanned<Expr>)
     }
 }
 
+/// The value of the last `const` of `LENGTH_FN` (see const_lens.rs), or what went wrong
+/// and where that `const` is written.
+pub fn length_value(program: &Program, info: &Info) -> Result<Option<i128>, (Diag, Span)> {
+    let f = program.funcs.iter().find(|f| f.name.0 == crate::checker::const_lens::LENGTH_FN).expect("the function of the length");
+    let at = f.name.1.clone();
+    let mut it = interpreter(program, info, HeapOptions::default(), true).map_err(|d| (d, at.clone()))?;
+    let mut consts = Vec::new();
+    local_consts(&f.body, &mut consts);
+    let mut frame: Vec<(&str, Slot)> = Vec::new();
+    let mut last = None;
+    for (name, value) in consts {
+        let mut scope = Scope::default();
+        frame.iter().for_each(|(n, s)| scope.insert(n.to_string(), s.clone()));
+        it.scopes = vec![scope];
+        let v = deref(it.eval(value).map_err(|d| (d, at.clone()))?);
+        last = match &v {
+            Value::Int(v, _) => i128::try_from(*v).ok(),
+            Value::UInt(v, _) => i128::try_from(*v).ok(),
+            _ => None,
+        };
+        frame.push((name, slot(v)));
+    }
+    Ok(last)
+}
+
 /// Runs the `const { }` blocks when compiling (like Rust's inline `const`):
 /// for every call with the values of its `const` parameters and the number
 /// of values of its pack, also through calls that pass them on. A `panic`
@@ -904,8 +929,17 @@ impl Interpreter<'_> {
                         e.label("this value");
                     }
                     let short = tr.strip_prefix("std::core::").unwrap_or(&tr);
-                    let add = if t.param { format!("where {} : {}", t.name, short.rsplit("::").next().unwrap_or(short)) } else { format!("impl {} for {} {{ ... }}", short.rsplit("::").next().unwrap_or(short), t.name) };
-                    e.help(format!("`{}` does not have the trait `{short}`: add `{add}`", t.name));
+                    // (`impl` is for the type itself: a borrow of it is written the same, but has no `Debug`)
+                    let last = short.rsplit("::").next().unwrap_or(short);
+                    let own = t.name.trim_start_matches("&mut ").trim_start_matches('&');
+                    let add = if t.param {
+                        format!("add `where {} : {last}`", t.name)
+                    } else if own == t.name || last == "Printable" {
+                        format!("add `impl {last} for {own} {{ ... }}`")
+                    } else {
+                        "give the value behind the borrow (`*r`)".to_string()
+                    };
+                    e.help(format!("`{}` does not have the trait `{short}`: {add}", t.name));
                 }
                 errs.push(e);
                 return;

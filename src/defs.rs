@@ -242,6 +242,10 @@ impl Walker<'_> {
                 args.iter().for_each(|a| self.ty(a));
             }
             TypeExpr::Tuple { elems, .. } => elems.iter().for_each(|a| self.ty(a)),
+            TypeExpr::Array { elem, calc: Some(c), .. } => {
+                self.ty(elem);
+                self.expr(c);
+            }
             TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.ty(elem),
             TypeExpr::Func { ret, params, .. } => {
                 self.ty(ret);
@@ -673,10 +677,36 @@ impl Refs {
 /// its body) and the `//` comments right above it.
 pub fn hover_text(project: &Project, def: &Span, ty: Option<&String>) -> String {
     let f = &project.files[project.file_at(def.start)];
+    let (mut decl, doc) = declaration(project, def);
+    let mut out = String::new();
+    match ty {
+        Some(t) if !t.is_empty() && t != "?" => {
+            let name = f.src.get(def.start.saturating_sub(f.base)..def.end.saturating_sub(f.base)).unwrap_or_default();
+            let shown = crate::report::tidy_text(t);
+            out.push_str(&format!("```flint\n{shown} {name}\n```"));
+        }
+        _ => {
+            // `p := Point { ... }`: only the left side.
+            if let Some(i) = decl.find(" := ").or_else(|| decl.find(" = ")).filter(|_| ty.is_some()) {
+                decl.truncate(i);
+            }
+            out.push_str(&format!("```flint\n{decl}\n```"));
+        }
+    }
+    if !doc.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&doc);
+    }
+    out.push_str(&format!("\n\n*{}*", f.name.replace('\\', "/")));
+    out
+}
+
+/// The declaration of the name at `def` (up to its body) and the `//` comments above it.
+pub fn declaration(project: &Project, def: &Span) -> (String, String) {
+    let f = &project.files[project.file_at(def.start)];
     let src = &f.src;
     let start = def.start.saturating_sub(f.base).min(src.len());
     let end = def.end.saturating_sub(f.base).min(src.len()).max(start);
-    let name = &src[start..end];
     let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
     let mut doc: Vec<&str> = Vec::new();
     let mut ls = line_start;
@@ -708,6 +738,10 @@ pub fn hover_text(project: &Project, def: &Span, ty: Option<&String>) -> String 
         }
         from -= 1;
     }
+    // `struct Pos { f64 x; }` on one line: the comment is about the struct.
+    if !src[line_start..from].trim_start_matches([' ', '\t']).is_empty() {
+        doc.clear();
+    }
     let mut to = end;
     depth = 0;
     while to < bytes.len() && to - end < 400 {
@@ -723,28 +757,9 @@ pub fn hover_text(project: &Project, def: &Span, ty: Option<&String>) -> String 
         }
         to += 1;
     }
-    let mut decl: String = src[from..to].split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some(i) = decl.find(" := ").or_else(|| decl.find(" = ")) {
-        // `p := Point { ... }`: only the left side, the type comes below.
-        if ty.is_some() {
-            decl.truncate(i);
-        }
-    }
+    let decl: String = src[from..to].split_whitespace().collect::<Vec<_>>().join(" ");
     let decl = decl.trim_end_matches(['{', ' ']).trim_start_matches("pub ").to_string();
-    let mut out = String::new();
-    match ty {
-        Some(t) if !t.is_empty() && t != "?" => {
-            let shown = crate::report::tidy_text(t);
-            out.push_str(&format!("```flint\n{shown} {name}\n```"));
-        }
-        _ => out.push_str(&format!("```flint\n{decl}\n```")),
-    }
-    if !doc.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(&doc.join("\n"));
-    }
-    out.push_str(&format!("\n\n*{}*", f.name.replace('\\', "/")));
-    out
+    (decl, doc.join("\n"))
 }
 
 /// Declarations found by their text, for files that cannot be parsed:

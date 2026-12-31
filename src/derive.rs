@@ -37,7 +37,7 @@ pub struct Origin {
 }
 
 /// One generator to run.
-struct Job {
+pub(super) struct Job {
     module: usize,
     derive: String,
     call: Span,
@@ -301,7 +301,7 @@ impl Loader<'_> {
     }
 
     /// The module a whole path starts with: how many names it takes and its full name.
-    fn root_module(&mut self, i: usize, segs: &[Spanned<String>]) -> Option<(usize, String)> {
+    pub(super) fn root_module(&mut self, i: usize, segs: &[Spanned<String>]) -> Option<(usize, String)> {
         let whole = segs[0].1.start..segs.last().unwrap().1.end;
         let u = |n: usize| UseDecl { path: segs[..n].to_vec(), items: None, alias: None, span: whole.clone(), c_header: None, is_pub: false, glob: false };
         let names: Vec<&str> = segs.iter().map(|s| s.0.as_str()).collect();
@@ -551,6 +551,9 @@ impl Loader<'_> {
             for i in live {
                 self.take_derives(i, &mut jobs);
             }
+            if self.loose() {
+                self.errors.clear();
+            }
             if jobs.is_empty() || !self.errors.is_empty() {
                 return;
             }
@@ -601,7 +604,7 @@ impl Loader<'_> {
 
     /// Takes the `#[derive(...)]` of a file out of its tokens, with the attributes that
     /// belong to the generators.
-    fn take_derives(&mut self, i: usize, jobs: &mut Vec<Job>) {
+    pub(super) fn take_derives(&mut self, i: usize, jobs: &mut Vec<Job>) {
         let t = &self.mods[i].tokens;
         if !t.windows(2).any(|w| w[0].0 == Token::LBracket) {
             return;

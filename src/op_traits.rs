@@ -263,7 +263,7 @@ fn binary_trait(op: BinOp) -> Option<(&'static str, &'static str, &'static str)>
 /// Parameters only the trait's arguments of an `impl` use, and their values in one call.
 type OwnArgs = (Vec<(String, super::generics::GP)>, super::generics::Env);
 
-impl Checker {
+impl Checker<'_> {
     /// The signature of method `name` of type `t` (with its type arguments), without checking anything.
     fn op_sig(&mut self, t: Type, name: &str) -> Option<MethodSig> {
         let (template, args) = match t {
@@ -611,7 +611,7 @@ impl Checker {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// `impl Get<T> for X { T fn get(this) {...} }`, `impl Set<T> for X { void fn set(this, T value) {...} }`...
     pub(super) fn check_op_impl(&mut self, imp: &ImplBlock, tr: &str, info: &ImplInfo, trspan: &Span) {
         let target = &imp.target.0;
@@ -669,7 +669,7 @@ impl Checker {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// `impl Add<T> for X { R fn add(this, T other) {...} }`, `impl Neg for X { R fn neg(this) {...} }`:
     /// `R` is what the operator gives (a copy type, or `own R` for a new value of a move type).
     fn check_operator_impl(&mut self, imp: &ImplBlock, tr: &str, name: &str, info: &ImplInfo, trspan: &Span) {
@@ -783,10 +783,10 @@ pub fn keep_temp(s: &Stmt, span: &Span, own: bool) -> Vec<Spanned<Stmt>> {
     let ty = match ty.as_ref().map(|t| &t.0) {
         // `&u8[] r = &[1, 2];`: the value is an array `u8[2]`.
         Some(TypeExpr::Ptr { elem, amp: true, .. }) => match &elem.0 {
-            TypeExpr::Array { elem: of, len: None, mark } => match &inner.0 {
-                Expr::Array(items) => Some((TypeExpr::Array { elem: of.clone(), len: Some((items.len().to_string(), elem.1.clone())), mark: *mark }, elem.1.clone())),
+            TypeExpr::Array { elem: of, len: None, mark, .. } => match &inner.0 {
+                Expr::Array(items) => Some((TypeExpr::Array { elem: of.clone(), len: Some((items.len().to_string(), elem.1.clone())), calc: None, mark: *mark }, elem.1.clone())),
                 Expr::ArrayRepeat { counts, .. } => match counts.as_slice() {
-                    [(Expr::Int(n), at)] => Some((TypeExpr::Array { elem: of.clone(), len: Some((n.clone(), at.clone())), mark: *mark }, elem.1.clone())),
+                    [(Expr::Int(n), at)] => Some((TypeExpr::Array { elem: of.clone(), len: Some((n.clone(), at.clone())), calc: None, mark: *mark }, elem.1.clone())),
                     _ => None,
                 },
                 _ => None,

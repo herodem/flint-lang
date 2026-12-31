@@ -4,7 +4,7 @@
 
 use super::*;
 
-impl Checker {
+impl Checker<'_> {
     /// Whether a value of this type can change through a read-only borrow
     /// (it holds an `Atomic`, `Mutex` or `OnceLock`).
     pub(super) fn has_interior_mut(&self, t: Type) -> bool {

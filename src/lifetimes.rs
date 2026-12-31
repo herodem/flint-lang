@@ -190,7 +190,7 @@ fn decls(program: &Program) -> Vec<Decl<'_>> {
     out
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Whether the program writes no lifetimes at all.
     pub(super) fn no_lifetimes(&self) -> bool {
         self.lifetimes.is_empty() && self.lt_decls.traits.is_empty()

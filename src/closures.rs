@@ -260,7 +260,7 @@ impl FreeVars {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     pub(super) fn lambda(&mut self, f: &Func, whole: &Span) -> (Ty, Vec<Origin>) {
         let (params, ret) = self.resolve_signature(f);
         if ret.is_unknown() || params.iter().any(|p| p.is_unknown()) {

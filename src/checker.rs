@@ -25,6 +25,9 @@ pub use op_traits::OpUse;
 mod index_check;
 #[path = "deref_check.rs"]
 mod deref_check;
+#[path = "complete_check.rs"]
+mod complete_check;
+pub use complete_check::look;
 #[path = "ref_check.rs"]
 mod ref_check;
 #[path = "closures.rs"]
@@ -38,6 +41,9 @@ mod borrow_parts;
 use borrow_parts::{part_text, parts_meet};
 #[path = "contracts.rs"]
 mod contracts;
+#[path = "const_lens.rs"]
+pub mod const_lens;
+use const_lens::Length;
 #[path = "lifetimes.rs"]
 mod lifetimes;
 pub use contracts::{Conditions, ContractInfo, REQ_FN};
@@ -224,6 +230,8 @@ pub struct Info {
     /// the span: the type found for them.
     pub variant_types: HashMap<(usize, usize), TypeExpr>,
     /// Uses of a constant parameter `N` as a value, by span: its name and type.
+    /// Lengths that had to be computed, by place (see const_lens.rs).
+    pub lengths: HashMap<String, i128>,
     pub const_uses: HashMap<(usize, usize), (String, Type)>,
     /// `[value; N]` with a constant parameter as the count, by the span of the count.
     pub param_counts: HashMap<(usize, usize), String>,
@@ -821,7 +829,18 @@ fn pure_field_root(e: &Expr) -> Option<&str> {
     }
 }
 
-struct Checker {
+struct Checker<'p> {
+    /// The program as it was written (the bodies in `check_with` can be conditions of
+    /// contracts), for the lengths that have to be computed (see const_lens.rs).
+    source: &'p Program,
+    /// The computed lengths, by place.
+    lengths: HashMap<String, i128>,
+    /// The type whose fields are being resolved.
+    fields_of: Option<String>,
+    /// This is the small program of a length: only what runs when compiling is checked.
+    in_part: bool,
+    /// The `const`s inside the functions checked so far.
+    local_const_decls: HashMap<usize, const_lens::LocalConst>,
     /// Types found for variables declared from a bare integer literal (see `check_hinted`).
     lit_hints: LitHints,
     /// Uses that need another integer type for such a variable.
@@ -1272,6 +1291,7 @@ enum EachVar<'a> {
 /// program is rewritten to its method calls and checked again: the program to
 /// run comes back too.
 pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
+    const_lens::start();
     let mut program = program;
     add_main_exit(&mut program);
     add_test_exits(&mut program);
@@ -1279,7 +1299,7 @@ pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     if found.is_ok() {
         contracts::add_checks(&mut program);
     }
-    let (program, mut info) = match (check_program(program), found) {
+    let (program, mut info) = match (check_program(program, None), found) {
         (Ok((p, mut info)), Ok((warnings, contracts))) => {
             // (The conditions of `req` were checked once more, as the checks at run time.)
             let more: Vec<Diag> = warnings.into_iter().filter(|w| !info.warnings.iter().any(|i| i.span == w.span && i.msg == w.msg)).collect();
@@ -1320,21 +1340,23 @@ fn is_const_call(e: &Expr) -> bool {
     crate::assoc_consts::is_const_name(name)
 }
 
-fn check_program(program: Program) -> Result<(Program, Info), Vec<Diag>> {
-    let info = check_hinted(&program, true)?;
+/// `source`: the program as it was written, when `program` is another one made of it.
+fn check_program(mut program: Program, source: Option<&Program>) -> Result<(Program, Info), Vec<Diag>> {
+    let info = check_hinted(&program, source.unwrap_or(&program), true)?;
+    const_lens::write_lengths(&mut program, &info.lengths);
     if info.op_uses.is_empty() && info.coercions.is_empty() {
         return Ok((program, info));
     }
     let warnings = info.warnings.clone();
     let mut lowered = op_traits::lower(program, &info.op_uses, &info.coercions, &info.kept_consts);
-    let mut info = check_hinted(&lowered, false)?;
+    let mut info = check_hinted(&lowered, &lowered, false)?;
     // A coercion found only now (inside code that `lower` wrote) is put in too.
     for _ in 0..4 {
         if info.coercions.is_empty() {
             break;
         }
         lowered = op_traits::lower(lowered, &HashMap::default(), &info.coercions, &Default::default());
-        info = check_hinted(&lowered, false)?;
+        info = check_hinted(&lowered, &lowered, false)?;
     }
     // As the program was written, not as it was lowered.
     info.warnings = warnings;
@@ -1413,11 +1435,11 @@ type LitHints = HashMap<(usize, usize), Type>;
 /// literal gets its type from how it is used (`i < list.len()` makes it
 /// `usize`). A use that needs another integer type is noted, and the program
 /// is checked again with that type for the variable.
-fn check_hinted(program: &Program, sugar: bool) -> Result<Info, Vec<Diag>> {
+fn check_hinted(program: &Program, source: &Program, sugar: bool) -> Result<Info, Vec<Diag>> {
     let mut hints = LitHints::default();
     for _ in 0..16 {
         let mut found = Vec::new();
-        let r = check_with(program, sugar, &hints, &mut found);
+        let r = check_with(program, source, sugar, &hints, &mut found);
         let mut new = false;
         for (k, t) in found {
             if let std::collections::hash_map::Entry::Vacant(e) = hints.entry(k) {
@@ -1429,11 +1451,16 @@ fn check_hinted(program: &Program, sugar: bool) -> Result<Info, Vec<Diag>> {
             return r;
         }
     }
-    check_with(program, sugar, &hints, &mut Vec::new())
+    check_with(program, source, sugar, &hints, &mut Vec::new())
 }
 
-fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<((usize, usize), Type)>) -> Result<Info, Vec<Diag>> {
+fn check_with(program: &Program, source: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<((usize, usize), Type)>) -> Result<Info, Vec<Diag>> {
     let mut c = Checker {
+        source,
+        lengths: HashMap::default(),
+        fields_of: None,
+        in_part: const_lens::in_part(),
+        local_const_decls: HashMap::default(),
         lit_hints: hints.clone(),
         lit_found: Vec::new(),
         lit_target: None,
@@ -1672,9 +1699,11 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
     c.collect_aliases(program);
     c.collect_impl_headers(program);
     c.collect_struct_fields(program);
+    c.fields_of = None;
     c.check_unions(program);
     c.check_c_structs(program);
     c.collect_variants(program);
+    c.fields_of = None;
     c.check_type_cycles(program);
     c.check_alignments(program);
     c.collect_trait_methods(program);
@@ -1799,6 +1828,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             field_calls: c.field_calls,
             global_order,
             counts: c.counts,
+            lengths: c.lengths,
             ptr_slices: c.ptr_slices,
             ptr_sizes: c.ptr_sizes,
             ptr_retypes: c.ptr_retypes,
@@ -2572,7 +2602,7 @@ fn program_unsafe_fns(program: &Program) -> HashSet<String> {
     funcs.chain(impls).chain(traits).collect()
 }
 
-impl Checker {
+impl Checker<'_> {
     fn err(&mut self, span: &Span, msg: impl Into<String>) -> &mut Diag {
         self.errors.push(Diag::new(span.clone(), msg));
         self.errors.last_mut().unwrap()
@@ -2707,6 +2737,7 @@ impl Checker {
             if !self.enums[&id].variants.is_empty() {
                 continue; // a duplicate declaration
             }
+            self.fields_of = Some(e.name.0.clone());
             let ename = e.name.0.clone();
             let has_data = self.enums[&id].has_data;
             let gscope = self.generic_enums.get(&ename).map(|g| g.scope.clone());
@@ -2948,6 +2979,7 @@ impl Checker {
             if self.structs[&id].fields.len() > 0 || self.struct_names.get(&id) != Some(&s.name.0) {
                 continue; // a duplicate declaration
             }
+            self.fields_of = Some(s.name.0.clone());
             let generic_scope = self.generic_structs.get(&s.name.0).map(|g| g.scope.clone());
             if let Some(scope) = &generic_scope {
                 self.generic_scope.push(scope.clone());
@@ -3228,7 +3260,7 @@ impl Checker {
             TypeExpr::Lifetime { inner, .. } => return self.resolve_type(inner, allow_void, is_return),
             TypeExpr::Named { .. } | TypeExpr::Tuple { .. } | TypeExpr::Generic { .. } | TypeExpr::Array { .. } => {
                 let (t, mark) = match te {
-                    TypeExpr::Array { elem, len, mark } => {
+                    TypeExpr::Array { elem, len, calc, mark } => {
                         let et = self.resolve_type(elem, false, false)?;
                         if et.base.has_slice() {
                             self.err(span, format!("`{}` is not a valid type: only the first `[ ]` can be empty", te))
@@ -3247,10 +3279,18 @@ impl Checker {
                             None => intern_slice(et.base),
                             Some(_) if const_len.is_some() => intern_array(et.base, const_len.unwrap()),
                             Some((text, lspan)) => {
-                                let n = if text.starts_with(|c: char| c.is_ascii_digit()) {
+                                let n = if calc.is_none() && text.starts_with(|c: char| c.is_ascii_digit()) {
                                     parse_int_literal(text)
                                 } else {
-                                    let v = self.const_len(text, lspan)?;
+                                    let v = match calc {
+                                        Some(c) => self.calc_len(c),
+                                        None => self.const_len(text, lspan),
+                                    };
+                                    let v = match v {
+                                        Length::Number(v) => v,
+                                        Length::Open => return Some(Ty::unknown()),
+                                        _ => return None,
+                                    };
                                     if v < 0 {
                                         self.err(lspan, format!("an array cannot have {v} elements"))
                                             .help(format!("`{text}` is {v}; a length must not be negative"));
@@ -4131,6 +4171,9 @@ impl Checker {
     }
 
     fn check_func(&mut self, f: &Func) {
+        if self.in_part && !const_lens::runs_in_part(f, None) {
+            return;
+        }
         if f.c_abi {
             return self.check_c_func(f);
         }
@@ -4172,6 +4215,9 @@ impl Checker {
         self.self_lts = self.impl_lts(imp);
         self.scope_lts = imp.trait_lts.iter().chain(&imp.target_lts).map(|l| l.0.clone()).collect();
         for m in &imp.methods {
+            if self.in_part && !const_lens::runs_in_part(&m.func, imp.trait_name.as_ref().map(|t| t.0.as_str())) {
+                continue;
+            }
             // Generic code calls the method of the trait without `unsafe`.
             if let Some(tr) = &imp.trait_name {
                 let base = crate::ast::base_method_name(&m.func.name.0).to_string();
@@ -4249,6 +4295,9 @@ impl Checker {
 
     /// Checks the body of a function, method or lambda in a fresh scope.
     fn run_body(&mut self, f: &Func, this: Option<(Mode, Type, Span)>, params: Vec<Ty>, ret: Ty) {
+        if crate::complete::skips(&f.name.1) {
+            return;
+        }
         if f.contracts.checking {
             return self.run_contracts(f, this, params, ret);
         }
@@ -4395,6 +4444,7 @@ impl Checker {
     }
 
     fn lookup(&self, name: &str) -> Option<usize> {
+        self.note_scope(name);
         self.scopes.iter().rev().find_map(|s| s.get(name).copied())
     }
 
@@ -4932,6 +4982,9 @@ impl Checker {
 
     /// Reports use of a moved variable. Returns `false` if it was moved.
     fn check_not_moved(&mut self, id: usize, span: &Span) -> bool {
+        if crate::complete::active() {
+            return true; // (the type of a value given away is still of use)
+        }
         let name = self.vars[id].name.clone();
         match self.states[id].clone() {
             VarState::Ok => true,
@@ -5168,6 +5221,7 @@ impl Checker {
 
     /// Like `member_of`, reporting a missing field.
     pub(super) fn member_or_err(&mut self, t: Ty, field: &Spanned<String>) -> Option<Ty> {
+        self.note_members(t.base, field);
         if t.is_unknown() {
             return None;
         }
@@ -7222,6 +7276,10 @@ impl Checker {
                 (Ty::unknown(), Ty::unknown())
             }
         };
+        if crate::complete::active() && !t.is_unknown() {
+            let case = |name: &str, t: Ty| VariantInfo { name: name.to_string(), kind: VKind::Tuple(vec![t]), value: 0 };
+            self.note_arms(&[case("Ok", ok), case("Err", err)], arms);
+        }
         let mut seen: HashMap<String, Span> = HashMap::default();
         for pat in arms.iter().flat_map(|a| &a.pats) {
             let p = &pat.name;
@@ -7364,6 +7422,7 @@ impl Checker {
         let read_only_value = self.expr_place(&value.0).is_some_and(|p| self.vars[p.root].ty.reference == RefKind::Shared || self.read_borrow_part(&value.0).is_some());
         let ename = self.enums[&eid].name.clone();
         let variants = self.enums[&eid].variants.clone();
+        self.note_arms(&variants, arms);
         let list = |vs: &[VariantInfo]| vs.iter().map(|v| format!("`{}`", v.name)).collect::<Vec<_>>().join(", ");
 
         let mut seen: HashMap<usize, Span> = HashMap::default();
@@ -9329,7 +9388,21 @@ impl Checker {
                     }
                 }
             }
-            match self.repeat_count(c) {
+            let n = match self.const_int_expr(&c.0) {
+                Some(n) => Some(n),
+                None => match self.computed_length(c) {
+                    Length::Number(n) => {
+                        self.note_count(c, n);
+                        Some(n)
+                    }
+                    Length::Other => None,
+                    Length::Failed | Length::Open => {
+                        failed = true;
+                        continue;
+                    }
+                },
+            };
+            match n {
                 Some(n) if (0..=i32::MAX as i128).contains(&n) => {
                     self.counts.insert((c.1.start, c.1.end), n as usize);
                     lens.push(n as usize)
@@ -11532,6 +11605,7 @@ impl Checker {
             let open = self.open_ref(recv, n);
             return self.method_call(&open, method, targs, args, path, span, expected);
         }
+        self.note_members(recv_ty.base, method);
         let behind_ref = self.behind_ref(&recv.0);
         if place.is_some() {
             self.note_one_access(recv, recv_ty.base);
@@ -12625,7 +12699,7 @@ impl Checker {
             self.self_lts = t.lts.iter().map(|l| l.0.clone()).collect();
             self.scope_lts = self.self_lts.clone();
             for m in &t.methods {
-                if !m.has_body {
+                if !m.has_body || self.in_part && !const_lens::runs_in_part(&m.func, Some(&t.name.0)) {
                     continue;
                 }
                 let Some((_, sig)) = sigs.iter().find(|(n, _)| *n == m.func.name.0) else { continue };
@@ -13677,7 +13751,7 @@ impl EffectNames<'_> {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Starts a fresh scope that holds only the global variables (and a new
     /// scope for the function's own variables on top of it).
     fn enter_globals(&mut self) {
@@ -13948,6 +14022,9 @@ impl Checker {
 
     /// `const i32 N = 4;` inside a function.
     fn check_local_const(&mut self, ty: &Spanned<TypeExpr>, name: &Spanned<String>, value: &Spanned<Expr>) {
+        if matches!(&ty.0, TypeExpr::Named { name, .. } if name == const_lens::ANY_NUMBER) {
+            return self.check_length_value(value);
+        }
         let t = self.resolve_type(ty, false, false);
         let prev = self.const_ctx.replace("the value of a `const`");
         match t {
@@ -13981,8 +14058,10 @@ impl Checker {
         }
         // (before the declaration: the names in the value are the older ones)
         let used = t.and_then(|t| self.keepable_const(value, t.base).map(|used| (t.base, used)));
+        let decl = self.local_const(ty, name, value);
         let id = self.declare(name, t.map(|t| Ty::value(t.base)).unwrap_or(Ty::unknown()), false);
         self.vars[id].global = Some(GlobalKind::Const);
+        self.local_const_decls.insert(id, decl);
         if lasting {
             self.lasting_consts.insert(id);
         }
@@ -14378,19 +14457,19 @@ impl Checker {
     }
 
     /// The length of an array written as a name: `i32[MAX]`.
-    fn const_len(&mut self, name: &str, span: &Span) -> Option<i128> {
+    fn const_len(&mut self, name: &str, span: &Span) -> Length {
         if let Some(id) = self.lookup(name) {
             if !self.global_ids.contains_key(name) && self.vars[id].global != Some(GlobalKind::Const) {
                 let decl = self.vars[id].decl.clone();
                 self.err(span, format!("the length of an array must be known when the program is compiled, but `{name}` is a variable"))
                     .note(decl, "declared here")
                     .help(format!("declare it as a `const`: `const i32 {name} = ...;`"));
-                return None;
+                return Length::Failed;
             }
         } else if !self.global_decls.contains_key(name) {
             self.err(span, format!("cannot find the constant `{name}`"))
                 .help("the length of an array is a number or the name of a `const`, e.g. `const i32 MAX = 100;`");
-            return None;
+            return Length::Failed;
         }
         if let Some(decl) = self.global_decls.get(name) {
             let kind = decl.kind;
@@ -14399,23 +14478,43 @@ impl Checker {
                 let t = decl.ty.as_ref().map(|t| t.0.to_string()).unwrap_or("i32".to_string());
                 self.err(span, format!("the length of an array must be a `const`, but `{name}` is {word}"))
                     .help(format!("declare it as `const {t} {name} = ...;`"));
-                return None;
+                return Length::Failed;
             }
         }
-        match self.const_value(name) {
-            Some(v) => Some(v),
-            None => {
+        if let Some(v) = self.const_value(name) {
+            return Length::Number(v);
+        }
+        match self.computed_length(&(Expr::Var(name.to_string()), span.clone())) {
+            Length::Number(v) => {
+                self.note_length(span, name, v);
+                Length::Number(v)
+            }
+            Length::Other => {
                 self.err(span, format!("`{name}` cannot be used as a length"))
                     .label("not a whole number computed from numbers and other constants")
                     .help(format!("declare it as an integer constant, e.g. `const i32 {name} = 100;`"));
-                None
+                Length::Failed
             }
+            other => other,
         }
     }
 
-    /// A count in `[value; count]`: a number or an integer constant.
-    fn repeat_count(&mut self, c: &Spanned<Expr>) -> Option<i128> {
-        self.const_int_expr(&c.0)
+    /// The length `i32[MAX * 2]`, `i32[seats(5)]`.
+    fn calc_len(&mut self, c: &Spanned<Expr>) -> Length {
+        let v = match self.const_int_expr(&c.0) {
+            Some(v) => Length::Number(v),
+            None => self.computed_length(c),
+        };
+        match v {
+            Length::Number(v) => self.note_count(c, v),
+            Length::Other => {
+                self.err(&c.1, "the length of an array must be a whole number known when the program is compiled")
+                    .label("not a constant")
+                    .help("the length of an array is fixed when the program is compiled: use numbers, integer `const`s and calls of `const fn`s, e.g. `i32[100]`, `i32[MAX * 2]`");
+            }
+            _ => {}
+        }
+        v
     }
 
     /// `own V::Value fn read<V>(own V seed)` with `V::Value` = `usize`: nothing of `seed` is
@@ -14486,7 +14585,7 @@ impl Checker {
     }
 }
 
-impl Checker {
+impl Checker<'_> {
     /// Reports giving away (moving) a global, which must keep its value.
     fn global_give_away(&mut self, id: usize, span: &Span) {
         let name = self.vars[id].name.clone();
@@ -14510,7 +14609,7 @@ fn block_has_return(b: &[Spanned<Stmt>]) -> bool {
     })
 }
 
-impl Checker {
+impl Checker<'_> {
     /// What `x[a..b]` gives for a type with `impl Index<Range>` (`string`).
     fn range_indexer(&mut self, t: Type) -> Option<Ty> {
         if t == Type::Unknown || is_array_like(t) || t.elem().is_some() {

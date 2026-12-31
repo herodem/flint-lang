@@ -625,9 +625,7 @@ impl TypeSizes {
 
     /// Whether the type with this name has the trait (`if const (T : Trait)`).
     pub fn has_trait(&self, name: &str, tr: &str) -> bool {
-        // (what a name says of an address is not enough to compare or print it)
-        let to = ["&mut ", "&"].iter().find_map(|m| name.strip_prefix(m)).filter(|_| tr == "std::core::Printable");
-        to.map_or_else(|| self.named(name), |to| self.named(to)).is_some_and(|t| self.ctx.has_trait(&t, tr))
+        self.named(name).is_some_and(|t| self.ctx.has_trait(&t, tr))
     }
 
     fn named(&self, name: &str) -> Option<Ty> {
@@ -668,13 +666,17 @@ impl TypeSizes {
             return Some(address());
         }
         if let Some(to) = ["*const ", "*mut ", "* const ", "* mut ", "&mut ", "&", "*"].iter().find_map(|m| name.strip_prefix(m)) {
-            // A pointer to a slice is the slice itself.
-            let slice = self.named(to).filter(|t| matches!(t, Ty::Slice(_)));
-            return Some(slice.unwrap_or_else(address));
+            // A pointer to a slice is the slice itself; a borrow knows what it lends
+            // (`&&i32` and `Option<&i32>` are written as the number).
+            return Some(match self.named(to) {
+                Some(t @ Ty::Slice(_)) => t,
+                Some(t) if name.starts_with('&') => Ty::Ptr(Box::new(t)),
+                _ => address(),
+            });
         }
         // A borrow for changing (`mut Player`).
-        if name.starts_with("mut ") {
-            return Some(address());
+        if let Some(to) = name.strip_prefix("mut ") {
+            return Some(self.named(to).map_or_else(address, |t| Ty::Ptr(Box::new(t))));
         }
         let inside = || &name[last + 1..name.len() - 1];
         if name.ends_with(']') {
@@ -8361,18 +8363,18 @@ static void fl_write(FILE *f, const char *p, int64_t n) {
     FL_OUT_UNLOCK();
 }
 static void fl_writef(FILE *f, const char *fmt, ...) {
-    char small[400], *p = small;
+    char fixed[400], *p = fixed;
     va_list a;
     va_start(a, fmt);
-    int n = vsnprintf(small, sizeof small, fmt, a);
+    int n = vsnprintf(fixed, sizeof fixed, fmt, a);
     va_end(a);
-    if (n >= (int)sizeof small && (p = malloc((size_t)n + 1)) != NULL) {
+    if (n >= (int)sizeof fixed && (p = malloc((size_t)n + 1)) != NULL) {
         va_start(a, fmt);
         vsnprintf(p, (size_t)n + 1, fmt, a);
         va_end(a);
-    } else if (n >= (int)sizeof small) { p = small; n = (int)sizeof small - 1; }
+    } else if (n >= (int)sizeof fixed) { p = fixed; n = (int)sizeof fixed - 1; }
     if (n > 0) fl_write(f, p, n);
-    if (p != small) free(p);
+    if (p != fixed) free(p);
 }
 /* The whole program ends because of an error: the text of this thread is not lost. */
 static __attribute__((noreturn)) void fl_end(const char *msg) {
@@ -10510,4 +10512,42 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
     args.push(&out);
     run_clang(&opts.clang, &args)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The headers of Windows define short words as macros (`#define small char` in
+    /// `rpcndr.h`): a name like that in the runtime does not compile there, and only there.
+    #[test]
+    fn runtime_uses_no_names_of_windows_macros() {
+        let taken = [
+            "small", "hyper", "near", "far", "huge", "interface", "min", "max", "pascal", "cdecl", "grp1", "grp2", "grp3", "stm1", "rad1",
+            "IN", "OUT", "OPTIONAL", "ERROR", "DELETE", "IGNORE", "STRICT", "CONST", "TRUE", "FALSE", "DIFFERENCE", "NO_ERROR", "NO_DATA", "DOMAIN", "OVERFLOW", "UNDERFLOW",
+        ];
+        // Only the code: no comments and no texts.
+        let mut code = String::new();
+        let mut rest = super::RUNTIME_C;
+        while let Some(c) = rest.chars().next() {
+            let end = match c {
+                '/' if rest.starts_with("/*") => rest.find("*/").map(|i| i + 2),
+                '/' if rest.starts_with("//") => rest.find('\n'),
+                '"' | '\'' => {
+                    let b = rest.as_bytes();
+                    let mut i = 1;
+                    while i < b.len() && b[i] != c as u8 {
+                        i += 1 + (b[i] == b'\\') as usize;
+                    }
+                    Some(i + 1)
+                }
+                _ => None,
+            };
+            if end.is_none() {
+                code.push(c);
+            }
+            rest = &rest[end.unwrap_or(c.len_utf8())..];
+        }
+        let words: Vec<&str> = code.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| taken.contains(w)).collect();
+        assert!(words.is_empty(), "names that Windows headers define as macros: {words:?}");
+        assert!(code.contains("fl_writef"));
+    }
 }

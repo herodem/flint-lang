@@ -397,6 +397,9 @@ pub enum TypeExpr {
     Array {
         elem: Box<Spanned<TypeExpr>>,
         len: Option<Spanned<String>>,
+        /// The length when it is more than a number or a name (`i32[MAX * 2]`); `len` is
+        /// then its text. The checker computes it and puts the number into `len`.
+        calc: Option<Box<Spanned<Expr>>>,
         mark: Mode,
     },
     /// A raw pointer, written in front and read left to right: `*mut i32` – a
@@ -519,7 +522,7 @@ impl std::fmt::Display for TypeExpr {
                 let mut dims = String::new();
                 let mut t = self;
                 let mut first_mark = None;
-                while let TypeExpr::Array { elem, len, mark } = t {
+                while let TypeExpr::Array { elem, len, mark, .. } = t {
                     first_mark.get_or_insert(*mark);
                     match len {
                         Some(n) => dims.push_str(&format!("[{}]", n.0)),
@@ -1248,6 +1251,7 @@ impl ImplBlock {
             return TypeExpr::Array {
                 elem: Box::new((TypeExpr::Named { name: elem.to_string(), mark: Mode::Read, legacy: None }, 0..0)),
                 len: (!len.is_empty()).then(|| (len.to_string(), 0..0)),
+                calc: None,
                 mark: Mode::Read,
             };
         }

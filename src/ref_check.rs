@@ -12,7 +12,7 @@
 use super::*;
 use crate::types::intern_ref;
 
-impl Checker {
+impl Checker<'_> {
     /// `&T` / `&mut T` as written.
     pub(super) fn resolve_ref(&mut self, te: &TypeExpr, elem: &Spanned<TypeExpr>, mutable: bool, mark: Mode, span: &Span) -> Option<Ty> {
         let t = self.resolve_type(elem, false, false)?;

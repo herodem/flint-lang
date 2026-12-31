@@ -1,8 +1,8 @@
 {
   "name": "flint-lang",
   "displayName": "Flint",
-  "description": "Flint language support: syntax highlighting, snippets, error checking with `flint check`, Go to Definition, hover and Find All References.",
-  "version": "0.40.0",
+  "description": "Flint language support: syntax highlighting, snippets, code completion, error checking with `flint check`, Go to Definition, hover, Find All References and formatting with `flint fmt`.",
+  "version": "0.42.0",
   "publisher": "flint-local",
   "license": "UNLICENSED",
   "private": true,
@@ -66,6 +66,11 @@
         }
       ]
     },
+    "configurationDefaults": {
+      "[flint]": {
+        "editor.defaultFormatter": "flint-local.flint-lang"
+      }
+    },
     "configuration": {
       "title": "Flint",
       "properties": {
@@ -103,6 +108,11 @@
           "type": "number",
           "default": 400,
           "description": "Pause in milliseconds after the last keystroke before checking."
+        },
+        "flint.completion.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Offer names while typing: fields and methods after `.`, the contents of modules and types after `::`, fields of a struct, cases of a `match`, variables (`flint complete`)."
         },
         "flint.hover.enabled": {
           "type": "boolean",

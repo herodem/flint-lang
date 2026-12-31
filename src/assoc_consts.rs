@@ -79,13 +79,21 @@ pub trait Rewrite {
     fn generics(&mut self, _g: &[GenericParam], _wheres: &[WhereClause], _inside: bool) {}
 }
 
-fn walk_ty(v: &mut dyn Rewrite, t: &mut Spanned<TypeExpr>) {
+pub fn walk_ty(v: &mut dyn Rewrite, t: &mut Spanned<TypeExpr>) {
     v.ty(t);
     match &mut t.0 {
         TypeExpr::Named { .. } => {}
         TypeExpr::Tuple { elems, .. } => elems.iter_mut().for_each(|e| walk_ty(v, e)),
         TypeExpr::Generic { args, .. } => args.iter_mut().for_each(|e| walk_ty(v, e)),
-        TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => walk_ty(v, elem),
+        TypeExpr::Array { elem, calc, .. } => {
+            walk_ty(v, elem);
+            if let Some(c) = calc {
+                v.counts(true);
+                walk_expr(v, c);
+                v.counts(false);
+            }
+        }
+        TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => walk_ty(v, elem),
         TypeExpr::Func { ret, params, .. } => {
             walk_ty(v, ret);
             params.iter_mut().for_each(|p| walk_ty(v, &mut p.1));
@@ -93,7 +101,7 @@ fn walk_ty(v: &mut dyn Rewrite, t: &mut Spanned<TypeExpr>) {
     }
 }
 
-fn walk_func(v: &mut dyn Rewrite, f: &mut Func) {
+pub fn walk_func(v: &mut dyn Rewrite, f: &mut Func) {
     v.generics(&f.generics, &f.wheres, true);
     walk_wheres(v, &mut f.wheres);
     walk_ty(v, &mut f.ret);
@@ -119,7 +127,7 @@ fn walk_place(v: &mut dyn Rewrite, p: &mut Place) {
     }
 }
 
-fn walk_block(v: &mut dyn Rewrite, b: &mut Block) {
+pub fn walk_block(v: &mut dyn Rewrite, b: &mut Block) {
     b.iter_mut().for_each(|s| walk_stmt(v, &mut s.0));
 }
 
@@ -193,7 +201,7 @@ fn walk_stmt(v: &mut dyn Rewrite, s: &mut Stmt) {
     }
 }
 
-fn walk_expr(v: &mut dyn Rewrite, e: &mut Spanned<Expr>) {
+pub fn walk_expr(v: &mut dyn Rewrite, e: &mut Spanned<Expr>) {
     v.expr(e);
     match &mut e.0 {
         Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) => {}
@@ -269,6 +277,41 @@ pub fn walk_program(v: &mut dyn Rewrite, p: &mut Program) {
     p.globals.iter_mut().filter_map(|g| g.value.as_mut()).for_each(|x| walk_expr(v, x));
 }
 
+/// Every expression and every type of the program.
+pub fn walk_all(v: &mut dyn Rewrite, p: &mut Program) {
+    fn generics(v: &mut dyn Rewrite, g: &mut [GenericParam]) {
+        g.iter_mut().filter_map(|g| g.default.as_mut()).for_each(|t| walk_ty(v, t));
+    }
+    walk_program(v, p);
+    p.aliases.iter_mut().for_each(|a| walk_ty(v, &mut a.target));
+    for s in &mut p.structs {
+        generics(v, &mut s.generics);
+        walk_wheres(v, &mut s.wheres);
+        s.fields.iter_mut().for_each(|f| walk_ty(v, &mut f.ty));
+    }
+    for e in &mut p.enums {
+        generics(v, &mut e.generics);
+        walk_wheres(v, &mut e.wheres);
+        for x in &mut e.variants {
+            match &mut x.data {
+                VariantData::None => {}
+                VariantData::Tuple(ts) => ts.iter_mut().for_each(|t| walk_ty(v, t)),
+                VariantData::Named(fs) => fs.iter_mut().for_each(|f| walk_ty(v, &mut f.ty)),
+            }
+        }
+    }
+    for t in &mut p.traits {
+        generics(v, &mut t.generics);
+        walk_wheres(v, &mut t.assoc_bounds);
+        t.consts.iter_mut().for_each(|c| walk_ty(v, &mut c.ty));
+    }
+    for i in &mut p.impls {
+        walk_wheres(v, &mut i.wheres);
+        i.trait_args.iter_mut().chain(&mut i.target_args).chain(&mut i.target_tuple).chain(i.assoc.iter_mut().map(|a| &mut a.1)).chain(i.consts.iter_mut().map(|c| &mut c.ty)).for_each(|t| walk_ty(v, t));
+    }
+    p.globals.iter_mut().filter_map(|g| g.ty.as_mut()).for_each(|t| walk_ty(v, t));
+}
+
 /// Whether the program has `(Type as Trait)::name` somewhere.
 struct AnyOfTrait(bool);
 
@@ -305,7 +348,7 @@ impl Rewrite for Names {
     fn ty(&mut self, t: &mut Spanned<TypeExpr>) {
         match &t.0 {
             TypeExpr::Named { name, .. } | TypeExpr::Generic { name, .. } => self.add(name),
-            TypeExpr::Array { len: Some(l), .. } => self.add(&l.0),
+            TypeExpr::Array { len: Some(l), calc: None, .. } => self.add(&l.0),
             _ => {}
         }
     }
@@ -372,7 +415,7 @@ impl Rewrite for Fill<'_> {
     }
 
     fn ty(&mut self, t: &mut Spanned<TypeExpr>) {
-        if let TypeExpr::Array { len: Some((n, _)), .. } = &mut t.0 {
+        if let TypeExpr::Array { len: Some((n, _)), calc: None, .. } = &mut t.0 {
             self.name(n, &mut Vec::new());
         }
         if let TypeExpr::Named { name, mark, .. } = &mut t.0 {
@@ -866,7 +909,7 @@ impl Rewrite for Resolve<'_> {
 
     fn ty(&mut self, t: &mut Spanned<TypeExpr>) {
         match &mut t.0 {
-            TypeExpr::Array { len: Some((n, span)), .. } => {
+            TypeExpr::Array { len: Some((n, span)), calc: None, .. } => {
                 let span = span.clone();
                 self.length(n, &span);
             }
