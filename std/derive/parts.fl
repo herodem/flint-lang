@@ -1,0 +1,11 @@
+#![noStd]
+// std::derive::parts – what the code made by `#[derive(Default)]` and
+// `#[derive(Clone)]` calls for every field. A generator sees only the text of a
+// type and cannot tell whether it is copied (no `own`) or given away (`own`).
+// `try` works for both, so each part comes as a `Result` that is always `Ok`.
+
+/// `T::default()` for a field.
+pub own Result<T, Infallible> fn newDefault<T>() where T : Default { return Ok(own T::default()); }
+
+/// `value.copy()` for a field.
+pub own Result<T, Infallible> fn newCopy<T>(T value) where T : Clone { return Ok(own value.copy()); }

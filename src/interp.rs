@@ -269,6 +269,11 @@ struct Interpreter<'a> {
     depth: usize,
     /// The `Err` passed on by `try`, on its way out of the current function.
     propagating: Option<Value>,
+    /// Set while an arm of a `match` inside an expression leaves by `return`, `break`
+    /// or `continue`: the expression unwinds to its statement.
+    jump: Option<Flow>,
+    /// What the arm of a `match` with a value gave.
+    arm_value: Option<Value>,
     /// A panic came while cleaning up after another one.
     ended: bool,
     /// The program cleans up after a panic.
@@ -301,17 +306,26 @@ struct Interpreter<'a> {
     global_args: Option<&'a HashMap<(usize, usize), Vec<(String, ConstArg)>>>,
     program: &'a Program,
     /// The sizes of types (`mem::sizeOf<T>()`), when the program asks for one.
+    /// Answers of `if const (T : Trait)`: the type's name and where the question is.
+    has_traits: RefCell<HashMap<(String, usize), bool>>,
+    /// The type parameter of a pack and the value `foreach` is at.
+    pack_item: Option<(String, Value)>,
+    /// While `const { }` blocks run: the types of the type parameters.
+    known: Vec<Known>,
+    /// The last question of a `const { }` block, when the answer was no.
+    lacks: Option<(KnownHere, String)>,
     sizes: std::cell::OnceCell<crate::native::TypeSizes>,
 }
 
 /// Elements `start .. start + len` of the array at `path` in a slot.
 type Window = (Slot, Vec<usize>, usize, usize);
 
-/// Runs `main` and returns the process exit code (`void fn main()` gives 0).
+/// Runs `main` (or `entry`) and returns the process exit code (`void fn main()` gives 0).
 pub fn run(program: &Program, info: &Info, options: HeapOptions, report: &dyn Fn(&Diag)) -> Result<i32, Diag> {
     let mut it = interpreter(program, info, options, false)?;
     it.report = Some(report);
-    let main = *it.funcs.get(crate::checker::MAIN_EXIT).or(it.funcs.get("main")).expect("checker guarantees `main`");
+    let main = it.funcs.get(crate::checker::MAIN_EXIT).or(it.funcs.get("main"));
+    let main = *main.expect("checker guarantees `main`");
     let result = it.call_func(main, None, Vec::new(), &main.name.1);
     rt::stop_terminal();
     let code = match result? {
@@ -324,6 +338,46 @@ pub fn run(program: &Program, info: &Info, options: HeapOptions, report: &dyn Fn
     }
     it.heap.report(&kept);
     Ok(code)
+}
+
+/// What `print` and `eprint` write while a test runs (`None`: the ordinary output).
+pub static CAPTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// Writes a text of the program to the standard output or error, or into the capture.
+fn write_out(text: &str, to_err: bool) {
+    if let Ok(mut c) = CAPTURE.lock() {
+        if let Some(c) = c.as_mut() {
+            c.extend_from_slice(text.as_bytes());
+            return;
+        }
+    }
+    if to_err { eprint!("{text}") } else { print!("{text}") }
+}
+
+/// `flint test --interp`: runs the functions one after another in one program, so they
+/// share its `static`s (as in the native program). `done` gets the exit code or the panic.
+/// An error is one that ends the program.
+pub fn run_tests(program: &Program, info: &Info, options: HeapOptions, tests: &[String], report: &dyn Fn(&Diag), start: &mut dyn FnMut(usize), done: &mut dyn FnMut(usize, Result<i32, Diag>)) -> Result<(), Diag> {
+    let mut it = interpreter(program, info, options, false)?;
+    it.report = Some(report);
+    for (k, name) in tests.iter().enumerate() {
+        let f = it.funcs[name.as_str()];
+        start(k);
+        let state = it.state();
+        let result = it.call_func(f, None, Vec::new(), &f.name.1);
+        rt::stop_terminal();
+        done(k, match result {
+            Ok(Value::Int(code, _)) => Ok(code as i32),
+            Ok(_) => Ok(0),
+            Err(e) if it.ended => return Err(e),
+            Err(e) => {
+                it.go_on(state);
+                report(&e);
+                Err(e)
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Generators of `#[derive(...)]` are running: what they print goes to the standard
@@ -448,6 +502,8 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         trait_params,
         depth: 0,
         propagating: None,
+        jump: None,
+        arm_value: None,
         ended: false,
         panicking: false,
         report: None,
@@ -475,6 +531,10 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         failed: info.no_values.clone(),
         global_args: None,
         program,
+        has_traits: RefCell::default(),
+        pack_item: None,
+        known: Vec::new(),
+        lacks: None,
         sizes: std::cell::OnceCell::new(),
     };
     // The globals get their values (known when compiling) before `main`, each
@@ -516,9 +576,41 @@ fn pack_type_name(t: &TypeExpr) -> String {
     }
 }
 
+/// How the message of a question `if const (T : Trait)` that has no answer begins.
+const NO_TYPE: &str = "the interpreter does not know the type";
+
+/// The types of a function's type parameters while its `const { }` blocks run.
+type Known = HashMap<String, KnownHere>;
+
+#[derive(Debug, Clone)]
+struct KnownHere {
+    name: String,
+    /// A type parameter of the function around, not a type.
+    param: bool,
+    /// Those that some `if const` asks for.
+    traits: Vec<String>,
+    /// The value in the program it is the type of.
+    at: Option<Span>,
+}
+
+impl KnownHere {
+    fn has(&self, w: &WhereClause) -> bool {
+        self.lacks(w).is_none()
+    }
+
+    fn lacks(&self, w: &WhereClause) -> Option<String> {
+        w.traits.iter().find(|t| !self.traits.contains(&t.0)).map(|t| t.0.clone())
+    }
+}
+
 /// Whether the block has a `const { }` block (also inside other statements).
 fn has_const_block(block: &Block) -> bool {
-    block.iter().any(|(s, _)| match s {
+    let in_arms = |s| {
+        let mut found = false;
+        crate::prove::arm_bodies(s, &mut |b| found |= has_const_block(b));
+        found
+    };
+    block.iter().any(|(s, _)| in_arms(s) || match s {
         Stmt::ConstBlock(_) => true,
         Stmt::If { then_block, else_block, .. } => has_const_block(then_block) || else_block.as_ref().is_some_and(has_const_block),
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Foreach { body, .. } | Stmt::Unsafe(body) | Stmt::Block(body) => has_const_block(body),
@@ -528,24 +620,31 @@ fn has_const_block(block: &Block) -> bool {
     })
 }
 
-/// The `const { }` blocks of a block, in order.
-fn const_blocks<'b>(block: &'b Block, out: &mut Vec<&'b Block>) {
+/// The `const { }` blocks of a block, in order. `asks` answers `if const (T : Trait)`: the
+/// blocks of the other branch do not run (none do when there is no answer).
+fn const_blocks<'b>(block: &'b Block, asks: &dyn Fn(&WhereClause) -> Option<bool>, out: &mut Vec<&'b Block>) {
     for (s, _) in block {
+        crate::prove::arm_bodies(s, &mut |b| const_blocks(b, asks, out));
         match s {
             Stmt::ConstBlock(b) => out.push(b),
+            Stmt::If { cond: (Expr::HasTrait(w), _), then_block, else_block } => match (asks(w), else_block) {
+                (Some(true), _) => const_blocks(then_block, asks, out),
+                (Some(false), Some(b)) => const_blocks(b, asks, out),
+                _ => {}
+            },
             Stmt::If { then_block, else_block, .. } => {
-                const_blocks(then_block, out);
+                const_blocks(then_block, asks, out);
                 if let Some(b) = else_block {
-                    const_blocks(b, out);
+                    const_blocks(b, asks, out);
                 }
             }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Foreach { body, .. } | Stmt::Unsafe(body) | Stmt::Block(body) => const_blocks(body, out),
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Foreach { body, .. } | Stmt::Unsafe(body) | Stmt::Block(body) => const_blocks(body, asks, out),
             Stmt::For { init, step, body, .. } => {
-                const_blocks(init, out);
-                const_blocks(step, out);
-                const_blocks(body, out);
+                const_blocks(init, asks, out);
+                const_blocks(step, asks, out);
+                const_blocks(body, asks, out);
             }
-            Stmt::Match { arms, .. } => arms.iter().for_each(|a| const_blocks(&a.body, out)),
+            Stmt::Match { arms, .. } => arms.iter().for_each(|a| const_blocks(&a.body, asks, out)),
             _ => {}
         }
     }
@@ -554,6 +653,7 @@ fn const_blocks<'b>(block: &'b Block, out: &mut Vec<&'b Block>) {
 /// The `const` declarations of a function body (`const string F = "{0}";`), in order.
 fn local_consts<'b>(block: &'b Block, out: &mut Vec<(&'b str, &'b Spanned<Expr>)>) {
     for (s, _) in block {
+        crate::prove::arm_bodies(s, &mut |b| local_consts(b, out));
         match s {
             Stmt::Const { name, value, .. } => out.push((&name.0, value)),
             Stmt::If { then_block, else_block, .. } => {
@@ -594,16 +694,19 @@ pub fn const_checks(program: &Program, info: &Info) -> Vec<Diag> {
         needs.extend(more);
     }
     let mut seen = HashSet::new();
-    // Functions without `const` parameters and packs: their blocks run once.
+    // First those with `const` parameters and packs, for their calls that do not depend on
+    // them (a mistake there is one of the function, not of who calls it).
     let mut keys: Vec<String> = needs.iter().cloned().collect();
-    keys.sort();
+    keys.sort_by_key(|k| (!takes_consts(it.funcs[k.as_str()]), k.clone()));
     for k in &keys {
-        let f = it.funcs[k.as_str()];
-        if !f.params.iter().any(|p| p.const_span.is_some() || p.pack) {
-            it.visit_consts(k, Vec::new(), 0, None, &mut seen, &mut errs, 0);
-        }
+        it.visit_consts(k, Vec::new(), HashMap::new(), 0, None, &mut seen, &mut errs, 0);
     }
     errs
+}
+
+/// Whether the function has `const` parameters or a pack.
+fn takes_consts(f: &Func) -> bool {
+    f.params.iter().any(|p| p.const_span.is_some() || p.pack)
 }
 
 /// A value of a global that native code can keep as data.
@@ -729,17 +832,19 @@ impl Interpreter<'_> {
     /// functions it calls with them. Errors are reported at `top` (the call
     /// in the program) when there is one.
     #[allow(clippy::too_many_arguments)]
-    fn visit_consts(&mut self, key: &str, bindings: Vec<(String, Value)>, n: usize, top: Option<&Span>, seen: &mut HashSet<String>, errs: &mut Vec<Diag>, depth: usize) {
-        if depth > 64 || !seen.insert(format!("{key}|{n}|{bindings:?}")) {
+    fn visit_consts(&mut self, key: &str, bindings: Vec<(String, Value)>, types: Known, n: usize, top: Option<(&Span, &str)>, seen: &mut HashSet<String>, errs: &mut Vec<Diag>, depth: usize) {
+        if depth > 64 || !seen.insert(format!("{key}|{n}|{bindings:?}|{:?}", types.iter().collect::<std::collections::BTreeMap<_, _>>())) {
             return;
         }
         let Some(&f) = self.funcs.get(key) else { return };
-        let pack = f.params.last().filter(|p| p.pack).map(|p| p.name.0.clone());
+        // Not from a call: the values of its `const` parameters and pack are not known.
+        let open = top.is_none() && takes_consts(f);
+        let pack = f.params.last().filter(|p| p.pack && !open).map(|p| p.name.0.clone());
         // The function's own `const` declarations can be used in its calls and blocks.
         let mut bindings = bindings;
         let mut consts = Vec::new();
         local_consts(&f.body, &mut consts);
-        for (name, value) in consts {
+        for (name, value) in consts.into_iter().filter(|_| !open) {
             let mut frame = Scope::default();
             for (n, v) in &bindings {
                 frame.insert(n.clone(), slot(v.clone()));
@@ -763,21 +868,44 @@ impl Interpreter<'_> {
             frame
         };
         let mut blocks = Vec::new();
-        const_blocks(&f.body, &mut blocks);
+        if !open {
+            const_blocks(&f.body, &|w| types.get(&w.param.0).map(|t| t.has(w)), &mut blocks);
+        }
+        let pack_type = f.params.last().filter(|p| p.pack).map(|p| pack_type_name(&p.ty.0));
         for b in blocks {
             self.scopes = vec![frame()];
             self.packs.push(pack.clone());
+            self.pack_type.push(pack_type.clone());
             self.genv.push(HashMap::new());
+            self.known.push(types.clone());
+            self.lacks = None;
             let r = self.exec_block(b);
+            self.known.pop();
             self.genv.pop();
+            self.pack_type.pop();
             self.packs.pop();
             self.scopes.clear();
             if let Err(d) = r {
-                let short = if key.starts_with("std::") { key.rsplit("::").next().unwrap_or(key) } else { key };
-                let mut e = Diag::new(top.cloned().unwrap_or(d.span.clone()), format!("a check of `{short}` that runs when compiling fails: {}", d.msg.trim_start_matches("panic: ")));
+                // (which types there are is known only through the calls of `key`)
+                if top.is_none() && d.msg.starts_with(NO_TYPE) {
+                    continue;
+                }
+                let name = top.map_or(key, |t| t.1);
+                let short = if name.starts_with("std::") { name.rsplit("::").next().unwrap_or(name) } else { name };
+                let mut e = Diag::new(top.map_or(d.span.clone(), |t| t.0.clone()), format!("a check of `{short}` that runs when compiling fails: {}", d.msg.trim_start_matches("panic: ")));
                 if top.is_some() {
                     e.label("in this call");
                     e.note(d.span.clone(), "the check fails here");
+                }
+                if let Some((t, tr)) = self.lacks.take() {
+                    // The last question before the panic was answered with no.
+                    if let Some(at) = &t.at {
+                        e.span = at.clone();
+                        e.label("this value");
+                    }
+                    let short = tr.strip_prefix("std::core::").unwrap_or(&tr);
+                    let add = if t.param { format!("where {} : {}", t.name, short.rsplit("::").next().unwrap_or(short)) } else { format!("impl {} for {} {{ ... }}", short.rsplit("::").next().unwrap_or(short), t.name) };
+                    e.help(format!("`{}` does not have the trait `{short}`: add `{add}`", t.name));
                 }
                 errs.push(e);
                 return;
@@ -829,8 +957,38 @@ impl Interpreter<'_> {
                 continue;
             }
             let m = if spread { n } else { c.args.len().saturating_sub(fixed) };
-            let at = top.cloned().unwrap_or(c.span.clone());
-            self.visit_consts(&c.callee, vals, m, Some(&at), seen, errs, depth + 1);
+            let (at, name) = top.map_or((c.span.clone(), c.callee.clone()), |t| {
+                // (of the library the function that the program calls, not a helper inside it)
+                let lib = self.program.vis.module_at(f.name.1.start).is_some_and(|(m, _)| m.starts_with("std::"));
+                (t.0.clone(), if lib { t.1.to_string() } else { c.callee.clone() })
+            });
+            // The types: of the pack's values, and of the other type parameters.
+            let here = |k: &crate::checker::KnownType, at: Option<&Span>| match types.get(&k.name) {
+                Some(t) => {
+                    // (also those from an `if const` around the call: when this type has not
+                    // got them, the call is never made)
+                    let mut t = t.clone();
+                    t.traits.extend(k.traits.iter().filter(|x| !t.traits.contains(x)).cloned().collect::<Vec<_>>());
+                    t
+                }
+                None => KnownHere { name: k.name.clone(), traits: k.traits.clone(), param: k.param, at: at.cloned() },
+            };
+            let mut given: Known = HashMap::new();
+            for (name, k) in self.info.call_traits.get(&(c.span.start, c.span.end)).into_iter().flatten() {
+                given.insert(name.clone(), here(k, None));
+            }
+            if let Some(inner) = g.params.last().filter(|p| p.pack).map(|p| pack_type_name(&p.ty.0)) {
+                for k in 0..m {
+                    let t = if spread {
+                        pack_type.as_ref().and_then(|o| types.get(&format!("{o}#{k}")).cloned())
+                    } else {
+                        let a = &c.args[fixed + k].1;
+                        self.info.arg_traits.get(&(a.start, a.end)).map(|t| here(t, Some(a)))
+                    };
+                    given.extend(t.map(|t| (format!("{inner}#{k}"), t)));
+                }
+            }
+            self.visit_consts(&c.callee, vals, given, m, Some((&at, &name)), seen, errs, depth + 1);
         }
     }
 }
@@ -842,6 +1000,7 @@ fn collect_lambdas_block<'a>(block: &'a Block, out: &mut HashMap<(usize, usize),
             | Stmt::Const { value, .. }
             | Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
+            | Stmt::Value(value)
             | Stmt::Expr(value) => collect_lambdas_expr(value, out),
             Stmt::Match { value, arms } => {
                 collect_lambdas_expr(value, out);
@@ -898,7 +1057,7 @@ fn collect_lambdas_block<'a>(block: &'a Block, out: &mut HashMap<(usize, usize),
                 collect_lambdas_expr(value, out);
             }
             Stmt::Unsafe(body) | Stmt::Block(body) | Stmt::ConstBlock(body) => collect_lambdas_block(body, out),
-            Stmt::Break | Stmt::Continue | Stmt::Uninit { .. } => {}
+            Stmt::Func(_) | Stmt::Break | Stmt::Continue | Stmt::Uninit { .. } => {}
         }
     }
 }
@@ -919,6 +1078,12 @@ fn collect_lambdas_expr<'a>(e: &'a Spanned<Expr>, out: &mut HashMap<(usize, usiz
         | Expr::PtrCast { inner, .. }
         | Expr::DerefIncDec { target: inner, .. } => {
             collect_lambdas_expr(inner, out)
+        }
+        Expr::Match { value, arms } => {
+            collect_lambdas_expr(value, out);
+            for arm in arms {
+                collect_lambdas_block(&arm.body, out);
+            }
         }
         Expr::Tuple(items) | Expr::Array(items) => {
             for i in items {
@@ -1401,7 +1566,11 @@ impl<'a> Interpreter<'a> {
         let mut result = Ok(Flow::Normal);
         for (stmt, _) in block {
             let mark = self.temps.len();
-            let r = self.exec_stmt(stmt);
+            let r = match self.exec_stmt(stmt) {
+                // An arm of a `match` inside an expression left it.
+                Err(e) => self.jump.take().ok_or(e),
+                r => r,
+            };
             let r = self.clean(r, |i| i.drop_temps(mark));
             match r {
                 Ok(Flow::Normal) => {}
@@ -1427,7 +1596,7 @@ impl<'a> Interpreter<'a> {
         if self.ended {
             return result;
         }
-        let passing_on = result.is_err() && self.propagating.is_some();
+        let passing_on = result.is_err() && (self.propagating.is_some() || self.jump.is_some());
         let before = self.panicking;
         self.panicking |= result.is_err() && !passing_on;
         let cleaned = f(self);
@@ -1436,6 +1605,7 @@ impl<'a> Interpreter<'a> {
             (Ok(()), result) => result,
             (Err(e), result) if result.is_ok() || passing_on => {
                 self.propagating = None;
+                self.jump = None;
                 Err(e)
             }
             (Err(mut second), _) => {
@@ -1543,6 +1713,11 @@ impl<'a> Interpreter<'a> {
                 for (k, v) in items.into_iter().enumerate() {
                     // `Args` stands for the type of this value.
                     if let Some(t) = &tname {
+                        if let Some(types) = self.known.last_mut() {
+                            if let Some(this) = types.get(&format!("{t}#{k}")).cloned() {
+                                types.insert(t.clone(), this);
+                            }
+                        }
                         if let Some(id) = self.genv.last().and_then(|e| e.get(&format!("{t}#{k}"))).copied() {
                             self.genv.last_mut().unwrap().insert(t.clone(), id);
                         }
@@ -1550,7 +1725,10 @@ impl<'a> Interpreter<'a> {
                             self.genv.last_mut().unwrap().insert(size_param(t), id);
                         }
                     }
-                    if let Some(f) = self.run_round(&var.0, v, body)? {
+                    let before = std::mem::replace(&mut self.pack_item, tname.clone().map(|t| (t, v.clone())));
+                    let r = self.run_round(&var.0, v, body);
+                    self.pack_item = before;
+                    if let Some(f) = r? {
                         return Ok(f);
                     }
                 }
@@ -1583,6 +1761,108 @@ impl<'a> Interpreter<'a> {
         Ok(Flow::Normal)
     }
 
+    /// Runs the arm of a `match` that fits the value.
+    fn run_match(&mut self, value: &Spanned<Expr>, arms: &[MatchArm]) -> RResult<Flow> {
+        // Where the value is: a borrow leads to it, a new value gets its own slot.
+        let (s, path, temp) = match self.eval(value)? {
+            Value::Ref(s, path) => (s, path, false),
+            v => (slot(v), Vec::new(), true),
+        };
+        let v = at(&s.borrow(), &path).clone();
+        let mut scope = Scope::default();
+        let arm = match v {
+            Value::Result(ok, payload) => {
+                let case = if ok { "Ok" } else { "Err" };
+                let (arm, pat) = arms.iter().find_map(|a| Some((a, a.pattern_for(case)?))).expect("checker guarantees both cases");
+                if let PatBinds::Tuple(names) = &pat.bindings {
+                    if names[0].0 != "_" {
+                        scope.insert(names[0].0.clone(), slot(*payload));
+                        // The name owns the value now.
+                        *s.borrow_mut() = Value::Result(ok, Box::new(Value::Void));
+                    }
+                }
+                arm
+            }
+            Value::Enum(e, i, data) => {
+                let variant = &e.variants[i];
+                let (arm, pat) = arms.iter().find_map(|a| Some((a, a.pattern_for(&variant.name)?))).expect("checker guarantees every variant is handled");
+                let names: Vec<(&Spanned<String>, usize)> = match &pat.bindings {
+                    PatBinds::None => Vec::new(),
+                    PatBinds::Tuple(names) => names.iter().enumerate().map(|(i, n)| (n, i)).collect(),
+                    PatBinds::Named(names) => names
+                        .iter()
+                        .filter(|n| n.0 != "_")
+                        .map(|n| {
+                            let fields = variant.fields.as_ref().expect("checker guarantees named fields");
+                            (n, fields.iter().position(|f| *f == n.0).expect("checker guarantees the field"))
+                        })
+                        .collect(),
+                };
+                for (name, index) in names {
+                    if name.0 == "_" {
+                        continue;
+                    }
+                    // A borrowed value is lent to the names; otherwise they get the data.
+                    let bound = if self.is_borrow_site(&name.1) {
+                        let mut p = path.clone();
+                        p.push(index);
+                        Value::Ref(s.clone(), p)
+                    } else {
+                        if temp {
+                            // The name owns this part of the temporary value now.
+                            let mut p = path.clone();
+                            p.push(index);
+                            *at_mut(&mut s.borrow_mut(), &p) = Value::Void;
+                        }
+                        data[index].clone()
+                    };
+                    let key = (name.1.start, name.1.end);
+                    let bound = if self.info.amp_uses.contains(&key) {
+                        self.as_ptr(bound, &name.0)
+                    } else if self.info.kept_borrows.contains(&key) {
+                        self.as_ref(bound, &name.1)?
+                    } else {
+                        bound
+                    };
+                    scope.insert(name.0.clone(), slot(bound));
+                }
+                arm
+            }
+            _ => unreachable!("checker guarantees a Result or an enum"),
+        };
+        self.scopes.push(scope);
+        let flow = self.exec_block(&arm.body);
+        let flow = self.end_scope(flow);
+        if temp {
+            // What is left of a temporary value is cleaned up after the match.
+            let rest = std::mem::replace(&mut *s.borrow_mut(), Value::Void);
+            return self.clean(flow, |i| i.drop_value(rest, &value.1));
+        }
+        flow
+    }
+
+    /// `match` with a value: the arm that fits gives it, or leaves by `return`, `break`
+    /// or `continue`.
+    fn eval_match(&mut self, value: &Spanned<Expr>, arms: &[MatchArm], span: &Span) -> RResult<Value> {
+        let flow = self.run_match(value, arms);
+        let given = self.arm_value.take();
+        match flow {
+            Ok(Flow::Normal) => Ok(given.expect("checker guarantees a value")),
+            Ok(jump) => {
+                // Unwinds to the statement, which goes on with the jump (see `exec_block`).
+                self.jump = Some(jump);
+                Err(runtime_error(span, "an arm of `match` leaves"))
+            }
+            Err(e) => {
+                // (a clean-up at the end of the arm panicked)
+                match given {
+                    Some(v) => self.give_up(vec![v], e),
+                    None => Err(e),
+                }
+            }
+        }
+    }
+
     fn exec_stmt(&mut self, stmt: &Stmt) -> RResult<Flow> {
         match stmt {
             Stmt::Asm { template, .. } => {
@@ -1613,90 +1893,7 @@ impl<'a> Interpreter<'a> {
                     self.drop_value(v, &value.1)?;
                 }
             }
-            Stmt::Match { value, arms } => {
-                // Where the value is: a borrow leads to it, a new value gets its own slot.
-                let (s, path, temp) = match self.eval(value)? {
-                    Value::Ref(s, path) => (s, path, false),
-                    v => (slot(v), Vec::new(), true),
-                };
-                let v = at(&s.borrow(), &path).clone();
-                let mut scope = Scope::default();
-                let arm = match v {
-                    Value::Result(ok, payload) => {
-                        let case = if ok { "Ok" } else { "Err" };
-                        let arm = arms
-                            .iter()
-                            .find(|a| a.pattern.0 == case || a.pattern.0 == "_")
-                            .expect("checker guarantees both cases");
-                        if let PatBinds::Tuple(names) = &arm.bindings {
-                            if names[0].0 != "_" {
-                                scope.insert(names[0].0.clone(), slot(*payload));
-                                // The name owns the value now.
-                                *s.borrow_mut() = Value::Result(ok, Box::new(Value::Void));
-                            }
-                        }
-                        arm
-                    }
-                    Value::Enum(e, i, data) => {
-                        let variant = &e.variants[i];
-                        let arm = arms
-                            .iter()
-                            .find(|a| a.pattern.0 == variant.name || a.pattern.0 == "_")
-                            .expect("checker guarantees every variant is handled");
-                        let names: Vec<(&Spanned<String>, usize)> = match &arm.bindings {
-                            PatBinds::None => Vec::new(),
-                            PatBinds::Tuple(names) => names.iter().enumerate().map(|(i, n)| (n, i)).collect(),
-                            PatBinds::Named(names) => names
-                                .iter()
-                                .filter(|n| n.0 != "_")
-                                .map(|n| {
-                                    let fields = variant.fields.as_ref().expect("checker guarantees named fields");
-                                    (n, fields.iter().position(|f| *f == n.0).expect("checker guarantees the field"))
-                                })
-                                .collect(),
-                        };
-                        for (name, index) in names {
-                            if name.0 == "_" {
-                                continue;
-                            }
-                            // A borrowed value is lent to the names; otherwise they get the data.
-                            let bound = if self.is_borrow_site(&name.1) {
-                                let mut p = path.clone();
-                                p.push(index);
-                                Value::Ref(s.clone(), p)
-                            } else {
-                                if temp {
-                                    // The name owns this part of the temporary value now.
-                                    let mut p = path.clone();
-                                    p.push(index);
-                                    *at_mut(&mut s.borrow_mut(), &p) = Value::Void;
-                                }
-                                data[index].clone()
-                            };
-                            let key = (name.1.start, name.1.end);
-                            let bound = if self.info.amp_uses.contains(&key) {
-                                self.as_ptr(bound, &name.0)
-                            } else if self.info.kept_borrows.contains(&key) {
-                                self.as_ref(bound, &name.1)?
-                            } else {
-                                bound
-                            };
-                            scope.insert(name.0.clone(), slot(bound));
-                        }
-                        arm
-                    }
-                    _ => unreachable!("checker guarantees a Result or an enum"),
-                };
-                self.scopes.push(scope);
-                let flow = self.exec_block(&arm.body);
-                let flow = self.end_scope(flow);
-                if temp {
-                    // What is left of a temporary value is cleaned up after the match.
-                    let rest = std::mem::replace(&mut *s.borrow_mut(), Value::Void);
-                    return self.clean(flow, |i| i.drop_value(rest, &value.1));
-                }
-                return flow;
-            }
+            Stmt::Match { value, arms } => return self.run_match(value, arms),
             Stmt::Assign { target, value } if self.globals.contains_key(&target.root.0) && target.is_plain_var() && self.find_local(&target.root.0).is_none() => {
                 // A `mut` global always owns its value.
                 let v = deref(self.eval(value)?);
@@ -1792,6 +1989,10 @@ impl<'a> Interpreter<'a> {
                     self.drop_value(v, &e.1)?;
                 }
             }
+            Stmt::Value(e) => {
+                let v = self.eval(e)?;
+                self.arm_value = Some(v);
+            }
             Stmt::DerefAssign { target, value } => {
                 let v = deref(self.eval(value)?);
                 let (s, path) = self.expr_ref(target)?;
@@ -1800,7 +2001,7 @@ impl<'a> Interpreter<'a> {
             }
             Stmt::Unsafe(body) | Stmt::Block(body) => return self.exec_block(body),
             // Ran when the program was compiled.
-            Stmt::ConstBlock(_) => {}
+            Stmt::ConstBlock(_) | Stmt::Func(_) => {}
         }
         Ok(Flow::Normal)
     }
@@ -2441,6 +2642,26 @@ impl<'a> Interpreter<'a> {
         })
     }
 
+    /// Whether the type of the value has the trait, as far as the value tells.
+    fn value_has_trait(&self, v: &Value, tr: &str) -> bool {
+        let v = &deref(v.clone());
+        let by_impl = |n: &str| self.program.impls.iter().any(|i| i.target.0 == n && i.trait_name.as_ref().is_some_and(|t| t.0 == tr));
+        let parts = |items: &[Value]| items.iter().all(|x| self.value_has_trait(x, tr));
+        let structural = matches!(tr, "std::core::Printable" | "std::core::Equatable");
+        match v {
+            Value::Struct(n, _) => by_impl(n),
+            Value::Enum(e, _, items) => by_impl(&e.name) || structural && parts(items),
+            Value::Result(_, x) => parts(std::slice::from_ref(x)),
+            Value::Tuple(items) | Value::Array(items) => parts(items),
+            Value::Slice(..) => slice_elems(v).is_none_or(|items| parts(&items)),
+            Value::Void => false,
+            v => {
+                let Some(n) = self.value_type(v) else { return tr == "std::core::Printable" };
+                self.sizes.get_or_init(|| crate::native::TypeSizes::new(self.program, self.info)).has_trait(&n, tr)
+            }
+        }
+    }
+
     fn impl_of_builtin_type(&self, v: &Value, method: &Spanned<String>) -> Option<Rc<str>> {
         // (`T : Equatable` with a built-in type: its own `==`)
         if self.plain_method(&method.0, &method.1) == Some(true) && !matches!(v, Value::Struct(..)) {
@@ -2619,6 +2840,30 @@ impl<'a> Interpreter<'a> {
         let (expr, span) = e;
         match expr {
             Expr::Spread(_) => unreachable!("a pack is given on only in a call"),
+            Expr::HasTrait(w) => {
+                let name = &w.param.0;
+                let unknown = || runtime_error(span, format!("{NO_TYPE} `{name}` here; the native compiler does (`flint run`)"));
+                if let Some(types) = self.known.last() {
+                    let t = types.get(name).ok_or_else(unknown)?;
+                    let lacks = t.lacks(w);
+                    let answer = lacks.is_none();
+                    self.lacks = lacks.map(|tr| (t.clone(), tr));
+                    return Ok(Value::Bool(answer));
+                }
+                let Some(id) = self.genv.last().and_then(|e| known_param(e, name)) else {
+                    // The value says it, but for the type arguments of its struct.
+                    let v = self.pack_item.as_ref().filter(|(t, _)| t == name).ok_or_else(unknown)?.1.clone();
+                    return Ok(Value::Bool(w.traits.iter().all(|tr| self.value_has_trait(&v, &tr.0))));
+                };
+                let t = self.rt_name(id);
+                if let Some(b) = self.has_traits.borrow().get(&(t.clone(), span.start)) {
+                    return Ok(Value::Bool(*b));
+                }
+                let types = self.sizes.get_or_init(|| crate::native::TypeSizes::new(self.program, self.info));
+                let b = w.traits.iter().all(|tr| types.has_trait(&t, &tr.0));
+                self.has_traits.borrow_mut().insert((t, span.start), b);
+                Ok(Value::Bool(b))
+            }
             Expr::Int(text) => {
                 let t = self.lit_type(span);
                 let v = parse_int_literal(text).expect("checked literal");
@@ -2846,10 +3091,9 @@ impl<'a> Interpreter<'a> {
                         let eq = self.eq_values(&a, &b, span)?;
                         Ok(Value::Bool(eq == (*op == BinOp::Eq)))
                     }
-                    BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge if matches!(a, Value::Struct(..)) || self.own_method(&a, "compare") => {
-                        let c = self.call_trait_method(a, "compare", vec![b], span)?;
-                        let Value::Int(c, _) = c else { unreachable!("compare returns i32") };
-                        Ok(Value::Bool(compare(*op, c.cmp(&0))))
+                    BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge if matches!(a, Value::Struct(..) | Value::Tuple(_) | Value::Array(_) | Value::Slice(..)) || self.own_method(&a, "compare") => {
+                        let c = self.order_values(&a, &b, span)?;
+                        Ok(Value::Bool(compare(*op, c)))
                     }
                     BinOp::Add | BinOp::Sub if matches!((&a, &b), (Value::Ptr(_), Value::Int(..) | Value::UInt(..))) => {
                         let Value::Ptr(p) = a else { unreachable!() };
@@ -2867,6 +3111,7 @@ impl<'a> Interpreter<'a> {
                     self.eval(b)
                 }
             }
+            Expr::Match { value, arms } => self.eval_match(value, arms, span),
             Expr::Lambda(_) if self.info.closures.contains_key(&(span.start, span.end)) => self.closure_value(span),
             Expr::Lambda(_) => Ok(Value::Func(FnRef::Lambda(span.start, span.end))),
             Expr::Path { ty, name, .. } => Ok(Value::Func(FnRef::Named(format!("{}::{}", ty.0, name.0)))),
@@ -3259,17 +3504,13 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Bool(false))
     }
 
-    /// `std::panic::tryCall(f, data, message)`: calls `f(data)`; whether it panicked.
-    fn try_call(&mut self, args: Vec<Value>, span: &Span) -> RResult<Value> {
-        let mut args = args.into_iter();
-        let mut arg = || args.next().expect("checker guarantees the arguments");
-        let (Value::Func(target), data, message) = (deref(arg()), arg(), arg()) else { unreachable!("checker guarantees a function") };
-        let f = self.func_of(&target);
-        let (scopes, depth, envs, packs) = (self.scopes.len(), self.depth, self.genv.len(), self.packs.len());
-        let Err(e) = self.call_func(f, None, vec![data], span) else { return Ok(Value::Bool(false)) };
-        if self.ended {
-            return Err(e);
-        }
+    /// How deep the running functions are, for `go_on` after a panic.
+    fn state(&self) -> [usize; 4] {
+        [self.scopes.len(), self.depth, self.genv.len(), self.packs.len()]
+    }
+
+    /// A panic was caught: the interpreter goes on from where `state` was taken.
+    fn go_on(&mut self, [scopes, depth, envs, packs]: [usize; 4]) {
         debug_assert_eq!(scopes, self.scopes.len());
         self.depth = depth;
         self.genv.truncate(envs);
@@ -3277,6 +3518,20 @@ impl<'a> Interpreter<'a> {
         self.pack_type.truncate(packs);
         self.next_env = None;
         self.next_captures.clear();
+    }
+
+    /// `std::panic::tryCall(f, data, message)`: calls `f(data)`; whether it panicked.
+    fn try_call(&mut self, args: Vec<Value>, span: &Span) -> RResult<Value> {
+        let mut args = args.into_iter();
+        let mut arg = || args.next().expect("checker guarantees the arguments");
+        let (Value::Func(target), data, message) = (deref(arg()), arg(), arg()) else { unreachable!("checker guarantees a function") };
+        let f = self.func_of(&target);
+        let state = self.state();
+        let Err(e) = self.call_func(f, None, vec![data], span) else { return Ok(Value::Bool(false)) };
+        if self.ended {
+            return Err(e);
+        }
+        self.go_on(state);
         if let Some(report) = self.report {
             report(&e);
         }
@@ -3991,6 +4246,28 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// `a.compare(b)` against 0; tuples, arrays and slices as their impls in `std::core` do it.
+    fn order_values(&mut self, a: &Value, b: &Value, span: &Span) -> RResult<Ordering> {
+        match (a, b) {
+            (Value::Ref(..), _) | (_, Value::Ref(..)) => self.order_values(&deref(a.clone()), &deref(b.clone()), span),
+            (Value::Slice(..), _) if slice_elems(a).is_some() => self.order_values(&Value::Array(slice_elems(a).unwrap()), b, span),
+            (_, Value::Slice(..)) if slice_elems(b).is_some() => self.order_values(a, &Value::Array(slice_elems(b).unwrap()), span),
+            (Value::Tuple(x), Value::Tuple(y)) | (Value::Array(x), Value::Array(y)) => {
+                for (p, q) in x.iter().zip(y) {
+                    let c = self.order_values(p, q, span)?;
+                    if c != Ordering::Equal {
+                        return Ok(c);
+                    }
+                }
+                Ok(x.len().cmp(&y.len()))
+            }
+            _ => match self.call_trait_method(a.clone(), "compare", vec![b.clone()], span)? {
+                Value::Int(c, _) => Ok(c.cmp(&0)),
+                _ => unreachable!("compare returns i32"),
+            },
+        }
+    }
+
     /// `toString()`, `i32::parse(text)`, and the methods of `Result`.
     fn builtin_method(
         &mut self,
@@ -4371,7 +4648,7 @@ fn value_kind_name(v: &Value) -> &'static str {
 /// reading a place. Only new values that nobody keeps are cleaned up after use.
 fn is_fresh(e: &Expr) -> bool {
     match e {
-        Expr::Call(..) | Expr::MethodCall { .. } | Expr::StructLit { .. } | Expr::Variant { .. } | Expr::Binary(..) => true,
+        Expr::Call(..) | Expr::MethodCall { .. } | Expr::StructLit { .. } | Expr::Variant { .. } | Expr::Binary(..) | Expr::Match { .. } => true,
         // `f([own String::from("a")])`, `f((own String::from("a"), 1))`
         Expr::Array(_) | Expr::ArrayRepeat { .. } | Expr::Tuple(_) => true,
         Expr::Own(inner) => matches!(inner.0, Expr::Call(..) | Expr::MethodCall { .. }),
@@ -4461,13 +4738,11 @@ impl Interpreter<'_> {
         match name {
             "writerPrint" | "writerPrintErr" => {
                 let newline = matches!(args.next().map(deref), Some(Value::Bool(true)));
-                let t = text(&out);
-                match (name == "writerPrintErr" || GENERATING.load(std::sync::atomic::Ordering::Relaxed), newline) {
-                    (false, true) => println!("{t}"),
-                    (false, false) => print!("{t}"),
-                    (true, true) => eprintln!("{t}"),
-                    (true, false) => eprint!("{t}"),
+                let mut t = text(&out);
+                if newline {
+                    t.push('\n');
                 }
+                write_out(&t, name == "writerPrintErr" || GENERATING.load(std::sync::atomic::Ordering::Relaxed));
                 Ok(Value::Void)
             }
             "writerText" => Ok(Value::Str(text(&out))),

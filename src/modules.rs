@@ -11,7 +11,8 @@
 //! files share one range of byte offsets (each file starts at its own `base`),
 //! so every span tells which file it belongs to.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 
 use crate::ast::*;
@@ -84,6 +85,20 @@ impl Project {
 pub static NO_STD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `#![noMain]`: nothing calls `main`; the program's own entry point is exported (Rust's `#![no_main]`).
 pub static NO_MAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What happens to `#[test]` functions: left out of the program (`run`, `build`), only
+/// checked (`check`, the editor), or what the program is for (`flint test`).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tests {
+    LeaveOut,
+    Check,
+    Run,
+}
+pub static TESTS: std::sync::Mutex<Tests> = std::sync::Mutex::new(Tests::LeaveOut);
+
+pub fn tests() -> Tests {
+    TESTS.lock().map_or(Tests::LeaveOut, |t| *t)
+}
 
 /// `[modules]` of flint.toml: a module name that stands for a file (`board` →
 /// `boards/esp32.fl`), like renaming a dependency in Cargo.toml.
@@ -594,11 +609,13 @@ impl Loader<'_> {
                 // makes the whole program one without it.
                 "noStd" => {
                     self.mods[i].no_std = true;
-                    if i == 0 {
+                    // (`flint test` runs on this computer, so the program has the library there)
+                    if i == 0 && tests() != Tests::Run {
                         NO_STD.store(true, std::sync::atomic::Ordering::Relaxed);
                         NO_HEAP.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                "noMain" if i == 0 && tests() == Tests::Run => {}
                 "noMain" if i == 0 => NO_MAIN.store(true, std::sync::atomic::Ordering::Relaxed),
                 "noMain" => {
                     let mut d = Diag::new(span.clone(), "`#![noMain]` belongs to the whole program, so it is written only at the start of the main file");
@@ -1049,7 +1066,19 @@ impl Loader<'_> {
             // (generated code comes after the end of the file)
             let end = tokens.last().map_or(0, |t| t.1.end).max(f.base + f.src.len());
             match parser::parse_module(tokens, end, &extra) {
-                Ok(p) => self.mods[i].program = Some(p),
+                Ok(mut p) => {
+                    // The tests of the program, not those of the standard library it uses
+                    // (nor of a module that is loaded only to run its generators).
+                    let mine = (i == 0 || !f.module.starts_with("std::")) && self.active.is_empty();
+                    if tests() == Tests::LeaveOut || !mine {
+                        p.funcs.retain(|f| f.test.is_none());
+                    }
+                    if tests() == Tests::Run {
+                        // (the tests run on this computer, where a panic has its own way out)
+                        p.funcs.retain(|f| !f.panic_handler);
+                    }
+                    self.mods[i].program = Some(p);
+                }
                 Err(diags) => self.errors.extend(diags),
             }
         }
@@ -1076,6 +1105,7 @@ impl Loader<'_> {
         }
 
         // Check what each `use` brings in, then rename.
+        let mut inner: Vec<(String, String)> = Vec::new();
         let main_items: HashMap<String, bool> = self.mods[0].program.iter().flat_map(item_names).map(|(n, k)| (n, !matches!(k, Kind::Func | Kind::Global))).collect();
         for i in (0..self.mods.len()).filter(|i| live.contains(i)) {
             let module = self.files[self.mods[i].file].module.clone();
@@ -1143,12 +1173,19 @@ impl Loader<'_> {
             this_amp: false,
                 lifetimes: HashMap::new(),
                 stand_ins: HashMap::new(),
+                inner_fns: BTreeMap::new(),
+                inner_consts: BTreeMap::new(),
+                const_uses: Vec::new(),
+                asks_traits: Default::default(),
             };
             let mut p = self.mods[i].program.take().unwrap();
             r.program(&mut p);
+            p.asks_traits = std::mem::take(&mut r.asks_traits);
             contract_texts(&mut p, &self.files[self.mods[i].file]);
             self.errors.extend(r.errors);
             p.lifetimes.extend(r.lifetimes);
+            let made = p.funcs.iter().map(|f| &f.name.0).chain(p.globals.iter().map(|g| &g.name.0));
+            inner.extend(made.filter(|n| n.contains(crate::same_names::SAME_MARK)).map(|n| (n.clone(), module.clone())));
             self.mods[i].program = Some(p);
         }
 
@@ -1179,6 +1216,7 @@ impl Loader<'_> {
             global_asm: Vec::new(),
             warnings: self.warnings.clone(),
             asks_sizes: self.asks_sizes,
+            asks_traits: Default::default(),
             vis: Visibility::default(),
             lifetimes: HashMap::new(),
         };
@@ -1195,11 +1233,14 @@ impl Loader<'_> {
         for (full, info) in &table {
             out.vis.item_module.insert(full.clone(), info.module.clone());
         }
+        out.vis.item_module.extend(inner);
         let entry_is_library = {
             let p = self.mods[0].program.as_ref().unwrap();
             !p.funcs.iter().any(|f| f.name.0 == "main" || f.name.0.ends_with(".main")) && !p.vis.pub_items.is_empty()
         };
-        out.vis.library = check_only && entry_is_library;
+        let no_main = !self.mods[0].program.as_ref().unwrap().funcs.iter().any(|f| f.name.0 == "main");
+        let has_tests = self.mods[0].program.as_ref().unwrap().funcs.iter().any(|f| f.test.is_some());
+        out.vis.library = check_only && (entry_is_library || no_main && has_tests) || tests() == Tests::Run && no_main;
         out.vis.no_std_modules = std::mem::take(&mut self.no_std_modules);
         for i in order {
             let module = self.files[self.mods[i].file].module.clone();
@@ -1254,6 +1295,7 @@ impl Loader<'_> {
             out.traits.extend(p.traits);
             out.funcs.extend(p.funcs);
             out.lifetimes.extend(p.lifetimes);
+            out.asks_traits.extend(p.asks_traits);
             out.globals.extend(p.globals);
             out.global_asm.extend(p.global_asm);
         }
@@ -1594,7 +1636,56 @@ fn deref_this(e: &mut Spanned<Expr>) {
     }
 }
 
+/// A name that hides the top-level names.
+#[derive(Clone)]
+struct Local {
+    /// The name in the merged program.
+    name: String,
+    what: What,
+}
+
+#[derive(Clone)]
+enum What {
+    Var,
+    /// A type parameter or an associated type.
+    Type,
+    /// A function written in this block, or (seen from inside such a function) a `const`
+    /// of a function around it (its place).
+    Item(Option<(usize, usize)>),
+    /// A `const` of a function body, with its declaration; `false` above its statement,
+    /// where only functions written in the block see it.
+    Const(Rc<(Spanned<TypeExpr>, Spanned<String>, Spanned<Expr>)>, bool),
+    /// Seen from inside a function: something of the function around it.
+    Outside(Outside),
+}
+
+#[derive(Clone, Copy)]
+enum Outside {
+    Var,
+    Type,
+    Const,
+    This,
+    SelfType,
+}
+
+struct InnerFn {
+    name: String,
+    func: Option<Func>,
+    const_uses: Vec<(usize, usize)>,
+}
+
+struct InnerConst {
+    name: String,
+    /// `None` while its value is walked.
+    decl: Option<GlobalDecl>,
+    /// Its value needs something that only the function around it has.
+    failed: bool,
+    const_uses: Vec<(usize, usize)>,
+}
+
 struct Renamer<'a> {
+    /// The traits that `if const (T : Trait)` asks for.
+    asks_traits: std::collections::BTreeSet<String>,
     reexports: &'a HashMap<String, String>,
     module: String,
     /// Short name → full name (items of this file, names brought in by `use`).
@@ -1604,7 +1695,13 @@ struct Renamer<'a> {
     table: &'a HashMap<String, ItemInfo>,
     /// Local variables and type parameters (they hide top-level names), with
     /// the name each one gets (see `generics`).
-    scopes: Vec<HashMap<String, String>>,
+    scopes: Vec<HashMap<String, Local>>,
+    /// Functions written inside functions, by the place of the name (see `inner_fn`).
+    inner_fns: BTreeMap<(usize, usize), InnerFn>,
+    /// The `const`s of function bodies, as functions inside those bodies see them.
+    inner_consts: BTreeMap<(usize, usize), InnerConst>,
+    /// Which of `inner_consts` the code being walked uses.
+    const_uses: Vec<(usize, usize)>,
     /// The items of the main file, whose names stay as written; `true` for a
     /// type or a trait, `false` for a function or a global.
     main_items: &'a HashMap<String, bool>,
@@ -1626,7 +1723,197 @@ struct Renamer<'a> {
 impl Renamer<'_> {
     /// The name of a local variable or a type parameter in the merged program.
     fn local(&self, n: &str) -> Option<&String> {
-        self.scopes.iter().rev().find_map(|s| s.get(n))
+        self.find_local(n).map(|l| &l.name)
+    }
+
+    fn find_local(&self, n: &str) -> Option<&Local> {
+        self.scopes.iter().rev().find_map(|s| s.get(n).filter(|l| !matches!(l.what, What::Const(_, false))))
+    }
+
+    /// Hides the name `n` as `what`.
+    fn hide(&mut self, n: &str, name: &str, what: What) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(n.to_string(), Local { name: name.to_string(), what });
+        }
+    }
+
+    /// A use of the local `n` (or of the type `n` in `n::Item`): notes the `const`s used and
+    /// reports what a function written inside another one does not see. Gives its name.
+    fn use_local(&mut self, n: &str, span: &Span) -> Option<String> {
+        let l = self.find_local(n)?.clone();
+        match l.what {
+            What::Item(Some(at)) => self.const_uses.push(at),
+            What::Outside(o) => {
+                let (msg, help) = match o {
+                    Outside::Var => (
+                        format!("`{n}` is a variable of the function around this one, and a function does not see it"),
+                        format!("give it to the function as a parameter, or use a closure, which sees the variables around it: `add := i32 fn(i32 x) => x + {n};`"),
+                    ),
+                    Outside::Type => (
+                        format!("`{n}` is a type parameter of the code around this function, and the function does not see it"),
+                        "give the function its own type parameter: `T fn name<T>(T x)`".to_string(),
+                    ),
+                    Outside::Const => (
+                        format!("the value of the constant `{n}` needs something that only the function around has, so this function does not see it"),
+                        "give it to the function as a parameter".to_string(),
+                    ),
+                    Outside::This => (
+                        "a function written inside another one does not see `this`".to_string(),
+                        "give it what it needs as a parameter, or use a closure, which sees `this`".to_string(),
+                    ),
+                    Outside::SelfType => (
+                        "a function written inside another one does not know `Self`".to_string(),
+                        "write the name of the type".to_string(),
+                    ),
+                };
+                let mut d = Diag::new(span.clone(), msg);
+                d.help(help);
+                self.errors.push(d);
+            }
+            _ => {}
+        }
+        Some(l.name)
+    }
+
+    /// The scope around a function written inside another one: like in Rust it sees the
+    /// functions and constants of the blocks around it, but no variables or type parameters.
+    /// `depth`: how many of the scopes are around it.
+    fn scope_inside(&mut self, depth: usize) -> HashMap<String, Local> {
+        let mut out: HashMap<String, Local> = HashMap::new();
+        for (n, o) in [("this", Outside::This), ("Self", Outside::SelfType)] {
+            out.insert(n.to_string(), Local { name: n.to_string(), what: What::Outside(o) });
+        }
+        for i in 0..depth {
+            for (n, l) in self.scopes[i].clone() {
+                let l = match l.what {
+                    What::Var => Local { name: l.name, what: What::Outside(Outside::Var) },
+                    What::Type => Local { name: l.name, what: What::Outside(Outside::Type) },
+                    What::Item(_) | What::Outside(_) => l,
+                    What::Const(c, _) => self.inner_const(&c, i + 1),
+                };
+                out.insert(n, l);
+            }
+        }
+        out
+    }
+
+    /// A `const` of a function body as a function inside that body sees it: a constant of
+    /// the module with a name of its own.
+    fn inner_const(&mut self, c: &(Spanned<TypeExpr>, Spanned<String>, Spanned<Expr>), depth: usize) -> Local {
+        let (ty, name, value) = c;
+        let at = (name.1.start, name.1.end);
+        if !self.inner_consts.contains_key(&at) {
+            let full = self.inner_name(&name.0);
+            // (known already while its value is walked, which may lead back to it)
+            self.inner_consts.insert(at, InnerConst { name: full.clone(), decl: None, failed: false, const_uses: Vec::new() });
+            let (mut ty, mut value) = (ty.clone(), value.clone());
+            let inside = self.scope_inside(depth);
+            let scopes = std::mem::replace(&mut self.scopes, vec![inside]);
+            let uses = std::mem::take(&mut self.const_uses);
+            let this_amp = std::mem::replace(&mut self.this_amp, false);
+            let errors = self.errors.len();
+            self.ty(&mut ty);
+            self.expr(&mut value);
+            let ok = self.errors.len() == errors;
+            // (its own statement reports them)
+            self.errors.truncate(errors);
+            self.this_amp = this_amp;
+            self.scopes = scopes;
+            let const_uses = std::mem::replace(&mut self.const_uses, uses);
+            let decl = GlobalDecl { kind: GlobalKind::Const, ty: Some(ty), name: (full.clone(), name.1.clone()), value: Some(value), bad: None, export: false, section: None };
+            self.inner_consts.insert(at, InnerConst { name: full, decl: Some(decl), failed: !ok, const_uses });
+        }
+        let c = &self.inner_consts[&at];
+        let what = if c.failed { What::Outside(Outside::Const) } else { What::Item(Some(at)) };
+        Local { name: c.name.clone(), what }
+    }
+
+    /// A name for something made of a function body: no program can write it, and messages
+    /// show it as it was written (`same_names::plain`).
+    fn inner_name(&self, name: &str) -> String {
+        qualify(&self.module, &format!("{name}{}{}", crate::same_names::SAME_MARK, self.inner_fns.len() + self.inner_consts.len() + 1))
+    }
+
+    /// `i32 fn fact(i32 n) { ... }` inside a function: a function of the module with a name
+    /// of its own.
+    fn inner_fn(&mut self, mut f: Func) {
+        let inside = self.scope_inside(self.scopes.len());
+        let scopes = std::mem::replace(&mut self.scopes, vec![inside]);
+        let uses = std::mem::take(&mut self.const_uses);
+        let ret_mut = std::mem::take(&mut self.ret_mut);
+        let this_amp = std::mem::replace(&mut self.this_amp, false);
+        self.func(&mut f, false);
+        self.this_amp = this_amp;
+        self.ret_mut = ret_mut;
+        self.scopes = scopes;
+        let const_uses = std::mem::replace(&mut self.const_uses, uses);
+        if let Some(i) = self.inner_fns.get_mut(&(f.name.1.start, f.name.1.end)) {
+            f.name.0 = i.name.clone();
+            i.func = Some(f);
+            i.const_uses = const_uses;
+        }
+    }
+
+    /// Declares the functions of a block, which all of the block sees, and its constants,
+    /// which the functions see.
+    fn block_items(&mut self, b: &Block) {
+        for (s, _) in b {
+            if let Stmt::Const { ty, name, value } = s {
+                self.hide(&name.0, &name.0, What::Const(Rc::new((ty.clone(), name.clone(), value.clone())), false));
+            }
+        }
+        let mut first: HashMap<&str, &Span> = HashMap::new();
+        for (s, _) in b {
+            let Stmt::Func(f) = s else { continue };
+            let (name, span) = &f.name;
+            if let Some(other) = first.insert(name, span) {
+                let mut d = Diag::new(span.clone(), format!("function `{name}` is defined more than once in this block"));
+                d.note(other.clone(), "first defined here");
+                self.errors.push(d);
+            }
+            let is_type = || {
+                let full = self.names.get(name).cloned().unwrap_or_else(|| qualify(&self.module, name));
+                self.table.get(&full).filter(|i| !matches!(i.kind, Kind::Func | Kind::Global)).map(|i| i.kind.word())
+            };
+            let taken = if matches!(name.as_str(), "panic" | "Ok" | "Err" | "Option" | "Result") {
+                Some(format!("`{name}` is built into Flint and cannot be redefined"))
+            } else if crate::types::Type::from_name(name).is_some() {
+                Some(format!("`{name}` is a built-in type and cannot be used as a function name"))
+            } else if let Some(m) = self.aliases.get(name) {
+                Some(format!("`{name}` is the name of a module in this file (`use {m}`)"))
+            } else {
+                is_type().map(|k| format!("`{name}` is the name of a{} {k} and cannot be used as a function name", if k == "enum" { "n" } else { "" }))
+            };
+            if let Some(msg) = taken {
+                let mut d = Diag::new(span.clone(), msg);
+                d.help("use a different name for the function");
+                self.errors.push(d);
+            }
+            let at = (span.start, span.end);
+            if !self.inner_fns.contains_key(&at) {
+                let name = self.inner_name(name);
+                self.inner_fns.insert(at, InnerFn { name, func: None, const_uses: Vec::new() });
+            }
+            let full = self.inner_fns[&at].name.clone();
+            self.hide(name, &full, What::Item(None));
+        }
+    }
+
+    /// Adds what was made of function bodies to the module: the functions, and the constants they use.
+    fn add_inner(&mut self, p: &mut Program) {
+        let mut todo: Vec<(usize, usize)> = Vec::new();
+        for (_, f) in std::mem::take(&mut self.inner_fns) {
+            p.funcs.extend(f.func);
+            todo.extend(f.const_uses);
+        }
+        let mut used = BTreeMap::new();
+        while let Some(at) = todo.pop() {
+            if let Some(c) = self.inner_consts.remove(&at) {
+                todo.extend(c.const_uses);
+                used.insert(at, c.decl);
+            }
+        }
+        p.globals.extend(used.into_values().flatten());
     }
 
     fn declare(&mut self, n: &Spanned<String>) {
@@ -1635,9 +1922,12 @@ impl Renamer<'_> {
             d.help("give the variable another name, or the module another name with `as`");
             self.errors.push(d);
         }
-        if let Some(s) = self.scopes.last_mut() {
-            s.insert(n.0.clone(), n.0.clone());
+        if let Some(Local { what: What::Item(None), .. }) = self.find_local(&n.0) {
+            let mut d = Diag::new(n.1.clone(), format!("`{}` is already the name of a function", n.0));
+            d.help("use a different name for the variable");
+            self.errors.push(d);
         }
+        self.hide(&n.0, &n.0, What::Var);
     }
 
     fn push(&mut self) {
@@ -1658,9 +1948,10 @@ impl Renamer<'_> {
             // `T::Output`: an associated type of a type parameter.
             let (first, rest) = n.split_once("::").unwrap_or_default();
             if first == "Self" {
+                self.use_local(first, span);
                 return;
             }
-            if let Some(l) = self.local(first) {
+            if let Some(l) = self.use_local(first, span) {
                 *n = format!("{l}::{rest}");
                 return;
             }
@@ -1686,8 +1977,8 @@ impl Renamer<'_> {
             }
             return;
         }
-        if let Some(l) = self.local(n) {
-            *n = l.clone();
+        if let Some(l) = self.use_local(n, span) {
+            *n = l;
             return;
         }
         if let Some(full) = self.names.get(n.as_str()) {
@@ -1713,16 +2004,14 @@ impl Renamer<'_> {
             if self.main_items.get(&written).is_some_and(|is_type| !self.module.is_empty() || !is_type) {
                 p.name.0.push(PARAM_MARK);
             }
-            if let Some(s) = self.scopes.last_mut() {
-                s.insert(written, p.name.0.clone());
-            }
+            self.hide(&written, &p.name.0, What::Type);
         }
     }
 
     /// The associated types of a trait hide the names of the file inside it.
     fn assoc_names(&mut self, assoc: &[Spanned<String>]) {
-        if let Some(s) = self.scopes.last_mut() {
-            s.extend(assoc.iter().map(|a| (a.0.clone(), a.0.clone())));
+        for a in assoc {
+            self.hide(&a.0, &a.0, What::Type);
         }
     }
 
@@ -1810,9 +2099,7 @@ impl Renamer<'_> {
                         name
                     }
                 };
-                if let Some(s) = self.scopes.last_mut() {
-                    s.insert(g.name.0, name);
-                }
+                self.hide(&g.name.0, &name, What::Type);
             }
             self.assoc_names(&t.assoc);
             self.wheres(&mut t.assoc_bounds);
@@ -1918,6 +2205,7 @@ impl Renamer<'_> {
         for f in &mut p.funcs {
             self.func(f, true);
         }
+        self.add_inner(p);
         // `pub` names stay as written: the loader looks them up by short name.
     }
 
@@ -1945,9 +2233,7 @@ impl Renamer<'_> {
         self.this_amp |= f.this_amp;
         f.contracts.req.iter_mut().for_each(|c| self.expr(c));
         self.push();
-        if let Some(s) = self.scopes.last_mut() {
-            s.insert(RESULT.to_string(), RESULT.to_string());
-        }
+        self.hide(RESULT, RESULT, What::Var);
         f.contracts.ens.iter_mut().for_each(|c| self.expr(c));
         self.pop();
         self.block(&mut f.body);
@@ -2014,10 +2300,14 @@ impl Renamer<'_> {
 
     fn block(&mut self, b: &mut Block) {
         self.push();
-        for s in b {
+        self.block_items(b);
+        self.push();
+        for s in b.iter_mut() {
             self.stmt(s);
         }
         self.pop();
+        self.pop();
+        b.retain(|s| !matches!(s.0, Stmt::Func(_)));
     }
 
     fn place(&mut self, p: &mut Place) {
@@ -2049,19 +2339,7 @@ impl Renamer<'_> {
             }
             Stmt::Match { value, arms } => {
                 self.expr(value);
-                for arm in arms {
-                    if let Some(e) = &mut arm.enum_name {
-                        let sp = e.1.clone();
-                        self.name(&mut e.0, &sp);
-                    }
-                    self.push();
-                    for n in arm.bindings.names() {
-                        let n = n.clone();
-                        self.declare(&n);
-                    }
-                    self.block(&mut arm.body);
-                    self.pop();
-                }
+                self.arms(arms);
             }
             Stmt::Asm { operands, .. } => {
                 for o in operands {
@@ -2119,9 +2397,15 @@ impl Renamer<'_> {
                 self.pop();
             }
             Stmt::Const { ty, name, value } => {
+                let written = Rc::new((ty.clone(), name.clone(), value.clone()));
                 self.ty(ty);
                 self.expr(value);
                 self.declare(name);
+                self.hide(&name.0, &name.0, What::Const(written, true));
+            }
+            Stmt::Func(f) => {
+                let f = (**f).clone();
+                self.inner_fn(f);
             }
             Stmt::Uninit { ty, name, .. } => {
                 self.ty(ty);
@@ -2129,6 +2413,7 @@ impl Renamer<'_> {
                 self.declare(&n);
             }
             Stmt::Break | Stmt::Continue => {}
+            Stmt::Value(e) => self.expr(e),
             Stmt::Return(v) => {
                 if let Some(v) = v {
                     self.expr(v);
@@ -2136,15 +2421,7 @@ impl Renamer<'_> {
                     // borrow is for changing, so it is lent like `mut this` (the
                     // marker gets the span of the value: it was not written).
                     if self.ret_mut.last() == Some(&true) {
-                        let span = v.1.clone();
-                        if let Expr::Slice { mutable, .. } = &mut v.0 {
-                            *mutable = true;
-                        } else if let Some(place) = expr_to_place(v) {
-                            *v = (Expr::MutRef(place), span);
-                        } else if matches!(v.0, Expr::Deref(_) | Expr::Field { .. } | Expr::Index { .. }) {
-                            let inner = std::mem::replace(v, (Expr::Undefined, span.clone()));
-                            *v = (Expr::MutOf(Box::new(inner)), span);
-                        }
+                        lend_returned(v);
                     }
                 }
             }
@@ -2161,6 +2438,23 @@ impl Renamer<'_> {
         }
     }
 
+    fn arms(&mut self, arms: &mut [MatchArm]) {
+        for arm in arms {
+            for p in &mut arm.pats {
+                if let Some(e) = &mut p.enum_name {
+                    let sp = e.1.clone();
+                    self.name(&mut e.0, &sp);
+                }
+            }
+            self.push();
+            for n in arm.names().into_iter().cloned().collect::<Vec<_>>() {
+                self.declare(&n);
+            }
+            self.block(&mut arm.body);
+            self.pop();
+        }
+    }
+
     fn expr(&mut self, e: &mut Spanned<Expr>) {
         let span = e.1.clone();
         if self.this_amp {
@@ -2168,6 +2462,10 @@ impl Renamer<'_> {
         }
         match &mut e.0 {
             Expr::Spread(_) => {}
+            Expr::HasTrait(w) => {
+                self.wheres(std::slice::from_mut(&mut **w));
+                self.asks_traits.extend(w.traits.iter().map(|t| t.0.clone()));
+            }
             Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined => {}
             Expr::Var(n) => self.name(n, &span),
             Expr::Own(x) | Expr::MutOf(x) | Expr::Unary(_, x) | Expr::Try(x) | Expr::Deref(x) => self.expr(x),
@@ -2183,6 +2481,10 @@ impl Renamer<'_> {
                 self.expr(b);
             }
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter_mut().for_each(|x| self.expr(x)),
+            Expr::Match { value, arms } => {
+                self.expr(value);
+                self.arms(arms);
+            }
             Expr::Ternary(a, b, c) => {
                 self.expr(a);
                 self.expr(b);
@@ -2251,5 +2553,24 @@ impl Renamer<'_> {
                 targs.iter_mut().for_each(|t| self.ty(t));
             }
         }
+    }
+}
+
+/// `return x;` in a `mut T fn` lends `x` for changing, also in the arms of a `match`.
+fn lend_returned(v: &mut Spanned<Expr>) {
+    let span = v.1.clone();
+    if let Expr::Match { arms, .. } = &mut v.0 {
+        for arm in arms {
+            if let Some((Stmt::Value(v), _)) = arm.body.last_mut() {
+                lend_returned(v);
+            }
+        }
+    } else if let Expr::Slice { mutable, .. } = &mut v.0 {
+        *mutable = true;
+    } else if let Some(place) = expr_to_place(v) {
+        *v = (Expr::MutRef(place), span);
+    } else if matches!(v.0, Expr::Deref(_) | Expr::Field { .. } | Expr::Index { .. }) {
+        let inner = std::mem::replace(v, (Expr::Undefined, span.clone()));
+        *v = (Expr::MutOf(Box::new(inner)), span);
     }
 }

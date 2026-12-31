@@ -119,6 +119,14 @@ impl FreeVars {
         self.scopes.pop();
     }
 
+    fn arms(&mut self, arms: &[MatchArm]) {
+        for a in arms {
+            self.scopes.push(a.names().iter().map(|n| n.0.clone()).collect());
+            self.block(&a.body);
+            self.scopes.pop();
+        }
+    }
+
     fn place(&mut self, p: &Place) {
         self.chain(&p.to_expr());
     }
@@ -135,11 +143,7 @@ impl FreeVars {
             }
             Stmt::Match { value, arms } => {
                 self.expr(value);
-                for a in arms {
-                    self.scopes.push(a.bindings.names().iter().map(|n| n.0.clone()).collect());
-                    self.block(&a.body);
-                    self.scopes.pop();
-                }
+                self.arms(arms);
             }
             Stmt::Asm { operands, .. } => {
                 for o in operands {
@@ -190,14 +194,14 @@ impl FreeVars {
                 self.block(body);
                 self.scopes.pop();
             }
-            Stmt::Return(Some(e)) | Stmt::Expr(e) => self.expr(e),
+            Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::Value(e) => self.expr(e),
             Stmt::DerefAssign { target, value } => {
                 self.expr(target);
                 self.expr(value);
             }
             Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => self.block(b),
             Stmt::Uninit { name, .. } => self.declare(&name.0),
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+            Stmt::Func(_) | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
         }
     }
 
@@ -219,6 +223,10 @@ impl FreeVars {
                 self.expr(a);
                 self.expr(b);
                 self.expr(c);
+            }
+            Expr::Match { value, arms } => {
+                self.expr(value);
+                self.arms(arms);
             }
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().for_each(|x| self.expr(x)),
             Expr::Call(f, args) => {
@@ -247,7 +255,7 @@ impl FreeVars {
                 VariantArgs::Tuple(xs, _) => xs.iter().for_each(|x| self.expr(x)),
                 VariantArgs::Named(xs) => xs.iter().for_each(|(_, x)| self.expr(x)),
             },
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) | Expr::Path { .. } | Expr::GenericFn { .. } => {}
         }
     }
 }

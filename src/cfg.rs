@@ -125,7 +125,7 @@ const FAMILY: &[&str] = &["unix", "wasm", "windows"];
 const BITS: &[&str] = &["16", "32", "64"];
 
 const EXAMPLE: &str = "`cfg(targetOs = \"windows\")`";
-const NAMES: &str = "it knows `targetOs`, `targetFamily`, `targetArch`, `targetPointerWidth` (`name = \"value\"`), `windows`, `unix`, `all(...)`, `any(...)` and `not(...)`";
+const NAMES: &str = "it knows `targetOs`, `targetFamily`, `targetArch`, `targetPointerWidth` (`name = \"value\"`), `windows`, `unix`, `test`, `all(...)`, `any(...)` and `not(...)`";
 
 /// Whether `cfg` at `tokens[k]` is this question, and not the name of a field, a method
 /// or a variable (`x.cfg(1)`, `cfg["port"]`).
@@ -199,6 +199,7 @@ impl Reader<'_> {
         self.end = self.at;
         self.at += 1;
         match name.as_str() {
+            "test" => Ok(crate::modules::tests() == crate::modules::Tests::Run),
             "windows" | "unix" => Ok(self.target.families().contains(&name.as_str())),
             "all" | "any" | "not" => {
                 if !self.take(&Token::LParen) {

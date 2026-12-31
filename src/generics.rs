@@ -3156,7 +3156,7 @@ impl Checker {
                 let in_bound = self.hint_params.contains(p);
                 // `alloc<T>` counts the bytes of `T`.
                 let sizes = crate::modules::HEAP_SIZES.load(std::sync::atomic::Ordering::Relaxed);
-                if statics || sizes && !in_bound {
+                if statics || (sizes || !self.asks_traits.is_empty()) && !in_bound {
                     // `T::default()` with `T = List<i32>`: the whole type, with its arguments.
                     if let Some(t) = env.types.get(p).copied() {
                         if t != Type::Unknown {
@@ -3598,6 +3598,8 @@ impl Checker {
         for (i, a) in rest.iter().enumerate() {
             let t = self.peek_type(&strip_marker(a));
             self.pack_types.insert((a.1.start, a.1.end), t.base);
+            let known = self.known_type(t.base);
+            self.arg_traits.insert((a.1.start, a.1.end), known);
             if t.is_unknown() {
                 self.check_args_read(&plain_args);
                 return None;
@@ -3715,6 +3717,43 @@ impl Checker {
         }
     }
 
+    fn known_type(&self, t: Type) -> KnownType {
+        KnownType { name: t.to_string(), param: matches!(t, Type::Param(_)), traits: self.asks_traits.iter().filter(|tr| implements(t, tr)).cloned().collect() }
+    }
+
+    /// `if const (T : Debug)`: the type parameter and all its traits when it has these too.
+    pub(super) fn asked_bounds(&mut self, w: &WhereClause) -> Option<(usize, Vec<String>)> {
+        let (name, at) = &w.param;
+        let Some(GScope::Type(Type::Param(p))) = self.find_gscope(name) else {
+            let what = if name.contains("::") { "an associated type cannot be asked about (yet)".to_string() } else { format!("`{name}` is not a type parameter here") };
+            self.err(at, what).help("`if const (T : Trait)` asks about a type parameter of the function or of its `impl`");
+            return None;
+        };
+        let mut bounds = param_bounds(p);
+        for (k, (tr, span)) in w.traits.iter().enumerate() {
+            let short = tr.rsplit("::").next().unwrap_or(tr).to_string();
+            if tr == STATIC || tr == SEND || tr == SYNC || crate::types::fn_trait(tr).is_some() || matches!(tr.as_str(), "std::core::Copy" | "std::core::Clone" | "std::core::Enum") {
+                self.err(span, format!("`if const` cannot ask for `{short}` (yet)"))
+                    .help("the compiler gives this one to types by itself; ask for a trait that types get with `impl`");
+                return None;
+            }
+            let Some(info) = self.traits.get(tr) else {
+                self.err(span, format!("cannot find trait `{tr}`"));
+                return None;
+            };
+            if !info.params.is_empty() || !w.trait_args[k].is_empty() || !w.assoc[k].is_empty() || !info.assoc.is_empty() {
+                self.err(span, format!("`if const` cannot ask for `{short}` (yet): it has type arguments or associated types"));
+                return None;
+            }
+            for s in self.with_supers(tr) {
+                if !bounds.contains(&s) {
+                    bounds.push(s);
+                }
+            }
+        }
+        Some((p, bounds))
+    }
+
     /// The values of constant (and `Enum`) parameters of a generic call, kept for the interpreter.
     pub(super) fn note_generic_call(&mut self, params: &[(String, GP)], env: &Env, span: &Span) {
         let types = params
@@ -3725,6 +3764,12 @@ impl Checker {
             })
             .collect();
         self.call_types.insert((span.start, span.end), types);
+        let known = params.iter().filter_map(|(n, gp)| match gp {
+            GP::Type(p) => Some((n.clone(), self.known_type(*env.types.get(p)?))),
+            GP::Const(_) => None,
+        });
+        let known: Vec<_> = known.collect();
+        self.call_traits.insert((span.start, span.end), known);
         let consts = self.const_args(params, env);
         if !consts.is_empty() {
             self.generic_args.insert((span.start, span.end), consts);
@@ -3790,6 +3835,7 @@ impl Checker {
                         }
                     }
                 }
+                self.args_from_bounds(args, &g.sig, &mut env, &given, span, &g.params);
                 let missing: Vec<&str> = g
                     .params
                     .iter()
@@ -3818,6 +3864,64 @@ impl Checker {
                     return None;
                 }
         Some(env)
+    }
+
+    /// `assertEq(s.len(), 3)` with `where T : Equatable<U>`: a value whose own type does
+    /// not fit the bound (`3` is an `i32`), or which has none by itself (`None`), takes the
+    /// type `T` has the trait for, when the value can be given as it. `T` itself goes
+    /// first, otherwise it must be the only one.
+    fn args_from_bounds(&mut self, args: &[Spanned<Expr>], sig: &[Ty], env: &mut Env, given: &Env, span: &Span, params: &[(String, GP)]) {
+        let arg_of = |q: usize| args.iter().zip(sig).find(|(_, s)| s.base == Type::Param(q)).map(|(a, s)| (a, *s));
+        for (_, gp) in params {
+            let GP::Type(p) = *gp else { continue };
+            for tr in param_bounds(p) {
+                if crate::types::fn_trait(&tr).is_some() {
+                    continue;
+                }
+                let Some([Type::Param(q)]) = self.bound_args.get(&(p, tr.clone())).map(|a| a.as_slice()) else { continue };
+                let q = *q;
+                if q == p || given.types.contains_key(&q) || !params.iter().any(|x| x.1 == GP::Type(q)) {
+                    continue;
+                }
+                let Some((arg, want)) = arg_of(q) else { continue };
+                let t = env.types.get(&p).copied();
+                let have: Vec<Type> = t.into_iter().flat_map(|t| self.trait_args_of(t, &tr)).filter_map(|a| a.first().copied()).collect();
+                let now = env.types.get(&q).copied();
+                if t.is_some() && have.is_empty() || now.is_some_and(|u| have.contains(&u) || matches!(u, Type::Param(_) | Type::Unknown)) {
+                    continue;
+                }
+                let mut fit: Vec<Type> = Vec::new();
+                for h in have {
+                    if !fit.contains(&h) && self.can_give(arg, Ty { base: h, ..want }) {
+                        fit.push(h);
+                    }
+                }
+                let found = if t.is_some_and(|t| fit.contains(&t)) { t } else if let [one] = fit[..] { Some(one) } else { None };
+                if let Some(u) = found {
+                    env.types.insert(q, u);
+                    self.bound_types.insert((span.start, span.end));
+                    continue;
+                }
+                // `assertEq(3, s.len())`: the first value is the one without a type of its own.
+                let (Some(u), Some((first, want))) = (now, arg_of(p)) else { continue };
+                if !given.types.contains_key(&p)
+                    && (is_untyped_literal(&first.0) || self.needs_context(&first.0))
+                    && self.trait_args_of(u, &tr).iter().any(|a| a.first() == Some(&u))
+                    && self.can_give(first, Ty { base: u, ..want })
+                {
+                    env.types.insert(p, u);
+                    self.bound_types.insert((span.start, span.end));
+                }
+            }
+        }
+    }
+
+    /// Whether the value `e` can be given where a `want` is needed.
+    fn can_give(&mut self, e: &Spanned<Expr>, want: Ty) -> bool {
+        let quiet = std::mem::replace(&mut self.peek_quiet, true);
+        let ok = !self.peek_type_for(e, Some(want), Ctx::Read).is_unknown();
+        self.peek_quiet = quiet;
+        ok
     }
 
     /// The type a call of a function that returns `ret` must give: `T x = try f();`

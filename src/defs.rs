@@ -384,6 +384,28 @@ impl Walker<'_> {
         }
     }
 
+    fn arms(&mut self, arms: &[MatchArm]) {
+        for arm in arms {
+            for p in &arm.pats {
+                if let Some(en) = &p.enum_name {
+                    let d = self.type_name(&en.0);
+                    self.link(&en.1, d);
+                    let v = self.idx.variants.get(&(base(&en.0).to_string(), p.name.0.clone())).cloned();
+                    self.link(&p.name.1, v);
+                }
+            }
+            self.scopes.push(HashMap::new());
+            // (the first pattern last: the body uses its names)
+            for p in arm.pats.iter().rev() {
+                for n in p.bindings.names() {
+                    self.decl(n);
+                }
+            }
+            self.block(&arm.body);
+            self.scopes.pop();
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Let { ty, name, value, .. } => {
@@ -401,20 +423,7 @@ impl Walker<'_> {
             }
             Stmt::Match { value, arms } => {
                 self.expr(value);
-                for arm in arms {
-                    if let Some(en) = &arm.enum_name {
-                        let d = self.type_name(&en.0);
-                        self.link(&en.1, d);
-                        let v = self.idx.variants.get(&(base(&en.0).to_string(), arm.pattern.0.clone())).cloned();
-                        self.link(&arm.pattern.1, v);
-                    }
-                    self.scopes.push(HashMap::new());
-                    for n in arm.bindings.names() {
-                        self.decl(n);
-                    }
-                    self.block(&arm.body);
-                    self.scopes.pop();
-                }
+                self.arms(arms);
             }
             Stmt::Asm { operands, .. } => {
                 for o in operands {
@@ -471,8 +480,8 @@ impl Walker<'_> {
                 self.expr(value);
                 self.decl(name);
             }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
-            Stmt::Return(Some(e)) | Stmt::Expr(e) => self.expr(e),
+            Stmt::Func(_) | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+            Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::Value(e) => self.expr(e),
             Stmt::DerefAssign { target, value } => {
                 self.expr(target);
                 self.expr(value);
@@ -490,7 +499,7 @@ impl Walker<'_> {
     fn expr(&mut self, e: &Spanned<Expr>) {
         match &e.0 {
             Expr::Spread(n) => self.name_use(n, &e.1),
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) => {}
             Expr::Var(n) => self.name_use(n, &e.1),
             Expr::Own(i) | Expr::MutOf(i) | Expr::Unary(_, i) | Expr::Try(i) | Expr::Deref(i) => self.expr(i),
             Expr::Legacy { inner, .. } | Expr::Cast { inner, .. } | Expr::AddrOf { inner, .. } => self.expr(inner),
@@ -501,6 +510,10 @@ impl Walker<'_> {
                 self.expr(r);
             }
             Expr::Tuple(v) | Expr::Array(v) => v.iter().for_each(|x| self.expr(x)),
+            Expr::Match { value, arms } => {
+                self.expr(value);
+                self.arms(arms);
+            }
             Expr::Ternary(a, b, c) => {
                 self.expr(a);
                 self.expr(b);

@@ -15,6 +15,8 @@
 // The functions are written in the C runtime of native programs and in the
 // interpreter (`flint_term_*`).
 
+use std::fmt::Debug;
+
 extern "C" void fn flint_term_start();
 extern "C" void fn flint_term_stop();
 extern "C" void fn flint_term_write(string text);
@@ -126,4 +128,24 @@ pub Key fn readKey() {
     if (k == 8 || k == 127) { return Key::Backspace; }
     if (k == 9) { return Key::Tab; }
     return Key::Char((u8)k);
+}
+
+impl Debug for Color { void fn debug(this, mut Writer out) { out.write(match (this) { Default => "Default", Black => "Black", Red => "Red", Green => "Green", Yellow => "Yellow", Blue => "Blue", Magenta => "Magenta", Cyan => "Cyan", White => "White", Gray => "Gray", BrightRed => "BrightRed", BrightGreen => "BrightGreen", BrightYellow => "BrightYellow", BrightBlue => "BrightBlue", BrightMagenta => "BrightMagenta", BrightCyan => "BrightCyan", BrightWhite => "BrightWhite" }); } }
+
+impl Debug for Key {
+    void fn debug(this, mut Writer out) {
+        match (this) {
+            None => { out.write("None"); }
+            Up => { out.write("Up"); }
+            Down => { out.write("Down"); }
+            Left => { out.write("Left"); }
+            Right => { out.write("Right"); }
+            Enter => { out.write("Enter"); }
+            Escape => { out.write("Escape"); }
+            Space => { out.write("Space"); }
+            Backspace => { out.write("Backspace"); }
+            Tab => { out.write("Tab"); }
+            Char(b) => { out.format("Char({0})", b); }
+        }
+    }
 }

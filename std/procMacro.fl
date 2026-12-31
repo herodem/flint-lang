@@ -819,6 +819,8 @@ pub struct StructDef {
     pub Ident name;
     pub Generics generics;
     pub List<Field> fields;
+    /// `copy struct`
+    pub bool isCopy;
 }
 
 /// The data of a variant.
@@ -842,6 +844,8 @@ pub struct EnumDef {
     pub Ident name;
     pub Generics generics;
     pub List<Variant> variants;
+    /// `copy enum` (an enum without data is copied without saying so)
+    pub bool isCopy;
 }
 
 /// What a `derive` can stand before (like `syn::DeriveInput`).
@@ -889,7 +893,7 @@ pub own Result<Item, Error> fn parseItem(TokenStream input) {
     mut p := own Parser::new(input);
     attributes := try p.attributes();
     p.eat("pub");
-    p.eat("copy");
+    isCopy := p.eat("copy");
     isEnum := p.peek() == "enum";
     if (!isEnum && p.peek() != "struct") { return Err(own p.error("expected a struct or an enum")); }
     p.at++;
@@ -943,10 +947,10 @@ pub own Result<Item, Error> fn parseItem(TokenStream input) {
             variants.push(own Variant { attributes = own attrs, name = own vname, fields = own fields });
             if (!body.atEnd()) { try body.expect(","); }
         }
-        return Ok(Item::Enum(EnumDef { attributes = own attributes, name = own name, generics = own generics, variants = own variants }));
+        return Ok(Item::Enum(EnumDef { attributes = own attributes, name = own name, generics = own generics, variants = own variants, isCopy = isCopy }));
     }
     fields := try fieldList(mut body, ";");
-    return Ok(Item::Struct(StructDef { attributes = own attributes, name = own name, generics = own generics, fields = own fields }));
+    return Ok(Item::Struct(StructDef { attributes = own attributes, name = own name, generics = own generics, fields = own fields, isCopy = isCopy }));
 }
 
 /// One lifetime (`'a`) or type parameter: `T`, `usize N`.

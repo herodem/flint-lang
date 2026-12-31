@@ -8,7 +8,7 @@
 use super::*;
 
 /// Settings of the simulated heap (from `flint run`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Copy)]
 pub struct HeapOptions {
     /// Print the numbers of allocations and frees when the program ends.
     pub stats: bool,

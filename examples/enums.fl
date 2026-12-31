@@ -45,6 +45,13 @@ void fn main() {
         println("it is blue");
     }
 
+    // `match` can also give a value; `|` puts more variants into one arm.
+    mood := match (c) {
+        Red | Green => "lively",
+        Blue => "calm",
+    };
+    println("{0}", mood);                        // calm
+
     // Enum <-> number
     println("{0}", (u8)Status::Error);            // 255
     mut u8 code = 2;

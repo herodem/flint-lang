@@ -13,6 +13,7 @@
 // A value sent belongs to the receiver. The channel has room for any number of
 // values, so `send` never waits.
 
+use std::fmt::Debug;
 use std::heap::List;
 use std::mem;
 use std::sync::{Arc, Condvar, Mutex};
@@ -257,3 +258,11 @@ pub enum RecvTimeoutError {
     /// All senders are gone.
     Disconnected,
 }
+
+impl Debug for RecvError { void fn debug(this, mut Writer out) { out.write("RecvError"); } }
+
+impl Debug for TryRecvError { void fn debug(this, mut Writer out) { out.write(match (this) { Empty => "Empty", Disconnected => "Disconnected" }); } }
+
+impl Debug for RecvTimeoutError { void fn debug(this, mut Writer out) { out.write(match (this) { Timeout => "Timeout", Disconnected => "Disconnected" }); } }
+
+impl<T> Debug for SendError<T> { void fn debug(this, mut Writer out) { out.write("SendError { .. }"); } }

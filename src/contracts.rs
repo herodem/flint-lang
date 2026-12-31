@@ -34,7 +34,7 @@ pub(super) fn check(program: &Program) -> Result<Checked, Vec<Diag>> {
     let mut errors = Vec::new();
     for f in program.funcs.iter().filter(|f| f.c_abi && f.trusted.is_none()) {
         if let Some(at) = &f.contracts.span {
-            let mut d = Diag::new(at.clone(), format!("nobody can prove the contract of the C function `{}`", f.name.0.rsplit("::").next().unwrap_or("")));
+            let mut d = Diag::new(at.clone(), format!("nobody can prove the contract of the C function `{}`", crate::same_names::short(&f.name.0)));
             d.help("write `#[proof(trusted)]` before it when you are sure that it holds");
             errors.push(d);
         }
@@ -93,7 +93,7 @@ pub(super) fn check(program: &Program) -> Result<Checked, Vec<Diag>> {
 pub(super) fn add_checks(program: &mut Program) {
     let methods = program.impls.iter_mut().flat_map(|i| i.methods.iter_mut().map(|m| &mut m.func));
     for f in program.funcs.iter_mut().chain(methods) {
-        let shown = f.name.0.rsplit("::").next().unwrap_or(&f.name.0);
+        let shown = crate::same_names::short(&f.name.0);
         f.checks = f.contracts.req.iter().zip(&f.contracts.req_text).filter(|(c, _)| !matches!(c.0, Expr::Bool(true))).map(|(cond, text)| {
             let at = cond.1.clone();
             let msg = format!("`{shown}` needs `{text}`");
@@ -141,14 +141,16 @@ fn only_reads(e: &Spanned<Expr>, out: &mut Vec<Diag>) {
         Expr::MutRef(_) | Expr::MutOf(_) | Expr::AddrOf { mutable: true, .. } | Expr::Slice { mutable: true, .. } => return fail("lend a value for changing"),
         Expr::Own(x) if expr_to_place(x).is_some() => return fail("give a value away"),
         Expr::Try(_) => return fail("return from the function with `try`"),
+        Expr::Match { .. } => return fail("use `match` (yet)"),
         _ => {}
     }
     let mut all = |es: &[&Spanned<Expr>]| es.iter().for_each(|x| only_reads(x, out));
     match &e.0 {
-        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined => {}
+        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) => {}
         Expr::Path { .. } | Expr::GenericFn { .. } | Expr::IncDec { .. } | Expr::MutRef(_) => {}
         // Its variables are its own, and those from outside can only be read here.
         Expr::Lambda(_) => {}
+        Expr::Match { .. } => {}
         Expr::Own(x) | Expr::MutOf(x) | Expr::Try(x) | Expr::Deref(x) | Expr::Unary(_, x) => all(&[x]),
         Expr::Legacy { inner: x, .. } | Expr::Cast { inner: x, .. } | Expr::PtrCast { inner: x, .. } | Expr::AddrOf { inner: x, .. } | Expr::DerefIncDec { target: x, .. } | Expr::Field { base: x, .. } => all(&[x]),
         Expr::Binary(a, _, b) | Expr::Index { base: a, index: b } => all(&[a, b]),

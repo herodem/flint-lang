@@ -8,6 +8,8 @@
 // The functions are written in the C runtime of native programs and in the
 // interpreter (`flint_time_*`).
 
+use std::fmt::Debug;
+
 extern "C" void fn flint_time_sleep(i32 ms);
 extern "C" i64 fn flint_time_now();
 
@@ -343,3 +345,9 @@ impl Comparable for SystemTime {
         return 0;
     }
 }
+
+impl Debug for Duration { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for SystemTime { void fn debug(this, mut Writer out) { out.format("SystemTime {{ secs = {0}, nanos = {1} }}", this.secs, this.nanos); } }
+
+impl Debug for SystemTimeError { void fn debug(this, mut Writer out) { out.format("SystemTimeError({0:?})", this.d); } }

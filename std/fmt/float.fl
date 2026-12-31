@@ -1,0 +1,13 @@
+// std::fmt::float: `Debug` of `f32` and `f64`. A module of its own, because a `#![noStd]`
+// program cannot write numbers with decimals (yet); `std::console` brings it to the others.
+
+use std::fmt::{Debug, writeValue};
+
+/// A number without a fraction (it is written `2.0`, like in Rust).
+bool fn isWhole(f64 x) {
+    if (x - x != 0.0) { return false; }          // an infinity or not a number
+    big := 9007199254740992.0;
+    return x >= big || x <= -big || (f64)(i64)x == x;
+}
+impl Debug for f32 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } if (isWhole((f64)this)) { out.write(".0"); } } }
+impl Debug for f64 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } if (isWhole((f64)this)) { out.write(".0"); } } }

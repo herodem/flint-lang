@@ -77,15 +77,15 @@ fn modules_and_incremental_rebuild() {
     ]);
     let (code, out, err) = build(&dir);
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.heap.arc, std.time;"), "{out}");
+    assert!(out.contains("compiled: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.fmt.float, std.heap.arc, std.time;"), "{out}");
     assert_eq!(run(&dir).1, "main\nhello\n");
 
     // Nothing changed: nothing is compiled again.
-    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.heap.arc, std.time"));
+    assert!(build(&dir).1.contains("compiled: -; up to date: main, greet, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.fmt.float, std.heap.arc, std.time"));
 
     // Only the body of `greet` changed: only `greet` is compiled again.
     std::fs::write(dir.join("greet.fl"), "pub void fn hello() { println(\"hi\"); }\n").unwrap();
-    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.heap.arc, std.time"));
+    assert!(build(&dir).1.contains("compiled: greet; up to date: main, std.prelude, std.core, std.heap, std.console, std.mem, std.fmt, std.ptr, std.alloc, std.hash, std.sync, std.fmt.float, std.heap.arc, std.time"));
     assert_eq!(run(&dir).1, "main\nhi\n");
 
     // The interface of `greet` changed: `main`, which uses it, is compiled too.
@@ -1490,6 +1490,10 @@ pub struct Point { pub i32 x; pub i32 y; }
 impl Printable for Point { void fn write(this, mut Writer out) { out.format("({0}, {1,3})", this.x, this.y); } }
 pub enum Kind { Small, Big(u8) }
 pub enum Level { Low, High }
+#[derive(Debug, Equatable, Comparable, Hash, Default, Clone)]
+pub struct Item { pub i32 id; pub Option<char> mark; pub (u8, bool) t; }
+#[derive(Debug)]
+pub enum Step { Go(i32), Say { string<'static> text }, Stay }
 
 pub void fn show<W>(mut W o) where W : fmt::Write {
     o.format("plain {{}} žluť\n").unwrap();
@@ -1509,6 +1513,9 @@ pub void fn show<W>(mut W o) where W : fmt::Write {
     o.format("{0} {1} {2} {3}\n", [1, 2, 3], (1, "a"), Kind::Big(7), Level::High).unwrap();
     o.format("{0,12}|{1,-12}|{2,8}\n", [1, 2], Kind::Small, Some(5)).unwrap();
     o.format("{0}\n", 1000000).unwrap();
+    o.format("{0:?} {1:?} {2:?} {3:?}\n", "a\"\n", 'x', [1, 2], (true, 7)).unwrap();
+    o.format("{0:?} {0:?} [{1,-12:?}]\n", Item { id = 1, mark = Some('q'), t = (2, true) }, Step::Go(-1)).unwrap();
+    o.format("{0:?} {1:?} {2:?}\n", Item::default(), Step::Say { text = "hi" }, Step::Stay).unwrap();
 }
 "###;
 
@@ -1524,6 +1531,7 @@ fn no_std_format_matches_the_normal_one() {
     assert_eq!(code, 0, "{err}");
     assert!(want.contains("[     -42] [-42     ] [   žlu] [žlu   ]\n"), "{want}");
     assert!(want.contains("340282366920938463463374607431768211455 -170141183460469231731687303715884105728 10000 65536 0\n"), "{want}");
+    assert!(want.ends_with("\"a\\\"\\n\" 'x' [1, 2] (true, 7)\nItem { id = 1, mark = Some('q'), t = (2, true) } Item { id = 1, mark = Some('q'), t = (2, true) } [Go(-1)      ]\nItem { id = 0, mark = None, t = (0, false) } Say { text = \"hi\" } Stay\n"), "{want}");
     if !have_clang() {
         return;
     }

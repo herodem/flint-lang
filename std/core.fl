@@ -4,6 +4,9 @@
 
 pub use std::mem::drop;
 pub use std::fmt::WriteFormat;
+// The generators of `#[derive(...)]`. They run only while compiling, so a program
+// without the heap has them too.
+pub use std::derive::{Equatable, Comparable, Hash, Default, Clone, Debug};
 use std::ptr;
 
 // ----- The traits of the language -------------------------------------------
@@ -178,7 +181,7 @@ impl<T> Borrow<T> for T {
 
 /// A value to start with (Rust's `Default`): `T::default()` in generic code,
 /// `entry(k).orDefault()`. Numbers give 0, `bool` false, `char` '\0', text "".
-/// Own types write it by hand: `impl Default for Point { own Point fn default() { ... } }`.
+/// Own types get it by `#[derive(Default)]` or by hand: `impl Default for Point { own Point fn default() { ... } }`.
 pub trait Default {
     own Self fn default();
 }
@@ -203,6 +206,173 @@ impl Default for string { string fn default() { return ""; } }
 
 /// Every element its default (`[0; N]` for numbers).
 impl<T, usize N> Default for T[N] where T : Default, Copy { T[N] fn default() { return [T::default(); N]; } }
+/// `None`, also when `T` has no `Default`.
+impl<T> Default for Option<T> { own Option<T> fn default() { return None; } }
+
+impl<A, B> Default for (A, B) where A : Default where B : Default {
+    own (A, B) fn default() { return (own A::default(), own B::default()); }
+}
+
+impl<A, B, C> Default for (A, B, C) where A : Default where B : Default where C : Default {
+    own (A, B, C) fn default() { return (own A::default(), own B::default(), own C::default()); }
+}
+
+impl<A, B, C, D> Default for (A, B, C, D) where A : Default where B : Default where C : Default where D : Default {
+    own (A, B, C, D) fn default() { return (own A::default(), own B::default(), own C::default(), own D::default()); }
+}
+
+impl<A, B, C, D, E> Default for (A, B, C, D, E) where A : Default where B : Default where C : Default where D : Default where E : Default {
+    own (A, B, C, D, E) fn default() { return (own A::default(), own B::default(), own C::default(), own D::default(), own E::default()); }
+}
+
+impl<A, B, C, D, E, F> Default for (A, B, C, D, E, F) where A : Default where B : Default where C : Default where D : Default where E : Default where F : Default {
+    own (A, B, C, D, E, F) fn default() { return (own A::default(), own B::default(), own C::default(), own D::default(), own E::default(), own F::default()); }
+}
+
+impl<A, B, C, D, E, F, G> Default for (A, B, C, D, E, F, G) where A : Default where B : Default where C : Default where D : Default where E : Default where F : Default where G : Default {
+    own (A, B, C, D, E, F, G) fn default() { return (own A::default(), own B::default(), own C::default(), own D::default(), own E::default(), own F::default(), own G::default()); }
+}
+
+impl<A, B, C, D, E, F, G, H> Default for (A, B, C, D, E, F, G, H) where A : Default where B : Default where C : Default where D : Default where E : Default where F : Default where G : Default where H : Default {
+    own (A, B, C, D, E, F, G, H) fn default() { return (own A::default(), own B::default(), own C::default(), own D::default(), own E::default(), own F::default(), own G::default(), own H::default()); }
+}
+
+// `Comparable`: numbers, `char` and `string` have it from the compiler. Several values
+// are compared one after another, the first difference decides (like in Rust).
+
+/// `false` comes before `true`.
+impl Comparable for bool { i32 fn compare(this, bool other) { return (i32)this - (i32)other; } }
+
+/// `None` comes before every `Some`.
+impl<T> Comparable for Option<T> where T : Comparable {
+    i32 fn compare(this, Option<T> other) {
+        match (this) {
+            Some(a) => { match (other) { Some(b) => { return a.compare(b); } None => { return 1; } } }
+            None => { return other.isSome() ? -1 : 0; }
+        }
+    }
+}
+
+/// When all common elements are equal, the shorter one comes first.
+impl<T> Comparable for T[] where T : Comparable {
+    i32 fn compare(this, T[] other) {
+        mut usize i = 0;
+        while (i < this.len && i < other.len) {
+            c := this[i].compare(other[i]);
+            if (c != 0) { return c; }
+            i++;
+        }
+        return this.len.compare(other.len);
+    }
+}
+
+impl<T, usize N> Comparable for T[N] where T : Comparable {
+    i32 fn compare(this, T[N] other) {
+        foreach (i in 0..<N) {
+            c := this[i].compare(other[i]);
+            if (c != 0) { return c; }
+        }
+        return 0;
+    }
+}
+
+impl<A, B> Comparable for (A, B) where A : Comparable where B : Comparable {
+    i32 fn compare(this, (A, B) other) {
+        c0 := this.0.compare(other.0);
+        if (c0 != 0) { return c0; }
+        return this.1.compare(other.1);
+    }
+}
+
+impl<A, B, C> Comparable for (A, B, C) where A : Comparable where B : Comparable where C : Comparable {
+    i32 fn compare(this, (A, B, C) other) {
+        c0 := this.0.compare(other.0);
+        if (c0 != 0) { return c0; }
+        c1 := this.1.compare(other.1);
+        if (c1 != 0) { return c1; }
+        return this.2.compare(other.2);
+    }
+}
+
+impl<A, B, C, D> Comparable for (A, B, C, D) where A : Comparable where B : Comparable where C : Comparable where D : Comparable {
+    i32 fn compare(this, (A, B, C, D) other) {
+        c0 := this.0.compare(other.0);
+        if (c0 != 0) { return c0; }
+        c1 := this.1.compare(other.1);
+        if (c1 != 0) { return c1; }
+        c2 := this.2.compare(other.2);
+        if (c2 != 0) { return c2; }
+        return this.3.compare(other.3);
+    }
+}
+
+impl<A, B, C, D, E> Comparable for (A, B, C, D, E) where A : Comparable where B : Comparable where C : Comparable where D : Comparable where E : Comparable {
+    i32 fn compare(this, (A, B, C, D, E) other) {
+        c0 := this.0.compare(other.0);
+        if (c0 != 0) { return c0; }
+        c1 := this.1.compare(other.1);
+        if (c1 != 0) { return c1; }
+        c2 := this.2.compare(other.2);
+        if (c2 != 0) { return c2; }
+        c3 := this.3.compare(other.3);
+        if (c3 != 0) { return c3; }
+        return this.4.compare(other.4);
+    }
+}
+
+impl<A, B, C, D, E, F> Comparable for (A, B, C, D, E, F) where A : Comparable where B : Comparable where C : Comparable where D : Comparable where E : Comparable where F : Comparable {
+    i32 fn compare(this, (A, B, C, D, E, F) other) {
+        c0 := this.0.compare(other.0);
+        if (c0 != 0) { return c0; }
+        c1 := this.1.compare(other.1);
+        if (c1 != 0) { return c1; }
+        c2 := this.2.compare(other.2);
+        if (c2 != 0) { return c2; }
+        c3 := this.3.compare(other.3);
+        if (c3 != 0) { return c3; }
+        c4 := this.4.compare(other.4);
+        if (c4 != 0) { return c4; }
+        return this.5.compare(other.5);
+    }
+}
+
+impl<A, B, C, D, E, F, G> Comparable for (A, B, C, D, E, F, G) where A : Comparable where B : Comparable where C : Comparable where D : Comparable where E : Comparable where F : Comparable where G : Comparable {
+    i32 fn compare(this, (A, B, C, D, E, F, G) other) {
+        c0 := this.0.compare(other.0);
+        if (c0 != 0) { return c0; }
+        c1 := this.1.compare(other.1);
+        if (c1 != 0) { return c1; }
+        c2 := this.2.compare(other.2);
+        if (c2 != 0) { return c2; }
+        c3 := this.3.compare(other.3);
+        if (c3 != 0) { return c3; }
+        c4 := this.4.compare(other.4);
+        if (c4 != 0) { return c4; }
+        c5 := this.5.compare(other.5);
+        if (c5 != 0) { return c5; }
+        return this.6.compare(other.6);
+    }
+}
+
+impl<A, B, C, D, E, F, G, H> Comparable for (A, B, C, D, E, F, G, H) where A : Comparable where B : Comparable where C : Comparable where D : Comparable where E : Comparable where F : Comparable where G : Comparable where H : Comparable {
+    i32 fn compare(this, (A, B, C, D, E, F, G, H) other) {
+        c0 := this.0.compare(other.0);
+        if (c0 != 0) { return c0; }
+        c1 := this.1.compare(other.1);
+        if (c1 != 0) { return c1; }
+        c2 := this.2.compare(other.2);
+        if (c2 != 0) { return c2; }
+        c3 := this.3.compare(other.3);
+        if (c3 != 0) { return c3; }
+        c4 := this.4.compare(other.4);
+        if (c4 != 0) { return c4; }
+        c5 := this.5.compare(other.5);
+        if (c5 != 0) { return c5; }
+        c6 := this.6.compare(other.6);
+        if (c6 != 0) { return c6; }
+        return this.7.compare(other.7);
+    }
+}
 
 /// `fs::write(path, data)` takes anything with `AsRef<u8[]>` as its data,
 /// `File::open(path)` anything with `AsRef<Path>`.
@@ -1571,6 +1741,69 @@ impl SaturatingMul for usize { const usize fn saturatingMul(this, usize other) {
 /// variants has no values, so `Result<T, Infallible>` is always `Ok`. A GPIO
 /// pin that cannot fail uses it as its `Error`.
 pub enum Infallible { }
+
+// ----- Assertions -----------------------------------------------------------
+
+use std::fmt::{Debug, writerNew, writerText};
+
+/// Panics when `ok` is `false` (like Rust's `assert!`): `assert(hp > 0);`. Values after
+/// the condition are the message, one after another: `assert(hp > 0, "hp is", hp);`.
+/// The panic shows the place of the call.
+#[trackCaller]
+pub void fn assert<Args...>(bool ok, Args... args) where Args : Printable {
+    if (ok) { return; }
+    if (args.len == 0) { panic("assertion failed"); }
+    unsafe {
+        mut out := own writerNew();
+        writeWords(mut out, args...);
+        panic(writerText(out));
+    }
+}
+
+/// Panics when `left == right` does not hold, and shows both (like Rust's `assert_eq!`):
+/// `assertEq(add(1, 2), 3);`. More values are a message: `assertEq(a, b, "round", n);`.
+#[trackCaller]
+pub void fn assertEq<T, U, Args...>(T left, U right, Args... args) where T : Equatable<U>, Debug where U : Debug where Args : Printable {
+    if (left == right) { return; }
+    unsafe {
+        mut out := own writerNew();
+        out.write("assertion `left == right` failed");
+        if (args.len > 0) { out.write(": "); }
+        writeWords(mut out, args...);
+        out.write("\n  left: ");
+        left.debug(mut out);
+        out.write("\n right: ");
+        right.debug(mut out);
+        panic(writerText(out));
+    }
+}
+
+/// Panics when `left != right` does not hold (like Rust's `assert_ne!`).
+#[trackCaller]
+pub void fn assertNe<T, U, Args...>(T left, U right, Args... args) where T : Equatable<U>, Debug where U : Debug where Args : Printable {
+    if (left != right) { return; }
+    unsafe {
+        mut out := own writerNew();
+        out.write("assertion `left != right` failed");
+        if (args.len > 0) { out.write(": "); }
+        writeWords(mut out, args...);
+        out.write("\n  left: ");
+        left.debug(mut out);
+        out.write("\n right: ");
+        right.debug(mut out);
+        panic(writerText(out));
+    }
+}
+
+/// The values with a space between them.
+void fn writeWords<Args...>(mut Writer out, Args... args) where Args : Printable {
+    mut bool first = true;
+    foreach (a in args) {
+        if (!first) { out.write(" "); }
+        first = false;
+        out.write(a);
+    }
+}
 
 // ----- Panics without the standard library ---------------------------------
 

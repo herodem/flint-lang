@@ -17,6 +17,7 @@ use std::alloc;
 use std::mem;
 use std::ptr;
 use std::sync::{Atomic, Ordering};
+use std::fmt::Debug;
 
 /// The value on the heap, and how many owners it has.
 struct Shared<T> {
@@ -111,6 +112,12 @@ impl<T> Drop for Arc<T> {
 
 impl<T> Printable for Arc<T> where T : Printable {
     void fn write(this, mut Writer out) {
-        unsafe { (*this.data).value.write(mut out); }
+        unsafe { out.write((*this.data).value); }
+    }
+}
+
+impl<T> Debug for Arc<T> where T : Debug {
+    void fn debug(this, mut Writer out) {
+        unsafe { (*this.data).value.debug(mut out); }
     }
 }

@@ -29,6 +29,8 @@ pub struct Program {
     /// The program asks for sizes of types (`mem::sizeOf<T>()`): the interpreter then
     /// passes the type of every type parameter along.
     pub asks_sizes: bool,
+    /// The traits that some `if const (T : Trait)` asks for.
+    pub asks_traits: std::collections::BTreeSet<String>,
     /// What is `pub`, and which module (file) every part of the program comes from.
     pub vis: Visibility,
     /// Lifetimes written on types (`&'a Player`, `string<'a>`), by the place of the
@@ -589,6 +591,8 @@ pub struct Func {
     pub section: Option<String>,
     /// `#[panicHandler]` – called when a `#![noStd]` program panics (Rust's `#[panic_handler]`).
     pub panic_handler: bool,
+    /// `#[test]` – run by `flint test`, left out of the program otherwise (like in Rust).
+    pub test: Option<TestAttr>,
     pub ret: Spanned<TypeExpr>,
     pub name: Spanned<String>,
     /// `&'a this`, `&'a mut this`: the lifetime of the borrow of `this` (Rust's `&'a self`).
@@ -607,6 +611,15 @@ pub struct Func {
     /// `contracts::add_checks`). They run before the body when the call was not proven.
     pub checks: Block,
     pub body: Block,
+}
+
+/// `#[test]` and what stands with it. `Some(None)` = the attribute without a text.
+#[derive(Debug, Clone, Default)]
+pub struct TestAttr {
+    /// `#[ignore]`, `#[ignore = "needs the network"]`.
+    pub ignore: Option<Option<String>>,
+    /// `#[shouldPanic]`, `#[shouldPanic(expected = "out of bounds")]`.
+    pub should_panic: Option<Option<String>>,
 }
 
 /// The name of the returned value in `ens`.
@@ -877,6 +890,13 @@ pub enum Stmt {
     ConstBlock(Block),
     /// `{ ... }` – a block of its own: its variables end (and are dropped) at `}`.
     Block(Block),
+    /// The value of an arm of a `match` with a value (`Expr::Match`): always the last
+    /// statement of the body of the arm.
+    Value(Spanned<Expr>),
+    /// `i32 fn fact(i32 n) { ... }` inside a function: seen only in this block. The module
+    /// loader makes a function of the module out of it (`modules::Renamer::inner_fn`), so
+    /// no block has it after that.
+    Func(Box<Func>),
 }
 
 /// What `foreach` goes through.
@@ -893,15 +913,52 @@ pub enum ForeachIter {
 }
 
 /// One arm of `match`: `Ok(n) => { ... }`, `Shape::Circle(r) => { ... }`,
-/// `Color::Red => { ... }`, `Shape::Rect { w, h } => { ... }`, `_ => { ... }`.
+/// `Color::Red => { ... }`, `Shape::Rect { w, h } => { ... }`, `_ => { ... }`,
+/// `Sat | Sun => { ... }`.
 #[derive(Debug, Clone)]
 pub struct MatchArm {
+    /// The patterns with `|` between them (at least one).
+    pub pats: Vec<Pattern>,
+    pub body: Block,
+    /// Written without a block: `Sat => value,`, `Sat => return x,`.
+    pub short: bool,
+}
+
+/// One pattern of an arm.
+#[derive(Debug, Clone)]
+pub struct Pattern {
     /// `Shape` in `Shape::Circle(r)`; `None` when only the case is written (`Ok(n)`, `Circle(r)`).
     pub enum_name: Option<Spanned<String>>,
     /// The case: `Ok`, `Err`, a variant name, or `_` (every other case).
-    pub pattern: Spanned<String>,
+    pub name: Spanned<String>,
     pub bindings: PatBinds,
-    pub body: Block,
+}
+
+impl MatchArm {
+    pub fn new(name: Spanned<String>, bindings: PatBinds, body: Block) -> Self {
+        MatchArm { pats: vec![Pattern { enum_name: None, name, bindings }], body, short: false }
+    }
+
+    /// The names the body can use: every pattern of the arm gives the same ones.
+    pub fn names(&self) -> Vec<&Spanned<String>> {
+        self.pats[0].bindings.names()
+    }
+
+    /// The pattern for a value of the case `case` (`_` fits every case).
+    pub fn pattern_for(&self, case: &str) -> Option<&Pattern> {
+        self.pats.iter().find(|p| p.name.0 == case || p.name.0 == "_")
+    }
+
+    /// The patterns that lead to the same start of the body: those without names
+    /// together, each pattern with names on its own.
+    pub fn ways(&self) -> Vec<Vec<&Pattern>> {
+        let (named, plain): (Vec<&Pattern>, Vec<&Pattern>) = self.pats.iter().partition(|p| !p.bindings.names().is_empty());
+        let mut out: Vec<Vec<&Pattern>> = named.into_iter().map(|p| vec![p]).collect();
+        if !plain.is_empty() {
+            out.push(plain);
+        }
+        out
+    }
 }
 
 /// The names a `match` arm gives to the data of the case.
@@ -985,6 +1042,9 @@ impl BinOp {
 pub enum Expr {
     /// `args...` – the values of the pack parameter `args`, given on as arguments of a call.
     Spread(String),
+    /// `if const (T : Debug)`: whether the type parameter has the traits, known when
+    /// compiling. Only as the condition of an `if` (see `Stmt::If`).
+    HasTrait(Box<WhereClause>),
     /// Integer literal as written (e.g. `1_000`, `0xFF`). Its type is decided by the checker.
     Int(String),
     /// Float literal as written.
@@ -1023,6 +1083,11 @@ pub enum Expr {
     Try(Box<Spanned<Expr>>),
     /// `cond ? a : b`
     Ternary(Box<Spanned<Expr>>, Box<Spanned<Expr>>, Box<Spanned<Expr>>),
+    /// `match (day) { Sat | Sun => "free", _ => "work" }` – the value of the arm that fits.
+    Match {
+        value: Box<Spanned<Expr>>,
+        arms: Vec<MatchArm>,
+    },
     /// `callee(args)` – the callee is a function name or any expression of a function type.
     Call(Box<Spanned<Expr>>, Vec<Spanned<Expr>>),
     /// `i32 fn(i32 x) => x * 2` – the short form is stored as a body with one `return`.
@@ -1294,13 +1359,14 @@ fn using_stmt(s: &mut Stmt, name: &str) {
             }
             resolve_using(body, name);
         }
-        Stmt::Return(Some(e)) | Stmt::Expr(e) => using_expr(e, name),
+        Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::Value(e) => using_expr(e, name),
         Stmt::DerefAssign { target, value } => {
             using_expr(target, name);
             using_expr(value, name);
         }
         Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => resolve_using(b, name),
-        Stmt::Uninit { .. } | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+        // (`.x` in a function inside the block is no use of the value: it does not see it)
+        Stmt::Uninit { .. } | Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Func(_) => {}
     }
 }
 
@@ -1312,7 +1378,7 @@ fn using_expr(e: &mut Spanned<Expr>, name: &str) {
                 *n = name.to_string();
             }
         }
-        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) | Expr::Path { .. } | Expr::GenericFn { .. } => {}
         Expr::Own(i)
         | Expr::MutOf(i)
         | Expr::Unary(_, i)
@@ -1332,6 +1398,12 @@ fn using_expr(e: &mut Spanned<Expr>, name: &str) {
             using_expr(a, name);
             using_expr(b, name);
             using_expr(c, name);
+        }
+        Expr::Match { value, arms } => {
+            using_expr(value, name);
+            for a in arms {
+                resolve_using(&mut a.body, name);
+            }
         }
         Expr::Tuple(items) | Expr::Array(items) => {
             for i in items {

@@ -27,6 +27,7 @@
 //   one without data is only its name, `<color>Red</color>`.
 // - The keys of a map are names of elements (or `@name`).
 
+use std::fmt::Debug;
 use std::heap::{List, String, HashMap};
 use std::ptr;
 use std::serde::ser;
@@ -1346,3 +1347,5 @@ impl de::VariantAccess for Variant {
     }
     own Result<V::Value, Error> fn structVariant<V>(own this, string[] fields, own V visitor) where V : Visitor { return reader(this.input, this.tag).deserializeMap(own visitor); }
 }
+
+impl Debug for Error { void fn debug(this, mut Writer out) { out.format("Error({0:?})", this.toString()); } }

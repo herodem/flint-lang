@@ -1599,7 +1599,7 @@ pub fn add_impl_rule(trait_name: &str, template: usize, arg_bounds: Vec<Vec<Stri
 pub fn printable(t: Type) -> bool {
     match t {
         Type::Tuple(id) => tuple_elems(id).into_iter().all(printable),
-        Type::Enum(id) => has_impl(t, "std::core::Printable") || enum_payloads(id).into_iter().all(printable),
+        Type::Enum(id) => has_impl(t, "std::core::Printable") || once_open(t, "std::core::Printable", || enum_payloads(id).into_iter().all(printable)),
         Type::Array(_) | Type::Slice(_) => printable(t.elem().unwrap()),
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Printable"),
         Type::Func(_) | Type::Closure(_) | Type::Result(_) | Type::Void | Type::Ptr(_) | Type::Writer => false,
@@ -1608,6 +1608,23 @@ pub fn printable(t: Type) -> bool {
         Type::Ref(id) => printable(ref_info(id).0),
         _ => true,
     }
+}
+
+thread_local! {
+    /// The questions `once_open` is answering.
+    static OPEN: std::cell::RefCell<Vec<(Type, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the parts of an enum have the trait. An enum inside itself
+/// (`enum Tree { Leaf(i32), Node(Box<Tree>) }`) decides nothing new.
+fn once_open(t: Type, tr: &'static str, parts: impl FnOnce() -> bool) -> bool {
+    if OPEN.with(|o| o.borrow().contains(&(t, tr))) {
+        return true;
+    }
+    OPEN.with(|o| o.borrow_mut().push((t, tr)));
+    let has = parts();
+    OPEN.with(|o| o.borrow_mut().pop());
+    has
 }
 
 thread_local! {
@@ -1746,7 +1763,7 @@ pub fn equatable(t: Type) -> bool {
         Type::Slice(id) => equatable(slice_elem(id)),
         Type::Ptr(_) => true,
         Type::Array(id) => equatable(array_info(id).0),
-        Type::Enum(id) => has_impl(t, "std::core::Equatable") || enum_payloads(id).into_iter().all(equatable),
+        Type::Enum(id) => has_impl(t, "std::core::Equatable") || once_open(t, "std::core::Equatable", || enum_payloads(id).into_iter().all(equatable)),
         Type::Tuple(id) => tuple_elems(id).into_iter().all(equatable),
         Type::Struct(_) | Type::Param(_) => implements(t, "std::core::Equatable"),
         Type::Borrow(id) => equatable(borrow_info(id).0),

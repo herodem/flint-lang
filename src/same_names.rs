@@ -49,6 +49,12 @@ pub fn plain(text: &str) -> String {
     out
 }
 
+/// The name of a function without its module, as it is written: `onTick` of `app::onTick`,
+/// also when it is written inside another function (`modules::Renamer::inner_fn`).
+pub fn short(name: &str) -> String {
+    plain(name.rsplit("::").next().unwrap_or(name))
+}
+
 struct Chosen<'a>(&'a SameNames, HashMap<(usize, usize), String>);
 
 impl crate::assoc_consts::Rewrite for Chosen<'_> {

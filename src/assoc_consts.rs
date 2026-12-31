@@ -137,7 +137,7 @@ fn walk_stmt(v: &mut dyn Rewrite, s: &mut Stmt) {
             v.counts(false);
         }
         Stmt::Uninit { ty, .. } => walk_ty(v, ty),
-        Stmt::LetTuple { value: e, .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) => walk_expr(v, e),
+        Stmt::LetTuple { value: e, .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::Value(e) => walk_expr(v, e),
         Stmt::Match { value, arms } => {
             walk_expr(v, value);
             arms.iter_mut().for_each(|a| walk_block(v, &mut a.body));
@@ -188,14 +188,14 @@ fn walk_stmt(v: &mut dyn Rewrite, s: &mut Stmt) {
             walk_expr(v, value);
         }
         Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => walk_block(v, b),
-        Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+        Stmt::Func(_) | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
     }
 }
 
 fn walk_expr(v: &mut dyn Rewrite, e: &mut Spanned<Expr>) {
     v.expr(e);
     match &mut e.0 {
-        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined => {}
+        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) => {}
         Expr::Own(i)
         | Expr::MutOf(i)
         | Expr::Unary(_, i)
@@ -219,6 +219,10 @@ fn walk_expr(v: &mut dyn Rewrite, e: &mut Spanned<Expr>) {
             walk_expr(v, a);
             walk_expr(v, b);
             walk_expr(v, c);
+        }
+        Expr::Match { value, arms } => {
+            walk_expr(v, value);
+            arms.iter_mut().for_each(|a| walk_block(v, &mut a.body));
         }
         Expr::Tuple(items) | Expr::Array(items) => items.iter_mut().for_each(|i| walk_expr(v, i)),
         Expr::Call(f, args) => {
@@ -1449,6 +1453,7 @@ fn function(c: &AssocConst, name: String, value: Option<Spanned<Expr>>, aliases:
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
             ret,
             name: (name, at.clone()),
             this_lt: None,

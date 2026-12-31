@@ -387,7 +387,7 @@ if (cfg(all(unix, not(targetOs = "macos")))) { ... }
 
 `cfg(...)` je `bool` známý při překladu (v Rustu `cfg!(...)`, tady bez `!` jako `includeStr`). Může stát všude, kde může stát `true`, i v hodnotě `const`, v `const fn` a v `const { }`.
 
-- Podmínky: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, krátké `windows` a `unix`, a `all(...)`, `any(...)`, `not(...)`. Hodnoty jsou stejná slova jako v Rustu; čip bez systému má `targetOs = "none"`.
+- Podmínky: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, krátké `windows` a `unix`, `test` (jen při `flint test`, §18.6), a `all(...)`, `any(...)`, `not(...)`. Hodnoty jsou stejná slova jako v Rustu; čip bez systému má `targetOs = "none"`.
 - **Odpovídá podle cíle překladu**, ne podle počítače, který překládá: `flint build --target ...` nebo `[target]` ve `flint.toml` (§18.4), podle kterého se řídí i `flint check`. `flint run` a interpret jsou pro tento počítač.
 - Jako v Rustu se u `cfg(windows) ? a : b` kontrolují a překládají obě větve, takže obě musí být správně na každém systému. Atribut `#[cfg(...)]`, který vynechá celou funkci nebo modul, zatím není.
 - Hodnota, kterou žádný systém nemá (`targetOs = "Windows"`), je varování, jako v Rustu. Neznámá podmínka (`target_os`) je chyba; Rust tam jen varuje, protože jeho programy si mohou přidat vlastní podmínky.
@@ -881,6 +881,26 @@ Když solver nenajde odpověď včas, věc dokázaná není. Každý solver je d
 - `req`, `ens` a `result` nejsou klíčová slova: jinde jsou to obyčejná jména.
 - Kontrakty mají funkce a metody obyčejného `impl`; metody traitů je zatím mít nemohou. Může je mít i funkce `extern "C"` s tělem; když ji volá C, její `req` se kontroluje vždy.
 
+### 8.6 Funkce uvnitř funkcí
+
+Funkci jde napsat do těla jiné funkce, stejně jako kdekoli jinde (vnitřní `fn` v Rustu):
+
+```
+void fn main() {
+    println("{0}", fact(4));             // 24
+
+    i32 fn fact(i32 n) {
+        if (n < 2) { return 1; }
+        return n * fact(n - 1);
+    }
+}
+```
+
+- Je vidět jen v bloku, kde je napsaná, a to v celém: jde ji volat i nad místem, kde je napsaná, může volat sama sebe a funkce jednoho bloku se mohou volat navzájem. Dvě funkce v jednom bloku nesmí mít stejné jméno; funkce se jménem nějaké funkce zvenku ji tam zakryje.
+- **Proměnné kolem nevidí**, ani `this`, `Self` a typové parametry okolní funkce. Co potřebuje, dostane jako parametr; closure (§8.4) proměnné vidí, ale nezavolá sama sebe. Vidí ale `const` a funkce z bloků kolem a všechno, co vidí soubor.
+- Je to obyčejná funkce: může mít vlastní typové parametry, `const`, `unsafe`, `extern "C"`, kontrakt i atributy a jde použít jako hodnota (`f := fact;`). Nic nestojí: překládá se jako funkce souboru. `pub` se u ní nepíše.
+- Stejně jako u funkce souboru se tak nesmí jmenovat proměnná tam, kde je funkce vidět.
+
 ---
 
 ## 9. Struktury a výčty
@@ -1017,6 +1037,37 @@ f64 fn area(Shape s) {
 - **`match (mut x)`** si hodnotu půjčí ke změně (jako `match` na `&mut` v Rustu): jména dat, která se nekopírují (`List`, `String`, struktury), jsou výpůjčky ke změně, takže `A(items) => { items.push(1); }` změní seznam uvnitř `x`. Čísla, `bool` a jiná kopírovací data jsou dál kopie (`match` je nepůjčuje); kdo je chce změnit, dá po `match` na místo novou variantu. `x` musí jít měnit (proměnná `mut`, `mut this`, parametr `mut`) a dokud jména žijí, nic jiného ho nesmí použít. Metoda s `mut this` takovou výpůjčku smí vrátit: `mut Option<List<i32>> fn items(mut this) { match (mut this) { A(l) => { return Some(mut l); } _ => { return None; } } }`.
 - `match` na `Result` zůstává jako v kapitole 11 (`Ok(v)` / `Err(e)`).
 
+**Více vzorů, krátké větve.** Jako v Rustu dá `|` do jedné větve víc vzorů a větev, která dělá jednu věc, nepotřebuje blok:
+
+```
+match (day) {
+    Sat | Sun => println("volno"),
+    Fri => { println("skoro"); }
+    _ => println("práce"),
+}
+```
+
+- Všechny vzory jedné větve musí dát stejná jména se stejnými typy, protože je větev používá pro všechny: `Circle(r) | Ball(r) => ...`; `Ok(_) | Err(_)` a vzory bez dat jde spojovat volně.
+- Bez bloku má větev jeden výraz (`println(...)`), změnu (`Up => y -= 1`), `return x`, `break` nebo `continue` a končí `,` (před `}` není potřeba). Za blokem jde `,` vynechat.
+
+**`match` s hodnotou.** Kde je potřeba hodnota, dá `match` hodnotu větve, která sedí, jako v Rustu:
+
+```
+name := match (day) { Sat => "sobota", Sun => "neděle", _ => "všední den" };
+area := match (s) {
+    Circle(r) => 3.14 * r * r,
+    Rect { w, h } => w * h,
+    Empty => return 0.0,      // ukončí celou funkci
+};
+```
+
+- Může stát všude, kde výraz: `f(match (x) { ... })`, `return match (x) { ... };`, pole struktury, jiná větev.
+- Za `=>` je buď hodnota, nebo blok `{ ... }` s příkazy. Blok hodnotu nevrací (jinak než v Rustu), takže tady smí jen odejít: `return` (vždycky ukončí celou funkci), `break`, `continue`, `panic(...)`. Když hodnota potřebuje víc kroků, dej je do funkce nebo closure a zavolej ji: `Group(n) => groupPrice(n)`.
+- Všechny větve musí dát stejný typ. Číslo bez vlastního typu, `None` a podobné hodnoty dostanou typ podle místa (`u8 n = match ...`) nebo podle ostatních větví. Větev, která pokračuje a hodnotu nedá, je chyba, stejně jako `match`, ze kterého všechny větve odejdou.
+- Hodnoty se řídí pravidly místa, kde `match` stojí, jako by tam byla napsaná každá z nich: `x := match (d) { Mon => a, _ => b };` si půjčí `a` nebo `b` (pro kompilátor obě); `Mon => own a` ji předá; nová hodnota má `own` tam, kde ho potřebuje i jinde (`x := match (d) { Mon => own make(), ... };`), a u `return` se nepíše nic. Větev, která půjčuje, a větev, která tvoří novou hodnotu, nejdou dohromady.
+- Hodnota si nesmí půjčit něco, co končí s její větví: v `match (make()) { A(p) => p, ... }` patří nová hodnota větvi, napiš `own p`.
+- V hodnotě `const` nebo `static` smí mít každá větev jen hodnotu. V podmínkách kontraktů (`req` / `ens`) `match` zatím použít nejde.
+
 **Kopie, nebo přesun.** Enum **bez dat** (jen varianty jako `Red`) se kopíruje jako číslo. Enum **s daty** se řídí pravidly struktur (kapitola 9.1): nikdy se nekopíruje sám – ve výchozím stavu se půjčuje a pomocí `own` přesouvá; `copy enum Pos { At(i32, i32), Nowhere }` z něj udělá kopírovací typ, ale jen když jsou všechna jeho data kopírovací. `copy` u enumu bez dat je chyba („není potřeba“).
 
 **Čísla.** Čísla mají jen enumy bez dat. Bez `= n` se varianty číslují jako v C#: první má 0, každá další o 1 víc než předchozí (`enum Level { Low = 10, Mid, High }` dá 10, 11, 12). Dvě varianty se stejným číslem jsou chyba. Typ za `:` musí být celočíselný a každé číslo se do něj musí vejít; bez něj kompilátor zvolí `i32` (případně `i64` / `u64`, když to čísla potřebují).
@@ -1045,7 +1096,7 @@ Day::fromIndex(6)      // Day::Sun; index mimo 0 .. count - 1 zastaví program
 
 Tyto enumy mají vestavěný trait `Enum` (§16.7), takže je může používat i generický kód: `E fn last<E>() where E : Enum { return E::fromIndex(E::count() - 1); }`. Stojí na tom `Set<E>` (§17.6).
 
-Rekurzivní enum obsahuje sám sebe přes `Box` (§17.7): `enum Tree { Leaf(i32), Node(Box<Tree>, Box<Tree>) }`. Zatím ne: více vzorů v jedné větvi, `match` jako výraz.
+Rekurzivní enum obsahuje sám sebe přes `Box` (§17.7): `enum Tree { Leaf(i32), Node(Box<Tree>, Box<Tree>) }`.
 
 ### 9.5 Metody a traity u enumů
 
@@ -1167,7 +1218,7 @@ own Result<i32, string> fn readAge(string text) {
 - `Ok(...)` / `Err(...)` berou typ z místa, kam jdou: návratový typ, proměnná s typem (`Result<i32, string> r = own Ok(1);`), parametr. `r := Ok(1);` je chyba (typ chyby není známý).
 - `Result<T, E>` je kopírovací typ, když jsou `T` i `E` kopírovací; `Result<i32, string>` je přesouvací. Funkce, která ho vrací jako novou hodnotu, se proto píše `own Result<i32, string> fn ...` a uložení výsledku volání do proměnné se označí: `r := own i32::parse(s);`. V `match (...)`, `try`, `.or()`, `print` a operátorech značka není potřeba.
 - `match`, `try`, `.or()`, `.unwrap()` a `.expect()` **`Result` spotřebují**: proměnnou, která ho vlastní, potom nejde použít (`r` je předané, jako u `own r`). Vypůjčený `Result` je nutné nejdřív zkopírovat (`own r.copy()`).
-- `match` se počítá jako `if` pro `return` (funkce skončí na každé cestě, když vrací každá větev) i pro předání hodnot (hodnota předaná v jedné větvi může být potom pryč).
+- `match` se počítá jako `if` pro `return` (funkce skončí na každé cestě, když vrací každá větev) i pro předání hodnot (hodnota předaná v jedné větvi může být potom pryč). Umí dát i hodnotu: `n := match (r) { Ok(v) => v, Err(_) => 0 };` (§9.4).
 - `Result` nejde vypsat a nemá pole.
 
 ### 11.1 Chybějící hodnoty: `Option`
@@ -1271,10 +1322,11 @@ println("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, pa
 | `G` | čísla | stejný text jako `print` | |
 
 - Bez formátu se hodnota ukáže přesně jako u `print`: čísla, `bool`, text, enumy, n-tice, pole, řezy a struktury s `Printable`. Funkce a `Result` formátovat nelze (chyba při překladu, stejně jako u `print`).
+- **`{0:?}`** vypíše hodnotu pro programátora tak, jak říká její trait **`Debug`** (`std::fmt::Debug`, jako Rustí `{:?}`): text v uvozovkách s escapy (`"a\"b"`, `'\n'`), `2.0` u desetinného čísla bez zlomku, `Some("x")`, `Ok(())`, `[1, 2]`, `{"k": 1}`. Typ ho dostane přes `#[derive(Debug)]` (§16.10) nebo `impl Debug for T { void fn debug(this, mut Writer out) { ... } }`. Vestavěné typy a typy ze std ho mají. Funguje i šířka (`{0,10:?}`). `{0}` potřebuje `Printable` a `{0:?}` potřebuje `Debug`, kontroluje se to u každé hodnoty při překladu. Půjčka vlastní `Debug` nemá (`impl` pro `&T` zatím neexistuje): pište `*r`. `panic` `{0:?}` (zatím) nezná.
 - Nejméně číslic s exponentem, jako `{:e}` v Rustu: `x.toExpString()` (trait `ToExpString` z `std::heap` pro `f32`/`f64`) dá `1.8446744073709552e19`, `1.5e-7`, `1e0`; obyčejný Flint nad `toString()`.
 - `F`/`N`/`P` zaokrouhlují polovinu od nuly jako .NET (`{0:F2}` z 0.125 → `0.13`); desetinná tečka je vždy `.` a oddělovač `,` (nezávisle na jazyku systému, jako invariantní kultura v C#). NaN a nekonečna dají `NaN`, `Infinity`, `-Infinity`.
 - **Text musí být známý při překladu** (jako u Rustího `format!`): literál, `const` nebo `const` parametr volající funkce (`void fn log(const string fmt, i32 x) { println(fmt, x); }`, kontroluje se pro každé volání `log`). Text v proměnné je chyba překladu s nápovědou; vypsat ho jde přes `println("{0}", text)`.
-- **Kontrola při překladu**: rozbitý zástupný symbol (`{0`, osamělá `}`, `{x}`), neznámý formát, číslo symbolu bez hodnoty a hodnota, kterou žádný symbol nepoužije, jsou chyby překladu u volání („a check of `println` that runs when compiling fails: ...“). Formát, který nesedí k typu hodnoty (`D`/`X` na desetinné číslo, jakýkoli formát na `string`/`bool`), se najde **až za běhu** (panic), protože kontrola textu typy hodnot nevidí.
+- **Kontrola při překladu**: rozbitý zástupný symbol (`{0`, osamělá `}`, `{x}`), neznámý formát, číslo symbolu bez hodnoty a hodnota, kterou žádný symbol nepoužije, jsou chyby překladu u volání („a check of `println` that runs when compiling fails: ...“). Formát, který nesedí k typu hodnoty (`D`/`X` na desetinné číslo, jakýkoli formát na `string`/`bool`), se najde **až za běhu** (panic), protože kontrola se ptá jen na traity `Printable` a `Debug`.
 - Výsledek je nový `String`, uchovává se tedy s `own` (jako `x.toString()`); hodnoty se jen čtou. `println(text, hodnoty...)`, `panic(text, hodnoty...)` a `out.format(text, hodnoty...)` (§16.7) formátují stejně, ale `String` nevytvářejí, takže fungují i s `--no-heap`.
 - `panic(text, hodnoty...)` je zatím vestavěný v překladači (knihovní `panic` potřebuje typ výsledku „nikdy se nevrátí“, který ve Flintu zatím není).
 - **`#[trackCaller]`** před funkcí nebo metodou (v Rustu `#[track_caller]`): když se program zastaví uvnitř ní (`panic`, špatný index, přetečení...), zpráva ukáže místo, které ji **zavolalo**, ne řádek uvnitř. Přes více takových funkcí je to první volající bez atributu. U metody traitu platí pro každý `impl`. Funkce použitá jako hodnota hlásí své vlastní místo, jako v Rustu.
@@ -1458,6 +1510,19 @@ match (r) {
     Err(e) => { println("nepovedlo se: {0}", e.message()); }
 }
 ```
+
+- **`assert`, `assertEq`, `assertNe`** (v Rustu `assert!`, `assert_eq!`, `assert_ne!`) zpanikaří, když neplatí, co mají ověřit, a ukážou místo volání. Jsou vidět všude bez `use`, i v `#![noStd]` modulu:
+
+```
+assert(hp > 0);                          // panic: assertion failed
+assert(hp > 0, "hp je", hp);             // panic: hp je -5
+assertEq(damage(3), 12);                 // ukáže obě hodnoty: left a right
+assertEq(damage(3), 12, "kolo", n);      // a k tomu text
+assertNe(id, 0);
+```
+
+  Hodnoty za podmínkou jsou zpráva: vypíšou se za sebou s mezerou (bez `{0}`; rozdíl od Rustu, kde je `assert!` makro s formátovacím textem). Jsou to obyčejné variadické funkce s `#[trackCaller]` ve `std/core.fl`, takže si takovou může napsat každý. Porovnávané typy potřebují `Equatable` a `Debug` (stačí `#[derive(Equatable, Debug)]`, v Rustu `PartialEq` a `Debug`) a ukážou se jako `{0:?}`, text tedy v uvozovkách. `Result` se zatím porovnat nedá (použij `match`); u půjčky `&T` se píše `*a`.
+- Hodnota, která typ sama nemá, ho v takové funkci dostane z podmínky `where T : Equatable<U>`: `assertEq(s.len(), 3)` bere `3` jako `usize`, `assertEq(o, None)` zná typ `None`, `assertEq(list, [1, 2])` půjčí pole jako slice. Platí to pro každou generickou funkci s traitem, který má typový parametr, ne jen pro `assertEq`.
 
 ### 14.5 Bitové operátory
 
@@ -1996,7 +2061,7 @@ Známé výjimky (k revizi): `Copy` a `Enum` přiděluje kompilátor (`copy stru
 
 | Trait | Metoda | Umožní | Vestavěné typy, které ho mají |
 |---|---|---|---|
-| `Comparable` | `i32 fn compare(this, Self other)` (záporné / 0 / kladné) | `<` `>` `<=` `>=` | čísla, `string` |
+| `Comparable` | `i32 fn compare(this, Self other)` (záporné / 0 / kladné) | `<` `>` `<=` `>=` | čísla, `char`, `string`; ve std `bool`, `String`, `Box<T>`, `List<T>`, `Option<T>` (`None` první), pole, řezy a n-tice (do 8) porovnatelných hodnot, prvek po prvku |
 | `Equatable<T = Self>` | `bool fn equals(this, T other)` | `==` `!=`; `T` je typ pravé strany (`impl Equatable<i32> for P` dá `p == 5`; `5 == p` chce `impl Equatable<P> for i32`), pole se přitom půjčí jako slice | čísla, `bool`, `string`, enumy, ukazatele, n-tice, pole a slicy porovnatelných hodnot; ve std `List<T>` s `T[]` a obráceně |
 | `Printable` | `void fn write(this, mut Writer out)` | `print`, `string::format`, `toString()` | čísla, `bool`, text, enumy, n-tice a pole tisknutelných hodnot |
 | `Copy` | – | automatické kopie | kopírovací typy (kapitola 6.1); deklaruje se `copy struct`, nikdy přes `impl` |
@@ -2007,7 +2072,7 @@ Známé výjimky (k revizi): `Copy` a `Enum` přiděluje kompilátor (`copy stru
 | `Extend<T>` | `void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = T>` | nic v jazyce: `list.extend(own other)`, `list.extend(0..<5)` | `List<T>`, `String` (`char`, `string`, `String`), `HashMap<K, V>` (dvojice `(K, V)`), `HashSet<T>` |
 | `RangeBounds<T>` | `Bound<T> fn startBound(this)`, `endBound(this)` | nic v jazyce: funkce berou jakýkoli rozsah (`list.drain(1..)`) | všechny rozsahy; `..` jen pro `usize` |
 | `AsRef<T>` | `T fn asRef(this)` (levná výpůjčka jako `T`) | jazyk nic: funkce berou `P path where P : AsRef<Path>` nebo `C data where C : AsRef<u8[]>` (jako Rust) | `string` a `u8[]` jako `u8[]`, každé pole `T[N]` jako `T[]`, `string` jako `string`; ve std i `String`, `List<T>` (jako `T[]`), `Path`, `PathBuf` |
-| `Default` | `own Self fn default()` | jazyk nic: generický kód volá `T::default()`, `entry(k).orDefault()` | čísla (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), pole `T[N]` z nich; v std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (prázdné). Vlastní typy ho píšou ručně (zatím bez `derive`). Rozdíly od Rustu: `Option` ho nemá (je vestavěný a zatím nemůže dostat `impl`) a `i32::default()` zatím nejde volat přímo na vestavěném typu (`T::default()` s `T = i32` funguje) |
+| `Default` | `own Self fn default()` | jazyk nic: generický kód volá `T::default()`, `entry(k).orDefault()` | čísla (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), pole `T[N]` z nich; v std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (prázdné), `Option<T>` (`None`), n-tice (do 8). Vlastní typy ho dostanou přes `#[derive(Default)]` nebo ručně. Rozdíly od Rustu: `i32::default()` zatím nejde volat přímo na vestavěném typu (`T::default()` s `T = i32` funguje) |
 | `Enum` | `usize fn index(this)` (`E::count()` je taky `usize`) a `E::count()`, `E::fromIndex(i)` | pořadí varianty (§9.4) | každý enum bez dat; nikdy přes `impl`. Zahrnuje `Copy`, `Equatable`, `Printable` |
 | `Clone` | `own Self fn copy(this)` | `own x.copy()` | každý typ bez `Drop`, jehož části ho mají všechny (čísla, `bool`, ukazatele, n-tice, pole, enumy, struktury); ve std i `Box`, `List`, `String`, `heapless::List` |
 | `Fn`, `FnMut`, `FnOnce` | ve `where` se píše `bool Fn(i32)` | volání: `f(x)` s `where F : bool Fn(i32)` (§8.4) | funkce a lambdy; nikdy přes `impl` |
@@ -2259,14 +2324,14 @@ log();                                // žádné hodnoty: cyklus proběhne 0kr�
 - **Vlastnictví**: `Args... args` půjčí každou hodnotu ke čtení (čísla se kopírují); `mut Args... args` půjčí každou ke změně (volání `f(mut a, mut b)`, `foreach (mut a in args) { a = ...; }`, předání `f(mut args...)`). Balíky `own` zatím nejsou.
 - `break` opustí celý cyklus, `continue` pokračuje další hodnotou.
 - Každý seznam typů dostane vlastní přeloženou kopii (`log<string, i32>`), jako jiný generický kód. Ručně zadané typy (`log<i32>(...)`) zatím nejsou; v jedné funkci jeden balík.
-- Variadické mohou být i **metody**, také v traitech: `void fn format<Args...>(mut this, const string fmt, Args... args) where Args : Printable;` (volá se `out.format("{0}", x)`), a funkce bez `this` (`string::format("{0}", x)`). `impl` traitu dá své funkce i vestavěnému typu a volají se jménem typu jako v Rustu: `impl Format for string` → `string::format(...)`, `impl Default for i32` → `i32::default()`.
+- Variadické mohou být i **metody**, také v traitech: `void fn format<Args...>(mut this, const string fmt, Args... args);` (volá se `out.format("{0}", x)`), a funkce bez `this` (`string::format("{0}", x)`). `impl` traitu dá své funkce i vestavěnému typu a volají se jménem typu jako v Rustu: `impl Format for string` → `string::format(...)`, `impl Default for i32` → `i32::default()`.
 - **Rychlost**: `print`/`println` zapisují řádek do bufferu svého vlákna, který zůstává od řádku k řádku (paměť se alokuje jen pro první a pro delší řádky), a na standardní výstup ho dají jedním zápisem; čísla se zapisují jako číslice rovnou do bufferu.
 - Je to **odchylka od Rustu** (odsouhlasená): Rust variadické funkce nemá (`println!` je tam makro).
 - Takto jsou ve standardní knihovně napsané `print`, `println`, `out.format` a `string::format` (`std/console.fl`, `std/fmt.fl`, `std/heap.fl`), s formátovacím textem `const string` kontrolovaným blokem `const { }` (§5.2), takže program si může napsat vlastní funkce stejného druhu:
 
 ```
-pub void fn println<Args...>(const string fmt, Args... args) where Args : Printable {
-    const { checkFormat(fmt, args.len); }   // špatný text = chyba překladu u volání
+pub void fn println<Args...>(const string fmt, Args... args) {
+    checkArgs(fmt, args...);   // blok `const { }` pro text i typy hodnot: špatný text = chyba překladu u volání
     unsafe {
         mut w := own writerNew();
         writeFormat(mut w, fmt, args...);
@@ -2274,6 +2339,37 @@ pub void fn println<Args...>(const string fmt, Args... args) where Args : Printa
     }
 }
 ```
+
+### 16.11 Dotaz na typ: `if const (T : Trait)`
+
+Generický kód se může zeptat, jestli typový parametr má trait. Odpověď je známá při překladu a pro každý typ se přeloží jen vybraný blok:
+
+```
+void fn show<T>(T x) {
+    if const (T : Printable) { println("{0}", x); }         // tady `T` má `Printable`
+    else if const (T : Debug) { println("{0:?}", x); }      // tady `T` má `Debug`
+    else { println("(není co ukázat)"); }
+}
+```
+
+- V prvním bloku má typový parametr dotázané traity (`if const (T : A, B)` se ptá na oba), jako by byly ve `where`; jinde ne. Všechny bloky se kontrolují jednou, jako jiný generický kód, ne znovu pro každý typ.
+- Ptá se na typový parametr funkce nebo jejího `impl`, také na parametr balíku: ve `foreach (a in args)` se `if const (Args : Debug)` ptá na typ hodnoty `a`.
+- **V bloku `const { }`** (§5.2) kontroluje typy u volání. `foreach (a in args)` tam prochází typy hodnot; samotné `a` použít nejde, hodnoty jsou známé až za běhu:
+
+```
+void fn save<Args...>(Args... args) {
+    const {
+        foreach (a in args) {
+            if const (Args : Hash) { } else { panic("every value must have `Hash`"); }
+        }
+    }
+    ...
+}
+```
+
+- Nesplněná kontrola je chyba u hodnoty ve volání, s typem a traitem, který mu chybí. Takto `println` hlásí, že `{0}` potřebuje `Printable` a `{0:?}` potřebuje `Debug`.
+- Ptát se jde na trait, který typy dostávají přes `impl` a který nemá typové argumenty ani přidružené typy; na `Copy`, `Clone`, `Enum`, `Send`, `Sync`, `Fn`... se (zatím) ptát nejde.
+- Je to **odchylka od Rustu** (odsouhlasená): stabilní Rust takový dotaz nemá (jen nedokončenou `specialization`).
 
 ---
 
@@ -2330,7 +2426,18 @@ void fn main() { println("{0}", Point { x = 1, y = 2 }.describe()); }    // x y
 - `quote { ... }` je `TokenStream` s kódem ve složených závorkách. `#(hodnota)` do něj vloží hodnotu: jakýkoli typ s traitem `ToTokens` (tokeny, jména, texty a čísla jako literály, `Option`, `List`). Vlastní význam má jen `#` s kulatou závorkou.
 - Jména v přidaném kódu znamenají to, co znamenají v souboru s `derive`. Pro všechno ostatní pište cestu od začátku, `::describe::Describe`, `::std::heap::List`; takové celé cesty fungují v každém kódu a nepotřebují `use`.
 - `compileError("text");` v přidaném kódu (to vyrábí `Error.toCompileError()`) je chyba s tímto textem. Její místo, i místo každé jiné chyby v přidaném kódu, je místo tokenu, ze kterého vznikla: pole, jehož typ nemá trait, se hlásí u toho pole.
-- Pro traity z `std::core` (`Default`, `Hash`, ...) `derive` zatím není.
+- **Generátory ze std** (jako v Rustu; nepotřebují `use`, má je i program s `#![noStd]` a `--no-heap`, běží totiž jen při překladu):
+
+| `#[derive(...)]` | Přidá |
+|---|---|
+| `Equatable` | `==`: všechna pole se rovnají; u výčtů stejná varianta se stejnými daty |
+| `Comparable` | `<`...: podle polí v jejich pořadí, rozhoduje první rozdíl; výčty podle pořadí variant (výčet bez dat podle svých čísel, jako v Rustu), pak podle dat |
+| `Hash` | předá `Hasher`u variantu a všechna pole; patří k odvozenému `==` |
+| `Default` | každé pole dostane svou výchozí hodnotu; výčet potřebuje `#[default]` před jednou variantou bez dat (`} = Unknown;` z §9.4 je něco jiného, slouží přetypování) |
+| `Clone` | `copy()` každého pole. Typy bez `Drop` mají `Clone` samy; je pro ty, které `Drop` mají |
+| `Debug` | text pro `{0:?}`: `Person { id = 1, name = "Eva" }`, `Circle(2.0)`, `Rect { w = 1.0, h = 2.0 }` |
+
+  Každé pole musí trait mít (jinak chyba u pole) a pro každý typový parametr se přidá `where T : Trait`, jako v Rustu. U pole `&'a T` se počítá hodnota za ním. Pro `Printable` derive není: text pro uživatele se píše ručně, jako `Display` v Rustu. Pole varianty se nesmí jmenovat jako funkce v souboru (omezení vzorů). `Comparable` dvou hodnot s NaN dá 0 (`compare` neumí „nejde porovnat“).
 
 ## 17. Moduly a standardní knihovna
 
@@ -2449,7 +2556,7 @@ Všechny funkce `std::math` jsou `const fn`, takže je jde použít v hodnotách
 
 `std::term` a `std::time` jsou tenké funkce ve Flintu nad **funkcemi runtime**: standardní knihovna je deklaruje jako `extern "C" … fn flint_term_…;` a volá je v `unsafe`, takže uživatelský kód `unsafe` nepotřebuje. Nativní programy je mají z C runtime (`flint_rt.c`: termios na Linuxu/macOS, `_kbhit`/`_getch`/`Sleep` a režim VT na Windows), interpret má stejné funkce v Rustu. Jen C funkce deklarované v `std` smějí brát `string` (C dostane `const char *p, int64_t n`).
 
-**Vlákna v runtime** (základ `std::thread`, §17.9): C runtime má `u64 flint_thread_spawn(start, arg)` (spustí vlákno OS, které zavolá `start(arg)`; 0, když se nespustilo), `flint_thread_join(handle)` (počká na konec vlákna a uvolní handle), `flint_thread_detach(handle)` (vlákno běží dál samo, handle se uvolní), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (jestli vlákno uklízí po panice) a pro čekání `flint_thread_wait(p, expected, ms)` (spí, dokud je `u32` na adrese `p` rovno `expected`, `ms < 0`: bez omezení) a `flint_thread_wake(p, all)` (WaitOnAddress na Windows, futex na Linuxu, `__ulock` na macOS); pthreads na Linuxu/macOS (programy se linkují s `-pthread`), `CreateThread` na Windows. Jako každou C funkci je může deklarovat a volat kdokoli, se startovní funkcí `extern "C"` (§18.2). Interpret vlákna zatím nespouští.
+**Vlákna v runtime** (základ `std::thread`, §17.9): C runtime má `u64 flint_thread_spawn(start, arg)` (spustí vlákno OS, které zavolá `start(arg)`; 0, když se nespustilo), `flint_thread_join(handle)` (počká na konec vlákna a uvolní handle), `flint_thread_detach(handle)` (vlákno běží dál samo, handle se uvolní), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (jestli vlákno uklízí po panice) a pro čekání `flint_thread_wait(p, expected, ms)` (spí, dokud je `u32` na adrese `p` rovno `expected`, `ms < 0`: bez omezení) a `flint_thread_wake(p, all)` (WaitOnAddress na Windows, futex na Linuxu, `__ulock` na macOS); pthreads na Linuxu/macOS (programy se linkují s `-pthread`), `CreateThread` na Windows. Jako každou C funkci je může deklarovat a volat kdokoli, se startovní funkcí `extern "C"` (§18.2). Interpret vlákna zatím nespouští. **Kam jde text vlákna:** `flint_capture_new()` vytvoří záznam, `flint_capture_set(c)` do něj místo na standardní výstup pošle, co toto vlákno vypisuje (`print`, `eprint`, zprávy `panic`), a vrátí dřívější záznam (null: žádný; nastavením null to skončí), vlákna spuštěná od té chvíle píšou tamtéž, `flint_capture_text(c, buf, cap)` zkopíruje text a vrátí jeho délku, `flint_capture_free(c)` záznam uvolní. Používá je `flint test` a smí je použít každý program.
 
 ```
 extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
@@ -2917,7 +3024,7 @@ Argumenty se píšou za `--`: `flint run main.fl -- --host 7777`. `main` zůstá
 
 Jako Rustí `std::hash`: `trait Hash { void fn hash<H>(this, mut H state) where H : Hasher; }` – typ předá svá data `Hasher`u; `trait Hasher` má `finish()` → `u64`, `write(u8[])` a výchozí metody `writeU8` ... `writeU64`, `writeUsize`, `writeI8` ... `writeIsize`, `writeLengthPrefix(n)`, `writeStr(s)`. `DefaultHasher` je SipHash-1-3 jako v Rustu: `DefaultHasher::new()` (klíče 0, 0) dává stejná čísla jako Rustí `DefaultHasher::new()`, `DefaultHasher::withKeys(k0, k1)`.
 
-`Hash` mají všechna celá čísla, `bool`, `char`, `string`, `String` (stejně jako jeho text) a pevná pole hashovatelných hodnot. Struktura ho dostane ručně (`derive` pro něj zatím není): předá každé pole, které porovnává `==`.
+`Hash` mají všechna celá čísla, `bool`, `char`, `string`, `String` (stejně jako jeho text) a pole, řezy, n-tice (do 8), `Option`, `Box` a `List` hashovatelných hodnot. Vlastní typ ho dostane přes `#[derive(Hash)]` (spolu s odvozeným `==`) nebo ručně: předá každé pole, které porovnává `==`.
 
 ```
 impl Hash for Point {
@@ -3055,7 +3162,7 @@ println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Fli
 
 - Kompilátor je napsaný v Rustu a používá knihovny `logos` (lexer), `chumsky` (parser), `ariadne` (chybové hlášky) a `clap` (příkazová řádka).
 - Fáze: lexer → načtení modulů (přečte soubory z `use`, dá jménům jejich modul) → parser → checker (jména, typy, měnitelnost, přesuny, výpůjčky) → interpret.
-- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), metody stejného jména z více traitů (`tests/same_names.rs`), `#[derive]` a generátory (`tests/derive.rs`), `std::serde` a JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
+- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), `match` s hodnotou a více vzorů v jedné větvi (`tests/match_expr.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), metody stejného jména z více traitů (`tests/same_names.rs`), `#[derive]` a generátory (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` a JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
 - `flint run` přeloží program do nativního spustitelného souboru (jako `cargo run`, viz 18.1) a spustí ho; `flint run --interp` ho spustí v **interpretu procházejícím strom**. Když chybí clang nebo linker, překlad selže, nebo program používá něco, co nativní překladač ještě neumí, `flint run` vypíše poznámku na stderr a spustí program v interpretu. Přepínače haldy `--heap-stats`/`--heap-limit` vždy používají interpret.
 
 ```
@@ -3242,6 +3349,47 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 - **`#[panicHandler] void fn jmeno(PanicInfo info) { ... }`** (v Rustu `#[panic_handler]`; ne `unsafe`): volá se při každé panice (přetečení, špatný index, `panic(...)`, `unwrap` ničeho). Nesmí se nikdy vrátit (žádné `return`, končí nekonečnou smyčkou). Jen v programech `#![noStd]`, právě jeden. `PanicInfo` je struktura z `std::core` s `string message`, `string file`, `u32 line`, `u32 column`; **známá výjimka**: tento typ knihovny vyplňuje kompilátor (jako lang item v Rustu), je na seznamu k revizi takových výjimek.
 - **Příklad:** `examples/esp32_blink` bliká LEDkou na ESP32 (Xtensa) nebo ESP32-C3 (RISC-V) bez ESP-IDF. `hal.fl` má traity jako Rustový `embedded-hal` a `embedded-io` (`OutputPin`, `InputPin`, `Read`, `ReadReady`, `Write`, `Clock`, `DelayNs`), `boards/esp32.fl` a `boards/esp32c3.fl` je implementují přes registry a `flint.toml` vybírá desku (`[modules] board = ...`) a cíl. Bootloader ESP-IDF (přidá ho `espflash`) nemaže `.bss`, proto příznaky obsahují `-fno-zero-initialized-in-bss` a linker skripty v `.bss` nic nepovolí. `examples/esp32_reaction` je hra na postřeh nad stejnými moduly desek: tlačítko (`InputPin`), výpis do počítače (`Write`) a čas (`Clock`). `examples/esp32_guess` je hra „uhodni číslo“ hraná z klávesnice počítače: `b.serial.format(...)`, `b.serial.readReady()` (čeká nějaký bajt?), `readLine(&mut buf)` (čeká na Enter; příliš dlouhý řádek nebo text, který není UTF-8, je chyba) a `readTyped(&mut buf)` (totéž, ale navíc ukazuje psané znaky a rozumí Backspace, protože `espflash monitor` neumí ani jedno). Přerušení se nepoužívají: ESP32 si pamatuje 128 přijatých bajtů, a když jich přijde víc, než je program přečte, ztratí se.
 
+### 18.6 Testy: `#[test]` a `flint test`
+
+```
+i32 fn damage(i32 force) { return force * 4; }
+
+#[test]
+void fn damageGrows() {
+    assertEq(damage(3), 12);
+}
+
+#[test]
+#[shouldPanic(expected = "out of bounds")]
+void fn badIndex() { ... }
+
+#[test]
+#[ignore = "potřebuje síť"]
+void fn download() { ... }
+
+#[test]
+Result<void, string> fn reads() { ... }      // Err = test neprošel
+```
+
+- `#[test]` stojí před obyčejnou funkcí bez parametrů, která vrací `void` nebo `Result<void, E>` (obecně typ s `Termination`, jako `main`). Test je ve stejném souboru jako kód, který zkouší, a vidí i jeho soukromé funkce.
+- **Mimo `flint test` test v programu není** (`flint run`, `flint build`), jako v Rustu. `flint check` a editor testy kontrolují. `cfg(test)` je `true` jen při `flint test`.
+- **`flint test`** přeloží projekt a spustí testy hlavního souboru a modulů, které používá; `main` se nevolá. Pak každý soubor ze složky `tests/` vedle hlavního souboru jako samostatný program, který moduly projektu používá přes `use` a vidí jen jejich `pub` (jako `tests/` v Cargu). Návratový kód je 0, když všechny prošly.
+
+```
+flint test                    všechny testy projektu (flint.toml)
+flint test physics.fl         testy jednoho souboru a modulů, které používá
+flint test damage             jen testy s „damage“ ve jméně (jméno je i s modulem: physics::damageGrows)
+flint test --exact physics::damageGrows
+flint test --ignored          jen testy s #[ignore]; --include-ignored: všechny
+flint test --list             jen vypíše jména
+flint test --no-capture       výpisy testů ukazuje hned, i u těch, které prošly
+flint test --test-threads 1   kolik testů běží najednou
+flint test --interp           v interpretu; dál --release, --no-heap, -l, -L, --link, -I
+```
+
+- Výpis testu (`print`, `eprint`, zpráva `panic`, i z vláken, která spustil) se ukáže, jen když neprojde. Jako v Rustu **běží všechny testy v jednom programu, víc najednou ve vláknech**: `panic` ukončí jen svůj test, ale `static` proměnné, proměnné prostředí a aktuální složku mají testy společné. Pád, který není `panic` (třeba zápis na špatnou adresu v `unsafe`), ukončí celý program; `flint test` pak řekne, které testy zrovna běžely a kolik jich nezačalo. Interpret (`--interp`) vlákna nemá, testy v něm běží po jednom.
+- Test běží na tomto počítači, i když je projekt pro čip: modul s `#![noStd]` jde takhle vyzkoušet bez čipu (`flint test logic.fl`), pokud nesahá na jeho registry.
+
 ---
 
 ## 19. Otevřené otázky
@@ -3267,6 +3415,6 @@ extern "C" void fn app_main() { ... }  // vstupní bod, který volá startovací
 - Jeden typ pro libovolnou closure (`dyn Fn` z Rustu), např. pro seznam různých closures
 - Generika: generické funkce jako hodnoty, číselné parametry enumů
 - Halda: `Rc` (sdílené vlastnictví), mapa a množina na haldě, `drop(x)` a samostatné bloky `{ }` pro dřívější úklid, volání `mut` metod na prvcích (`list[0].push(1)`)
-- Více vzorů v jedné větvi `match`, `match` jako výraz; později možné zkratky pro `Option` (`T?`, `?.`, `??`)
+- Později možné zkratky pro `Option` (`T?`, `?.`, `??`)
 - Projektový soubor (jméno, verze, závislosti); varování pro nepoužité `use` a pro soukromé typy v `pub` signaturách
 - Vlákna s rozsahem, `RwLock`, `Weak`; bezpečnost `static mut` při přerušeních

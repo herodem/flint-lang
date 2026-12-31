@@ -14,7 +14,7 @@ fn tidy(text: &str) -> String {
     text.replace("std::heap::String", "String").replace("std::core::", "")
 }
 
-pub fn report(file: &str, src: &str, d: &Diag, kind: &str) {
+pub fn report(file: &str, src: &str, d: &Diag, kind: &str, out: &mut dyn std::io::Write) {
     let color = if kind == "Warning" { Color::Yellow } else { Color::Red };
     let d = &tidy_diag(d);
     let label_text = d.label.clone().unwrap_or_else(|| d.msg.clone());
@@ -36,7 +36,7 @@ pub fn report(file: &str, src: &str, d: &Diag, kind: &str) {
     if let Some(help) = &d.help {
         builder = builder.with_help(help);
     }
-    let _ = builder.finish().eprint((file, Source::from(src)));
+    let _ = builder.finish().write((file, Source::from(src)), out);
 }
 
 fn tidy_diag(d: &Diag) -> Diag {

@@ -15,8 +15,7 @@
 //     Point { x = 1, y = 2 }.hash(mut h);
 //     println(h.finish());
 //
-// `Hash` is written by hand for own types (Rust's `#[derive(Hash)]` does the
-// same). Values that are equal (`==`) must give the same hash.
+// Own types get `Hash` by `#[derive(Hash)]` or by hand. Values that are equal (`==`) must give the same hash.
 
 /// A value that can be hashed: it feeds its parts into a `Hasher`.
 pub trait Hash {
@@ -68,6 +67,54 @@ impl Hash for isize { void fn hash<H>(this, mut H state) where H : Hasher { stat
 impl Hash for bool { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU8((u8)this); } }
 impl Hash for char { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU32((u32)this); } }
 impl Hash for string { void fn hash<H>(this, mut H state) where H : Hasher { state.writeStr(this); } }
+impl Hash for u128 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU64((u64)(this & 0xFFFF_FFFF_FFFF_FFFF)); state.writeU64((u64)(this >> 64)); } }
+impl Hash for i128 { void fn hash<H>(this, mut H state) where H : Hasher { state.writeU64((u64)(this & 0xFFFF_FFFF_FFFF_FFFF)); state.writeU64((u64)((this >> 64) & 0xFFFF_FFFF_FFFF_FFFF)); } }
+
+impl<T> Hash for T[] where T : Hash {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        state.writeLengthPrefix(this.len);
+        foreach (x in this) {
+            x.hash(mut state);
+        }
+    }
+}
+
+impl<T> Hash for Option<T> where T : Hash {
+    void fn hash<H>(this, mut H state) where H : Hasher {
+        match (this) {
+            Some(x) => { state.writeUsize(1); x.hash(mut state); }
+            None => { state.writeUsize(0); }
+        }
+    }
+}
+
+impl<A, B> Hash for (A, B) where A : Hash where B : Hash {
+    void fn hash<__H>(this, mut __H state) where __H : Hasher { this.0.hash(mut state); this.1.hash(mut state); }
+}
+
+impl<A, B, C> Hash for (A, B, C) where A : Hash where B : Hash where C : Hash {
+    void fn hash<__H>(this, mut __H state) where __H : Hasher { this.0.hash(mut state); this.1.hash(mut state); this.2.hash(mut state); }
+}
+
+impl<A, B, C, D> Hash for (A, B, C, D) where A : Hash where B : Hash where C : Hash where D : Hash {
+    void fn hash<__H>(this, mut __H state) where __H : Hasher { this.0.hash(mut state); this.1.hash(mut state); this.2.hash(mut state); this.3.hash(mut state); }
+}
+
+impl<A, B, C, D, E> Hash for (A, B, C, D, E) where A : Hash where B : Hash where C : Hash where D : Hash where E : Hash {
+    void fn hash<__H>(this, mut __H state) where __H : Hasher { this.0.hash(mut state); this.1.hash(mut state); this.2.hash(mut state); this.3.hash(mut state); this.4.hash(mut state); }
+}
+
+impl<A, B, C, D, E, F> Hash for (A, B, C, D, E, F) where A : Hash where B : Hash where C : Hash where D : Hash where E : Hash where F : Hash {
+    void fn hash<__H>(this, mut __H state) where __H : Hasher { this.0.hash(mut state); this.1.hash(mut state); this.2.hash(mut state); this.3.hash(mut state); this.4.hash(mut state); this.5.hash(mut state); }
+}
+
+impl<A, B, C, D, E, F, G> Hash for (A, B, C, D, E, F, G) where A : Hash where B : Hash where C : Hash where D : Hash where E : Hash where F : Hash where G : Hash {
+    void fn hash<__H>(this, mut __H state) where __H : Hasher { this.0.hash(mut state); this.1.hash(mut state); this.2.hash(mut state); this.3.hash(mut state); this.4.hash(mut state); this.5.hash(mut state); this.6.hash(mut state); }
+}
+
+impl<A, B, C, D, E, F, G, H> Hash for (A, B, C, D, E, F, G, H) where A : Hash where B : Hash where C : Hash where D : Hash where E : Hash where F : Hash where G : Hash where H : Hash {
+    void fn hash<__H>(this, mut __H state) where __H : Hasher { this.0.hash(mut state); this.1.hash(mut state); this.2.hash(mut state); this.3.hash(mut state); this.4.hash(mut state); this.5.hash(mut state); this.6.hash(mut state); this.7.hash(mut state); }
+}
 
 // Arrays like Rust's slices: the length, then every item.
 impl<T, usize N> Hash for T[N] where T : Hash {

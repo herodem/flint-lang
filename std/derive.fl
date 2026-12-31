@@ -1,0 +1,477 @@
+// std::derive – the generators of `#[derive(...)]` for the basic traits (like the
+// ones Rust has in its `core`). The prelude passes them on, so they need no `use`:
+//
+//     #[derive(Equatable, Hash, Default, Comparable, Debug)]
+//     struct Person { i32 id; String name; }
+//
+// Every one works on structs and enums and goes through the fields in the order
+// they are written. The type parameters get the trait as a bound (`T : Equatable`).
+// They are ordinary generators (`std::procMacro`): the same can be written in any program.
+
+use std::heap::{List, String};
+use std::procMacro::{TokenStream, Error, Item, Field, Fields, Ident, Span, StructDef, EnumDef, Variant, parseItem};
+
+/// `==`: all fields are equal; an enum has the same variant with equal data.
+#[deriveMacro(Equatable)]
+pub own TokenStream fn deriveEquatable(TokenStream input) { return codeOf(own equatable(input)); }
+
+/// `<`, `>`...: the first field that differs decides; in an enum first the variant.
+#[deriveMacro(Comparable)]
+pub own TokenStream fn deriveComparable(TokenStream input) { return codeOf(own comparable(input)); }
+
+/// Feeds the variant and all fields into the `Hasher`.
+#[deriveMacro(Hash)]
+pub own TokenStream fn deriveHash(TokenStream input) { return codeOf(own hash(input)); }
+
+/// `T::default()` of every field; in an enum the variant with `#[default]`.
+#[deriveMacro(Default, attributes(default))]
+pub own TokenStream fn deriveDefault(TokenStream input) { return codeOf(own defaults(input)); }
+
+/// `copy()` of every field. Only a type with `Drop` needs it, the others have `Clone` by themselves.
+#[deriveMacro(Clone)]
+pub own TokenStream fn deriveClone(TokenStream input) { return codeOf(own clone(input)); }
+
+/// The text for `{0:?}`: `Person { id = 1, name = "Bob" }`.
+#[deriveMacro(Debug)]
+pub own TokenStream fn deriveDebug(TokenStream input) { return codeOf(own debug(input)); }
+
+own TokenStream fn codeOf(own Result<TokenStream, Error> made) {
+    match (own made) {
+        Ok(t) => { return t; }
+        Err(e) => { return e.toCompileError(); }
+    }
+}
+
+// ----- shared parts --------------------------------------------------------------
+
+/// `impl<T> Trait for Name<T> where T : Trait { body }`.
+own TokenStream fn implOf(Item item, TokenStream path, TokenStream body) {
+    mut g := own item.generics().copy();
+    g.addBound(path);
+    return quote { impl #(g.params()) #(path) for #(item.name()) #(g.args()) #(g.wheres()) { #(body) } };
+}
+
+/// `Name<T>`, the type the `derive` stands before.
+own TokenStream fn typeOf(Item item) { return quote { #(item.name()) #(item.generics().args()) }; }
+
+/// `Name<T>` in an expression, where lifetimes are not written.
+own TokenStream fn valueOf(Item item) { return quote { #(item.name()) #(item.generics().withoutLifetimes().args()) }; }
+
+/// `__a0`: a part of a variant, with the place of `at` for messages.
+own Ident fn slot(string start, usize index, Span at) { return Ident::new(own string::format("__{0}{1}", start, index), at); }
+
+/// The value of a field to call a method of a trait on: what is behind a borrow (`&'a T`)
+/// has the trait, not the borrow.
+own TokenStream fn target(TokenStream ty, own TokenStream value) {
+    text := own ty.source();
+    if (text.startsWith("&") && !text.trimEnd().endsWith("]")) { return quote { (*#(value)) }; }
+    return value;
+}
+
+/// The types of the fields, in order.
+own List<TokenStream> fn types(Fields fields) {
+    mut out := own List<TokenStream>::new();
+    match (fields) {
+        Unit => {}
+        Tuple(all) => { foreach (t in all) { out.push(own t.copy()); } }
+        Named(list) => { foreach (f in list) { out.push(own f.ty.copy()); } }
+    }
+    return out;
+}
+
+/// The parts of a variant: how many they are, and the place of each.
+own List<Span> fn places(Fields fields) {
+    mut out := own List<Span>::new();
+    match (fields) {
+        Unit => {}
+        Tuple(types) => { foreach (t in types) { out.push(t.span()); } }
+        Named(list) => { foreach (f in list) { out.push(f.name.span()); } }
+    }
+    return out;
+}
+
+/// The names a pattern of the variant gives to its parts: `__a0`, `__a1`..., or the names of the fields.
+own List<Ident> fn slots(string start, Fields fields) {
+    mut out := own List<Ident>::new();
+    match (fields) {
+        Unit => {}
+        Tuple(types) => { for (mut usize i = 0; i < types.len(); i++) { out.push(own slot(start, i, types[i].span())); } }
+        Named(list) => { foreach (f in list) { out.push(own f.name.copy()); } }
+    }
+    return out;
+}
+
+/// `a, b, c`.
+own TokenStream fn list(List<Ident> names) {
+    mut out := own TokenStream::new();
+    foreach (n in names) {
+        if (!out.isEmpty()) { out.add(quote { , }); }
+        out.add(n);
+    }
+    return out;
+}
+
+/// The pattern `Name::Variant(__a0, __a1)` or `Name::Variant { w, h }`.
+own TokenStream fn pattern(EnumDef e, Variant v, List<Ident> names) {
+    path := own quote { #(e.name)::#(v.name) };
+    if (names.len() == 0) { return path; }
+    match (v.fields) {
+        Named(_) => { return quote { #(path) { #(list(names)) } }; }
+        _ => { return quote { #(path)(#(list(names))) }; }
+    }
+}
+
+/// Whether no variant has data: such an enum is copied, and its variants have numbers.
+bool fn isPlain(EnumDef e) {
+    foreach (v in e.variants) {
+        match (v.fields) { Unit => {} _ => { return false; } }
+    }
+    return true;
+}
+
+/// Whether the type is copied, so a function gives it back without `own`.
+bool fn isCopy(Item item) {
+    match (item) {
+        Struct(s) => { return s.isCopy; }
+        Enum(e) => { return e.isCopy || isPlain(e); }
+    }
+}
+
+/// `own` before the result type of a function that gives the type.
+own TokenStream fn ownOf(Item item) {
+    if (isCopy(item)) { return TokenStream::new(); }
+    return quote { own };
+}
+
+/// The `match` over two values of an enum with the same variant. `body` has the code for each
+/// variant with the parts `__a0`, `__a1`... of `this` and `__b0`, `__b1`... of `__other`; `differ`
+/// is for two different variants.
+own TokenStream fn pairs(EnumDef e, TokenStream result, List<TokenStream> body, TokenStream differ) {
+    mut before := own TokenStream::new();
+    mut arms := own TokenStream::new();
+    mut rest := own TokenStream::new();
+    if (e.variants.len() > 1) { rest = own quote { _ => { #(differ) } }; }
+    for (mut usize i = 0; i < e.variants.len(); i++) {
+        v := e.variants[i];
+        mine := own slots("a", v.fields);
+        match (v.fields) {
+            Named(fields) => {
+                // A pattern cannot rename the fields, so the second one stands in a function of its own.
+                name := own slot("same", i, Span::callSite());
+                mut params := own TokenStream::new();
+                mut lets := own TokenStream::new();
+                for (mut usize k = 0; k < fields.len(); k++) {
+                    if (k > 0) { params.add(quote { , }); }
+                    params.add(quote { #(fields[k].ty) #(slot("a", k, fields[k].name.span())) });
+                    lets.add(quote { #(slot("b", k, fields[k].name.span())) := #(fields[k].name); });
+                }
+                before.add(quote {
+                    #(name) := #(result) fn(#(params)) => {
+                        match (__other) { #(pattern(e, v, mine)) => { #(lets) #(body[i]) } #(rest) }
+                    };
+                });
+                arms.add(quote { #(pattern(e, v, mine)) => { return #(name)(#(list(mine))); } });
+            }
+            _ => {
+                theirs := own slots("b", v.fields);
+                arms.add(quote {
+                    #(pattern(e, v, mine)) => {
+                        match (__other) { #(pattern(e, v, theirs)) => { #(body[i]) } #(rest) }
+                    }
+                });
+            }
+        }
+    }
+    return quote { #(before) match (this) { #(arms) } };
+}
+
+/// The position of the variant of `value`, from 0.
+own TokenStream fn rank(EnumDef e, TokenStream value) {
+    mut arms := own TokenStream::new();
+    for (mut usize i = 0; i < e.variants.len(); i++) {
+        arms.add(quote { #(e.name)::#(e.variants[i].name) => #(i), });
+    }
+    return quote { match (#(value)) { #(arms) } };
+}
+
+// ----- Equatable -----------------------------------------------------------------
+
+own Result<TokenStream, Error> fn equatable(TokenStream input) {
+    item := try parseItem(input);
+    mut body := own TokenStream::new();
+    match (item) {
+        Struct(s) => {
+            mut all := own TokenStream::new();
+            foreach (f in s.fields) {
+                if (!all.isEmpty()) { all.add(quote { && }); }
+                all.add(quote { this.#(f.name) == __other.#(f.name) });
+            }
+            if (all.isEmpty()) { all = own quote { true }; }
+            body = own quote { return #(all); };
+        }
+        Enum(e) => {
+            if (e.variants.len() == 0) { body = own quote { return true; }; }
+            else {
+                mut same := own List<TokenStream>::new();
+                foreach (v in e.variants) {
+                    at := own places(v.fields);
+                    mut all := own TokenStream::new();
+                    for (mut usize i = 0; i < at.len(); i++) {
+                        if (i > 0) { all.add(quote { && }); }
+                        all.add(quote { #(slot("a", i, at[i])) == #(slot("b", i, at[i])) });
+                    }
+                    if (all.isEmpty()) { all = own quote { true }; }
+                    same.push(own quote { return #(all); });
+                }
+                body = own pairs(e, quote { bool }, same, quote { return false; });
+            }
+        }
+    }
+    return Ok(own implOf(item, quote { ::std::core::Equatable }, quote {
+        bool fn equals(this, #(typeOf(item)) __other) { #(body) }
+    }));
+}
+
+// ----- Comparable ----------------------------------------------------------------
+
+/// Goes on only when the two parts are equal.
+own TokenStream fn step(usize index, TokenStream a, TokenStream b, Span at) {
+    c := own slot("c", index, at);
+    return quote {
+        #(c) := (#(a) as ::std::core::Comparable).compare(#(b));
+        if (#(c) != 0) { return #(c); }
+    };
+}
+
+own Result<TokenStream, Error> fn comparable(TokenStream input) {
+    item := try parseItem(input);
+    mut body := own TokenStream::new();
+    match (item) {
+        Struct(s) => {
+            for (mut usize i = 0; i < s.fields.len(); i++) {
+                f := s.fields[i].name;
+                body.add(step(i, target(s.fields[i].ty, own quote { this.#(f) }), target(s.fields[i].ty, own quote { __other.#(f) }), f.span()));
+            }
+            body.add(quote { return 0; });
+        }
+        Enum(e) => {
+            if (e.variants.len() == 0) { body = own quote { return 0; }; }
+            else if (isPlain(e)) {
+                // By the numbers of the variants, like in Rust.
+                body = own quote { return ((i128)this).compare((i128)__other); };
+            } else {
+                mut same := own List<TokenStream>::new();
+                foreach (v in e.variants) {
+                    at := own places(v.fields);
+                    tys := own types(v.fields);
+                    mut steps := own TokenStream::new();
+                    for (mut usize i = 0; i < at.len(); i++) {
+                        steps.add(step(i, target(tys[i], own quote { #(slot("a", i, at[i])) }), target(tys[i], own quote { #(slot("b", i, at[i])) }), at[i]));
+                    }
+                    steps.add(quote { return 0; });
+                    same.push(own steps);
+                }
+                body = own quote {
+                    usize __mine = #(rank(e, quote { this }));
+                    usize __theirs = #(rank(e, quote { __other }));
+                    if (__mine != __theirs) { return __mine.compare(__theirs); }
+                };
+                body.add(pairs(e, quote { i32 }, same, quote { return 0; }));
+            }
+        }
+    }
+    return Ok(own implOf(item, quote { ::std::core::Comparable }, quote {
+        i32 fn compare(this, #(typeOf(item)) __other) { #(body) }
+    }));
+}
+
+// ----- Hash ----------------------------------------------------------------------
+
+own Result<TokenStream, Error> fn hash(TokenStream input) {
+    item := try parseItem(input);
+    mut body := own TokenStream::new();
+    match (item) {
+        Struct(s) => {
+            foreach (f in s.fields) { body.add(quote { (#(target(f.ty, own quote { this.#(f.name) })) as ::std::hash::Hash).hash(mut __state); }); }
+        }
+        Enum(e) => {
+            if (e.variants.len() > 0) {
+                body = own quote { usize __mine = #(rank(e, quote { this })); __state.writeUsize(__mine); };
+            }
+            if (!isPlain(e)) {
+                mut arms := own TokenStream::new();
+                foreach (v in e.variants) {
+                    names := own slots("a", v.fields);
+                    mut parts := own TokenStream::new();
+                    tys := own types(v.fields);
+                    for (mut usize i = 0; i < names.len(); i++) { parts.add(quote { (#(target(tys[i], own quote { #(names[i]) })) as ::std::hash::Hash).hash(mut __state); }); }
+                    arms.add(quote { #(pattern(e, v, names)) => { #(parts) } });
+                }
+                body.add(quote { match (this) { #(arms) } });
+            }
+        }
+    }
+    return Ok(own implOf(item, quote { ::std::hash::Hash }, quote {
+        void fn hash<__H>(this, mut __H __state) where __H : ::std::hash::Hasher { #(body) }
+    }));
+}
+
+// ----- Default -------------------------------------------------------------------
+
+own Result<TokenStream, Error> fn defaults(TokenStream input) {
+    item := try parseItem(input);
+    ty := own typeOf(item);
+    match (item) {
+        Struct(s) => {
+            foreach (f in s.fields) {
+                foreach (a in f.attributes) {
+                    if (a.name == "default") { return Err(own Error::new(a.name.span(), "`#[default]` is written before a variant of an enum")); }
+                }
+            }
+            mut parts := own TokenStream::new();
+            foreach (f in s.fields) {
+                parts.add(quote { #(f.name) = try ::std::derive::parts::newDefault<#(f.ty)>(), });
+            }
+            return Ok(own build(item, quote { ::std::core::Default }, quote { default() }, own TokenStream::new(), own TokenStream::new(), quote { return Ok(#(valueOf(item)) { #(parts) }); }));
+        }
+        Enum(e) => {
+            mut Option<Ident> found = None;
+            foreach (v in e.variants) {
+                mut bool here = false;
+                foreach (a in v.attributes) {
+                    if (a.name != "default") { continue; }
+                    if (!a.args.isEmpty()) { return Err(own Error::new(a.name.span(), "`#[default]` takes nothing in parentheses")); }
+                    if (here || found.isSome()) { return Err(own Error::new(v.name.span(), "only one variant can have `#[default]`")); }
+                    here = true;
+                }
+                if (!here) { continue; }
+                match (v.fields) {
+                    Unit => {}
+                    _ => { return Err(own Error::new(v.name.span(), "a variant with data cannot have `#[default]`; write `impl Default` by hand")); }
+                }
+                found = own Some(own v.name.copy());
+            }
+            match (found) {
+                Some(name) => {
+                    // The value needs nothing from `T`, so `T` gets no bound (as in Rust).
+                    g := item.generics();
+                    return Ok(own quote {
+                        impl #(g.params()) ::std::core::Default for #(ty) #(g.wheres()) {
+                            #(ownOf(item)) #(ty) fn default() { return #(valueOf(item))::#(name); }
+                        }
+                    });
+                }
+                None => { return Err(own Error::new(e.name.span(), "`#[derive(Default)]` on an enum needs `#[default]` before one of its variants")); }
+            }
+        }
+    }
+}
+
+/// The `impl` with one function that gives a new value of the type. The value is put together
+/// in a function of its own, `body`, that returns a `Result`, so its parts can use `try`
+/// (see `std::derive::parts`).
+own TokenStream fn build(Item item, TokenStream path, TokenStream head, own TokenStream params, own TokenStream args, TokenStream body) {
+    mut g := own item.generics().copy();
+    g.addBound(path);
+    ty := own typeOf(item);
+    name := own Ident::new(own string::format("__{0}{1}", item.name().asStr(), params.isEmpty() ? "Default" : "Clone"), Span::callSite());
+    // Without a parameter the result has no lifetime to be tied to.
+    made := params.isEmpty() ? own valueOf(item) : own ty.copy();
+    return quote {
+        #(ownOf(item)) Result<#(made), ::std::core::Infallible> fn #(name) #(g.params()) (#(params)) #(g.wheres()) { #(body) }
+        impl #(g.params()) #(path) for #(ty) #(g.wheres()) {
+            #(ownOf(item)) #(ty) fn #(head) { return #(name) #(g.withoutLifetimes().args()) (#(args)).unwrap(); }
+        }
+    };
+}
+
+// ----- Clone ---------------------------------------------------------------------
+
+own Result<TokenStream, Error> fn clone(TokenStream input) {
+    item := try parseItem(input);
+    ty := own typeOf(item);
+    path := own quote { ::std::core::Clone };
+    if (isCopy(item)) {
+        return Ok(own implOf(item, path, quote { #(ty) fn copy(this) { return this; } }));
+    }
+    mut body := own TokenStream::new();
+    match (item) {
+        Struct(s) => {
+            mut parts := own TokenStream::new();
+            foreach (f in s.fields) { parts.add(quote { #(f.name) = try ::std::derive::parts::newCopy(__from.#(f.name)), }); }
+            body = own quote { return Ok(#(valueOf(item)) { #(parts) }); };
+        }
+        Enum(e) => {
+            mut arms := own TokenStream::new();
+            foreach (v in e.variants) {
+                names := own slots("a", v.fields);
+                make := own quote { #(valueOf(item))::#(v.name) };
+                mut parts := own TokenStream::new();
+                mut value := own make.copy();
+                match (v.fields) {
+                    Unit => {}
+                    Tuple(_) => {
+                        foreach (n in names) { parts.add(quote { try ::std::derive::parts::newCopy(#(n)), }); }
+                        value = own quote { #(make)(#(parts)) };
+                    }
+                    Named(_) => {
+                        foreach (n in names) { parts.add(quote { #(n) = try ::std::derive::parts::newCopy(#(n)), }); }
+                        value = own quote { #(make) { #(parts) } };
+                    }
+                }
+                arms.add(quote { #(pattern(e, v, names)) => { return Ok(#(value)); } });
+            }
+            body = own quote { match (__from) { #(arms) } };
+        }
+    }
+    return Ok(own build(item, path, quote { copy(this) }, own quote { #(ty) __from }, own quote { this }, body));
+}
+
+// ----- Debug ---------------------------------------------------------------------
+
+/// Writes ` { a = 1, b = 2 }`: every name with its value.
+own TokenStream fn debugNamed(List<Field> fields, bool ofThis) {
+    mut out := own TokenStream::new();
+    mut string before = " { ";
+    foreach (f in fields) {
+        text := own string::format("{0}{1} = ", before, f.name.asStr());
+        value := own target(f.ty, ofThis ? own quote { this.#(f.name) } : own quote { #(f.name) });
+        out.add(quote { __out.write(#(text)); (#(value) as ::std::fmt::Debug).debug(mut __out); });
+        before = ", ";
+    }
+    if (fields.len() > 0) { out.add(quote { __out.write(" }"); }); }
+    return out;
+}
+
+own Result<TokenStream, Error> fn debug(TokenStream input) {
+    item := try parseItem(input);
+    mut body := own TokenStream::new();
+    match (item) {
+        Struct(s) => { body = own quote { __out.write(#(s.name.asStr())); #(debugNamed(s.fields, true)) }; }
+        Enum(e) => {
+            mut arms := own TokenStream::new();
+            foreach (v in e.variants) {
+                names := own slots("a", v.fields);
+                tys := own types(v.fields);
+                mut parts := own quote { __out.write(#(v.name.asStr())); };
+                match (v.fields) {
+                    Unit => {}
+                    Tuple(_) => {
+                        mut string before = "(";
+                        for (mut usize i = 0; i < names.len(); i++) {
+                            parts.add(quote { __out.write(#(before)); (#(target(tys[i], own quote { #(names[i]) })) as ::std::fmt::Debug).debug(mut __out); });
+                            before = ", ";
+                        }
+                        parts.add(quote { __out.write(")"); });
+                    }
+                    Named(fields) => { parts.add(debugNamed(fields, false)); }
+                }
+                arms.add(quote { #(pattern(e, v, names)) => { #(parts) } });
+            }
+            body = own quote { match (this) { #(arms) } };
+        }
+    }
+    return Ok(own implOf(item, quote { ::std::fmt::Debug }, quote {
+        void fn debug(this, mut Writer __out) { #(body) }
+    }));
+}

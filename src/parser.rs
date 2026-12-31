@@ -680,14 +680,19 @@ fn trait_params() -> impl Parser<Token, (Vec<Spanned<String>>, Vec<GenericParam>
         .labelled("type parameters `<T>`")
 }
 
+/// `T`, or `T::Output`, before the `:` of a bound.
+fn bound_param() -> impl Parser<Token, Spanned<String>, Error = PErr> + Clone {
+    ident().then(just(Token::ColonColon).ignore_then(ident()).or_not()).map(|((n, s), a)| match a {
+        // `where T::Output : Printable`
+        Some((a, aspan)) => (format!("{n}::{a}"), s.start..aspan.end),
+        None => (n, s),
+    })
+}
+
 /// `where T : Comparable, Printable where U : Copy` – any number of clauses.
 fn where_clauses() -> impl Parser<Token, Vec<WhereClause>, Error = PErr> + Clone {
     just(Token::Where)
-        .ignore_then(ident().then(just(Token::ColonColon).ignore_then(ident()).or_not()).map(|((n, s), a)| match a {
-            // `where T::Output : Printable`
-            Some((a, aspan)) => (format!("{n}::{a}"), s.start..aspan.end),
-            None => (n, s),
-        }))
+        .ignore_then(bound_param())
         .then_ignore(just(Token::Colon))
         .then(bounds())
         .map(|(param, items)| where_clause(param, items))
@@ -978,11 +983,13 @@ fn bin(lhs: Spanned<Expr>, (op, rhs): (BinOp, Spanned<Expr>)) -> Spanned<Expr> {
 /// `tail` is the expression at the open end of another one (`c ? a : tail`, `=> tail`).
 /// With `braces` false, `Name { x = 1 }` is not a value outside of `( )` and `[ ]`: a
 /// condition of a contract stands right before the `{` of the body (like `if` in Rust).
-fn expr_parser<E, T, B>(expr: E, tail: T, braces: bool, block: B, enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: EnumNames) -> impl Parser<Token, Spanned<Expr>, Error = PErr> + Clone
+#[allow(clippy::too_many_arguments)]
+fn expr_parser<E, T, B, R>(expr: E, tail: T, braces: bool, block: B, raw_block: R, enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: EnumNames) -> impl Parser<Token, Spanned<Expr>, Error = PErr> + Clone
 where
     E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
     T: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
     B: Parser<Token, Block, Error = PErr> + Clone + 'static,
+    R: Parser<Token, Block, Error = PErr> + Clone + 'static,
 {
     let brace = just(Token::LBrace).try_map(move |t, span: Span| if braces { Ok(t) } else { Err(Simple::expected_input_found(span, None, None)) });
     let literal = select! {
@@ -1000,6 +1007,11 @@ where
     }
     .labelled("value");
 
+    // `match (day) { Sat => "free", _ => "work" }`
+    let match_expr = match_parts(expr.clone(), raw_block).validate(|(value, mut arms), _span: Span, emit| {
+        arms.iter_mut().for_each(|a| settle_arm(a, true, emit));
+        Expr::Match { value: Box::new(value), arms }
+    });
     // `ret fn(params) => { ... }` or `ret fn(params) => expr`
     let lambda_body = block.or(tail.clone().map(|e: Spanned<Expr>| {
         let span = e.1.clone();
@@ -1040,6 +1052,7 @@ where
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
                 ret,
                 name: ("<lambda>".to_string(), span),
                 generics: Vec::new(),
@@ -1268,6 +1281,7 @@ where
         array_lit,
         dollar,
         literal,
+        match_expr,
         lambda,
         variant_lit,
         generic_ref,
@@ -1919,11 +1933,149 @@ pub(crate) fn range_parts(e: &Spanned<Expr>) -> Option<(Spanned<Expr>, Spanned<E
     })
 }
 
-fn stmt_parser<S, E, B>(stmt: S, expr: E, block: B) -> impl Parser<Token, Spanned<Stmt>, Error = PErr> + Clone
+/// `+=`, `<<=`...: the operator before the `=`.
+fn compound_op() -> impl Parser<Token, BinOp, Error = PErr> + Clone {
+    choice((
+        just(Token::PlusEq).to(BinOp::Add),
+        just(Token::MinusEq).to(BinOp::Sub),
+        just(Token::StarEq).to(BinOp::Mul),
+        just(Token::SlashEq).to(BinOp::Div),
+        just(Token::PercentEq).to(BinOp::Rem),
+        just(Token::AmpEq).to(BinOp::BitAnd),
+        just(Token::PipeEq).to(BinOp::BitOr),
+        just(Token::CaretEq).to(BinOp::BitXor),
+        // `<<=` / `>>=`: `<` + `<=` / `>` + `>=` written together.
+        just(Token::Lt)
+            .map_with_span(|_, s: Span| s)
+            .then(just(Token::Le).map_with_span(|_, s: Span| s))
+            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shl) } else { Err(Simple::expected_input_found(span, None, None)) }),
+        just(Token::Gt)
+            .map_with_span(|_, s: Span| s)
+            .then(just(Token::Ge).map_with_span(|_, s: Span| s))
+            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shr) } else { Err(Simple::expected_input_found(span, None, None)) }),
+    ))
+}
+
+/// `match (value) { Ok(n) => { ... } Err(e) => { ... } }`, and for enums
+/// `Shape::Circle(r) => { ... }`, `Shape::Rect { w, h } => { ... }`, `Sat | Sun => { ... }`,
+/// `_ => { ... }`. After an arm without a block (`Sat => "free",`) a `,` follows, except
+/// after the last one; after a block it may be left out (like Rust).
+fn match_parts<E, B>(expr: E, raw_block: B) -> impl Parser<Token, (Spanned<Expr>, Vec<MatchArm>), Error = PErr> + Clone
+where
+    E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
+    B: Parser<Token, Block, Error = PErr> + Clone + 'static,
+{
+    let binds = ident()
+        .separated_by(just(Token::Comma))
+        .allow_trailing()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map(PatBinds::Tuple)
+        .or(ident()
+            .separated_by(just(Token::Comma))
+            .allow_trailing()
+            .delimited_by(just(Token::LBrace), just(Token::RBrace))
+            .map(PatBinds::Named))
+        .or_not()
+        .map(|b| b.unwrap_or(PatBinds::None));
+    // `Shape::Circle(r) =>`; the old `Shape.Circle(r) =>` is explained.
+    let pattern = ident()
+        .then(
+            just(Token::ColonColon)
+                .to(false)
+                .or(just(Token::Dot).to(true))
+                .then(ident())
+                .validate(|(old, v): (bool, Spanned<String>), span: Span, emit| {
+                    if old {
+                        emit(Simple::custom(span, format!("{TYPE_DOT_MSG}; write `::{}` in the pattern", v.0)));
+                    }
+                    v
+                })
+                .or_not(),
+        )
+        .then(binds)
+        .map(|((first, second), bindings)| {
+            let (enum_name, name) = match second {
+                Some(v) => (Some(first), v),
+                None => (None, first),
+            };
+            Pattern { enum_name, name, bindings }
+        });
+    let patterns = just(Token::Pipe).or_not().ignore_then(pattern.separated_by(just(Token::Pipe)).at_least(1));
+    let comma = just(Token::Comma).ignored().or(just(Token::RBrace).rewind().ignored());
+    let jump = choice((
+        just(Token::Return).ignore_then(expr.clone().or_not()).map(Stmt::Return),
+        just(Token::Break).to(Stmt::Break),
+        just(Token::Continue).to(Stmt::Continue),
+    ));
+    // `Up => y -= 1,`: the target is read as an expression first, so that a value is
+    // not read twice.
+    let set = just(Token::Eq).to(None).or(compound_op().map(Some)).then(expr.clone());
+    let value = expr.clone().then(set.or_not()).try_map(|(e, set), _: Span| {
+        let Some((op, value)) = set else { return Ok(Stmt::Value(e)) };
+        let place = expr_to_place(&e);
+        if place.is_none() && !is_deref_place(&e.0) {
+            return Err(Simple::custom(e.1, "this cannot be changed: only a variable or a part of it can stand before `=`"));
+        }
+        let value = match op {
+            Some(op) => {
+                let span = e.1.start..value.1.end;
+                (Expr::Binary(Box::new(e.clone()), op, Box::new(value)), span)
+            }
+            None => value,
+        };
+        Ok(match place {
+            Some(target) => Stmt::Assign { target, value },
+            None => Stmt::DerefAssign { target: e, value },
+        })
+    });
+    let short = jump.or(value).map_with_span(|s, span: Span| vec![(s, span)]).then_ignore(comma);
+    let body = raw_block.then_ignore(just(Token::Comma).or_not()).map(|b| (b, false)).or(short.map(|b| (b, true)));
+    let arm = patterns.then_ignore(just(Token::FatArrow)).then(body).map(|(pats, (body, short))| MatchArm { pats, body, short });
+    just(Token::Match)
+        .ignore_then(expr.delimited_by(just(Token::LParen), just(Token::RParen)).labelled("value in `( )`"))
+        .then(arm.repeated().delimited_by(just(Token::LBrace), just(Token::RBrace)))
+}
+
+/// Reports `x` without `;` at the end of a block, also in the arms of a `match` there: a
+/// forgotten `;`, or (`arm`: the block of an arm of a `match` with a value) an attempt to
+/// give a value.
+fn settle(b: &mut Block, arm: bool, emit: &mut dyn FnMut(PErr)) {
+    for (s, span) in b.iter_mut() {
+        match s {
+            Stmt::Match { arms, .. } => arms.iter_mut().for_each(|a| settle_arm(a, false, emit)),
+            Stmt::Value(e) => {
+                emit(if arm { Simple::custom(e.1.clone(), ARM_BLOCK) } else { missing_semi(span.end) });
+                let Stmt::Value(e) = std::mem::replace(s, Stmt::Break) else { unreachable!() };
+                *s = Stmt::Expr(e);
+            }
+            _ => {}
+        }
+    }
+}
+
+const ARM_BLOCK: &str = "a block `{ ... }` of an arm gives no value: write the value right after `=>`, and put the steps before it into a function or a closure";
+
+fn settle_arm(a: &mut MatchArm, value: bool, emit: &mut dyn FnMut(PErr)) {
+    if !a.short {
+        settle(&mut a.body, value, emit);
+    } else if let (false, Some((s @ Stmt::Value(_), _))) = (value, a.body.last_mut()) {
+        // `Sat => work(),` of a `match` without a value: `Sat => { work(); }`.
+        let Stmt::Value(e) = std::mem::replace(s, Stmt::Break) else { unreachable!() };
+        *s = Stmt::Expr(e);
+    }
+}
+
+fn missing_semi(at: usize) -> PErr {
+    Simple::custom(at..at, "missing `;` – every statement ends with `;`, also the last one before `}`")
+}
+
+fn stmt_parser<S, E, B, R, F>(stmt: S, expr: E, block: B, raw_block: R, inner_fn: F) -> impl Parser<Token, Spanned<Stmt>, Error = PErr> + Clone
 where
     S: Parser<Token, Spanned<Stmt>, Error = PErr> + Clone + 'static,
     E: Parser<Token, Spanned<Expr>, Error = PErr> + Clone + 'static,
     B: Parser<Token, Block, Error = PErr> + Clone + 'static,
+    R: Parser<Token, Block, Error = PErr> + Clone + 'static,
+    F: Parser<Token, Func, Error = PErr> + Clone + 'static,
 {
     let condition = expr
         .clone()
@@ -1941,12 +2093,26 @@ where
     let if_stmt = just(Token::If)
         .ignore_then(condition.clone())
         .then(block.clone())
-        .then(else_branch.or_not())
+        .then(else_branch.clone().or_not())
         .map(|((cond, then_block), else_block)| Stmt::If {
             cond,
             then_block,
             else_block,
         });
+
+    // `if const (T : Debug) { ... }`: known when compiling, for each type `T`.
+    let has_trait = bound_param()
+        .then_ignore(just(Token::Colon))
+        .then(bounds())
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map_with_span(|(param, items), span: Span| (Expr::HasTrait(Box::new(where_clause(param, items))), span));
+    let if_const = just(Token::If)
+        .ignore_then(just(Token::Const))
+        .ignore_then(has_trait)
+        .then(block.clone())
+        .then(else_branch.or_not())
+        .map(|((cond, then_block), else_block)| Stmt::If { cond, then_block, else_block });
+    let if_stmt = if_const.or(if_stmt);
 
     let while_stmt = just(Token::While)
         .ignore_then(condition.clone())
@@ -2030,58 +2196,7 @@ where
             Stmt::LetTuple { names, value }
         });
 
-    // `match (value) { Ok(n) => { ... } Err(e) => { ... } }`, and for enums
-    // `Shape::Circle(r) => { ... }`, `Shape::Rect { w, h } => { ... }`, `_ => { ... }`
-    let binds = ident()
-        .separated_by(just(Token::Comma))
-        .allow_trailing()
-        .delimited_by(just(Token::LParen), just(Token::RParen))
-        .map(PatBinds::Tuple)
-        .or(ident()
-            .separated_by(just(Token::Comma))
-            .allow_trailing()
-            .delimited_by(just(Token::LBrace), just(Token::RBrace))
-            .map(PatBinds::Named))
-        .or_not()
-        .map(|b| b.unwrap_or(PatBinds::None));
-    // `Shape::Circle(r) =>`; the old `Shape.Circle(r) =>` is explained.
-    let arm = ident()
-        .then(
-            just(Token::ColonColon)
-                .to(false)
-                .or(just(Token::Dot).to(true))
-                .then(ident())
-                .validate(|(old, v): (bool, Spanned<String>), span: Span, emit| {
-                    if old {
-                        emit(Simple::custom(span, format!("{TYPE_DOT_MSG}; write `::{}` in the pattern", v.0)));
-                    }
-                    v
-                })
-                .or_not(),
-        )
-        .then(binds)
-        .then_ignore(just(Token::FatArrow))
-        .then(block.clone())
-        .map(|(((first, second), bindings), body)| {
-            let (enum_name, pattern) = match second {
-                Some(v) => (Some(first), v),
-                None => (None, first),
-            };
-            MatchArm {
-                enum_name,
-                pattern,
-                bindings,
-                body,
-            }
-        });
-    let match_stmt = just(Token::Match)
-        .ignore_then(
-            expr.clone()
-                .delimited_by(just(Token::LParen), just(Token::RParen))
-                .labelled("value in `( )`"),
-        )
-        .then(arm.repeated().delimited_by(just(Token::LBrace), just(Token::RBrace)))
-        .map(|(value, arms)| Stmt::Match { value, arms });
+    let match_stmt = match_parts(expr.clone(), raw_block).map(|(value, arms)| Stmt::Match { value, arms });
 
     // `x = value`, `p.x = value`
     let assign = place(expr.clone())
@@ -2090,25 +2205,7 @@ where
         .map(|(target, value)| Stmt::Assign { target, value });
 
     // `x += value` is stored as `x = x + value`
-    let compound_op = choice((
-        just(Token::PlusEq).to(BinOp::Add),
-        just(Token::MinusEq).to(BinOp::Sub),
-        just(Token::StarEq).to(BinOp::Mul),
-        just(Token::SlashEq).to(BinOp::Div),
-        just(Token::PercentEq).to(BinOp::Rem),
-        just(Token::AmpEq).to(BinOp::BitAnd),
-        just(Token::PipeEq).to(BinOp::BitOr),
-        just(Token::CaretEq).to(BinOp::BitXor),
-        // `<<=` / `>>=`: `<` + `<=` / `>` + `>=` written together.
-        just(Token::Lt)
-            .map_with_span(|_, s: Span| s)
-            .then(just(Token::Le).map_with_span(|_, s: Span| s))
-            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shl) } else { Err(Simple::expected_input_found(span, None, None)) }),
-        just(Token::Gt)
-            .map_with_span(|_, s: Span| s)
-            .then(just(Token::Ge).map_with_span(|_, s: Span| s))
-            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shr) } else { Err(Simple::expected_input_found(span, None, None)) }),
-    ));
+    let compound_op = compound_op();
     let compound_assign = place(expr.clone())
         .then(compound_op.clone())
         .then(expr.clone())
@@ -2145,6 +2242,11 @@ where
         });
 
     let expr_stmt = expr.clone().map(Stmt::Expr);
+    // Without `;` right before `}` it is the value of the block (see `settle`).
+    let last_or_stmt = expr
+        .clone()
+        .then(just(Token::Semi).to(false).or(just(Token::RBrace).rewind().to(true)))
+        .map(|(e, last)| if last { Stmt::Value(e) } else { Stmt::Expr(e) });
 
     // `for (mut i := 0, mut j := 9; i < j; i++, j--) { ... }`
     let header_stmt = choice((
@@ -2274,7 +2376,6 @@ where
     let compound_assign = compound_assign.then_ignore(semi());
     let deref_assign = deref_assign.then_ignore(semi());
     let deref_compound = deref_compound.then_ignore(semi());
-    let expr_stmt = expr_stmt.then_ignore(semi());
 
     // `asm("line", "line", in(reg) x, out("a2") y, const N);`
     let asm_reg = choice((
@@ -2317,6 +2418,8 @@ where
     let const_block = just(Token::Const).ignore_then(block.clone()).map(Stmt::ConstBlock);
     // `{ ... }` – a block of its own.
     let block_stmt = block.clone().map(Stmt::Block);
+    // `i32 fn fact(i32 n) { ... }` – a function seen only in this block.
+    let fn_stmt = inner_fn.map(|f| Stmt::Func(Box::new(f)));
 
     choice((
         if_stmt,
@@ -2338,11 +2441,12 @@ where
         compound_assign,
         deref_assign,
         deref_compound,
+        fn_stmt,
         unsafe_stmt,
         asm_stmt,
         using_stmt,
         block_stmt,
-        expr_stmt,
+        last_or_stmt,
     ))
     .map_with_span(|s, span| (s, span))
     .boxed()
@@ -2352,20 +2456,26 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
     let mut expr: Recursive<'_, Token, Spanned<Expr>, PErr> = Recursive::declare();
     let mut stmt: Recursive<'_, Token, Spanned<Stmt>, PErr> = Recursive::declare();
 
-    let block = stmt
+    let raw_block = stmt
         .clone()
         .repeated()
         .delimited_by(just(Token::LBrace), just(Token::RBrace))
         .labelled("block `{ ... }`");
+    let block = raw_block
+        .clone()
+        .validate(|mut b: Block, _span: Span, emit| {
+            settle(&mut b, false, emit);
+            b
+        })
+        .labelled("block `{ ... }`");
 
     let mut cond: Recursive<'_, Token, Spanned<Expr>, PErr> = Recursive::declare();
-    cond.define(expr_parser(expr.clone(), cond.clone(), false, block.clone(), enums.clone(), generics.clone(), structs.clone(), methods.clone()));
+    cond.define(expr_parser(expr.clone(), cond.clone(), false, block.clone(), raw_block.clone(), enums.clone(), generics.clone(), structs.clone(), methods.clone()));
     let contracts = contracts(cond);
     let no_contracts = |what: &'static str| {
         contracts.clone().validate(move |mut c, _span, emit| refuse_contracts(&mut c, what, emit))
     };
-    expr.define(expr_parser(expr.clone(), expr.clone(), true, block.clone(), enums, generics, structs, methods));
-    stmt.define(stmt_parser(stmt.clone(), expr.clone(), block.clone()));
+    expr.define(expr_parser(expr.clone(), expr.clone(), true, block.clone(), raw_block.clone(), enums, generics, structs, methods));
 
     // `ret fn name<T>(params) where T : Trait { body }`
     let func = const_kw()
@@ -2394,6 +2504,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
             ret,
             name,
             generics: generics.unwrap_or_default(),
@@ -2459,6 +2570,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
             ret,
             name,
             generics: Vec::new(),
@@ -2474,6 +2586,53 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             }
             f
         });
+
+    // `#[trackCaller]`, `#[unsafe(export)]`, `#[unsafe(section(".iram1"))]`,
+    // `#[align(16)]` before an item (or a method).
+    let attr_body = ident().then(
+        select! { Token::Ident(w) => w }
+            .then_ignore(just(Token::Eq))
+            .then(select! { Token::Str(s) => s })
+            .map(|(w, s)| AttrValue::Named(w, s))
+            .or(select! { Token::Str(s) => AttrValue::Text(s), Token::Int(n) => AttrValue::Number(n), Token::Ident(w) => AttrValue::Word(w) })
+            .delimited_by(just(Token::LParen), just(Token::RParen))
+            .or(just(Token::Eq).ignore_then(select! { Token::Str(s) => AttrValue::Is(s) }))
+            .or_not(),
+    );
+    let attr = just(Token::Hash)
+        .ignore_then(
+            just(Token::Unsafe)
+                .ignore_then(attr_body.clone().delimited_by(just(Token::LParen), just(Token::RParen)))
+                .map(|a| (true, a))
+                .or(attr_body.map(|a| (false, a)))
+                .delimited_by(just(Token::LBracket), just(Token::RBracket)),
+        )
+        .map_with_span(|(is_unsafe, (name, value)), span: Span| Attr { is_unsafe, name, value, span })
+        .labelled("attribute `#[...]`");
+    let func = func.boxed();
+    let c_func = c_func.boxed();
+    // A function inside a function: written like any other.
+    let inner_fn = attr
+        .clone()
+        .repeated()
+        .then(just(Token::Pub).map_with_span(|_, span: Span| span).or_not())
+        .then(c_func.clone().or(func.clone()))
+        .validate(|((attrs, p), f), _span, emit| {
+            if let Some(p) = p {
+                emit(Simple::custom(p, "`pub` is not written on a function inside another one: only the block it is written in sees it"));
+            }
+            let test = attrs.iter().find(|a| a.name.0 == "test").map(|a| a.span.clone());
+            match apply_attrs(attrs, Item::Func(f), &mut |span, msg| emit(Simple::custom(span, msg))) {
+                Item::Func(f) if f.test.is_some() => {
+                    emit(Simple::custom(test.unwrap_or(f.name.1.clone()), "a function inside another one cannot be a test: `flint test` cannot call it; write it outside"));
+                    f
+                }
+                Item::Func(f) => f,
+                _ => unreachable!(),
+            }
+        })
+        .boxed();
+    stmt.define(stmt_parser(stmt.clone(), expr.clone(), block.clone(), raw_block, inner_fn));
 
     // `extern "C" { i32 fn getTime(); ... }` – more functions of a C library.
     let c_block_fn = type_expr()
@@ -2496,6 +2655,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
             ret,
             name,
             generics: Vec::new(),
@@ -2539,6 +2699,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
             ret,
             name,
             generics: generics.unwrap_or_default(),
@@ -2681,23 +2842,6 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
         .then(method_params)
         .then(where_clauses())
         .then(contracts.clone());
-    // `#[trackCaller]`, `#[unsafe(export)]`, `#[unsafe(section(".iram1"))]`,
-    // `#[align(16)]` before an item (or a method).
-    let attr_body = ident().then(
-        select! { Token::Str(s) => AttrValue::Text(s), Token::Int(n) => AttrValue::Number(n), Token::Ident(w) => AttrValue::Word(w) }
-            .delimited_by(just(Token::LParen), just(Token::RParen))
-            .or_not(),
-    );
-    let attr = just(Token::Hash)
-        .ignore_then(
-            just(Token::Unsafe)
-                .ignore_then(attr_body.clone().delimited_by(just(Token::LParen), just(Token::RParen)))
-                .map(|a| (true, a))
-                .or(attr_body.map(|a| (false, a)))
-                .delimited_by(just(Token::LBracket), just(Token::RBracket)),
-        )
-        .map_with_span(|(is_unsafe, (name, value)), span: Span| Attr { is_unsafe, name, value, span })
-        .labelled("attribute `#[...]`");
     let method = attr
         .clone()
         .repeated()
@@ -2726,6 +2870,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
                 ret,
                 name,
                 generics: generics.unwrap_or_default(),
@@ -2910,6 +3055,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             export: false,
             section: None,
             panic_handler: false,
+            test: None,
                     ret,
                     name,
                     generics: generics.unwrap_or_default(),
@@ -3138,6 +3284,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             globals: Vec::new(),
             global_asm: Vec::new(),
             asks_sizes: false,
+            asks_traits: Default::default(),
             warnings: Vec::new(),
             vis: Visibility::default(),
             lifetimes: std::collections::HashMap::new(),
@@ -3306,6 +3453,10 @@ enum AttrValue {
     Text(String),
     Number(String),
     Word(String),
+    /// `(expected = "text")`
+    Named(String, String),
+    /// `= "text"` without parentheses: `#[ignore = "slow"]`
+    Is(String),
 }
 
 /// The attributes before a method: `#[trackCaller]` and `#[proof(trusted)]`.
@@ -3355,16 +3506,25 @@ fn trusted(a: &Attr, f: &mut Func, emit: &mut dyn FnMut(Span, String)) {
 }
 
 /// The attributes of the language (`derive` and `deriveMacro` are gone before parsing).
-pub const ATTRIBUTES: [&str; 7] = ["export", "section", "panicHandler", "packed", "align", "trackCaller", "proof"];
+pub const ATTRIBUTES: [&str; 10] = ["export", "section", "panicHandler", "packed", "align", "trackCaller", "proof", "test", "ignore", "shouldPanic"];
 
 /// Puts the attributes on the function or static they stand before, and reports
 /// the ones that do not fit.
 fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, String)) -> Item {
     let mut seen: Vec<String> = Vec::new();
+    let mut tests: Vec<Attr> = Vec::new();
     for a in attrs {
         let name = a.name.0.as_str();
         if !ATTRIBUTES.contains(&name) {
-            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]`, `#[trackCaller]`, `#[proof(trusted)]`, `#[packed]` and `#[align(16)]`"));
+            emit(a.name.1.clone(), format!("unknown attribute `{name}`; Flint knows `#[unsafe(export)]`, `#[unsafe(section(\".name\"))]`, `#[panicHandler]`, `#[trackCaller]`, `#[proof(trusted)]`, `#[packed]`, `#[align(16)]`, `#[test]`, `#[ignore]` and `#[shouldPanic]`"));
+            continue;
+        }
+        if matches!(name, "test" | "ignore" | "shouldPanic") {
+            if a.is_unsafe {
+                emit(a.span.clone(), format!("`{name}` is not unsafe: write `#[{name}]`"));
+            }
+            // (put on the function together, after all attributes)
+            tests.push(a.clone());
             continue;
         }
         if name == "trackCaller" {
@@ -3403,7 +3563,7 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
         }
         let text = match &a.value {
             Some(AttrValue::Text(s)) => Some(s.clone()),
-            Some(AttrValue::Number(n) | AttrValue::Word(n)) => Some(n.clone()),
+            Some(AttrValue::Number(n) | AttrValue::Word(n) | AttrValue::Named(_, n) | AttrValue::Is(n)) => Some(n.clone()),
             None => None,
         };
         let written = if name == "section" { format!("section(\"{}\")", text.clone().unwrap_or_else(|| ".name".into())) } else { name.to_string() };
@@ -3494,5 +3654,56 @@ fn apply_attrs(attrs: Vec<Attr>, mut item: Item, emit: &mut dyn FnMut(Span, Stri
             _ => emit(a.span.clone(), format!("`{name}` can be written only before a function or a `static`")),
         }
     }
+    test_attrs(tests, &mut item, emit);
     item
+}
+
+/// `#[test]`, `#[ignore]` and `#[shouldPanic]` before a function (see testing.rs).
+fn test_attrs(attrs: Vec<Attr>, item: &mut Item, emit: &mut dyn FnMut(Span, String)) {
+    let Some(first) = attrs.first() else { return };
+    let Item::Func(f) = item else {
+        emit(first.span.clone(), format!("`#[{}]` is written before a function: `#[test] void fn addsUp() {{ assertEq(1 + 1, 2); }}`", first.name.0));
+        return;
+    };
+    let Some(test) = attrs.iter().find(|a| a.name.0 == "test") else {
+        emit(first.span.clone(), format!("`#[{}]` is for tests: write `#[test]` before the function too", first.name.0));
+        return;
+    };
+    let mut out = TestAttr::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for a in &attrs {
+        let name = a.name.0.as_str();
+        if seen.contains(&name) {
+            emit(a.span.clone(), format!("`{name}` is written twice"));
+            continue;
+        }
+        seen.push(name);
+        match (name, &a.value) {
+            ("test", None) => {}
+            ("test", _) => emit(a.span.clone(), "`test` takes no value: `#[test]`".to_string()),
+            ("ignore", None) => out.ignore = Some(None),
+            ("ignore", Some(AttrValue::Is(s))) => out.ignore = Some(Some(s.clone())),
+            ("ignore", _) => emit(a.span.clone(), "write `#[ignore]`, or with a reason `#[ignore = \"needs the network\"]`".to_string()),
+            (_, None) => out.should_panic = Some(None),
+            (_, Some(AttrValue::Named(w, s))) if w == "expected" => out.should_panic = Some(Some(s.clone())),
+            _ => emit(a.span.clone(), "write `#[shouldPanic]`, or with a part of the message `#[shouldPanic(expected = \"out of bounds\")]`".to_string()),
+        }
+    }
+    let wrong = if f.c_abi || f.intrinsic || f.c_export {
+        Some("a test is a plain Flint function, not an `extern` one")
+    } else if !f.generics.is_empty() {
+        Some("a test cannot have type parameters: `flint test` would not know which types to use")
+    } else if !f.params.is_empty() {
+        Some("a test cannot have parameters: `flint test` calls it without values")
+    } else if f.is_unsafe {
+        Some("a test cannot be `unsafe`; write `unsafe { ... }` around the code inside it that needs it")
+    } else if out.should_panic.is_some() && !matches!(&f.ret.0, TypeExpr::Named { name, .. } if name == "void") {
+        Some("a test with `#[shouldPanic]` returns nothing: `void fn`")
+    } else {
+        None
+    };
+    match wrong {
+        Some(msg) => emit(test.span.clone(), msg.to_string()),
+        None => f.test = Some(out),
+    }
 }

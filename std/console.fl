@@ -6,11 +6,12 @@
 //     print("no line end");
 //     println("");
 
-use std::fmt::{writeFormat, checkFormat};
+use std::fmt::{writeFormat, checkArgs};
+use std::fmt::float;
 
 /// `print("{0} and {1}", a, b)`: writes the text to the standard output (like Rust's `print!`).
-pub void fn print<Args...>(const string fmt, Args... args) where Args : Printable {
-    const { checkFormat(fmt, args.len); }
+pub void fn print<Args...>(const string fmt, Args... args) {
+    checkArgs(fmt, args...);
     unsafe {
         mut w := own writerOut();
         writeFormat(mut w, fmt, args...);
@@ -20,8 +21,8 @@ pub void fn print<Args...>(const string fmt, Args... args) where Args : Printabl
 
 /// `println("{0} and {1}", a, b)`, `println("")`: the text and a line end (like Rust's `println!`).
 /// A line is never mixed with the output of other threads.
-pub void fn println<Args...>(const string fmt, Args... args) where Args : Printable {
-    const { checkFormat(fmt, args.len); }
+pub void fn println<Args...>(const string fmt, Args... args) {
+    checkArgs(fmt, args...);
     unsafe {
         mut w := own writerOut();
         writeFormat(mut w, fmt, args...);
@@ -30,8 +31,8 @@ pub void fn println<Args...>(const string fmt, Args... args) where Args : Printa
 }
 
 /// `eprint("{0}", a)`: like `print`, but to the standard error (like Rust's `eprint!`).
-pub void fn eprint<Args...>(const string fmt, Args... args) where Args : Printable {
-    const { checkFormat(fmt, args.len); }
+pub void fn eprint<Args...>(const string fmt, Args... args) {
+    checkArgs(fmt, args...);
     unsafe {
         mut w := own writerOut();
         writeFormat(mut w, fmt, args...);
@@ -40,8 +41,8 @@ pub void fn eprint<Args...>(const string fmt, Args... args) where Args : Printab
 }
 
 /// `eprintln("{0}", a)`: like `println`, but to the standard error (like Rust's `eprintln!`).
-pub void fn eprintln<Args...>(const string fmt, Args... args) where Args : Printable {
-    const { checkFormat(fmt, args.len); }
+pub void fn eprintln<Args...>(const string fmt, Args... args) {
+    checkArgs(fmt, args...);
     unsafe {
         mut w := own writerOut();
         writeFormat(mut w, fmt, args...);

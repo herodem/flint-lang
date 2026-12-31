@@ -191,8 +191,8 @@ pub fn iter_loop(var: &Spanned<String>, iter: &Spanned<Expr>, body: &Block, via_
         at(3),
     );
     let arms = vec![
-        MatchArm { enum_name: None, pattern: ("Some".to_string(), var.1.clone()), bindings: PatBinds::Tuple(vec![var.clone()]), body: body.clone() },
-        MatchArm { enum_name: None, pattern: ("None".to_string(), at(10)), bindings: PatBinds::None, body: vec![(Stmt::Break, at(9))] },
+        MatchArm::new(("Some".to_string(), var.1.clone()), PatBinds::Tuple(vec![var.clone()]), body.clone()),
+        MatchArm::new(("None".to_string(), at(10)), PatBinds::None, vec![(Stmt::Break, at(9))]),
     ];
     let looped = Stmt::While { cond: (Expr::Bool(true), at(2)), body: vec![(Stmt::Match { value: next, arms }, at(8))] };
     let decl = Stmt::Let { mutable: !borrowed, ty: None, name: (name, at(1)), value, colon_eq_with_type: None };
@@ -1023,13 +1023,13 @@ impl Lower<'_> {
                 }
                 self.block(body);
             }
-            Stmt::Return(Some(e)) | Stmt::Expr(e) => self.expr(e),
+            Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::Value(e) => self.expr(e),
             Stmt::DerefAssign { target, value } => {
                 self.expr(target);
                 self.expr(value);
             }
             Stmt::Unsafe(b) | Stmt::Block(b) | Stmt::ConstBlock(b) => self.block(b),
-            Stmt::Uninit { .. } | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+            Stmt::Uninit { .. } | Stmt::Func(_) | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
         }
     }
 
@@ -1186,7 +1186,7 @@ impl Lower<'_> {
     fn sub(&mut self, e: &mut Spanned<Expr>) {
         match &mut e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) | Expr::GenericFn { .. } => {}
             Expr::Path { name, .. } => {
                 if let Some(OpUse::Rename(n)) = self.op(&name.1) {
                     name.0 = n;
@@ -1211,6 +1211,10 @@ impl Lower<'_> {
                 self.expr(a);
                 self.expr(b);
                 self.expr(c);
+            }
+            Expr::Match { value, arms } => {
+                self.expr(value);
+                arms.iter_mut().for_each(|a| self.block(&mut a.body));
             }
             Expr::Tuple(items) | Expr::Array(items) => items.iter_mut().for_each(|i| self.expr(i)),
             Expr::Call(f, args) => {
@@ -1308,6 +1312,14 @@ fn put_len(e: &mut Spanned<Expr>, base: &Spanned<Expr>) {
             put_len(a, base);
             put_len(b, base);
             put_len(c, base);
+        }
+        Expr::Match { value, arms } => {
+            put_len(value, base);
+            arms.iter_mut().filter_map(|a| a.body.last_mut()).for_each(|(s, _)| {
+                if let Stmt::Value(x) = s {
+                    put_len(x, base);
+                }
+            });
         }
         Expr::Call(_, args) => args.iter_mut().for_each(|a| put_len(a, base)),
         Expr::MethodCall { recv, args, .. } => {

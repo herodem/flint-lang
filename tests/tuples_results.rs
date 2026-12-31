@@ -167,7 +167,7 @@ fn tuple_errors() {
     check_err("void fn main() { q, r := (1, 2, 3); }", &["the tuple has 3 elements, but 2 names are given"]);
     check_err("void fn main() { t := (1, 2); println(\"{0}\", t.2); }", &["has no element `2`"]);
     check_err("void fn main() { x := 1; a, b := x; }", &["only a tuple can be taken apart"]);
-    check_err("void fn main() { println(\"{0}\", (1, 2) < (1, 3)); }", &["operator `<` cannot be used"]);
+    check_err("struct P { i32 x; } void fn f((P, i32) a, (P, i32) b) { println(\"{0}\", a < b); } void fn main() { }", &["operator `<` cannot be used"]);
     check_err("copy struct C { (i32, String) t; } void fn main() { }", &["which is not copy"]);
 }
 

@@ -19,6 +19,7 @@ mod prove;
 mod report;
 mod same_names;
 mod solver;
+mod testing;
 mod trait_defaults;
 mod types;
 mod win_icon;
@@ -105,6 +106,53 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         link: Vec<String>,
     },
+    /// Run the functions marked `#[test]`: those of the main file and its modules, and of
+    /// every file in `tests/` next to it
+    Test {
+        /// A file (`physics.fl`) whose tests run (default: the project), and parts of the
+        /// names of the tests to run
+        #[arg(value_name = "FILE | NAME")]
+        what: Vec<String>,
+        /// The names are whole, not parts of names
+        #[arg(long)]
+        exact: bool,
+        /// Run only the tests with `#[ignore]`
+        #[arg(long)]
+        ignored: bool,
+        /// Run also the tests with `#[ignore]`
+        #[arg(long, conflicts_with = "ignored")]
+        include_ignored: bool,
+        /// Only write the names of the tests
+        #[arg(long)]
+        list: bool,
+        /// Show what the tests print as they run
+        #[arg(long)]
+        no_capture: bool,
+        /// How many tests run at once (default: the number of processors)
+        #[arg(long, value_name = "N")]
+        test_threads: Option<usize>,
+        /// Run the tests in the interpreter instead of compiling them
+        #[arg(long)]
+        interp: bool,
+        /// Optimized native build
+        #[arg(long)]
+        release: bool,
+        /// Folder where `use c "file.h"` looks for C headers
+        #[arg(short = 'I', value_name = "DIR")]
+        include: Vec<String>,
+        /// Link a C library: `-l m` (libm), `-l foo` (libfoo.a / foo.lib)
+        #[arg(short = 'l', value_name = "NAME")]
+        lib: Vec<String>,
+        /// Folder where `-l` looks for libraries
+        #[arg(short = 'L', value_name = "DIR")]
+        lib_dir: Vec<String>,
+        /// Link this file too: a library (`.a`, `.lib`), an object (`.o`, `.obj`) or C source (`.c`)
+        #[arg(long, value_name = "FILE")]
+        link: Vec<String>,
+        /// The tests may not use the heap (`std::heap`)
+        #[arg(long)]
+        no_heap: bool,
+    },
     /// Only check a program for errors (`-` reads the program from stdin)
     Check {
         file: PathBuf,
@@ -177,7 +225,35 @@ fn main() -> ExitCode {
     // `flint def` / `flint refs`: (line, column, whether references are wanted).
     let mut query: Option<(usize, usize, bool)> = None;
     let mut list_trusted = false;
+    let mut testing: Option<testing::Options> = None;
+    let mut test_interp = false;
+    if let Ok(mut t) = modules::TESTS.lock() {
+        *t = match &cli.command {
+            Command::Test { .. } => modules::Tests::Run,
+            Command::Run { .. } | Command::Build { .. } => modules::Tests::LeaveOut,
+            _ => modules::Tests::Check,
+        };
+    }
     let (file, run, json, as_path, no_heap) = match cli.command {
+        Command::Test { what, exact, ignored, include_ignored, list, no_capture, test_threads, interp, release, include, lib, lib_dir, link: files, no_heap } => {
+            let (mut paths, filters): (Vec<String>, Vec<String>) = what.into_iter().partition(|w| w.ends_with(".fl"));
+            if paths.len() > 1 {
+                eprintln!("error: `flint test` takes one file; without a file it runs the tests of the whole project");
+                return ExitCode::from(2);
+            }
+            let file = paths.pop().map(PathBuf::from);
+            if file.is_none() {
+                if let Some(code) = test_project() {
+                    return code;
+                }
+            }
+            set_includes(include);
+            link = link_args(lib, lib_dir, files);
+            native_run = Some(release);
+            test_interp = interp;
+            testing = Some(testing::Options { filters, exact, ignored, include_ignored, list, no_capture, threads: test_threads, only_in: None });
+            (file, true, false, None, no_heap)
+        }
         Command::Def { at } => {
             set_includes(at.include);
             query = Some((at.line, at.col, false));
@@ -286,6 +362,8 @@ fn main() -> ExitCode {
         (None, true) => std::env::current_dir().unwrap_or_default().join("stdin.fl"),
         (None, false) => file.clone(),
     };
+    // A file of `tests/` finds the modules of the project, not of its own folder.
+    let tests_folder = if run && testing.is_none() { None } else { testing::tests_folder(&real, config.as_ref().and_then(|c| c.main.parent())) };
     let shown = if from_stdin && as_path.is_none() { "<stdin>".to_string() } else { real.display().to_string() };
     let std_dir = modules::find_std();
     let reader = |p: &Path| -> std::io::Result<String> {
@@ -321,7 +399,10 @@ fn main() -> ExitCode {
     let (project, result, focus) = match loaded {
         Some(l) => l,
         None => {
-            let root = real.parent().map(Path::to_path_buf).unwrap_or_default();
+            let root = match &tests_folder {
+                Some((root, _)) => root.clone(),
+                None => real.parent().map(Path::to_path_buf).unwrap_or_default(),
+            };
             let (project, result) = modules::load(&real, &shown, text.clone(), &root, std_dir, &reader, !run);
             (project, result, 0)
         }
@@ -408,6 +489,12 @@ fn main() -> ExitCode {
         eprintln!("error: a `#![noStd]` program runs on its chip, not here: build it with `flint build` and put it on the chip (e.g. `espflash flash`)");
         return ExitCode::from(1);
     }
+    if let Some(mut options) = testing {
+        options.only_in = tests_folder.map(|x| x.1);
+        // (as with Cargo, the tests run in the folder of the project)
+        let folder = config.as_ref().and_then(|c| c.main.parent()).filter(|_| inside_project(&config, &real)).map(Path::to_path_buf);
+        return run_tests(&project, &program, &info, &real, native_run.filter(|_| !test_interp), link, &options, folder, heap);
+    }
     if let Some(release) = native_run {
         if let Some(code) = run_native(&project, &program, &info, &real, release, link.clone(), &program_args) {
             return code;
@@ -478,38 +565,10 @@ fn build_dir(file: &Path, release: bool, target: Option<&str>) -> PathBuf {
 /// supported yet): a note was
 /// printed and the interpreter runs the program instead.
 fn run_native(project: &modules::Project, program: &ast::Program, info: &checker::Info, file: &Path, release: bool, link: Vec<String>, args: &[std::ffi::OsString]) -> Option<ExitCode> {
-    let clang = native::find_clang();
-    if std::process::Command::new(&clang).arg("--version").output().is_err() {
-        eprintln!("note: clang was not found, so the program runs in the interpreter (install LLVM, set FLINT_CLANG, or use `flint run --interp`)");
-        return None;
-    }
-    let build_dir = build_dir(file, release, None);
-    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
-    let output = build_dir.join(if cfg!(windows) { format!("{stem}.exe") } else { stem });
-    let opts = native::Options { output: output.clone(), build_dir, clang, release, target: None, link, no_std: false, linker_script: None, target_flags: Vec::new(), no_console: false, icon: None };
-    match native::build(program, project, info, &opts) {
-        Ok(_) => {}
-        Err(native::Failure::Program(diags)) => {
-            if diags.iter().all(|d| d.msg.contains("not yet supported by the native compiler")) {
-                let d = &diags[0];
-                let f = &project.files[project.file_at(d.span.start)];
-                let at = d.span.start.saturating_sub(f.base).min(f.src.len());
-                let line = f.src[..at].matches('\n').count() + 1;
-                let name = f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                eprintln!("note: {} ({name}:{line}), so the program runs in the interpreter", d.msg);
-                return None;
-            }
-            for d in &diags {
-                report_one(project, d, "Error");
-            }
-            eprintln!("{} error(s) found", diags.len());
-            return Some(ExitCode::from(1));
-        }
-        Err(native::Failure::Tool(msg)) => {
-            eprintln!("note: the native build failed, so the program runs in the interpreter (`flint build` shows the error):\n{msg}");
-            return None;
-        }
-    }
+    let output = match native_exe(project, program, info, file, release, link, None) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
     use std::io::Write;
     let _ = std::io::stdout().flush();
     match std::process::Command::new(&output).args(args).status() {
@@ -525,6 +584,165 @@ fn run_native(project: &modules::Project, program: &ast::Program, info: &checker
             Some(ExitCode::from(1))
         }
     }
+}
+
+/// `flint test` without a file: the main file of the project and every file of `tests/`,
+/// each as a program of its own. `None` = there is no `tests/`, so nothing to divide.
+fn test_project() -> Option<ExitCode> {
+    let here = std::env::current_dir().unwrap_or_default();
+    let config = project::Config::find(&here).ok()??;
+    let root = config.main.parent()?.to_path_buf();
+    let files = testing::test_files(&root);
+    if files.is_empty() {
+        return None;
+    }
+    let me = std::env::current_exe().ok()?;
+    let mut code = 0;
+    for f in std::iter::once(config.main.clone()).chain(files) {
+        let shown = f.strip_prefix(&here).unwrap_or(&f).to_path_buf();
+        println!("     Running {}", shown.display());
+        let args = std::env::args_os().skip(1);
+        match std::process::Command::new(&me).args(args).arg(&shown).status() {
+            Ok(st) if st.success() => {}
+            Ok(st) => code = st.code().unwrap_or(101),
+            Err(e) => {
+                eprintln!("error: cannot start `{}`: {e}", me.display());
+                code = 1;
+            }
+        }
+    }
+    Some(ExitCode::from(code as u8))
+}
+
+/// Whether the file is below the folder of `flint.toml`.
+fn inside_project(config: &Option<project::Config>, file: &Path) -> bool {
+    let root = config.as_ref().and_then(|c| std::fs::canonicalize(c.main.parent()?).ok());
+    matches!((root, std::fs::canonicalize(file)), (Some(r), Ok(f)) if f.starts_with(&r))
+}
+
+/// `flint test`: compiles the program with its tests and runs them (see testing.rs).
+/// `release`: `None` = in the interpreter.
+#[allow(clippy::too_many_arguments)]
+fn run_tests(project: &modules::Project, program: &ast::Program, info: &checker::Info, file: &Path, release: Option<bool>, link: Vec<String>, options: &testing::Options, folder: Option<PathBuf>, heap: interp::HeapOptions) -> ExitCode {
+    let (tests, left) = testing::select(program, project, options);
+    let mut exe = None;
+    if let Some(release) = release.filter(|_| testing::any_runs(&tests, options)) {
+        let entries = tests.iter().map(|t| checker::test_exit(&t.name)).collect();
+        match native_exe(project, program, info, file, release, link, Some(entries)) {
+            Ok(o) => exe = Some(o),
+            Err(Some(code)) => return code,
+            Err(None) => {}
+        }
+    }
+    let whole = |p: &Path| std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf());
+    let ok = match exe.map(|e| whole(&e)) {
+        Some(exe) => testing::run(project, &tests, left, options, &mut |list, threads, on| {
+            let mut c = std::process::Command::new(&exe);
+            if let Some(f) = &folder {
+                c.current_dir(f);
+            }
+            testing::run_program(c, list, threads, options, on);
+        }),
+        None => {
+            if let Ok(mut a) = interp::PROGRAM_ARGS.lock() {
+                *a = vec![whole(file).into_os_string()];
+            }
+            if let Some(f) = &folder {
+                let _ = std::env::set_current_dir(f);
+            }
+            testing::run(project, &tests, left, options, &mut |list, _, on| interpret_tests(project, program, info, &tests, list, options, heap, on))
+        }
+    };
+    ExitCode::from(if ok { 0 } else { 1 })
+}
+
+/// Runs the tests of `list` in the interpreter, one after another.
+#[allow(clippy::too_many_arguments)]
+fn interpret_tests(project: &modules::Project, program: &ast::Program, info: &checker::Info, tests: &[testing::Test], list: &[usize], options: &testing::Options, heap: interp::HeapOptions, on: &mut dyn FnMut(testing::Event)) {
+    let names: Vec<String> = list.iter().map(|&i| checker::test_exit(&tests[i].name)).collect();
+    let capture = |on: bool| interp::CAPTURE.lock().ok().and_then(|mut c| std::mem::replace(&mut *c, on.then(Vec::new)));
+    let report = |d: &error::Diag| {
+        if let Ok(mut c) = interp::CAPTURE.lock() {
+            if let Some(c) = c.as_mut() {
+                return write_one(project, d, "Runtime error", c);
+            }
+        }
+        report_one(project, d, "Runtime error");
+    };
+    // (the events are sent on from here: `on` stays in this thread)
+    let (send, events) = std::sync::mpsc::channel();
+    let start_send = send.clone();
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(INTERPRETER_STACK)
+            .spawn_scoped(s, move || {
+                let mut start = |k: usize| {
+                    capture(!options.no_capture);
+                    let _ = start_send.send(testing::Event::Start(list[k]));
+                };
+                let mut done = |k: usize, r: Result<i32, error::Diag>| {
+                    let text = capture(false).map(|t| String::from_utf8_lossy(&t).to_string()).unwrap_or_default();
+                    let (code, panic) = match r {
+                        Ok(c) => (c, None),
+                        Err(d) => (1, Some(d.msg.trim_start_matches("panic: ").to_string())),
+                    };
+                    let _ = send.send(testing::Event::Done(list[k], testing::Done { panic, code, text }));
+                };
+                if let Err(d) = interp::run_tests(program, info, heap, &names, &report, &mut start, &mut done) {
+                    let before = capture(false).unwrap_or_default();
+                    eprint!("{}", String::from_utf8_lossy(&before));
+                    report_one(project, &d, "Runtime error");
+                    let _ = send.send(testing::Event::Lost("the test program ended".to_string()));
+                }
+            })
+            .expect("failed to start the interpreter thread");
+        for e in events {
+            on(e);
+        }
+    });
+}
+
+/// Compiles the program into its build folder: the path of the executable. With `tests`
+/// it calls one of these functions instead of `main` (in a build folder of its own).
+/// `Err(None)`: a note was printed, use the interpreter; `Err(Some(code))`: errors were printed.
+fn native_exe(project: &modules::Project, program: &ast::Program, info: &checker::Info, file: &Path, release: bool, link: Vec<String>, tests: Option<Vec<String>>) -> Result<PathBuf, Option<ExitCode>> {
+    let clang = native::find_clang();
+    if std::process::Command::new(&clang).arg("--version").output().is_err() {
+        eprintln!("note: clang was not found, so the program runs in the interpreter (install LLVM, set FLINT_CLANG, or use `flint run --interp`)");
+        return Err(None);
+    }
+    let build_dir = match &tests {
+        // (`.tests` is not the name of a program)
+        Some(_) => build_dir(file, false, None).join(if release { ".tests-release" } else { ".tests" }),
+        None => build_dir(file, release, None),
+    };
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
+    let output = build_dir.join(if cfg!(windows) { format!("{stem}.exe") } else { stem });
+    let opts = native::Options { output: output.clone(), build_dir, clang, release, target: None, link, no_std: false, linker_script: None, target_flags: Vec::new(), no_console: false, icon: None, tests };
+    match native::build(program, project, info, &opts) {
+        Ok(_) => {}
+        Err(native::Failure::Program(diags)) => {
+            if diags.iter().all(|d| d.msg.contains("not yet supported by the native compiler")) {
+                let d = &diags[0];
+                let f = &project.files[project.file_at(d.span.start)];
+                let at = d.span.start.saturating_sub(f.base).min(f.src.len());
+                let line = f.src[..at].matches('\n').count() + 1;
+                let name = f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                eprintln!("note: {} ({name}:{line}), so the program runs in the interpreter", d.msg);
+                return Err(None);
+            }
+            for d in &diags {
+                report_one(project, d, "Error");
+            }
+            eprintln!("{} error(s) found", diags.len());
+            return Err(Some(ExitCode::from(1)));
+        }
+        Err(native::Failure::Tool(msg)) => {
+            eprintln!("note: the native build failed, so the program runs in the interpreter (`flint build` shows the error):\n{msg}");
+            return Err(None);
+        }
+    }
+    Ok(output)
 }
 
 /// `flint build`: compiles the checked program with clang.
@@ -556,6 +774,7 @@ fn native_build(project: &modules::Project, program: &ast::Program, info: &check
         target_flags,
         no_console,
         icon,
+        tests: None,
     };
     match native::build(program, project, info, &opts) {
         Ok(r) => {
@@ -611,16 +830,20 @@ fn local(project: &modules::Project, file: usize, d: &error::Diag) -> error::Dia
         .notes
         .iter()
         .filter(|(s, _)| s.start >= f.base && s.start <= end)
-        .map(|(s, t)| (fix(s), t.clone()))
+        .map(|(s, t)| (fix(s), clean(t)))
         .collect();
     out
 }
 
 fn report_one(project: &modules::Project, d: &error::Diag, kind: &str) {
+    write_one(project, d, kind, &mut std::io::stderr());
+}
+
+fn write_one(project: &modules::Project, d: &error::Diag, kind: &str, out: &mut dyn std::io::Write) {
     let d = &project.resolve(d);
     let i = project.file_at(d.span.start);
     let f = &project.files[i];
-    report::report(&f.name, &f.src, &local(project, i, d), kind);
+    report::report(&f.name, &f.src, &local(project, i, d), kind, out);
 }
 
 /// The errors of file `focus` as JSON (for editors). An error in a file that

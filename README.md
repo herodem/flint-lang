@@ -101,6 +101,7 @@ The compiler is then `target/release/flint` (`flint.exe` on Windows).
 flint run main.fl            # check, compile to a native program (via clang) and run it
 flint run --interp main.fl   # run it in the interpreter instead
 flint run main.fl -- a b     # arguments for the program (std::env::args)
+flint test                   # run the functions marked #[test]
 flint build main.fl          # only compile; only changed modules are compiled again (cache in build/)
 flint build --release        # optimized build
 flint check main.fl          # only check for errors

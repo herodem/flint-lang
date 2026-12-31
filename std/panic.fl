@@ -16,6 +16,7 @@
 // It is meant for borders (a thread, a server that goes on after a bad request),
 // not for ordinary errors: those are a `Result`.
 
+use std::fmt::Debug;
 use std::ptr;
 
 /// What is left of a panic: its message.
@@ -64,3 +65,5 @@ pub own Result<T, PanicError> fn catchUnwind<T, F>(own F f) where F : own T FnOn
     result := own call.result;
     return Ok(own result.unwrap());
 }
+
+impl Debug for PanicError { void fn debug(this, mut Writer out) { out.format("PanicError({0:?})", this.toString()); } }

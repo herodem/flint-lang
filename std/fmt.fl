@@ -5,8 +5,11 @@
 //
 // A placeholder is `{index[,width][:format]}`: `{0}`, `{1,8}`, `{0,-8}`,
 // `{0:F2}`, `{1,10:N0}`; `{{` and `}}` are the characters `{` and `}`.
+// `{0}` writes the value as its trait `Printable` says, `{0:?}` as its trait `Debug` does.
 //
 // The trait `Write` gives `format` to anything that can send a text (`use std::fmt;`).
+
+use std::ptr;
 
 /// One placeholder of a format text.
 pub copy struct Hole {
@@ -14,7 +17,7 @@ pub copy struct Hole {
     pub usize index;
     /// The width: positive aligns right, negative left, 0 = none.
     pub i64 width;
-    /// The format letter (`F` of `F2`), 0 = none.
+    /// The format letter (`F` of `F2`), 0 = none, `?` = as `Debug` writes it.
     pub u8 letter;
     /// The number after the letter, -1 = none.
     pub i32 digits;
@@ -82,8 +85,10 @@ pub const Hole fn parseHole(string fmt, usize start) {
             if (i >= close) { panic("wrong format text: `{0}`: a format letter must follow `:`, e.g. `{{0:F2}}`", shown); }
             letter = textByte(fmt, i);
             l := letter & 0xDF;
-            if (!(l == b'D' || l == b'X' || l == b'N' || l == b'F' || l == b'E' || l == b'P' || l == b'G')) {
-                panic("wrong format text: `{0}`: unknown format `{1}`; Flint knows D, X, N, F, E, P and G (e.g. `F2`, `D3`, `X8`)", shown, textSlice(fmt, i, close));
+            if (letter == b'?') {
+                if (i + 1 != close) { panic("wrong format text: `{0}`: nothing can follow `?`", shown); }
+            } else if (!(l == b'D' || l == b'X' || l == b'N' || l == b'F' || l == b'E' || l == b'P' || l == b'G')) {
+                panic("wrong format text: `{0}`: unknown format `{1}`; Flint knows D, X, N, F, E, P, G and ? (e.g. `F2`, `D3`, `X8`)", shown, textSlice(fmt, i, close));
             }
             i++;
             if (i < close) {
@@ -136,8 +141,45 @@ pub const void fn checkFormat(string fmt, usize count) {
     }
 }
 
+/// Whether value `index` is written with `?` (`debug`), or some other way.
+const bool fn asksFor(string fmt, usize index, bool debug) {
+    unsafe {
+        n := textLen(fmt);
+        mut usize i = 0;
+        while (i < n) {
+            c := textByte(fmt, i);
+            if ((c == b'{' || c == b'}') && i + 1 < n && textByte(fmt, i + 1) == c) { i += 2; }
+            else if (c == b'{') {
+                h := parseHole(fmt, i);
+                if (h.index == index && (h.letter == b'?') == debug) { return true; }
+                i = h.end;
+            } else { i++; }
+        }
+    }
+    return false;
+}
+
+/// Checks a format text and its values when compiling: `checkFormat`, and that every
+/// value has the trait its placeholders need (`Printable` for `{0}`, `Debug` for `{0:?}`).
+/// Does nothing while the program runs. For your own functions with a format text.
+pub void fn checkArgs<Args...>(const string fmt, Args... args) {
+    const {
+        checkFormat(fmt, args.len);
+        mut usize k = 0;
+        foreach (a in args) {
+            if (asksFor(fmt, k, false)) {
+                if const (Args : Printable) { } else { panic("value {0} cannot be written with `{{{0}}}`, its type is not `Printable`", k); }
+            }
+            if (asksFor(fmt, k, true)) {
+                if const (Args : Debug) { } else { panic("value {0} cannot be written with `{{{0}:?}}`, its type is not `Debug`", k); }
+            }
+            k++;
+        }
+    }
+}
+
 /// Writes the text with the values in its placeholders (checked already).
-pub void fn writeFormat<Args...>(mut Writer out, string fmt, Args... args) where Args : Printable {
+pub void fn writeFormat<Args...>(mut Writer out, string fmt, Args... args) {
     unsafe {
         n := textLen(fmt);
         mut usize i = 0;
@@ -203,11 +245,15 @@ void fn writeSpaces(mut Writer out, usize count) {
 }
 
 /// Writes value number `h.index` in its format.
-void fn writeArg<Args...>(mut Writer out, Hole h, Args... args) where Args : Printable {
+void fn writeArg<Args...>(mut Writer out, Hole h, Args... args) {
     mut usize k = 0;
     foreach (a in args) {
         if (k == h.index) {
-            unsafe { writeValue(mut out, a, h.letter, h.digits); }
+            if (h.letter == b'?') {
+                if const (Args : Debug) { a.debug(mut out); }
+            } else {
+                if const (Args : Printable) { unsafe { writeValue(mut out, a, h.letter, h.digits); } }
+            }
             return;
         }
         k++;
@@ -217,15 +263,271 @@ void fn writeArg<Args...>(mut Writer out, Hole h, Args... args) where Args : Pri
 /// `out.format("({0}, {1})", this.x, this.y)`: formatted text into a `Writer`,
 /// e.g. in `impl Printable` (like Rust's `write!`). The text is checked when compiling.
 pub trait WriteFormat {
-    void fn format<Args...>(mut this, const string fmt, Args... args) where Args : Printable;
+    void fn format<Args...>(mut this, const string fmt, Args... args);
 }
 
 impl WriteFormat for Writer {
-    void fn format<Args...>(mut this, const string fmt, Args... args) where Args : Printable {
-        const { checkFormat(fmt, args.len); }
+    void fn format<Args...>(mut this, const string fmt, Args... args) {
+        checkArgs(fmt, args...);
         writeFormat(mut this, fmt, args...);
     }
 }
+
+/// The text of a value for the programmer (like Rust's `Debug`): text is in quotes, structs
+/// and enums show their fields. `#[derive(Debug)]` writes it for a type of your own.
+pub trait Debug {
+    void fn debug(this, mut Writer out);
+}
+
+impl Debug for i8 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for i16 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for i32 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for i64 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for i128 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for isize { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for u8 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for u16 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for u32 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for u64 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for u128 { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for usize { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+impl Debug for bool { void fn debug(this, mut Writer out) { unsafe { writeValue(mut out, this, 0, -1); } } }
+
+/// Writes a character as it stands between quotes in a program.
+void fn writeEscaped(mut Writer out, char c, char quote) {
+    if (c == quote) { out.write("\\"); out.write(c); return; }
+    string known = c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t" : c == '\0' ? "\\0" : c == '\\' ? "\\\\" : "";
+    if (known != "") { out.write(known); return; }
+    n := (u32)c;
+    if (n < 32 || (n >= 127 && n < 160)) {
+        out.write("\\u{");
+        unsafe { writeValue(mut out, n, b'x', -1); }
+        out.write("}");
+    } else { out.write(c); }
+}
+
+impl Debug for char {
+    void fn debug(this, mut Writer out) {
+        out.write("'");
+        writeEscaped(mut out, this, '\'');
+        out.write("'");
+    }
+}
+
+/// `"text"`, with `\"`, `\\`, `\n`... as in a program.
+impl Debug for string {
+    void fn debug(this, mut Writer out) {
+        out.write("\"");
+        unsafe {
+            n := textLen(this);
+            mut usize start = 0;
+            mut usize i = 0;
+            while (i < n) {
+                b := textByte(this, i);
+                if (b < 32 || b == 127 || b == b'"' || b == b'\\') {
+                    if (start < i) { out.write(textSlice(this, start, i)); }
+                    writeEscaped(mut out, (char)b, '"');
+                    start = i + 1;
+                }
+                i++;
+            }
+            if (start < n) { out.write(textSlice(this, start, n)); }
+        }
+        out.write("\"");
+    }
+}
+
+/// `[1, 2, 3]`.
+impl<T> Debug for T[] where T : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("[");
+        mut first := true;
+        foreach (x in this) {
+            if (!first) { out.write(", "); }
+            first = false;
+            x.debug(mut out);
+        }
+        out.write("]");
+    }
+}
+
+impl<T, usize N> Debug for T[N] where T : Debug {
+    void fn debug(this, mut Writer out) { this[..].debug(mut out); }
+}
+
+impl<T> Debug for Option<T> where T : Debug {
+    void fn debug(this, mut Writer out) {
+        match (this) {
+            Some(x) => { out.write("Some("); x.debug(mut out); out.write(")"); }
+            None => { out.write("None"); }
+        }
+    }
+}
+
+/// Keeps a value from being cleaned up: it still belongs to the `Result` it was read from.
+struct Lent<T> { T value; }
+impl<T> NoDrop for Lent<T> { }
+
+/// `Ok(3)`, `Err("bad")`.
+impl<T, E> Debug for Result<T, E> where T : Debug where E : Debug {
+    void fn debug(this, mut Writer out) {
+        // (`match` uses a `Result` up, so a copy of its bytes is read)
+        unsafe {
+            match (ptr::read(&raw const this)) {
+                Ok(v) => { lent := own Lent<T> { value = own v }; out.write("Ok("); lent.value.debug(mut out); }
+                Err(e) => { lent := own Lent<E> { value = own e }; out.write("Err("); lent.value.debug(mut out); }
+            }
+        }
+        out.write(")");
+    }
+}
+
+/// `Ok(void)`: the value of a `Result<void, E>`.
+impl Debug for void { void fn debug(this, mut Writer out) { out.write("()"); } }
+
+impl<A, B> Debug for (A, B) where A : Debug where B : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("(");
+        this.0.debug(mut out);
+        out.write(", ");
+        this.1.debug(mut out);
+        out.write(")");
+    }
+}
+
+impl<A, B, C> Debug for (A, B, C) where A : Debug where B : Debug where C : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("(");
+        this.0.debug(mut out);
+        out.write(", ");
+        this.1.debug(mut out);
+        out.write(", ");
+        this.2.debug(mut out);
+        out.write(")");
+    }
+}
+
+impl<A, B, C, D> Debug for (A, B, C, D) where A : Debug where B : Debug where C : Debug where D : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("(");
+        this.0.debug(mut out);
+        out.write(", ");
+        this.1.debug(mut out);
+        out.write(", ");
+        this.2.debug(mut out);
+        out.write(", ");
+        this.3.debug(mut out);
+        out.write(")");
+    }
+}
+
+impl<A, B, C, D, E> Debug for (A, B, C, D, E) where A : Debug where B : Debug where C : Debug where D : Debug where E : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("(");
+        this.0.debug(mut out);
+        out.write(", ");
+        this.1.debug(mut out);
+        out.write(", ");
+        this.2.debug(mut out);
+        out.write(", ");
+        this.3.debug(mut out);
+        out.write(", ");
+        this.4.debug(mut out);
+        out.write(")");
+    }
+}
+
+impl<A, B, C, D, E, F> Debug for (A, B, C, D, E, F) where A : Debug where B : Debug where C : Debug where D : Debug where E : Debug where F : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("(");
+        this.0.debug(mut out);
+        out.write(", ");
+        this.1.debug(mut out);
+        out.write(", ");
+        this.2.debug(mut out);
+        out.write(", ");
+        this.3.debug(mut out);
+        out.write(", ");
+        this.4.debug(mut out);
+        out.write(", ");
+        this.5.debug(mut out);
+        out.write(")");
+    }
+}
+
+impl<A, B, C, D, E, F, G> Debug for (A, B, C, D, E, F, G) where A : Debug where B : Debug where C : Debug where D : Debug where E : Debug where F : Debug where G : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("(");
+        this.0.debug(mut out);
+        out.write(", ");
+        this.1.debug(mut out);
+        out.write(", ");
+        this.2.debug(mut out);
+        out.write(", ");
+        this.3.debug(mut out);
+        out.write(", ");
+        this.4.debug(mut out);
+        out.write(", ");
+        this.5.debug(mut out);
+        out.write(", ");
+        this.6.debug(mut out);
+        out.write(")");
+    }
+}
+
+impl<A, B, C, D, E, F, G, H> Debug for (A, B, C, D, E, F, G, H) where A : Debug where B : Debug where C : Debug where D : Debug where E : Debug where F : Debug where G : Debug where H : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("(");
+        this.0.debug(mut out);
+        out.write(", ");
+        this.1.debug(mut out);
+        out.write(", ");
+        this.2.debug(mut out);
+        out.write(", ");
+        this.3.debug(mut out);
+        out.write(", ");
+        this.4.debug(mut out);
+        out.write(", ");
+        this.5.debug(mut out);
+        out.write(", ");
+        this.6.debug(mut out);
+        out.write(", ");
+        this.7.debug(mut out);
+        out.write(")");
+    }
+}
+
+impl<T> Debug for Range<T> where T : Copy, Debug {
+    void fn debug(this, mut Writer out) { this.start.debug(mut out); out.write("..<"); this.end.debug(mut out); }
+}
+
+impl<T> Debug for RangeInclusive<T> where T : Copy, Debug {
+    void fn debug(this, mut Writer out) { this.start.debug(mut out); out.write(".."); this.end.debug(mut out); }
+}
+
+impl<T> Debug for RangeFrom<T> where T : Copy, Debug {
+    void fn debug(this, mut Writer out) { this.start.debug(mut out); out.write(".."); }
+}
+
+impl<T> Debug for RangeTo<T> where T : Copy, Debug {
+    void fn debug(this, mut Writer out) { out.write("..<"); this.end.debug(mut out); }
+}
+
+impl<T> Debug for RangeToInclusive<T> where T : Copy, Debug {
+    void fn debug(this, mut Writer out) { out.write(".."); this.end.debug(mut out); }
+}
+
+impl Debug for Ordering {
+    void fn debug(this, mut Writer out) { out.write(match (this) { Relaxed => "Relaxed", Acquire => "Acquire", Release => "Release", AcqRel => "AcqRel", SeqCst => "SeqCst" }); }
+}
+
+impl Debug for Infallible { void fn debug(this, mut Writer out) { match (this) { } } }
+
+impl Debug for Utf8Error { void fn debug(this, mut Writer out) { out.format("Utf8Error({0})", this); } }
+
+impl Debug for Error { void fn debug(this, mut Writer out) { out.write("Error"); } }
+
+impl Debug for RangeFull { void fn debug(this, mut Writer out) { out.write(".."); } }
 
 /// What can go wrong when text is written: only that it could not be written
 /// (like Rust's `fmt::Error`). Who wants to say more keeps it in its own type.
@@ -249,8 +551,8 @@ pub trait Write {
     /// Sends the text with the values in its placeholders (like Rust's `write!`), in one
     /// or more pieces. It needs no heap in a `#![noStd]` program. The text is checked
     /// when compiling. After the first error nothing more is sent.
-    Result<void, Error> fn format<Args...>(mut this, const string fmt, Args... args) where Args : Printable {
-        const { checkFormat(fmt, args.len); }
+    Result<void, Error> fn format<Args...>(mut this, const string fmt, Args... args) {
+        checkArgs(fmt, args...);
         return sendFormat(mut this, fmt, args...);
     }
 }
@@ -261,7 +563,7 @@ struct Sink<W> {
     bool failed;
 }
 
-Result<void, Error> fn sendFormat<W, Args...>(mut W to, string fmt, Args... args) where W : Write where Args : Printable {
+Result<void, Error> fn sendFormat<W, Args...>(mut W to, string fmt, Args... args) where W : Write {
     unsafe {
         mut sink := own Sink<W> { to = &raw mut to, failed = false };
         void fn(*mut void, string) send = void fn(*mut void data, string text) => {

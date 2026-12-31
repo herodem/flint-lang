@@ -123,6 +123,8 @@ struct Prover<'p> {
     st: State,
     scopes: Vec<HashMap<String, usize>>,
     loops: Vec<LoopCtx>,
+    /// The values of the `match` expressions around the arm walked through.
+    arm_values: Vec<Val>,
     dollars: Vec<String>,
     /// The function being proven, and its values at the start.
     name: String,
@@ -204,6 +206,7 @@ impl<'p> Prover<'p> {
             st: State { vars: Vec::new(), path: "true".into() },
             scopes: Vec::new(),
             loops: Vec::new(),
+            arm_values: Vec::new(),
             dollars: Vec::new(),
             name: String::new(),
             entry: HashMap::new(),
@@ -843,6 +846,14 @@ impl<'p> Prover<'p> {
                 let c = self.eval_bool(c);
                 let (x, y) = self.either(&c, |p| p.eval(a), |p| p.eval(b));
                 self.choose(&c, x, y)
+            }
+            Expr::Match { value, arms } => {
+                let t = self.type_of(e);
+                let r = self.fresh(t);
+                self.arm_values.push(r.clone());
+                self.run_match(value, arms);
+                self.arm_values.pop();
+                r
             }
             Expr::Cast { ty, inner } => {
                 let v = self.eval(inner);
@@ -1835,28 +1846,15 @@ impl<'p> Prover<'p> {
             }
             Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b),
             // Runs when compiling.
-            Stmt::ConstBlock(_) => {}
-            Stmt::Match { value, arms } => {
-                let v = self.eval(value);
-                let n = self.st.vars.len();
-                let start = self.st.clone();
-                let mut ends = Vec::new();
-                for a in arms {
-                    self.st = start.clone();
-                    let c = if arms.len() == 1 { "true".to_string() } else { self.fresh_bool() };
-                    self.st.path = self.path_and(&c);
-                    self.scopes.push(HashMap::new());
-                    for b in a.bindings.names() {
-                        let x = self.fresh(self.var_type(&b.1).unwrap_or(Type::Unknown));
-                        self.declare(&b.0, x);
+            Stmt::ConstBlock(_) | Stmt::Func(_) => {}
+            Stmt::Match { value, arms } => self.run_match(value, arms),
+            Stmt::Value(e) => {
+                let v = self.eval(e);
+                if let Some(r) = self.arm_values.last().cloned() {
+                    if sort(r.ty) == sort(v.ty) {
+                        self.assume(&format!("(= {} {})", r.t, v.t));
                     }
-                    self.block(&a.body);
-                    self.scopes.pop();
-                    ends.push(self.st.clone());
                 }
-                let _ = v;
-                self.st = start;
-                self.st = self.join_all(ends, n);
             }
             Stmt::While { cond, body } => self.run_loop(body, Some(cond), &[], true, &mut |_| {}, None),
             Stmt::DoWhile { body, cond } => self.run_loop(body, Some(cond), &[], false, &mut |_| {}, None),
@@ -1894,6 +1892,28 @@ impl<'p> Prover<'p> {
                 }
             }
         }
+    }
+
+    fn run_match(&mut self, value: &Spanned<Expr>, arms: &[MatchArm]) {
+        self.eval(value);
+        let n = self.st.vars.len();
+        let start = self.st.clone();
+        let mut ends = Vec::new();
+        for a in arms {
+            self.st = start.clone();
+            let c = if arms.len() == 1 { "true".to_string() } else { self.fresh_bool() };
+            self.st.path = self.path_and(&c);
+            self.scopes.push(HashMap::new());
+            for b in a.names() {
+                let x = self.fresh(self.var_type(&b.1).unwrap_or(Type::Unknown));
+                self.declare(&b.0, x);
+            }
+            self.block(&a.body);
+            self.scopes.pop();
+            ends.push(self.st.clone());
+        }
+        self.st = start;
+        self.st = self.join_all(ends, n);
     }
 
     fn foreach(&mut self, mutable: bool, var: &Spanned<String>, iter: &ForeachIter, body: &Block) {
@@ -2299,7 +2319,7 @@ impl<'p> Prover<'p> {
             Stmt::Let { name, .. } | Stmt::Uninit { name, .. } | Stmt::Const { name, .. } => note(name, info),
             Stmt::Foreach { var, .. } => note(var, info),
             Stmt::LetTuple { names, .. } => names.iter().for_each(|n| note(&n.1, info)),
-            Stmt::Match { arms, .. } => arms.iter().flat_map(|a| a.bindings.names()).for_each(|n| note(n, info)),
+            Stmt::Match { arms, .. } => arms.iter().flat_map(|a| a.names()).for_each(|n| note(n, info)),
             _ => {}
         });
         let mut look = Look { p: self, tys, shared: HashSet::new(), hidden: HashSet::new() };
@@ -2363,6 +2383,7 @@ impl Look<'_, '_> {
                 self.hidden.extend(names);
                 return self.block(&f.body);
             }
+            Expr::Match { arms, .. } => arms.iter().for_each(|a| self.block(&a.body)),
             Expr::Call(..) | Expr::MethodCall { .. } | Expr::Variant { args: VariantArgs::Tuple(..), .. } => {
                 let safe = !self.keeps(e, own);
                 if let Expr::MethodCall { recv, path: false, .. } = &e.0 {
@@ -2455,17 +2476,19 @@ fn lends_part(e: &Spanned<Expr>) -> Option<&Spanned<Expr>> {
 }
 
 /// The expressions directly in an expression, in the order they are evaluated.
-fn children(e: &Expr) -> Vec<&Spanned<Expr>> {
+pub(crate) fn children(e: &Expr) -> Vec<&Spanned<Expr>> {
     fn place(p: &Place) -> Vec<&Spanned<Expr>> {
         p.path.iter().filter_map(|s| if let Seg::Index(i, _) = s { Some(&**i) } else { None }).collect()
     }
     match e {
-        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } | Expr::Lambda(_) => Vec::new(),
+        Expr::Spread(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Char(_) | Expr::Var(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) | Expr::Path { .. } | Expr::GenericFn { .. } | Expr::Lambda(_) => Vec::new(),
         Expr::MutRef(p) | Expr::IncDec { place: p, .. } => place(p),
         Expr::Own(x) | Expr::MutOf(x) | Expr::Try(x) | Expr::Deref(x) | Expr::Unary(_, x) => vec![x],
         Expr::Legacy { inner: x, .. } | Expr::Cast { inner: x, .. } | Expr::PtrCast { inner: x, .. } | Expr::AddrOf { inner: x, .. } | Expr::DerefIncDec { target: x, .. } | Expr::Field { base: x, .. } => vec![x],
         Expr::Binary(a, _, b) | Expr::Index { base: a, index: b } => vec![a, b],
         Expr::Ternary(a, b, c) | Expr::Slice { base: a, lo: b, hi: c, .. } => vec![a, b, c],
+        // (the arms are blocks, see `arm_bodies`)
+        Expr::Match { value, .. } => vec![value],
         Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().collect(),
         Expr::Call(x, xs) | Expr::MethodCall { recv: x, args: xs, .. } | Expr::ArrayRepeat { value: x, counts: xs } => std::iter::once(&**x).chain(xs).collect(),
         Expr::StructLit { fields, .. } | Expr::Variant { args: VariantArgs::Named(fields), .. } => fields.iter().map(|f| &f.1).collect(),
@@ -2475,7 +2498,7 @@ fn children(e: &Expr) -> Vec<&Spanned<Expr>> {
 }
 
 /// The expressions directly in a statement (not in its blocks).
-fn stmt_exprs<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Spanned<Expr>)) {
+pub(crate) fn stmt_exprs<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Spanned<Expr>)) {
     let place = |p: &'a Place, f: &mut dyn FnMut(&'a Spanned<Expr>)| {
         p.path.iter().for_each(|s| if let Seg::Index(i, _) = s { f(i) });
     };
@@ -2497,12 +2520,12 @@ fn stmt_exprs<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Spanned<Expr>)) {
         }),
         Stmt::If { cond, .. } | Stmt::While { cond, .. } | Stmt::DoWhile { cond, .. } => f(cond),
         Stmt::For { cond, .. } => cond.iter().for_each(f),
-        Stmt::Foreach { iter: ForeachIter::Items(e), .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) => f(e),
+        Stmt::Foreach { iter: ForeachIter::Items(e), .. } | Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::Value(e) => f(e),
         Stmt::Foreach { iter: ForeachIter::Range { lo, hi, .. }, .. } => {
             f(lo);
             f(hi);
         }
-        Stmt::Uninit { .. } | Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Unsafe(_) | Stmt::ConstBlock(_) | Stmt::Block(_) => {}
+        Stmt::Uninit { .. } | Stmt::Func(_) | Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Unsafe(_) | Stmt::ConstBlock(_) | Stmt::Block(_) => {}
     }
 }
 
@@ -2524,11 +2547,26 @@ fn stmt_blocks<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a [Spanned<Stmt>])) {
     }
 }
 
+/// The bodies of the arms of every `match` with a value in the expressions of a statement
+/// (not in lambdas, and not those inside the bodies).
+pub(crate) fn arm_bodies<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Block)) {
+    fn look<'a>(e: &'a Spanned<Expr>, f: &mut dyn FnMut(&'a Block)) {
+        children(&e.0).into_iter().for_each(|c| look(c, f));
+        if let Expr::Match { arms, .. } = &e.0 {
+            arms.iter().for_each(|a| f(&a.body));
+        }
+    }
+    stmt_exprs(s, &mut |e| look(e, f));
+}
+
 /// Every expression in `e`, also in lambdas.
 fn walk_expr(e: &Spanned<Expr>, f: &mut dyn FnMut(&Spanned<Expr>), g: &mut dyn FnMut(&Stmt)) {
     f(e);
     if let Expr::Lambda(l) = &e.0 {
         walk_block(&l.body, f, g);
+    }
+    if let Expr::Match { arms, .. } = &e.0 {
+        arms.iter().for_each(|a| walk_block(&a.body, f, g));
     }
     for c in children(&e.0) {
         walk_expr(c, f, g);

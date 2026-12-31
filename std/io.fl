@@ -10,6 +10,7 @@
 // (a file, a socket, a buffer in memory). Errors are `io::Error` values with an
 // `ErrorKind` and, when they come from the system, its error number.
 
+use std::fmt::Debug;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::heap::{List, String};
@@ -600,3 +601,12 @@ impl<W> Drop for BufWriter<W> where W : Write {
         }
     }
 }
+
+impl Debug for ErrorKind { void fn debug(this, mut Writer out) { out.write(match (this) { NotFound => "NotFound", PermissionDenied => "PermissionDenied", AlreadyExists => "AlreadyExists", NotADirectory => "NotADirectory", IsADirectory => "IsADirectory", DirectoryNotEmpty => "DirectoryNotEmpty", ReadOnlyFilesystem => "ReadOnlyFilesystem", StorageFull => "StorageFull", InvalidInput => "InvalidInput", InvalidData => "InvalidData", UnexpectedEof => "UnexpectedEof", WriteZero => "WriteZero", Interrupted => "Interrupted", Unsupported => "Unsupported", Other => "Other", ConnectionRefused => "ConnectionRefused", ConnectionReset => "ConnectionReset", HostUnreachable => "HostUnreachable", NetworkUnreachable => "NetworkUnreachable", ConnectionAborted => "ConnectionAborted", NotConnected => "NotConnected", AddrInUse => "AddrInUse", AddrNotAvailable => "AddrNotAvailable", NetworkDown => "NetworkDown", BrokenPipe => "BrokenPipe", WouldBlock => "WouldBlock", TimedOut => "TimedOut" }); } }
+
+impl Debug for Error { void fn debug(this, mut Writer out) { 
+    out.write("Error { kind = "); this.k.debug(mut out);
+    if (this.code != 0) { out.format(", code = {0}", this.code); }
+    out.format(", message = {0:?}", this.toString());
+    out.write(" }");
+ } }

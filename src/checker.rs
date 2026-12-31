@@ -165,6 +165,10 @@ pub struct Info {
     /// Where a borrow kept in an `Option` is taken out (`Some(v) =>` names,
     /// `x.unwrap()` calls): the value there is the borrow itself.
     pub kept_borrows: HashSet<(usize, usize)>,
+    /// Every `match` with a value whose arms lend something: it gives a borrow.
+    pub lent_matches: HashSet<(usize, usize)>,
+    /// The type of every `match` with a value.
+    pub match_types: HashMap<(usize, usize), TypeExpr>,
     /// Fields that keep a borrow (`&'a Player p;`, `&'a mut HashMap<K, V> map;`):
     /// struct name (without type arguments) and field name.
     pub borrow_fields: HashSet<(String, String)>,
@@ -206,9 +210,16 @@ pub struct Info {
     pub global_args: HashMap<String, HashMap<(usize, usize), Vec<(String, ConstArg)>>>,
     /// The types of the values given to a pack (a call of a variadic function), by the span of the value.
     pub pack_types: HashMap<(usize, usize), Type>,
+    /// For the `const { }` blocks: the type of every value given to a pack, by the span of
+    /// the value, and the types of the type parameters of a call, by its span.
+    pub arg_traits: HashMap<(usize, usize), KnownType>,
+    pub call_traits: HashMap<(usize, usize), Vec<(String, KnownType)>>,
     /// Calls of generic code → its type parameters with the types found for them
     /// (`x := try seq.next()` cannot tell them from the arguments alone).
     pub call_types: HashMap<(usize, usize), Vec<(String, TypeExpr)>>,
+    /// Calls whose type parameters come from a bound and not only from the values
+    /// (`args_from_bounds`), so `call_types` decides.
+    pub bound_types: HashSet<(usize, usize)>,
     /// Variants of generic enums written without their type (`None`, `Tree::Leaf`), by
     /// the span: the type found for them.
     pub variant_types: HashMap<(usize, usize), TypeExpr>,
@@ -310,6 +321,15 @@ impl Info {
         let name = name.split('<').next().unwrap_or(name);
         self.proven_calls.get(&(at.start, at.end)).is_some_and(|n| name.rsplit("::").next() == Some(n))
     }
+}
+
+/// A type as the `const { }` blocks see it: its name and which of the traits that
+/// `if const (T : Trait)` asks for it has.
+#[derive(Debug, Clone)]
+pub struct KnownType {
+    pub name: String,
+    pub param: bool,
+    pub traits: Vec<String>,
 }
 
 /// What the checker found out about expressions.
@@ -690,7 +710,34 @@ struct PlaceInfo {
     packed: Option<Type>,
 }
 
+/// A `match` with a value being checked: what its arms must give, and what they gave.
+#[derive(Clone)]
+struct Yield {
+    key: (usize, usize),
+    expected: Option<Ty>,
+    /// The values must have the type `expected` (else it is only a hint).
+    strict: bool,
+    ctx: Ctx,
+    /// The markers `own` / `mut` need not be written (the value is only read).
+    optional: bool,
+    /// The value gets an owner here (see `own_lit_site`).
+    own: bool,
+    /// `return match ...;`: the type of the function.
+    ret: Option<Ty>,
+    mut_arg: bool,
+    ret_mut: bool,
+    /// A hidden variable that holds what the values borrow.
+    holder: usize,
+    /// The values: type, place, and whether it is a number without a type of its own.
+    got: Vec<(Ty, Span, bool)>,
+    /// The arms that go on without a value.
+    silent: Vec<Span>,
+    /// The place of the value checked last.
+    tail: (usize, usize),
+}
+
 /// Saved ownership and borrow state, for branches and loops.
+#[derive(Clone)]
 struct Snapshot {
     states: Vec<VarState>,
     loans: Vec<Loan>,
@@ -699,6 +746,7 @@ struct Snapshot {
 }
 
 /// The loop being checked: the states in which `break` and `continue` leave the body.
+#[derive(Clone)]
 struct LoopCtx {
     breaks: Option<Snapshot>,
     continues: Option<Snapshot>,
@@ -916,6 +964,20 @@ struct Checker {
     /// An expression where a call needs no `own` / `mut` marker (an argument
     /// of a read-only parameter, a returned borrow).
     marker_optional: Option<(usize, usize)>,
+    /// See `Info::lent_matches`.
+    lent_matches: HashSet<(usize, usize)>,
+    /// See `Info::match_types`.
+    match_types: HashMap<(usize, usize), TypeExpr>,
+    /// The `match` expressions around the arm being checked.
+    yields: Vec<Yield>,
+    /// The `match` to be checked against its expected type (see `check_expr_expect`).
+    match_strict: Option<(usize, usize)>,
+    /// The `match` in `return match ...;` and the type of the function.
+    match_ret: Option<((usize, usize), Ty)>,
+    /// The `match` whose arms all leave, checked last.
+    match_left: Option<(usize, usize)>,
+    /// Inside the condition or the step of a loop: `break` belongs to no loop there.
+    loop_head: bool,
     /// The next call checked is the receiver of a method (`b.add(1).add(2)`):
     /// a `mut` borrow it returns stays a borrow.
     chain_recv: bool,
@@ -979,6 +1041,11 @@ struct Checker {
     unsafe_depth: usize,
     /// The program uses `sizeOf<T>()` (see `Program::asks_sizes`).
     asks_sizes: bool,
+    /// The traits that `if const (T : Trait)` asks for.
+    asks_traits: std::collections::BTreeSet<String>,
+    /// See `Info::arg_traits` and `Info::call_traits`.
+    arg_traits: HashMap<(usize, usize), KnownType>,
+    call_traits: HashMap<(usize, usize), Vec<(String, KnownType)>>,
     /// Checking the result of `out(reg) x` of `asm` (written as `x = undefined`).
     asm_out: bool,
     asm_out_ty: Option<Type>,
@@ -1008,6 +1075,8 @@ struct Checker {
     pack_vars: HashSet<usize>,
     /// `const string fmt` parameters of the body being checked.
     const_param_vars: HashSet<usize>,
+    /// `a` of `foreach (a in args)` in a `const { }` block: only its type is known.
+    const_pack_items: HashSet<usize>,
     /// The function being checked (`main`, `Type::method`).
     cur_fn: String,
     const_calls: Vec<ConstCall>,
@@ -1069,6 +1138,9 @@ struct Checker {
     generic_args: HashMap<(usize, usize), Vec<(String, ConstArg)>>,
     global_args: HashMap<String, HashMap<(usize, usize), Vec<(String, ConstArg)>>>,
     call_types: HashMap<(usize, usize), Vec<(String, TypeExpr)>>,
+    /// Calls whose type parameters come from a bound and not only from the values
+    /// (`args_from_bounds`), so `call_types` decides.
+    bound_types: HashSet<(usize, usize)>,
     variant_types: HashMap<(usize, usize), TypeExpr>,
     pack_types: HashMap<(usize, usize), Type>,
     const_uses: HashMap<(usize, usize), (String, Type)>,
@@ -1202,6 +1274,7 @@ enum EachVar<'a> {
 pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     let mut program = program;
     add_main_exit(&mut program);
+    add_test_exits(&mut program);
     let found = contracts::check(&program);
     if found.is_ok() {
         contracts::add_checks(&mut program);
@@ -1280,26 +1353,56 @@ fn add_main_exit(program: &mut Program) {
         return;
     }
     let Some(main) = program.funcs.iter().find(|f| f.name.0 == "main") else { return };
-    let plain = |n: &str| matches!(&main.ret.0, TypeExpr::Named { name, mark: Mode::Read, legacy: None } if name == n);
+    let plain = |n: &str| is_plain(main, n);
     if plain("void") || plain("i32") || !main.generics.is_empty() || !main.params.is_empty() || main.is_unsafe {
         return;
     }
+    let exit = exit_fn(main, MAIN_EXIT.to_string());
+    program.funcs.push(exit);
+}
+
+fn is_plain(f: &Func, ret: &str) -> bool {
+    matches!(&f.ret.0, TypeExpr::Named { name, mark: Mode::Read, legacy: None } if name == ret)
+}
+
+/// The function `flint test` calls for the test `name`: `i32 fn name#test()`, 0 = passed.
+pub fn test_exit(name: &str) -> String {
+    format!("{name}{TEST_EXIT}")
+}
+const TEST_EXIT: &str = "#test";
+
+/// Adds `test_exit` of every `#[test]` function (there are some only for `flint test`
+/// and `flint check`).
+fn add_test_exits(program: &mut Program) {
+    let exits: Vec<Func> = program.funcs.iter().filter(|f| f.test.is_some()).map(|f| exit_fn(f, test_exit(&f.name.0))).collect();
+    program.funcs.extend(exits);
+}
+
+/// `i32 fn name() { return main().report(); }`; for a `void` function `main(); return 0;`.
+fn exit_fn(main: &Func, name: String) -> Func {
     // Every part has a place of its own inside the name `main`: the tables of the checker go by places.
+    // (a name of one letter has at least `(){` after it, where no expression can begin)
     let at = |a: usize, b: usize| main.name.1.start + a..main.name.1.start + b;
-    let mut value = (Expr::Call(Box::new((Expr::Var("main".to_string()), at(0, 1))), Vec::new()), at(0, 2));
+    let mut value = (Expr::Call(Box::new((Expr::Var(main.name.0.clone()), at(0, 1))), Vec::new()), at(0, 2));
     if matches!(&main.ret.0, TypeExpr::Named { mark: Mode::Own, .. } | TypeExpr::Generic { mark: Mode::Own, .. } | TypeExpr::Tuple { mark: Mode::Own, .. } | TypeExpr::Array { mark: Mode::Own, .. }) {
         value = (Expr::Own(Box::new(value)), at(0, 3));
     }
-    let report = Expr::MethodCall { recv: Box::new(value), method: ("report".to_string(), at(1, 2)), args: Vec::new(), targs: Vec::new(), path: false, of: None };
+    let report = Expr::MethodCall { recv: Box::new(value.clone()), method: ("report".to_string(), at(1, 2)), args: Vec::new(), targs: Vec::new(), path: false, of: None };
     let mut exit = main.clone();
-    exit.name = (MAIN_EXIT.to_string(), at(2, 3));
+    exit.test = None;
+    exit.track_caller = false;
+    exit.name = (name, at(2, 3));
     exit.ret = (TypeExpr::Named { name: "i32".to_string(), mark: Mode::Read, legacy: None }, at(2, 4));
     exit.is_const = false;
     exit.contracts = Default::default();
     exit.trusted = None;
     exit.checks = Vec::new();
-    exit.body = vec![(Stmt::Return(Some((report, at(1, 3)))), at(1, 4))];
-    program.funcs.push(exit);
+    exit.body = if is_plain(main, "void") {
+        vec![(Stmt::Expr(value), at(0, 3)), (Stmt::Return(Some((Expr::Int("0".to_string()), at(1, 3)))), at(1, 4))]
+    } else {
+        vec![(Stmt::Return(Some((report, at(1, 3)))), at(1, 4))]
+    };
+    exit
 }
 
 /// The types of variables declared from a bare integer literal (`mut i := 0;`),
@@ -1410,6 +1513,13 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         write_through: HashSet::new(),
         mut_arg: false,
         marker_optional: None,
+        lent_matches: HashSet::new(),
+        match_types: HashMap::new(),
+        yields: Vec::new(),
+        match_strict: None,
+        match_ret: None,
+        match_left: None,
+        loop_head: false,
         chain_recv: false,
         own_lit_site: None,
         own_lit_ty: None,
@@ -1439,6 +1549,9 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         counts: HashMap::new(),
         unsafe_depth: 0,
         asks_sizes: program.asks_sizes,
+        asks_traits: program.asks_traits.clone(),
+        arg_traits: HashMap::new(),
+        call_traits: HashMap::new(),
         asm_out: false,
         asm_out_ty: None,
         ptr_slices: HashSet::new(),
@@ -1455,6 +1568,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         fn_packs: HashMap::new(),
         pack_vars: HashSet::new(),
         const_param_vars: HashSet::new(),
+        const_pack_items: HashSet::new(),
         cur_fn: String::new(),
         const_calls: Vec::new(),
         const_params: HashMap::new(),
@@ -1486,6 +1600,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         global_args: HashMap::new(),
         pack_types: HashMap::new(),
             call_types: HashMap::new(),
+            bound_types: HashSet::new(),
             variant_types: HashMap::new(),
         const_uses: HashMap::new(),
         param_counts: HashMap::new(),
@@ -1575,7 +1690,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
     c.collect_trait_rets(program);
     let global_order = c.check_globals(program);
     for f in &program.funcs {
-        if f.name.0 != MAIN_EXIT || c.check_main_result(program) {
+        let of = if f.name.0 == MAIN_EXIT { Some("main") } else { f.name.0.strip_suffix(TEST_EXIT) };
+        if of.is_none_or(|of| c.check_main_result(program, of)) {
             c.check_func(f);
         }
     }
@@ -1635,7 +1751,10 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             generic_args: c.generic_args,
             global_args: c.global_args,
             pack_types: c.pack_types,
+            arg_traits: c.arg_traits,
+            call_traits: c.call_traits,
             call_types: c.call_types,
+            bound_types: c.bound_types,
             variant_types: c.variant_types,
             const_uses: c.const_uses,
             param_counts: c.param_counts,
@@ -1699,6 +1818,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             const_copies: c.const_copies,
             warnings: c.warnings,
             kept_borrows: c.kept_borrows,
+            lent_matches: c.lent_matches,
+            match_types: c.match_types,
             borrow_fields: c.borrow_fields,
             borrow_types: c.borrow_types,
             write_through: c.write_through,
@@ -1753,7 +1874,7 @@ fn expr_uses(e: &Expr, live: &mut Live) {
             expr_uses(&lo.0, live);
             expr_uses(&hi.0, live);
         }
-        Expr::Dollar | Expr::Undefined => {}
+        Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) => {}
         Expr::Legacy { inner, .. } => expr_uses(&inner.0, live),
         Expr::Unary(_, inner) | Expr::Cast { inner, .. } => expr_uses(&inner.0, live),
         Expr::AddrOf { inner, .. } | Expr::Deref(inner) | Expr::PtrCast { inner, .. } => expr_uses(&inner.0, live),
@@ -1767,6 +1888,7 @@ fn expr_uses(e: &Expr, live: &mut Live) {
             expr_uses(&a.0, live);
             expr_uses(&b.0, live);
         }
+        Expr::Match { .. } => live_expr(e, live, &mut LiveMap::new(), None),
         Expr::Call(callee, args) => {
             expr_uses(&callee.0, live);
             for a in args {
@@ -1829,7 +1951,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
         Stmt::Let { name, value, .. } | Stmt::Const { name, value, .. } => {
             let mut live = out;
             live.remove(&name.0);
-            expr_uses(&value.0, &mut live);
+            live_expr(&value.0, &mut live, map, jumps);
             live
         }
         Stmt::LetTuple { names, value } => {
@@ -1837,14 +1959,14 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
             for (_, n) in names {
                 live.remove(&n.0);
             }
-            expr_uses(&value.0, &mut live);
+            live_expr(&value.0, &mut live, map, jumps);
             live
         }
         Stmt::Match { value, arms } => {
             let mut live = Live::new();
             for arm in arms {
                 let mut l = live_block(&arm.body, out.clone(), map, jumps);
-                for n in arm.bindings.names() {
+                for n in arm.pats.iter().flat_map(|p| p.bindings.names()) {
                     l.remove(&n.0);
                 }
                 live.extend(l);
@@ -1852,7 +1974,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
             if arms.is_empty() {
                 live.extend(out);
             }
-            expr_uses(&value.0, &mut live);
+            live_expr(&value.0, &mut live, map, jumps);
             live
         }
         Stmt::Asm { operands, .. } => {
@@ -1867,10 +1989,10 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
                 match (&o.dir, &o.place) {
                     (AsmDir::Out | AsmDir::LateOut, Some(p)) => {
                         if !p.is_plain_var() {
-                            place_uses(p, &mut live);
+                            live_place(p, &mut live, map, jumps);
                         }
                     }
-                    _ => expr_uses(&o.value.0, &mut live),
+                    _ => live_expr(&o.value.0, &mut live, map, jumps),
                 }
             }
             live
@@ -1880,15 +2002,15 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
             if target.is_plain_var() {
                 live.remove(&target.root.0);
             } else {
-                place_uses(target, &mut live);
+                live_place(target, &mut live, map, jumps);
             }
-            expr_uses(&value.0, &mut live);
+            live_expr(&value.0, &mut live, map, jumps);
             live
         }
         Stmt::Foreach { var, iter, body, .. } => {
             // Like `while`: the array is borrowed again in every round.
             let mut head = out.clone();
-            foreach_uses(iter, &mut head);
+            foreach_uses(iter, &mut head, map, jumps);
             loop {
                 let j = Jumps {
                     brk: out.clone(),
@@ -1897,7 +2019,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
                 let mut body_in = live_block(body, head.clone(), map, Some(&j));
                 body_in.remove(&var.0);
                 let mut next = out.clone();
-                foreach_uses(iter, &mut next);
+                foreach_uses(iter, &mut next, map, jumps);
                 next.extend(body_in);
                 if next == head {
                     return head;
@@ -1916,14 +2038,14 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
                 Some(b) => live.extend(live_block(b, out, map, jumps)),
                 None => live.extend(out),
             }
-            expr_uses(&cond.0, &mut live);
+            live_expr(&cond.0, &mut live, map, jumps);
             live
         }
         Stmt::While { cond, body } => {
             // The condition is checked at the head; from there the loop either
             // ends (`out`) or runs the body.
             let mut head = out.clone();
-            expr_uses(&cond.0, &mut head);
+            live_expr(&cond.0, &mut head, map, jumps);
             loop {
                 let j = Jumps {
                     brk: out.clone(),
@@ -1931,7 +2053,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
                 };
                 let body_in = live_block(body, head.clone(), map, Some(&j));
                 let mut next = out.clone();
-                expr_uses(&cond.0, &mut next);
+                live_expr(&cond.0, &mut next, map, jumps);
                 next.extend(body_in);
                 if next == head {
                     return head;
@@ -1944,7 +2066,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
             loop {
                 let mut at_cond = out.clone();
                 at_cond.extend(body_in.clone());
-                expr_uses(&cond.0, &mut at_cond);
+                live_expr(&cond.0, &mut at_cond, map, jumps);
                 let j = Jumps {
                     brk: out.clone(),
                     cont: at_cond.clone(),
@@ -1964,7 +2086,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
         } => {
             let mut head = out.clone();
             if let Some(c) = cond {
-                expr_uses(&c.0, &mut head);
+                live_expr(&c.0, &mut head, map, jumps);
             }
             loop {
                 let step_in = live_block(step, head.clone(), map, None);
@@ -1975,7 +2097,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
                 let body_in = live_block(body, step_in, map, Some(&j));
                 let mut next = out.clone();
                 if let Some(c) = cond {
-                    expr_uses(&c.0, &mut next);
+                    live_expr(&c.0, &mut next, map, jumps);
                 }
                 next.extend(body_in);
                 if next == head {
@@ -1985,38 +2107,88 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
             }
             live_block(init, head, map, None)
         }
+        Stmt::Func(_) => out,
         Stmt::Break => jumps.map(|j| j.brk.clone()).unwrap_or_default(),
         Stmt::Continue => jumps.map(|j| j.cont.clone()).unwrap_or_default(),
         Stmt::Return(value) => {
             let mut live = Live::new();
             if let Some(v) = value {
-                expr_uses(&v.0, &mut live);
+                live_expr(&v.0, &mut live, map, jumps);
             }
             live
         }
-        Stmt::Expr(e) => {
+        Stmt::Expr(e) | Stmt::Value(e) => {
             let mut live = out;
-            expr_uses(&e.0, &mut live);
+            live_expr(&e.0, &mut live, map, jumps);
             live
         }
         Stmt::DerefAssign { target, value } => {
             let mut live = out;
-            expr_uses(&target.0, &mut live);
-            expr_uses(&value.0, &mut live);
+            live_expr(&target.0, &mut live, map, jumps);
+            live_expr(&value.0, &mut live, map, jumps);
             live
         }
         Stmt::Unsafe(body) | Stmt::Block(body) | Stmt::ConstBlock(body) => live_block(body, out, map, jumps),
     }
 }
 
-fn foreach_uses(iter: &ForeachIter, live: &mut Live) {
+fn foreach_uses(iter: &ForeachIter, live: &mut Live, map: &mut LiveMap, jumps: Option<&Jumps>) {
     match iter {
-        ForeachIter::Items(e) => expr_uses(&e.0, live),
+        ForeachIter::Items(e) => live_expr(&e.0, live, map, jumps),
         ForeachIter::Range { lo, hi, .. } => {
-            expr_uses(&lo.0, live);
-            expr_uses(&hi.0, live);
+            live_expr(&lo.0, live, map, jumps);
+            live_expr(&hi.0, live, map, jumps);
         }
     }
+}
+
+/// Whether `e` has a `match` with a value in it (not counting lambdas).
+fn has_match(e: &Expr) -> bool {
+    matches!(e, Expr::Match { .. }) || crate::prove::children(e).iter().any(|c| has_match(&c.0))
+}
+
+/// Adds what `e` uses to what is live after it, and notes what is live at the statements
+/// in the arms of a `match` with a value: what the rest of the expression around uses is
+/// live there too (before the `match` it may already be on its way into a call).
+fn live_expr(e: &Expr, live: &mut Live, map: &mut LiveMap, jumps: Option<&Jumps>) {
+    if !has_match(e) {
+        return expr_uses(e, live);
+    }
+    if let Expr::Match { value, arms } = e {
+        let mut before = Live::new();
+        for arm in arms {
+            let mut l = live_block(&arm.body, live.clone(), map, jumps);
+            for n in arm.pats.iter().flat_map(|p| p.bindings.names()) {
+                l.remove(&n.0);
+            }
+            before.extend(l);
+        }
+        *live = before;
+        return live_expr(&value.0, live, map, jumps);
+    }
+    let children = crate::prove::children(e);
+    let after = live.clone();
+    expr_uses(e, live);
+    let many = children.iter().filter(|c| has_match(&c.0)).count() > 1;
+    for (i, c) in children.iter().enumerate().filter(|(_, c)| has_match(&c.0)) {
+        let mut around = after.clone();
+        for (_, o) in children.iter().enumerate().filter(|(j, _)| *j != i) {
+            expr_uses(&o.0, &mut around);
+        }
+        if let (Expr::MutRef(p) | Expr::IncDec { place: p, .. }, _) = (e, i) {
+            around.insert(p.root.0.clone());
+        }
+        if let (true, Some(j)) = (many, jumps) {
+            around.extend(j.brk.iter().chain(&j.cont).cloned());
+        }
+        live_expr(&c.0, &mut around, map, jumps);
+        live.extend(around);
+    }
+}
+
+/// `live_expr` of a place that is written: its variable and its indexes.
+fn live_place(place: &Place, live: &mut Live, map: &mut LiveMap, jumps: Option<&Jumps>) {
+    live_expr(&Expr::MutRef(place.clone()), live, map, jumps);
 }
 
 // ----- helpers ---------------------------------------------------------------
@@ -2072,6 +2244,13 @@ fn is_int_literal(e: &Expr) -> bool {
         Expr::Unary(UnOp::Neg, inner) => matches!(inner.0, Expr::Int(_)),
         _ => false,
     }
+}
+
+/// A `match` whose arms give only bare integer literals: the type comes from the use too.
+fn gives_int_literals(e: &Expr) -> bool {
+    let Expr::Match { arms, .. } = e else { return false };
+    let mut values = arms.iter().filter_map(|a| if let Some((Stmt::Value(v), _)) = a.body.last() { Some(&v.0) } else { None }).peekable();
+    values.peek().is_some() && values.all(|v| is_int_literal(v) || gives_int_literals(v))
 }
 
 /// `2..<4` with bare integer literals: its type (`Range<i32>`) comes from the use too.
@@ -3677,14 +3856,19 @@ impl Checker {
     }
 
     /// Whether the result of `main` can end the program (it has `Termination`).
-    fn check_main_result(&mut self, program: &Program) -> bool {
-        let Some(main) = program.funcs.iter().find(|f| f.name.0 == "main") else { return false };
-        let Some(ret) = self.sigs.get("main").map(|s| s.ret) else { return false };
+    fn check_main_result(&mut self, program: &Program, of: &str) -> bool {
+        let Some(main) = program.funcs.iter().find(|f| f.name.0 == of) else { return false };
+        let Some(ret) = self.sigs.get(of).map(|s| s.ret) else { return false };
         if ret.is_unknown() {
             return false;
         }
         if ret.reference == RefKind::None && crate::types::implements(ret.base, TERMINATION) {
             return true;
+        }
+        if main.test.is_some() {
+            self.err(&main.ret.1, format!("a test cannot return `{ret}`: it does not say whether the test passed"))
+                .help("use `void fn`, or `own Result<void, E> fn` with a printable `E` (an `Err` is a failed test)");
+            return false;
         }
         let e = self.err(&main.ret.1, format!("`main` cannot return `{ret}`: it does not say how the program ends"));
         if let Type::Result(id) = ret.base {
@@ -3932,7 +4116,7 @@ impl Checker {
         let mut seen: HashMap<String, String> = HashMap::new();
         let names = program.funcs.iter().filter(|f| f.export).map(|f| &f.name).chain(program.globals.iter().filter(|g| g.export).map(|g| &g.name));
         for name in names {
-            let c = name.0.rsplit("::").next().unwrap_or(&name.0).to_string();
+            let c = crate::same_names::short(&name.0);
             if c == "main" {
                 self.err(&name.1, "`main` cannot be exported: the native program already gives C its `main`")
                     .help("use another name, e.g. `app_main`");
@@ -4098,6 +4282,7 @@ impl Checker {
         }
         self.pack_vars.clear();
         self.const_param_vars.clear();
+        self.const_pack_items.clear();
         for (i, (p, ty)) in f.params.iter().zip(params).enumerate() {
             let id = self.declare(&p.name, ty, p.mode == Mode::Own || p.rebind);
             if p.pack {
@@ -4513,7 +4698,7 @@ impl Checker {
         }
         match &e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) => {}
             Expr::Lambda(_) | Expr::Path { .. } | Expr::GenericFn { .. } | Expr::Cast { .. } | Expr::PtrCast { .. } => {}
             Expr::IncDec { .. } | Expr::DerefIncDec { .. } | Expr::AddrOf { .. } => {}
             Expr::Var(n) => {
@@ -4557,6 +4742,7 @@ impl Checker {
             // Numbers, `bool` and new text (`a + b` gives a new `String`) borrow
             // nothing; operators of user types are calls after lowering.
             Expr::Binary(..) => {}
+            Expr::Match { .. } => {} // (in `call_carried`)
             Expr::Ternary(_, a, b) => {
                 self.carried_into(a, out);
                 self.carried_into(b, out);
@@ -5773,7 +5959,7 @@ impl Checker {
                     origins.extend(self.carried(value));
                 }
                 let id = self.declare(name, var_ty, *mutable);
-                self.vars[id].lit = ty.is_none() && (is_int_literal(&value.0) || is_range_literal(&value.0)) && !self.lit_hints.contains_key(&(name.1.start, name.1.end));
+                self.vars[id].lit = ty.is_none() && (is_int_literal(&value.0) || is_range_literal(&value.0) || gives_int_literals(&value.0)) && !self.lit_hints.contains_key(&(name.1.start, name.1.end));
                 self.hold(id, origins);
                 false
             }
@@ -5803,9 +5989,24 @@ impl Checker {
                 then_block,
                 else_block,
             } => {
-                self.check_expr_expect(cond, Ty::value(Type::Bool), Ctx::Read);
+                // `if const (T : Debug)`: in the block `T` has the trait.
+                let asked = match &cond.0 {
+                    Expr::HasTrait(w) => self.asked_bounds(w),
+                    _ => {
+                        self.check_expr_expect(cond, Ty::value(Type::Bool), Ctx::Read);
+                        None
+                    }
+                };
                 let before = self.snapshot();
+                let old = asked.map(|(p, more)| {
+                    let old = crate::types::param_bounds(p);
+                    crate::types::set_param_bounds(p, more);
+                    (p, old)
+                });
                 let then_returns = self.check_block(then_block);
+                if let Some((p, old)) = old {
+                    crate::types::set_param_bounds(p, old);
+                }
                 let after_then = self.snapshot();
                 self.restore(&before);
                 let else_returns = match else_block {
@@ -5943,9 +6144,16 @@ impl Checker {
                 false
             }
 
+            Stmt::Func(_) => false, // (taken out by the module loader)
             Stmt::Break | Stmt::Continue => {
                 let is_break = matches!(stmt, Stmt::Break);
                 let word = if is_break { "break" } else { "continue" };
+                if self.loops.is_empty() && self.loop_head {
+                    self.err(span, format!("`{word}` cannot be used in the head of a loop"))
+                        .label("only the body of the loop can leave it")
+                        .help("compute the value before the loop, or in its body");
+                    return true;
+                }
                 if self.loops.is_empty() {
                     self.err(span, format!("`{word}` can only be used inside a loop"))
                         .help("use it inside `while`, `do ... while` or `for`; to leave a function, use `return`");
@@ -5985,6 +6193,7 @@ impl Checker {
                     if ret.base != Type::Void && !ret.is_unknown() {
                         self.return_marker(v, ret);
                     }
+                    self.match_ret = Some(((v.1.start, v.1.end), ret));
                 }
                 match value {
                     None => {
@@ -6018,6 +6227,8 @@ impl Checker {
                 self.check_clean_up(&|_| true);
                 true
             }
+
+            Stmt::Value(e) => self.arm_value(e, span),
 
             Stmt::Expr(e) => {
                 let t = self.check_expr(e, None, Ctx::Read);
@@ -6662,7 +6873,7 @@ impl Checker {
             let mut at_cond = None;
             if !cond_after {
                 if let Some(c) = cond {
-                    self.check_expr_expect(c, Ty::value(Type::Bool), Ctx::Read);
+                    self.in_loop_head(|k| k.check_expr_expect(c, Ty::value(Type::Bool), Ctx::Read));
                 }
                 at_cond = Some(self.snapshot());
             }
@@ -6673,7 +6884,7 @@ impl Checker {
             });
             if let Some(each) = each {
                 self.scopes.push(HashMap::new());
-                self.declare_each(each);
+                self.in_loop_head(|k| k.declare_each(each));
             }
             let ends = self.check_block(body);
             if each.is_some() {
@@ -6694,11 +6905,11 @@ impl Checker {
                 self.restore(&n);
                 for (s, sp) in step {
                     self.expire_loans(sp);
-                    self.check_stmt(s, sp);
+                    self.in_loop_head(|k| k.check_stmt(s, sp));
                 }
                 if cond_after {
                     if let Some(c) = cond {
-                        self.check_expr_expect(c, Ty::value(Type::Bool), Ctx::Read);
+                        self.in_loop_head(|k| k.check_expr_expect(c, Ty::value(Type::Bool), Ctx::Read));
                     }
                     at_cond = Some(self.snapshot());
                 }
@@ -6730,6 +6941,17 @@ impl Checker {
         }
     }
 
+    /// Checks the condition or the step of a loop: a `break` in it (in an arm of a `match`)
+    /// belongs to no loop, like in Rust.
+    fn in_loop_head<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> T {
+        let loops = std::mem::take(&mut self.loops);
+        let head = std::mem::replace(&mut self.loop_head, true);
+        let t = check(self);
+        self.loop_head = head;
+        self.loops = loops;
+        t
+    }
+
     /// Declares the variable of a `foreach` loop for one round. The array is
     /// borrowed anew in every round: the element `x` holds the borrow.
     fn declare_each(&mut self, each: EachVar) {
@@ -6743,6 +6965,8 @@ impl Checker {
                     self.err(&var.1, format!("`foreach (mut ...)` changes the values, but `{name}` only reads them"))
                         .help(format!("declare the parameter `mut {} {name}`", "Args..."));
                 }
+                // (a `const { }` block goes through the types only)
+                let in_const = self.const_block_vars.take();
                 let (t, origins) = if mutable && pmode == Mode::Mut {
                     let place = expr_to_place(iter).unwrap();
                     self.mut_ref(&place, &iter.1, Ctx::Bind)
@@ -6751,6 +6975,7 @@ impl Checker {
                     let t = if t.reference == RefKind::Mut { Ty { base: t.base, reference: RefKind::Shared } } else { t };
                     (t, o)
                 };
+                self.const_block_vars = in_const;
                 let through = t.is_ref();
                 (var, t, origins, through)
             }
@@ -6846,6 +7071,9 @@ impl Checker {
             }
         };
         let id = self.declare(var, ty, false);
+        if self.const_block_vars.is_some() && matches!(each, EachVar::Pack { .. }) {
+            self.const_pack_items.insert(id);
+        }
         self.vars[id].loop_var = matches!(each, EachVar::Items { .. } | EachVar::Pack { .. });
         if ty.reference == RefKind::Mut {
             // Like a `mut` parameter: `x = v` writes into the array.
@@ -6995,9 +7223,9 @@ impl Checker {
             }
         };
         let mut seen: HashMap<String, Span> = HashMap::new();
-        for arm in arms {
-            let p = &arm.pattern;
-            if let Some(en) = &arm.enum_name {
+        for pat in arms.iter().flat_map(|a| &a.pats) {
+            let p = &pat.name;
+            if let Some(en) = &pat.enum_name {
                 self.err(&en.1, format!("`{}` is not an enum here: the value is a `Result`", en.0))
                     .help("a `Result` has two cases: `Ok(value)` and `Err(error)`");
             } else if p.0 != "Ok" && p.0 != "Err" {
@@ -7020,36 +7248,70 @@ impl Checker {
                 .help(format!("add `{example}`"));
         }
 
-        // Like `if`: every arm starts from the same state.
+        for pat in arms.iter().flat_map(|a| &a.pats) {
+            if !matches!(&pat.bindings, PatBinds::Tuple(names) if names.len() == 1) {
+                let word = if pat.name.0 == "Err" { "Err(e)" } else { "Ok(value)" };
+                self.err(&pat.name.1, format!("`{}` needs one name for its value", pat.name.0))
+                    .help(format!("write `{word} => {{ ... }}` (use `_` for a value you do not need)"));
+            }
+        }
+        self.run_arms(arms, span, &mut |c, pat| {
+            let PatBinds::Tuple(names) = &pat.bindings else { return };
+            let Some(name) = names.first().filter(|n| names.len() == 1 && n.0 != "_") else { return };
+            let ty = if pat.name.0 == "Err" { err } else { ok };
+            let id = c.declare(name, ty, false);
+            if carries_borrow(ty.base) {
+                let kept = c.carried(value);
+                c.hold(id, kept);
+            }
+        })
+    }
+
+    /// Checks the bodies of the arms of the `match` at `span`: like `if`, every arm starts
+    /// from the same state. `bind` declares the names of a pattern. Returns `true` when
+    /// every arm leaves (`return`, `break`...).
+    fn run_arms(&mut self, arms: &[MatchArm], span: &Span, bind: &mut dyn FnMut(&mut Self, &Pattern)) -> bool {
         let before = self.snapshot();
         let mut ends: Vec<Snapshot> = Vec::new();
         let mut all_return = !arms.is_empty();
         for arm in arms {
-            self.restore(&before);
-            self.scopes.push(HashMap::new());
-            match &arm.bindings {
-                PatBinds::Tuple(names) if names.len() == 1 => {
-                    if names[0].0 != "_" {
-                        let ty = if arm.pattern.0 == "Err" { err } else { ok };
-                        let id = self.declare(&names[0], ty, false);
-                        if carries_borrow(ty.base) {
-                            let kept = self.carried(value);
-                            self.hold(id, kept);
-                        }
-                    }
+            let first_error = self.errors.len();
+            let mut first: Option<(&Pattern, Vec<(String, Ty)>, usize)> = None;
+            // `Circle(r) | Ball(r) => ...`: the body is checked with the names of each pattern.
+            for way in arm.ways() {
+                let pat = way[0];
+                self.restore(&before);
+                self.scopes.push(HashMap::new());
+                bind(self, pat);
+                let mut names: Vec<(String, Ty)> = self.scopes.last().unwrap().iter().map(|(n, &id)| (n.clone(), self.vars[id].ty)).collect();
+                names.sort_by(|a, b| a.0.cmp(&b.0));
+                let same = match &first {
+                    Some((p, n, _)) => self.same_names_of(p, n, pat, &names),
+                    None => true,
+                };
+                if !same {
+                    // Reported; the body fits only the names of the first pattern.
+                    self.leave_scope();
+                    continue;
                 }
-                _ => {
-                    let word = if arm.pattern.0 == "Err" { "Err(e)" } else { "Ok(value)" };
-                    self.err(&arm.pattern.1, format!("`{}` needs one name for its value", arm.pattern.0))
-                        .help(format!("write `{word} => {{ ... }}` (use `_` for a value you do not need)"));
+                let errors = self.errors.len();
+                let returns = self.check_block(&arm.body);
+                self.leave_scope();
+                self.arm_done(arm, span, returns);
+                if first.is_some() {
+                    // The same mistake in the body is reported once.
+                    let new = self.errors.split_off(errors);
+                    let old = first_error..errors;
+                    let new: Vec<Diag> = new.into_iter().filter(|d| !self.errors[old.clone()].iter().any(|o| o.msg == d.msg && o.span == d.span)).collect();
+                    self.errors.extend(new);
+                } else {
+                    first = Some((pat, names, errors));
                 }
+                if !returns {
+                    ends.push(self.snapshot());
+                }
+                all_return &= returns;
             }
-            let returns = self.check_block(&arm.body);
-            self.leave_scope();
-            if !returns {
-                ends.push(self.snapshot());
-            }
-            all_return &= returns;
         }
         match ends.split_first() {
             None => self.restore(&before),
@@ -7061,6 +7323,32 @@ impl Checker {
             }
         }
         all_return
+    }
+
+    /// Whether two patterns of an arm (`A(x) | B(x)`) give the same names with the same
+    /// types; reports a difference.
+    fn same_names_of(&mut self, p: &Pattern, names: &[(String, Ty)], q: &Pattern, other: &[(String, Ty)]) -> bool {
+        let lacks = |a: &[(String, Ty)], b: &[(String, Ty)]| a.iter().find(|x| !b.iter().any(|y| y.0 == x.0)).map(|x| x.0.clone());
+        let missing = lacks(names, other).map(|n| (n, q, p)).or_else(|| lacks(other, names).map(|n| (n, p, q)));
+        if let Some((n, without, with)) = missing {
+            // (a pattern with a mistake reported already has no names)
+            if !self.errors.iter().any(|d| d.span == without.name.1) {
+                self.err(&without.name.1, format!("`{n}` is not given by the pattern `{}`", without.name.0))
+                    .note(with.name.1.clone(), format!("`{}` gives `{n}`", with.name.0))
+                    .help("every pattern of an arm must give the same names, because the arm uses them for all of them; or write two arms");
+            }
+            return false;
+        }
+        for ((n, a), (_, b)) in names.iter().zip(other) {
+            if a != b && !a.is_unknown() && !b.is_unknown() {
+                self.err(&q.name.1, format!("`{n}` has another type in the pattern `{}`", q.name.0))
+                    .label(format!("here `{n}` is `{b}`"))
+                    .note(p.name.1.clone(), format!("here `{n}` is `{a}`"))
+                    .help("every pattern of an arm must give the same names with the same types; write two arms");
+                return false;
+            }
+        }
+        true
     }
 
     /// `match` on an enum. The value is lent to the arms: the names in a pattern
@@ -7080,29 +7368,28 @@ impl Checker {
 
         let mut seen: HashMap<usize, Span> = HashMap::new();
         let mut wildcard: Option<Span> = None;
-        // The names declared by every arm, with their types.
-        let mut arm_binds: Vec<Vec<(Spanned<String>, Ty, String)>> = Vec::new();
-        for arm in arms {
-            let p = &arm.pattern;
+        // The names declared by every pattern (by its place), with their types.
+        let mut pat_binds: HashMap<(usize, usize), Vec<(Spanned<String>, Ty, String)>> = HashMap::new();
+        for pat in arms.iter().flat_map(|a| &a.pats) {
+            let p = &pat.name;
             let mut binds = Vec::new();
             if let Some(w) = &wildcard {
                 self.err(&p.1, "this case is never reached")
                     .note(w.clone(), "`_` above already handles every other case")
                     .help("move `_ => { ... }` to the end");
             }
-            if let Some(en) = &arm.enum_name {
+            if let Some(en) = &pat.enum_name {
                 if en.0 != ename {
                     self.err(&en.1, format!("this `match` is on `{ename}`, not on `{}`", en.0))
                         .help(format!("write `{ename}::{}`", p.0));
                 }
             }
             if p.0 == "_" {
-                if arm.enum_name.is_some() || !matches!(arm.bindings, PatBinds::None) {
+                if pat.enum_name.is_some() || !matches!(pat.bindings, PatBinds::None) {
                     self.err(&p.1, "`_` stands for every other case and has no data")
                         .help("write just `_ => { ... }`");
                 }
                 wildcard.get_or_insert(p.1.clone());
-                arm_binds.push(binds);
                 continue;
             }
             let Some(vi) = variants.iter().position(|v| v.name == p.0) else {
@@ -7111,7 +7398,6 @@ impl Checker {
                     e.label(format!("the value is a `{ename}`, not a `Result`"));
                 }
                 e.help(format!("its variants are {}", list(&variants)));
-                arm_binds.push(binds);
                 continue;
             };
             if crate::defs::enabled() {
@@ -7125,7 +7411,7 @@ impl Checker {
             }
             let v = &variants[vi];
             let example = variant_example(&ename, v);
-            match (&v.kind, &arm.bindings) {
+            match (&v.kind, &pat.bindings) {
                 (_, PatBinds::None) => {}
                 (VKind::Unit, _) => {
                     self.err(&p.1, format!("variant `{}` carries no data", p.0))
@@ -7169,7 +7455,7 @@ impl Checker {
                         .help(format!("write `{example} => {{ ... }}`"));
                 }
             }
-            arm_binds.push(binds);
+            pat_binds.insert((p.1.start, p.1.end), binds);
         }
         if wildcard.is_none() {
             let missing: Vec<&VariantInfo> = variants
@@ -7189,14 +7475,8 @@ impl Checker {
             }
         }
 
-        // Like `if`: every arm starts from the same state.
-        let before = self.snapshot();
-        let mut ends: Vec<Snapshot> = Vec::new();
-        let mut all_return = !arms.is_empty();
-        for (arm, binds) in arms.iter().zip(arm_binds) {
-            self.restore(&before);
-            self.scopes.push(HashMap::new());
-            for (name, ty, field) in binds {
+        self.run_arms(arms, span, &mut |c, pat| {
+            for (name, ty, field) in pat_binds.get(&(pat.name.1.start, pat.name.1.end)).cloned().unwrap_or_default() {
                 if name.0 == "_" {
                     continue;
                 }
@@ -7206,68 +7486,52 @@ impl Checker {
                     // Through a value only lent for reading, a borrow for changing
                     // inside it can only be read (Rust's `&&mut T`).
                     let m = m && !read_only_value;
-                    let id = self.declare(&name, Ty { base: inner, reference: if m { RefKind::Mut } else { RefKind::Shared } }, false);
-                    self.kept_borrows.insert((name.1.start, name.1.end));
-                    let kept = self.out_of_field(&ename, &field, self.carried(value));
-                    self.hold(id, kept);
+                    let id = c.declare(&name, Ty { base: inner, reference: if m { RefKind::Mut } else { RefKind::Shared } }, false);
+                    c.kept_borrows.insert((name.1.start, name.1.end));
+                    let kept = c.out_of_field(&ename, &field, c.carried(value));
+                    c.hold(id, kept);
                     continue;
                 }
                 if let Some((elem, true)) = ty.base.amp() {
                     // `Some(r)` of an `Option<&mut i32>`: the borrow it holds, lent on.
                     let t = if read_only_value { crate::types::intern_ref(elem, false) } else { ty.base };
-                    let id = self.declare(&name, Ty::value(t), false);
-                    self.amp_uses.insert((name.1.start, name.1.end));
-                    let mut kept = self.out_of_field(&ename, &field, self.carried(value));
-                    if let Some(root) = self.ref_root(&strip_marker(value).0) {
-                        let part = self.part_of(&strip_marker(value));
-                        kept.push(Origin::Local { target: root, part, mutable: !read_only_value, span: value.1.clone(), reborrow: self.free_at_end(root), lt: None });
+                    let id = c.declare(&name, Ty::value(t), false);
+                    c.amp_uses.insert((name.1.start, name.1.end));
+                    let mut kept = c.out_of_field(&ename, &field, c.carried(value));
+                    if let Some(root) = c.ref_root(&strip_marker(value).0) {
+                        let part = c.part_of(&strip_marker(value));
+                        kept.push(Origin::Local { target: root, part, mutable: !read_only_value, span: value.1.clone(), reborrow: c.free_at_end(root), lt: None });
                     }
-                    self.hold(id, kept);
+                    c.hold(id, kept);
                     continue;
                 }
                 if borrowed && !ty.is_copy() && !ty.is_unknown() {
                     // `match (mut e)`: data that is not copied is lent for changing
                     // (Rust's `&mut`); numbers and `bool` stay copies.
                     let reference = if mut_match { RefKind::Mut } else { RefKind::Shared };
-                    let id = self.declare(&name, Ty { base: ty.base, reference }, false);
+                    let id = c.declare(&name, Ty { base: ty.base, reference }, false);
                     if !mut_match {
-                        self.match_reads.insert(id);
+                        c.match_reads.insert(id);
                     }
-                    self.borrows.insert((name.1.start, name.1.end));
+                    c.borrows.insert((name.1.start, name.1.end));
                     let mut kept = origins.clone();
                     if carries_borrow(ty.base) {
-                        kept.extend(self.out_of_field(&ename, &field, self.carried(value)));
+                        kept.extend(c.out_of_field(&ename, &field, c.carried(value)));
                     }
-                    self.hold(id, kept);
+                    c.hold(id, kept);
                 } else {
-                    let id = self.declare(&name, Ty::value(ty.base), false);
+                    let id = c.declare(&name, Ty::value(ty.base), false);
                     if mut_match {
-                        self.match_copies.insert(id);
+                        c.match_copies.insert(id);
                     }
                     if carries_borrow(ty.base) {
                         // (a copy: what the value holds, not a borrow of the value)
-                        let kept = self.out_of_field(&ename, &field, self.held_inside(value));
-                        self.hold(id, kept);
+                        let kept = c.out_of_field(&ename, &field, c.held_inside(value));
+                        c.hold(id, kept);
                     }
                 }
             }
-            let returns = self.check_block(&arm.body);
-            self.leave_scope();
-            if !returns {
-                ends.push(self.snapshot());
-            }
-            all_return &= returns;
-        }
-        match ends.split_first() {
-            None => self.restore(&before),
-            Some((first, rest)) => {
-                self.restore(first);
-                for other in rest {
-                    self.merge_with(other);
-                }
-            }
-        }
-        all_return
+        })
     }
 
     /// `Color::Red`, `Shape::Circle(2.5)`, `Shape::Rect { w = 2.0, h = 3.0 }` – a new enum value.
@@ -8324,6 +8588,11 @@ impl Checker {
     }
 
     fn check_expr_expect(&mut self, e: &Spanned<Expr>, expected: Ty, ctx: Ctx) -> Ty {
+        if let Expr::Match { .. } = &e.0 {
+            // Every arm is checked against the expected type.
+            self.match_strict = Some((e.1.start, e.1.end));
+            return self.check_expr(e, Some(expected), ctx);
+        }
         // `string t = p.name;`, `return p.name;` with a `String` field: a
         // `string` is a borrow, so the field is lent (deref coercion), not moved.
         let mut ctx = ctx;
@@ -8583,6 +8852,10 @@ impl Checker {
                 self.err(span, format!("`{n}...` gives the values of a pack only as the last argument of a call of a variadic function"));
                 unknown()
             }
+            Expr::HasTrait(_) => {
+                self.err(span, "`const (T : Trait)` is a condition of `if`: `if const (T : Trait) { ... }`");
+                unknown()
+            }
             Expr::Int(text) => plain(self.int_literal(text, span, expected_value, false)),
             Expr::Float(text) => {
                 let t = match expected_value {
@@ -8666,6 +8939,7 @@ impl Checker {
             Expr::Cast { ty, inner } => plain(self.cast(ty, inner, span)),
             Expr::Binary(l, op, r) => plain(self.binary(l, *op, r, span, expected)),
             Expr::Ternary(c, a, b) => self.ternary(c, a, b, expected, ctx),
+            Expr::Match { value, arms } => self.match_expr(value, arms, span, expected, ctx),
             Expr::Tuple(items) => self.tuple_lit(items, expected, ctx),
             Expr::Try(inner) => self.try_expr(inner, span, ctx, false, expected),
             Expr::Call(callee, args) if self.is_result_ctor(callee) => {
@@ -9574,7 +9848,7 @@ impl Checker {
 
     fn use_var(&mut self, name: &str, span: &Span, ctx: Ctx) -> (Ty, Vec<Origin>) {
         if let (Some(limit), Some(id)) = (self.const_block_vars, self.lookup(name)) {
-            if id < limit && self.vars[id].global.is_none() && !self.const_param_vars.contains(&id) {
+            if id < limit && self.vars[id].global.is_none() && !self.const_param_vars.contains(&id) || self.const_pack_items.contains(&id) {
                 self.err(span, format!("`{name}` is a value of the running program, so a `const {{ }}` block cannot use it"))
                     .label("known only when the program runs")
                     .help("a `const { }` block runs when compiling; it can use `const` values, `const` parameters and `args.len`");
@@ -10377,6 +10651,202 @@ impl Checker {
         let mut origins = o1;
         origins.extend(o2);
         (t, origins)
+    }
+
+    /// `match (value) { A => x, B => y }` where a value is needed.
+    fn match_expr(&mut self, value: &Spanned<Expr>, arms: &[MatchArm], span: &Span, expected: Option<Ty>, ctx: Ctx) -> (Ty, Vec<Origin>) {
+        let key = (span.start, span.end);
+        let strict = self.match_strict.take() == Some(key) && expected.is_some_and(|t| !t.is_unknown());
+        let ret = self.match_ret.take().filter(|r| r.0 == key).map(|r| r.1);
+        let own = self.own_lit_site == Some(key);
+        self.own_lit_site = None;
+        let optional = ctx == Ctx::Read || self.marker_optional == Some(key);
+        let (mut_arg, ret_mut) = (std::mem::take(&mut self.mut_arg), std::mem::take(&mut self.ret_mut));
+        self.str_arg = false;
+
+        // A hidden variable holds what the values borrow: so a value that borrows
+        // something that ends with its arm is found like any other variable.
+        let holder = self.vars.len();
+        self.vars.push(Var {
+            name: "the value of `match`".to_string(),
+            ty: Ty::unknown(),
+            mutable: false,
+            decl: span.clone(),
+            param: None,
+            from_param: false,
+            param_bits: 0,
+            param_marks: Vec::new(),
+            for_init: false,
+            loop_var: false,
+            global: None,
+            deferred: false,
+            lit: false,
+        });
+        self.states.push(VarState::Ok);
+        let start = Yield {
+            key,
+            expected,
+            strict,
+            ctx: if ctx == Ctx::Read { Ctx::Bind } else { ctx },
+            optional,
+            own,
+            ret,
+            mut_arg,
+            ret_mut,
+            holder,
+            got: Vec::new(),
+            silent: Vec::new(),
+            tail: (0, 0),
+        };
+
+        let before = self.snapshot();
+        let (errors, loops, lits, borrows) = (self.errors.len(), self.loops.clone(), self.lit_types.clone(), self.borrows.clone());
+        let (ops, uses) = (self.op_uses.clone(), self.one_access.clone());
+        self.yields.push(start.clone());
+        let mut left = self.match_stmt(value, arms, span);
+        let mut y = self.yields.pop().unwrap();
+        if expected.is_none_or(|t| t.is_unknown()) {
+            // `A => 1, B => n`, `A => None, B => Some(n)`: such a value takes its type
+            // from the arm that knows it.
+            let known = y.got.iter().find(|(t, _, lit)| !lit && !t.is_unknown()).map(|g| g.0);
+            if let Some(t) = known.filter(|k| y.got.iter().any(|(t, _, lit)| t.is_unknown() || *lit && t.base != k.base)) {
+                self.restore(&before);
+                self.errors.truncate(errors);
+                (self.loops, self.lit_types, self.borrows) = (loops, lits, borrows);
+                (self.op_uses, self.one_access) = (ops, uses);
+                self.vars[holder].from_param = false;
+                self.vars[holder].param_bits = 0;
+                self.vars[holder].param_marks.clear();
+                self.yields.push(Yield { expected: Some(Ty::value(t.base)), ..start });
+                left = self.match_stmt(value, arms, span);
+                y = self.yields.pop().unwrap();
+            }
+        }
+        self.mut_arg = mut_arg;
+
+        for at in &y.silent {
+            self.err(at, "this arm gives no value, but the value of the `match` is used")
+                .help("write the value right after `=>`; if it needs more steps, put them into a function or a closure and call it there. A block `{ ... }` gives no value, it can only leave (`return`, `break`, `continue`, `panic`)");
+        }
+        // (`match (e) { }` on an enum without variants never gives anything)
+        let left = left || arms.is_empty();
+        self.match_left = left.then_some(key);
+        if left && self.yields.last().is_none_or(|o| o.tail != key) {
+            self.err(span, "no arm of this `match` gives a value")
+                .label("every arm leaves")
+                .help("write the `match` as a statement of its own");
+        }
+        let origins = self.origins_of(holder);
+        self.loans.retain(|l| l.holder != Some(holder));
+
+        let known: Vec<&(Ty, Span, bool)> = y.got.iter().filter(|g| !g.0.is_unknown()).collect();
+        let Some((first, _, _)) = known.first().copied().cloned() else {
+            self.lent_matches.remove(&key);
+            return unknown();
+        };
+        let mut t = first;
+        // Text and slices are borrows by themselves: nothing more is lent.
+        let view = matches!(t.base, Type::Str | Type::Slice(_));
+        for (o, at, _) in &known[1..] {
+            if o.base != first.base {
+                if !self.errors.iter().any(|d| d.span == *at) {
+                    self.err(at, "every arm of `match` must give the same type").label(format!("this is `{o}`, the first arm gives `{first}`"));
+                }
+            } else if (o.reference == RefKind::None) != (first.reference == RefKind::None) && !view {
+                self.err(at, "one arm of `match` borrows a variable and another one makes a new value")
+                    .label(if o.is_ref() { "this is borrowed" } else { "this is a new value" })
+                    .help("use `own x.copy()` where a variable is borrowed (or `own x` to give it away), so every arm gives a new value");
+            } else {
+                t.reference = match (t.reference, o.reference) {
+                    (RefKind::None, r) | (r, RefKind::None) => r,
+                    (a, b) => merge_kind(a, b),
+                };
+            }
+        }
+        if t.is_ref() && !view {
+            self.lent_matches.insert(key);
+        } else {
+            self.lent_matches.remove(&key);
+        }
+        match crate::types::type_expr_in_generics(t.base, span) {
+            Some(te) => self.match_types.insert(key, te.0),
+            None => self.match_types.remove(&key),
+        };
+        if carries_borrow(t.base) {
+            self.call_carried.insert(key, origins.clone());
+        } else {
+            self.call_carried.remove(&key);
+        }
+        (t, origins)
+    }
+
+    /// The value of an arm (`Stmt::Value`). Returns `true` when it leaves instead.
+    fn arm_value(&mut self, v: &Spanned<Expr>, span: &Span) -> bool {
+        let Some(y) = self.yields.last().cloned() else { return false };
+        if matches!(&v.0, Expr::Call(callee, _) if matches!(&callee.0, Expr::Var(n) if n == "panic" && self.lookup(n).is_none())) {
+            return self.check_stmt_inner(&Stmt::Expr(v.clone()), span);
+        }
+        let key = (v.1.start, v.1.end);
+        self.yields.last_mut().unwrap().tail = key;
+        if y.optional {
+            self.marker_optional = Some(key);
+        }
+        if y.own {
+            self.own_site(v);
+        }
+        if let Some(ret) = y.ret {
+            if ret.base != Type::Void && !ret.is_unknown() {
+                self.return_marker(v, ret);
+            }
+            self.match_ret = Some((key, ret));
+        }
+        (self.mut_arg, self.ret_mut) = (y.mut_arg, y.ret_mut);
+        self.match_left = None;
+        let mut t = match y.expected {
+            Some(want) if y.strict => {
+                let t = self.check_expr_expect(v, want, y.ctx);
+                if t.is_unknown() { t } else { Ty { base: want.base, reference: t.reference } }
+            }
+            want => self.check_expr(v, want, y.ctx),
+        };
+        (self.mut_arg, self.ret_mut) = (false, false);
+        let mut origins = self.take_origins();
+        if self.match_left.take() == Some(key) {
+            return true;
+        }
+        if y.own {
+            self.literal_own_check(v, "{}");
+        }
+        if y.strict && y.expected.is_some_and(|w| w.base == Type::Void) {
+            t = Ty::unknown();
+        }
+        if carries_borrow(t.base) {
+            origins.extend(self.carried(v));
+        }
+        self.hold(y.holder, origins);
+        let lit = is_untyped_literal(&v.0);
+        self.yields.last_mut().unwrap().got.push((t, v.1.clone(), lit));
+        false
+    }
+
+    /// After the body of an arm of a `match` with a value: whether it gave one that is
+    /// still there.
+    fn arm_done(&mut self, arm: &MatchArm, span: &Span, left: bool) {
+        let Some(y) = self.yields.last().filter(|y| y.key == (span.start, span.end)) else { return };
+        let (holder, value) = (y.holder, y.got.last().map(|g| g.1.clone()));
+        let gives = matches!(arm.body.last(), Some((Stmt::Value(_), _)));
+        if !left && !gives {
+            let at = arm.pats[0].name.1.clone();
+            self.yields.last_mut().unwrap().silent.push(at);
+        }
+        if let (VarState::Dangling(name, decl), Some(at)) = (self.states[holder].clone(), value) {
+            let copied = self.vars.iter().any(|v| v.decl == decl && v.ty.is_copy());
+            let help = if copied { format!("give the value itself (`{name}`)") } else { format!("give the value itself away: `own {name}` (or `own {name}.copy()`)") };
+            self.err(&at, format!("the value of this arm borrows `{name}`, which ends with the arm"))
+                .note(decl, format!("`{name}` is declared here"))
+                .help(format!("{help}, or declare it before the `match`"));
+        }
+        self.states[holder] = VarState::Ok;
     }
 
     fn field_access(
@@ -12157,6 +12627,7 @@ impl Checker {
                 self.generic_scope.push(Self::params_scope(own.get(&m.func.name.0).map(|g| &g[..]).unwrap_or_default()));
                 self.ret_trait = self.trait_rets.get(&format!("{}::{}", t.name.0, m.func.name.0)).cloned();
                 self.this_names = self.names_of_trait(t);
+                self.cur_fn = format!("{}::{}", t.name.0, m.func.name.0);
                 self.run_body(&m.func, this, sig.params.clone(), sig.ret);
                 self.generic_scope.pop();
             }
@@ -12224,18 +12695,29 @@ impl Checker {
 
     /// Like `peek_type`, for an expression used in `ctx`.
     fn peek_type_in(&mut self, e: &Spanned<Expr>, ctx: Ctx) -> Ty {
+        self.peek_type_for(e, None, ctx)
+    }
+
+    /// Like `peek_type_in`, for an expression used where a `want` is expected.
+    fn peek_type_for(&mut self, e: &Spanned<Expr>, want: Option<Ty>, ctx: Ctx) -> Ty {
         let errors = self.errors.len();
         let snap = self.snapshot();
         let next_loan = self.next_loan;
         let borrows = self.borrows.clone();
         let lits = self.lit_types.clone();
         let optional = self.marker_optional;
+        // (an arm of a `match` may leave a loop)
+        let loops = self.loops.clone();
         let (ops, uses) = (self.op_uses.clone(), self.one_access.clone());
-        let t = self.check_expr(e, None, ctx);
+        let t = match want {
+            Some(w) => self.check_expr_expect(e, w, ctx),
+            None => self.check_expr(e, None, ctx),
+        };
         self.take_origins();
         self.op_uses = ops;
         self.one_access = uses;
         self.marker_optional = optional;
+        self.loops = loops;
         self.lit_types = lits;
         self.restore(&snap);
         self.next_loan = next_loan;
@@ -12321,7 +12803,7 @@ impl Checker {
                 }
             }
             self.check_const_args(n, args);
-            if self.const_params.contains_key(n.as_str()) || self.fn_packs.contains_key(n.as_str()) {
+            if self.const_params.contains_key(n.as_str()) || self.fn_packs.contains_key(n.as_str()) || self.generic_fns.contains_key(n.as_str()) {
                 self.const_calls.push(ConstCall { caller: self.cur_fn.clone(), callee: n.clone(), args: args.to_vec(), span: span.clone() });
             }
         }
@@ -13032,21 +13514,21 @@ impl EffectNames<'_> {
                 }
                 self.block(body, eff);
             }
-            Stmt::Return(Some(e)) | Stmt::Expr(e) => self.expr(&e.0, eff),
+            Stmt::Return(Some(e)) | Stmt::Expr(e) | Stmt::Value(e) => self.expr(&e.0, eff),
             Stmt::DerefAssign { target, value } => {
                 self.expr(&target.0, eff);
                 self.expr(&value.0, eff);
             }
             Stmt::Unsafe(body) | Stmt::Block(body) => self.block(body, eff),
             Stmt::ConstBlock(_) => {}
-            Stmt::Uninit { .. } | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
+            Stmt::Uninit { .. } | Stmt::Func(_) | Stmt::Break | Stmt::Continue | Stmt::Return(None) => {}
         }
     }
 
     fn expr(&self, e: &Expr, eff: &mut Effects) {
         match e {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Var(n) => self.global(n, eff, false),
             Expr::Own(i) | Expr::MutOf(i) | Expr::Unary(_, i) | Expr::Try(i) => self.expr(&i.0, eff),
             Expr::Legacy { inner, .. } | Expr::Cast { inner, .. } => self.expr(&inner.0, eff),
@@ -13070,6 +13552,10 @@ impl EffectNames<'_> {
                 for i in items {
                     self.expr(&i.0, eff);
                 }
+            }
+            Expr::Match { value, arms } => {
+                self.expr(&value.0, eff);
+                arms.iter().for_each(|a| self.block(&a.body, eff));
             }
             Expr::Ternary(a, b, c) => {
                 self.expr(&a.0, eff);
@@ -13608,6 +14094,10 @@ impl Checker {
             Expr::AddrOf { inner, .. } | Expr::Deref(inner) if expr_to_place(inner).is_some() => return self.lend_for_ever(inner, t, local),
             Expr::AddrOf { inner, .. } => return matches!(self.op_uses.get(&(inner.1.start, inner.1.end)), Some(OpUse::Promote(_))),
             Expr::Ternary(_, a, b) => return self.lend_for_ever(a, t, local) & self.lend_for_ever(b, t, local),
+            Expr::Match { arms, .. } => {
+                let values: Vec<_> = arms.iter().filter_map(|a| if let Some((Stmt::Value(v), _)) = a.body.last() { Some(v) } else { None }).collect();
+                return values.into_iter().fold(true, |all, v| self.lend_for_ever(v, t, local) & all);
+            }
             Expr::Slice { base, .. } => return expr_to_place(base).and_then(|p| self.lookup(&p.root.0)).is_some_and(|id| self.is_top_level(id)),
             _ => {}
         }
@@ -13668,7 +14158,7 @@ impl Checker {
         };
         match &e.0 {
             Expr::Spread(_) => {}
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::Legacy { .. } | Expr::Path { .. } | Expr::GenericFn { .. } => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) | Expr::Legacy { .. } | Expr::Path { .. } | Expr::GenericFn { .. } => {}
             Expr::Var(n) => match self.global_ids.get(n) {
                 Some(&j) => match self.globals[j].kind {
                     GlobalKind::Static | GlobalKind::Const => deps.push(j),
@@ -13694,6 +14184,16 @@ impl Checker {
             Expr::Tuple(items) | Expr::Array(items) => {
                 for i in items {
                     self.const_walk(i, deps, problem);
+                }
+            }
+            Expr::Match { value, arms } => {
+                self.const_walk(value, deps, problem);
+                for a in arms {
+                    match &a.body[..] {
+                        [(Stmt::Value(v), _)] => self.const_walk(v, deps, problem),
+                        _ if problem.is_none() => *problem = mk("an arm with statements cannot be used in the value of a global".to_string(), "write only a value in every arm, or compute the value in a `const fn`"),
+                        _ => {}
+                    }
                 }
             }
             Expr::Ternary(a, b, c) => {

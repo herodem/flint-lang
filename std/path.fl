@@ -14,6 +14,7 @@
 // `Path` or a `PathBuf`. Paths are UTF-8 text. Parts are separated by `/`;
 // on Windows also by `\`, and `C:` starts a path on a drive.
 
+use std::fmt::Debug;
 use std::heap::String;
 
 extern "C" i32 fn flint_os_windows();
@@ -390,3 +391,7 @@ impl Equatable for PathBuf {
         return this.inner == other.inner;
     }
 }
+
+impl Debug for Path { void fn debug(this, mut Writer out) { this.inner.debug(mut out); } }
+
+impl Debug for PathBuf { void fn debug(this, mut Writer out) { this.inner.debug(mut out); } }

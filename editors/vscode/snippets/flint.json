@@ -18,6 +18,16 @@
     ],
     "description": "Program entry point that returns an exit code (0 = success)"
   },
+  "test": {
+    "prefix": "test",
+    "body": [
+      "#[test]",
+      "void fn ${1:name}() {",
+      "\tassertEq($0);",
+      "}"
+    ],
+    "description": "Test, run by `flint test`"
+  },
   "fn": {
     "prefix": "fn",
     "body": [

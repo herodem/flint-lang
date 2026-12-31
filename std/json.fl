@@ -22,6 +22,7 @@
 // goes through the keys in the order they were inserted (like serde_json with
 // `preserve_order`).
 
+use std::fmt::Debug;
 use std::heap::{List, String, HashMap};
 use std::mem;
 use std::serde::ser;
@@ -1517,3 +1518,9 @@ impl Visitor for ValueVisitor {
 impl Deserialize for Value {
     own Result<Value, D::Error> fn deserialize<D>(own D deserializer) where D : de::Deserializer { return deserializer.deserializeAny(own ValueVisitor { }); }
 }
+
+impl Debug for Value { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for Number { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for Error { void fn debug(this, mut Writer out) { out.format("Error({0:?})", this.toString()); } }

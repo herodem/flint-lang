@@ -35,7 +35,7 @@ use unwind_native::{Cleanup, Unwind};
 #[path = "deref_native.rs"]
 mod deref_native;
 
-const CODEGEN_VERSION: &str = "flint-native-86";
+const CODEGEN_VERSION: &str = "flint-native-90";
 
 pub struct Options {
     /// Where the executable goes.
@@ -61,6 +61,9 @@ pub struct Options {
     pub no_console: bool,
     /// `[windows] icon` in flint.toml: the `.ico` file with the icon of a Windows program.
     pub icon: Option<PathBuf>,
+    /// `flint test`: instead of `main` the program runs these functions, in threads
+    /// (`flint_test_main` in the runtime).
+    pub tests: Option<Vec<String>>,
 }
 
 impl Options {
@@ -454,7 +457,7 @@ struct Ctx {
     slice_owners: Vec<String>,
     /// The tuple types of impls: as written, the impl's parameters and the type.
     tuple_owners: Vec<(String, Vec<String>, TypeExpr)>,
-    /// Methods of impls for built-in types (`i32::twice`) → the module (file) they are in.
+    /// Methods of impls (`i32::twice`) and functions of generated files → the module (file) they are in.
     builtin_impls: HashMap<String, usize>,
     /// Methods that are default bodies of generic traits → the impl's parameters, its
     /// target and what the trait's parameters stand for
@@ -464,6 +467,10 @@ struct Ctx {
     trait_assoc: HashMap<String, Vec<String>>,
     /// Traits with a blanket impl (`impl<I> IntoIterator for I`) and its type parameter.
     blanket_owners: HashMap<String, String>,
+    /// The enums `has_trait` is looking into.
+    open_traits: RefCell<Vec<(Ty, String)>>,
+    /// Trait → the parameters, the target and the `where` clauses of each of its impls.
+    trait_impls: HashMap<String, Vec<(Vec<String>, TypeExpr, Vec<WhereClause>)>>,
     /// `trait DerefMut : Deref`: the supertraits of each trait.
     trait_supers: HashMap<String, Vec<String>>,
     /// (type, trait, name) → the impl's parameters, its target and the type (`type Output = Vec2;`).
@@ -613,6 +620,13 @@ impl TypeSizes {
     pub fn size_of(&self, name: &str) -> Option<u64> {
         let t = self.named(name)?;
         Some(ll_layout(&self.ctx.ll_field(&t), &self.ctx.target).0)
+    }
+
+    /// Whether the type with this name has the trait (`if const (T : Trait)`).
+    pub fn has_trait(&self, name: &str, tr: &str) -> bool {
+        // (what a name says of an address is not enough to compare or print it)
+        let to = ["&mut ", "&"].iter().find_map(|m| name.strip_prefix(m)).filter(|_| tr == "std::core::Printable");
+        to.map_or_else(|| self.named(name), |to| self.named(to)).is_some_and(|t| self.ctx.has_trait(&t, tr))
     }
 
     fn named(&self, name: &str) -> Option<Ty> {
@@ -948,6 +962,86 @@ impl Ctx {
     fn val_ll(&self, t: &Ty) -> String {
         if t.is_mem() { "ptr".into() } else { self.ll(t) }
     }
+    /// Whether the type has a trait that types get with `impl` (as `types::implements` in
+    /// the checker, which does not know the types of the instances made here).
+    fn has_trait(&self, t: &Ty, tr: &str) -> bool {
+        let by_impl = self.trait_impls.get(tr).into_iter().flatten().any(|(params, target, wheres)| {
+            let mut env = Vec::new();
+            unify(self, target, t, params, &mut env);
+            if self.ty_in(target, &env).as_ref() != Some(t) {
+                return false;
+            }
+            let env = self.add_assoc(wheres, env);
+            wheres.iter().all(|w| {
+                // (a parameter of the trait's arguments can be anything)
+                let Some((_, a)) = env.iter().find(|(n, _)| *n == w.param.0) else { return true };
+                w.traits.iter().all(|b| self.has_trait(a, &b.0))
+            })
+        });
+        if by_impl {
+            return true;
+        }
+        let parts = |f: &dyn Fn(&Ty) -> bool| match t {
+            Ty::Tuple(ts) => ts.iter().all(f),
+            Ty::Array(e, _) | Ty::Slice(e) => f(e),
+            Ty::Enum(..) => {
+                // (an enum inside itself decides nothing new)
+                let at = (t.clone(), tr.to_string());
+                if self.open_traits.borrow().contains(&at) {
+                    return true;
+                }
+                self.open_traits.borrow_mut().push(at);
+                let has = self.layout(t).1.iter().all(|v| v.fields.iter().all(|(_, t)| f(t)));
+                self.open_traits.borrow_mut().pop();
+                has
+            }
+            _ => false,
+        };
+        let number = matches!(t, Ty::Int(..) | Ty::F32 | Ty::F64);
+        match tr {
+            "std::core::Printable" => number || matches!(t, Ty::Bool | Ty::Char | Ty::Str) || matches!(t, Ty::Ptr(e) if self.has_trait(e, tr)) || parts(&|t| self.has_trait(t, tr)),
+            "std::core::Equatable" => number || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Ptr(_)) || parts(&|t| self.has_trait(t, tr)),
+            "std::core::Comparable" => number || matches!(t, Ty::Char | Ty::Str),
+            "std::core::Copy" => !matches!(t, Ty::Ptr(_) | Ty::Slice(_) | Ty::Writer) && self.is_copy(t),
+            "std::core::Clone" => self.is_cloned(t),
+            "std::core::Enum" => matches!(t, Ty::Enum(n, _) if !self.has_data(n)),
+            crate::types::STATIC | crate::types::SEND | crate::types::SYNC => true,
+            _ => {
+                let of = match t {
+                    Ty::Int(_, s) => if s.signed() { crate::types::Type::I32 } else { crate::types::Type::U32 },
+                    Ty::F32 | Ty::F64 => crate::types::Type::F64,
+                    Ty::Bool => crate::types::Type::Bool,
+                    _ => return false,
+                };
+                crate::types::builtin_op_trait(of, tr)
+            }
+        }
+    }
+
+    /// `Clone`: from `impl Clone`, or because all parts have it and there is no `Drop`.
+    fn is_cloned(&self, t: &Ty) -> bool {
+        const CLONE: &str = "std::core::Clone";
+        match t {
+            Ty::Struct(n) => {
+                let base = self.template(n);
+                if self.clone_types.contains(&base) {
+                    return self.trait_impls.get(CLONE).into_iter().flatten().any(|(params, target, wheres)| {
+                        let mut env = Vec::new();
+                        unify(self, target, t, params, &mut env);
+                        self.ty_in(target, &env).as_ref() == Some(t) && wheres.iter().all(|w| env.iter().find(|(n, _)| *n == w.param.0).is_none_or(|(_, a)| w.traits.iter().all(|b| self.has_trait(a, &b.0))))
+                    });
+                }
+                !self.drop_types.contains(&base) && self.sfields(n).iter().all(|(_, f)| self.is_cloned(f))
+            }
+            Ty::Enum(..) => self.layout(t).1.iter().all(|v| v.fields.iter().all(|(_, f)| self.is_cloned(f))),
+            Ty::Tuple(ts) => ts.iter().all(|t| self.is_cloned(t)),
+            Ty::Array(e, _) => self.is_cloned(e),
+            Ty::Result(a, b) => self.is_cloned(a) && self.is_cloned(b),
+            Ty::Slice(_) | Ty::Writer => false,
+            _ => true,
+        }
+    }
+
     fn is_copy(&self, t: &Ty) -> bool {
         match t {
             Ty::Struct(n) => self.structs.borrow().get(n).is_some_and(|s| s.0),
@@ -1342,6 +1436,16 @@ struct Var {
     flag: Option<String>,
 }
 
+/// A `match` with a value being compiled.
+struct ArmValue {
+    /// The type its place wants.
+    hint: Option<Ty>,
+    /// The arms lend something: the value is an address (`Info::lent_matches`).
+    lent: bool,
+    /// Where the arms put the value, once the first of them did.
+    out: Option<(String, Ty)>,
+}
+
 /// Generates the body of one function.
 struct Gen<'a> {
     /// The widened arguments of `...` for the C call being made.
@@ -1364,6 +1468,10 @@ struct Gen<'a> {
     scopes: Vec<HashMap<String, Var>>,
     /// (break target, continue target, number of scopes, number of temporaries) of the loops around.
     loops: Vec<(String, String, usize, usize)>,
+    /// The `match` expressions around the arm being compiled.
+    arm_values: Vec<ArmValue>,
+    /// The `match` compiled last gives no value: all its arms leave.
+    no_value: bool,
     /// Per scope: the variables that may own a value to clean up, in the order they were made.
     owned: Vec<Vec<Var>>,
     /// Fields given away out of a variable (`own p.name`), by the variable's
@@ -1978,6 +2086,7 @@ impl<'a> Gen<'a> {
         match &e.0 {
             Expr::MutRef(_) | Expr::MutOf(_) => true,
             Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::Deref(_) => self.info.borrows.contains(&(e.1.start, e.1.end)),
+            Expr::Match { .. } => self.info.lent_matches.contains(&(e.1.start, e.1.end)),
             // `m.get(k).unwrap()` of an `Option` that keeps a borrow.
             Expr::MethodCall { .. } | Expr::Try(_) if self.info.kept_borrows.contains(&(e.1.start, e.1.end)) => true,
             Expr::Call(..) | Expr::MethodCall { .. } => self.call_sig(e).is_some_and(|s| s.how == Ret::Borrow),
@@ -2427,6 +2536,15 @@ impl<'a> Gen<'a> {
                     self.replace_place(target, &addr, &v, &t);
                 }
             }
+            // Known here: only one of the blocks is compiled.
+            Stmt::If { cond: (Expr::HasTrait(w), _), then_block, else_block } => {
+                let Some((_, t)) = self.env.iter().find(|(n, _)| *n == w.param.0).cloned() else { return self.fail(&w.param.1, "this question about a type") };
+                if w.traits.iter().all(|tr| self.ctx.has_trait(&t, &tr.0)) {
+                    self.block(then_block)?;
+                } else if let Some(b) = else_block {
+                    self.block(b)?;
+                }
+            }
             Stmt::If { cond, then_block, else_block } => {
                 let c = self.cond(cond)?;
                 let then_l = self.new_label("then");
@@ -2542,8 +2660,9 @@ impl<'a> Gen<'a> {
             }
             Stmt::Unsafe(b) | Stmt::Block(b) => self.block(b)?,
             // Ran when the program was compiled.
-            Stmt::ConstBlock(_) => {}
+            Stmt::ConstBlock(_) | Stmt::Func(_) => {}
             Stmt::Match { value, arms } => self.match_stmt(value, arms, span)?,
+            Stmt::Value(e) => self.give_arm_value(e)?,
             Stmt::DerefAssign { target, value } => {
                 // `*p = v`, `(*p).x = v`: writes where the pointer points.
                 let hint = self.static_ty(target);
@@ -3021,11 +3140,13 @@ impl<'a> Gen<'a> {
         let Some((tag_ty, vs)) = self.variants_of(&t) else { return self.fail(span, "`match` on this value") };
         let (tag, _) = self.load_tag(&addr, &t);
         let end = self.new_label("endmatch");
-        let labels: Vec<String> = arms.iter().map(|_| self.new_label("arm")).collect();
-        let default = arms.iter().position(|a| a.pattern.0 == "_").map(|i| labels[i].clone()).unwrap_or_else(|| self.new_label("nomatch"));
+        // The patterns of an arm without names share its code, each one with names has its own.
+        let ways: Vec<(&MatchArm, Vec<&Pattern>, String)> = arms.iter().flat_map(|a| a.ways().into_iter().map(move |w| (a, w))).map(|(a, w)| (a, w, self.new_label("arm"))).collect();
+        let rest = ways.iter().find(|(_, w, _)| w.iter().any(|p| p.name.0 == "_")).map(|(.., l)| l.clone());
+        let default = rest.clone().unwrap_or_else(|| self.new_label("nomatch"));
         let mut cases: Vec<(i128, String)> = Vec::new();
-        for (arm, l) in arms.iter().zip(&labels) {
-            if let Some(v) = vs.iter().find(|v| v.name == arm.pattern.0) {
+        for (_, way, l) in &ways {
+            for v in vs.iter().filter(|v| way.iter().any(|p| p.name.0 == v.name)) {
                 if !cases.iter().any(|(t, _)| *t == v.tag) {
                     cases.push((v.tag, l.clone()));
                 }
@@ -3035,11 +3156,13 @@ impl<'a> Gen<'a> {
         let list: Vec<String> = cases.iter().map(|(v, l)| format!("{gl} {}, label %{l}", Self::tag_const(&tag_ty, *v))).collect();
         self.term(&format!("switch {gl} {tag}, label %{default} [ {} ]", list.join(" ")));
         let mut ok = Ok(());
-        for (arm, l) in arms.iter().zip(&labels) {
+        for (arm, way, l) in &ways {
             self.start(l);
             self.push_scope();
-            if let Some(v) = vs.iter().find(|v| v.name == arm.pattern.0) {
-                let binds: Vec<(usize, &Spanned<String>)> = match &arm.bindings {
+            // The case is known when there is one pattern (and it is not `_`).
+            let known = if let [p] = way[..] { vs.iter().find(|v| v.name == p.name.0).map(|v| (v, p)) } else { None };
+            if let Some((v, p)) = known {
+                let binds: Vec<(usize, &Spanned<String>)> = match &p.bindings {
                     PatBinds::None => Vec::new(),
                     PatBinds::Tuple(names) => names.iter().enumerate().collect(),
                     PatBinds::Named(names) => names.iter().filter_map(|n| v.fields.iter().position(|(f, _)| f.as_deref() == Some(n.0.as_str())).map(|i| (i, n))).collect(),
@@ -3082,8 +3205,7 @@ impl<'a> Gen<'a> {
                         self.store(&slot, &x, &ft);
                     }
                 }
-            }
-            else if owned {
+            } else if owned {
                 self.drop_at(&addr, &t);
             }
             if self.block(&arm.body).is_err() {
@@ -3092,12 +3214,74 @@ impl<'a> Gen<'a> {
             self.pop_scope();
             self.br(&end);
         }
-        if !arms.iter().any(|a| a.pattern.0 == "_") {
+        if rest.is_none() {
             self.start(&default);
             self.term("unreachable");
         }
         self.start(&end);
         ok
+    }
+
+    /// `match (value) { ... }` that gives a value: every arm puts it into one place
+    /// (`Stmt::Value`), or leaves. A borrow gives the address of what it lends.
+    fn match_value(&mut self, value: &Spanned<Expr>, arms: &[MatchArm], hint: Option<Ty>, span: &Span) -> R<(String, Ty)> {
+        let hint = hint.or_else(|| self.info.match_types.get(&(span.start, span.end)).and_then(|t| self.ty_of(t)));
+        self.arm_values.push(ArmValue { hint, lent: self.info.lent_matches.contains(&(span.start, span.end)), out: None });
+        let done = self.match_stmt(value, arms, span);
+        let v = self.arm_values.pop().expect("pushed above");
+        done?;
+        let Some((slot, t)) = v.out else {
+            // Every arm left: nothing after it runs.
+            self.term("unreachable");
+            self.no_value = true;
+            return Ok(("undef".to_string(), v.hint.unwrap_or(Ty::Bool)));
+        };
+        self.no_value = false;
+        if v.lent {
+            let p = self.tmp();
+            self.emit(&format!("{p} = load ptr, ptr {slot}"));
+            return Ok((p, t));
+        }
+        if t.is_mem() {
+            self.temp(&slot, &t);
+        }
+        Ok((slot, t))
+    }
+
+    /// The value of an arm goes to the place of its `match`.
+    fn give_arm_value(&mut self, e: &Spanned<Expr>) -> R<()> {
+        let (hint, lent) = self.arm_values.last().map(|v| (v.hint.clone(), v.lent)).expect("inside a `match` with a value");
+        self.no_value = false;
+        let (v, t) = if lent {
+            self.ret_addr(e)?
+        } else if let Some(t @ (Ty::Slice(_) | Ty::Str)) = &hint {
+            // A `List` lent as a slice, a `String` lent as a `string`.
+            (self.slice_value(e, t)?, t.clone())
+        } else {
+            self.expr_with(e, hint)?
+        };
+        if self.terminated || self.no_value && matches!(e.0, Expr::Match { .. }) {
+            // `_ => panic(...)`, or a `match` whose arms all leave: no value.
+            return Ok(());
+        }
+        let out = self.arm_values.last().and_then(|v| v.out.clone());
+        let (slot, of) = match out {
+            Some(o) => o,
+            None => {
+                let slot = if lent { self.alloca_ptr("match") } else { self.alloca(&t, "match") };
+                self.arm_values.last_mut().expect("as above").out = Some((slot.clone(), t.clone()));
+                (slot, t.clone())
+            }
+        };
+        if of != t {
+            return self.fail(&e.1, "arms of `match` with different types");
+        }
+        if lent {
+            self.emit(&format!("store ptr {v}, ptr {slot}"));
+        } else {
+            self.store(&slot, &v, &t);
+        }
+        Ok(())
     }
 
     /// `Day::count()`, `E::fromIndex(i)` (`E` a type parameter: the enum it is here).
@@ -4044,7 +4228,7 @@ impl<'a> Gen<'a> {
     fn eq_value(&mut self, x: &str, y: &str, t: &Ty, span: &Span) -> R<String> {
         let r = self.tmp();
         match t {
-            Ty::Int(..) | Ty::Bool => {
+            Ty::Int(..) | Ty::Bool | Ty::Char => {
                 let ll = self.ll(t);
                 self.emit(&format!("{r} = icmp eq {ll} {x}, {y}"));
             }
@@ -4743,6 +4927,7 @@ impl<'a> Gen<'a> {
             }
             Expr::Own(inner) => self.addr_of(inner),
             Expr::MutRef(place) => self.place_addr(place),
+            Expr::Match { value, arms } => self.match_value(value, arms, None, &e.1),
             Expr::Deref(inner) if self.deref_steps(&e.1).is_some() => {
                 // `*b` on a wrapper with `Deref`: the value inside.
                 let (a, t) = self.addr_of(inner)?;
@@ -4897,6 +5082,10 @@ impl<'a> Gen<'a> {
                 Ok((self.cast(&v, &from, &to), to))
             }
             Expr::Binary(a, op, b) => self.binary(a, *op, b, span),
+            Expr::Match { value, arms } => {
+                let (a, t) = self.match_value(value, arms, hint, span)?;
+                Ok((self.load(&a, &t), t))
+            }
             Expr::Ternary(c, a, b) => {
                 if self.static_ty(a).is_some_and(|t| self.ctx.needs_drop(&t)) {
                     return self.fail(span, "`? :` with values that own heap memory");
@@ -5363,7 +5552,12 @@ impl<'a> Gen<'a> {
     /// (`Option<i32> x = try seq.next();`), as the checker found them.
     fn known_types(&self, call: &Span, params: &[String], env: &mut Vec<(String, Ty)>) {
         for (n, t) in self.info.call_types.get(&(call.start, call.end)).into_iter().flatten() {
-            if params.contains(n) && !env.iter().any(|(m, _)| m == n) {
+            if params.contains(n) && self.info.bound_types.contains(&(call.start, call.end)) {
+                if let Some(t) = self.ctx.ty_in(t, &self.env) {
+                    env.retain(|(m, _)| m != n);
+                    env.push((n.clone(), t));
+                }
+            } else if params.contains(n) && !env.iter().any(|(m, _)| m == n) {
                 env.extend(self.ctx.ty_in(t, &self.env).map(|t| (n.clone(), t)));
             }
         }
@@ -5593,6 +5787,7 @@ impl<'a> Gen<'a> {
                 _ => Some(Ty::Bool),
             },
             Expr::Ternary(_, a, _) => self.static_ty(a),
+            Expr::Match { arms, .. } => self.info.match_types.get(&(e.1.start, e.1.end)).and_then(|t| self.ty_of(t)).or_else(|| arms.iter().find_map(|a| if let Some((Stmt::Value(v), _)) = a.body.last() { self.static_ty(v) } else { None })),
             Expr::AddrOf { inner, .. } => Some(Ty::Ptr(Box::new(self.static_ty(inner)?))),
             Expr::Deref(inner) => match self.static_ty(inner)? {
                 Ty::Ptr(e) => Some(*e),
@@ -6008,6 +6203,7 @@ impl<'a> Gen<'a> {
                 }
                 // The values of a literal take their type from the parameter.
                 Expr::Array(_) | Expr::ArrayRepeat { .. } => self.expr_with(a, Some(Ty::Array(el.clone(), 0)))?,
+                Expr::Match { .. } => self.expr_with(a, Some(t.clone()))?,
                 _ => self.expr(a)?,
             };
             return match vt {
@@ -6031,7 +6227,8 @@ impl<'a> Gen<'a> {
         }
         if *t == Ty::Str {
             // A `String` is lent where a `string` is read.
-            let (v, vt) = self.expr(a)?;
+            let hint = matches!(a.0, Expr::Match { .. }).then(|| Ty::Str);
+            let (v, vt) = self.expr_with(a, hint)?;
             let Some(s) = self.as_str(&v, &vt) else { return self.fail(&a.1, "this argument") };
             return Ok(format!("{{ ptr, i64 }} {s}"));
         }
@@ -6371,12 +6568,13 @@ impl<'a> Gen<'a> {
             self.emit(&format!("{out} = xor i1 {r}, true"));
             return Ok((out, Ty::Bool));
         }
-        if matches!(t, Ty::Struct(_)) || matches!(&t, Ty::Enum(..) if self.method_target(&t, "compare").is_some()) {
+        if matches!(t, Ty::Struct(_)) || matches!(&t, Ty::Enum(..) | Ty::Tuple(_) | Ty::Array(..) | Ty::Slice(_) if self.method_target(&t, "compare").is_some()) {
             // `Equatable` / `Comparable` written for the type.
             let method = if matches!(op, BinOp::Eq | BinOp::Ne) { "equals" } else { "compare" };
             let Some((key, env)) = self.method_target(&t, method) else { return self.fail(span, "this operator on these values") };
             let Some((name, sig)) = self.resolve(&key, env) else { return self.fail(span, "this operator on these values") };
-            let (r, _) = self.emit_call(&name, &sig, vec![format!("ptr {x}"), format!("ptr {y}")], span)?;
+            let how = if matches!(t, Ty::Slice(_)) { "{ ptr, i64 }" } else { "ptr" };
+            let (r, _) = self.emit_call(&name, &sig, vec![format!("{how} {x}"), format!("{how} {y}")], span)?;
             let out = self.tmp();
             let line = match op {
                 BinOp::Eq => return Ok((r, Ty::Bool)),
@@ -6987,6 +7185,8 @@ fn new_gen<'a>(
         terminated: false,
         scopes: vec![HashMap::new()],
         loops: Vec::new(),
+        arm_values: Vec::new(),
+        no_value: false,
         owned: vec![Vec::new()],
         parts: HashMap::new(),
         temps: Vec::new(),
@@ -7304,7 +7504,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         }
         if f.export {
             // `#[unsafe(export)] extern "C" ... fn app_main()`: C finds it under its plain name.
-            let c = name.rsplit("::").next().unwrap_or(&name);
+            let c = crate::same_names::short(&name);
             let mut ps: Vec<String> = Vec::new();
             if sig.how == Ret::Sret {
                 ps.push("ptr".into());
@@ -7735,7 +7935,7 @@ int memcmp(const void *x, const void *y, size_t n) {
 }
 "#;
 
-fn start_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx) -> String {
+fn start_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, tests: Option<&[String]>) -> String {
     let mut order: Vec<usize> = Vec::new();
     for &i in &info.global_order {
         if let Some((_, f)) = ctx.globals.get(&program.globals[i].name.0) {
@@ -7750,6 +7950,23 @@ fn start_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx) ->
         let name = symbol(&format!("#init.{}", file_stem(&project.files[f].module)));
         let _ = writeln!(out, "declare void {name}()");
         let _ = writeln!(calls, "  call void {name}()");
+    }
+    if let Some(tests) = tests {
+        let mut table = Vec::new();
+        for t in tests {
+            let m = symbol(t);
+            let _ = writeln!(out, "declare i32 {m}()");
+            table.push(format!("ptr {m}"));
+        }
+        let n = tests.len();
+        let _ = writeln!(
+            out,
+            "\n@flint_tests = internal constant [{n} x ptr] [{}]\ndeclare i32 @flint_test_main(i32, ptr, ptr, ptr, i32)\n\n\
+             define internal i32 @flint_program() {{\nentry:\n{calls}  ret i32 0\n}}\n\n\
+             define i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  %r = call i32 @flint_test_main(i32 %argc, ptr %argv, ptr @flint_program, ptr @flint_tests, i32 {n})\n  ret i32 %r\n}}",
+            table.join(", ")
+        );
+        return out;
     }
     // (`main` with a `Result` or a type of the program: `MAIN_EXIT` makes the exit code of it)
     let entry = if ctx.fns.contains_key(crate::checker::MAIN_EXIT) { crate::checker::MAIN_EXIT } else { "main" };
@@ -7789,6 +8006,11 @@ fn interface(program: &Program, project: &Project, file: usize) -> String {
     for g in program.globals.iter().filter(|g| g.name.1.start < g.name.1.end && module_of(project, g.name.1.start) == file) {
         let value = g.value.as_ref().and_then(|v| const_int(&v.0, &HashMap::new()));
         lines.push(format!("global {:?} {:?} {} {value:?}", g.kind, g.ty.as_ref().map(|t| t.0.to_string()), g.name.0));
+    }
+    // (`if const (T : Trait)` depends on them, also without methods)
+    for (i, tr) in program.impls.iter().filter_map(|i| Some((i, i.trait_name.as_ref()?))).filter(|(_, tr)| tr.1.start < tr.1.end && module_of(project, tr.1.start) == file) {
+        let bounds: Vec<String> = i.wheres.iter().map(|w| format!("{} : {}", w.param.0, w.traits.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join(", "))).collect();
+        lines.push(format!("impl {} for {} where {}", tr.0, impl_target(i), bounds.join("; ")));
     }
     for a in program.aliases.iter().filter(|a| a.name.1.start < a.name.1.end && module_of(project, a.name.1.start) == file) {
         lines.push(format!("type {} = {}", a.name.0, a.target.0));
@@ -7847,6 +8069,9 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
             // (`impl MyTrait for String` in the main file).
             .filter(|i| i.target.1.start < i.target.1.end)
             .flat_map(|i| i.methods.iter().map(move |m| (format!("{}::{}", i.target.0, m.func.name.0), module_of(project, i.target.1.start))))
+            // Functions made by a `#[derive(...)]`: they have the names of the module with
+            // it, but are compiled as a file of their own.
+            .chain(program.funcs.iter().filter(|f| project.origin_at(f.name.1.start).is_some()).map(|f| (f.name.0.clone(), module_of(project, f.name.1.start))))
             .collect(),
         trait_args: info
             .default_methods
@@ -7858,6 +8083,11 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
                 Some((m.clone(), (imp.generics.iter().map(|g| g.name.0.clone()).collect(), impl_target(imp), args)))
             })
             .collect(),
+        open_traits: RefCell::default(),
+        trait_impls: program.impls.iter().filter_map(|i| Some((i.trait_name.as_ref()?.0.clone(), i))).fold(HashMap::new(), |mut m: HashMap<_, Vec<_>>, (tr, i)| {
+            m.entry(tr).or_default().push((i.generics.iter().map(|g| g.name.0.clone()).collect(), impl_target(i), i.wheres.clone()));
+            m
+        }),
         trait_supers: program.traits.iter().filter(|t| !t.supers.is_empty()).map(|t| (t.name.0.clone(), t.supers.iter().map(|s| s.0.clone()).collect())).collect(),
         trait_assoc: program.traits.iter().filter(|t| !t.assoc.is_empty()).map(|t| (t.name.0.clone(), t.assoc.iter().map(|a| a.0.clone()).collect())).collect(),
         blanket_owners: program
@@ -7964,7 +8194,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
                 _ => None,
             };
             if f.c_abi {
-                let c = name.rsplit("::").next().unwrap_or(&name).to_string();
+                let c = crate::same_names::short(&name);
                 ctx.c_fns.insert(name.clone(), c);
                 if f.variadic {
                     ctx.c_variadic.insert(name.clone());
@@ -8069,6 +8299,7 @@ const RUNTIME_C: &str = r#"#ifdef _WIN32
 #include <io.h>
 #endif
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -8084,10 +8315,76 @@ const RUNTIME_C: &str = r#"#ifdef _WIN32
 #define FL_OUT_UNLOCK() funlockfile(stdout)
 #endif
 
-void flint_print_str(const char *s, _Bool nl) { FL_OUT_LOCK(); fputs(s, stdout); if (nl) fputc('\n', stdout); FL_OUT_UNLOCK(); }
-void flint_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
-void flint_print_u64(uint64_t v) { printf("%llu\n", (unsigned long long)v); }
-void flint_print_bool(_Bool b) { fputs(b ? "true\n" : "false\n", stdout); }
+typedef struct { char *data; int64_t len, cap; } FlStr;
+void flint_str_push(FlStr *s, const char *p, int64_t n);
+
+/* ----- where the text of a thread goes -----
+   `print`, `eprint` and the messages of panics go to the standard output and error, or
+   into a capture (`flint test` shows the text of a test only when it fails). A thread
+   started by `flint_thread_spawn` writes to the same place as the one that started it.
+   Every program may use these functions (SPEC 17, "Threads in the runtime"). */
+typedef struct { uint32_t users; FlStr text; } FlCapture;
+static _Thread_local FlCapture *fl_capture;
+
+/* A new capture; it ends with `flint_capture_free`. NULL = out of memory. */
+FlCapture *flint_capture_new(void) {
+    FlCapture *c = calloc(1, sizeof *c);
+    if (c) c->users = 1;
+    return c;
+}
+void flint_capture_free(FlCapture *c) {
+    if (c && __atomic_sub_fetch(&c->users, 1, __ATOMIC_ACQ_REL) == 0) { free(c->text.data); free(c); }
+}
+/* From now on this thread writes into `c` (NULL: the ordinary output); gives what was set before. */
+FlCapture *flint_capture_set(FlCapture *c) {
+    FlCapture *before = fl_capture;
+    fl_capture = c;
+    return before;
+}
+/* Copies the text written so far, at most `cap` bytes; gives its whole length. */
+int64_t flint_capture_text(FlCapture *c, uint8_t *buf, int64_t cap) {
+    FL_OUT_LOCK();
+    int64_t n = c->text.len, m = n < cap ? n : cap;
+    if (m > 0) memcpy(buf, c->text.data, (size_t)m);
+    FL_OUT_UNLOCK();
+    return n;
+}
+static void fl_write(FILE *f, const char *p, int64_t n) {
+    FL_OUT_LOCK();
+    if (fl_capture) flint_str_push(&fl_capture->text, p, n);
+    else {
+        /* (after what was printed before) */
+        if (f == stderr) fflush(stdout);
+        fwrite(p, 1, (size_t)n, f);
+    }
+    FL_OUT_UNLOCK();
+}
+static void fl_writef(FILE *f, const char *fmt, ...) {
+    char small[400], *p = small;
+    va_list a;
+    va_start(a, fmt);
+    int n = vsnprintf(small, sizeof small, fmt, a);
+    va_end(a);
+    if (n >= (int)sizeof small && (p = malloc((size_t)n + 1)) != NULL) {
+        va_start(a, fmt);
+        vsnprintf(p, (size_t)n + 1, fmt, a);
+        va_end(a);
+    } else if (n >= (int)sizeof small) { p = small; n = (int)sizeof small - 1; }
+    if (n > 0) fl_write(f, p, n);
+    if (p != small) free(p);
+}
+/* The whole program ends because of an error: the text of this thread is not lost. */
+static __attribute__((noreturn)) void fl_end(const char *msg) {
+    if (fl_capture) fwrite(fl_capture->text.data, 1, (size_t)fl_capture->text.len, stderr);
+    fflush(stdout);
+    fputs(msg, stderr);
+    exit(1);
+}
+
+void flint_print_str(const char *s, _Bool nl) { fl_writef(stdout, nl ? "%s\n" : "%s", s); }
+void flint_print_i64(int64_t v) { fl_writef(stdout, "%lld\n", (long long)v); }
+void flint_print_u64(uint64_t v) { fl_writef(stdout, "%llu\n", (unsigned long long)v); }
+void flint_print_bool(_Bool b) { fl_writef(stdout, b ? "true\n" : "false\n"); }
 
 /* Like Rust's `{}` for floats: the shortest digits that read back the same
    number, written without an exponent (3.0 -> "3", 0.1 -> "0.1"). */
@@ -8128,7 +8425,7 @@ static int float_text(char *out, double v, int is_f32) {
 static void print_float(double v, int is_f32) {
     char buf[400];
     float_text(buf, v, is_f32);
-    puts(buf);
+    fl_writef(stdout, "%s\n", buf);
 }
 void flint_print_f64(double v) { print_float(v, 0); }
 void flint_print_f32(float v) { print_float(v, 1); }
@@ -8138,19 +8435,15 @@ void flint_print_f32(float v) { print_float(v, 1); }
    clean up (see unwind_native.rs), up to `flint_catch`. Where nothing catches it (a
    thread started by C), the program ends. */
 
-typedef struct { char *data; int64_t len, cap; } FlStr;
-void flint_str_push(FlStr *s, const char *p, int64_t n);
-
 static _Thread_local int fl_catching, fl_panicking;
 static _Thread_local FlStr fl_message;
 static __attribute__((noreturn)) void fl_throw(void);
 
 static __attribute__((noreturn)) void fl_raise(const char *p, int64_t n) {
     if (fl_panicking) {
-        fprintf(stderr, "runtime error: this panic came while cleaning up after another one, so the program ends\n");
-        exit(1);
+        fl_end("runtime error: this panic came while cleaning up after another one, so the program ends\n");
     }
-    if (!fl_catching) exit(1);
+    if (!fl_catching) fl_end("");
     fl_message.len = 0;
     flint_str_push(&fl_message, p, n);
     fl_panicking = 1;
@@ -8159,8 +8452,7 @@ static __attribute__((noreturn)) void fl_raise(const char *p, int64_t n) {
 
 /* A panic would leave an `extern "C"` function. */
 void flint_panic_in_c(void) {
-    fprintf(stderr, "runtime error: a panic cannot leave an `extern \"C\"` function, so the program ends\n");
-    exit(1);
+    fl_end("runtime error: a panic cannot leave an `extern \"C\"` function, so the program ends\n");
 }
 
 /* fl_try: calls `f(arg)`; whether it panicked. */
@@ -8236,8 +8528,7 @@ int32_t flint_main(int32_t (*program)(void)) {
 
 /* Reports `runtime error: message (at place)` and panics. */
 static __attribute__((noreturn)) void fl_fail(const char *msg, const char *at) {
-    fflush(stdout);
-    fprintf(stderr, "runtime error: %s (at %s)\n", msg, at);
+    fl_writef(stderr, "runtime error: %s (at %s)\n", msg, at);
     fl_raise(msg, (int64_t)strlen(msg));
 }
 
@@ -8275,8 +8566,7 @@ char *flint_text_slice(char *p, int64_t len, int64_t a, int64_t b, const char *a
 
 /* `msg` is the whole line: `runtime error: [panic: ]message (at place)`. */
 void flint_panic(const char *msg) {
-    fflush(stdout);
-    fprintf(stderr, "%s\n", msg);
+    fl_writef(stderr, "%s\n", msg);
     if (strncmp(msg, "runtime error: ", 15) == 0) msg += 15;
     if (strncmp(msg, "panic: ", 7) == 0) msg += 7;
     int64_t n = (int64_t)strlen(msg);
@@ -8533,7 +8823,7 @@ void flint_str_fmt_int(FlStr *s, uint64_t hi, uint64_t lo, int is_signed, int bi
     }
 }
 
-void flint_print_text(const char *p, int64_t n, _Bool nl) { FL_OUT_LOCK(); fwrite(p, 1, (size_t)n, stdout); if (nl) fputc('\n', stdout); FL_OUT_UNLOCK(); }
+void flint_print_text(const char *p, int64_t n, _Bool nl) { fl_writef(stdout, nl ? "%.*s\n" : "%.*s", (int)n, p); }
 
 /* `print` / `println` write a line into a buffer of their thread and give it to the
    standard output at once. The buffer is kept for the next line, so printing
@@ -8554,29 +8844,24 @@ static void fl_out_give(FlStr *w) {
 }
 void flint_out_print(FlStr *w, _Bool nl) {
     if (nl) flint_str_push(w, "\n", 1);
-    FL_OUT_LOCK();
-    fwrite(w->data, 1, (size_t)w->len, stdout);
-    FL_OUT_UNLOCK();
+    fl_write(stdout, w->data, w->len);
     fl_out_give(w);
 }
 /* `eprint` / `eprintln`: the same to the standard error, after what was printed before. */
 void flint_err_print(FlStr *w, _Bool nl) {
     if (nl) flint_str_push(w, "\n", 1);
-    fflush(stdout);
-    fwrite(w->data, 1, (size_t)w->len, stderr);
+    fl_write(stderr, w->data, w->len);
     fl_out_give(w);
 }
 
 
 void flint_runtime_error(const char *p, int64_t n, const char *at) {
-    fflush(stdout);
-    fprintf(stderr, "runtime error: %.*s (at %s)\n", (int)n, p, at);
+    fl_writef(stderr, "runtime error: %.*s (at %s)\n", (int)n, p, at);
     fl_raise(p, n);
 }
 
 void flint_panic_text(const char *p, int64_t n, const char *at) {
-    fflush(stdout);
-    fprintf(stderr, "runtime error: panic: %.*s (at %s)\n", (int)n, p, at);
+    fl_writef(stderr, "runtime error: panic: %.*s (at %s)\n", (int)n, p, at);
     fl_raise(p, n);
 }
 
@@ -8755,11 +9040,14 @@ void flint_time_sleep(int32_t ms) {
     }
 }
 /* Threads (Win32): the start function and its argument travel in a small block. */
-typedef struct { void (*f)(void *); void *arg; } FlThreadStart;
+typedef struct { void (*f)(void *); void *arg; FlCapture *out; } FlThreadStart;
 static DWORD WINAPI thread_start(LPVOID p) {
     FlThreadStart s = *(FlThreadStart *)p;
     free(p);
+    fl_capture = s.out;
     s.f(s.arg);
+    fl_capture = NULL;
+    flint_capture_free(s.out);
     return 0;
 }
 uint64_t flint_thread_spawn(void (*f)(void *), void *arg) {
@@ -8767,8 +9055,10 @@ uint64_t flint_thread_spawn(void (*f)(void *), void *arg) {
     if (!s) return 0;
     s->f = f;
     s->arg = arg;
+    s->out = fl_capture;
+    if (s->out) __atomic_add_fetch(&s->out->users, 1, __ATOMIC_RELAXED);
     HANDLE h = CreateThread(NULL, 0, thread_start, s, 0, NULL);
-    if (!h) { free(s); return 0; }
+    if (!h) { flint_capture_free(s->out); free(s); return 0; }
     return (uint64_t)(uintptr_t)h;
 }
 void flint_thread_join(uint64_t h) {
@@ -8827,11 +9117,14 @@ int64_t flint_time_now(void) {
 /* Threads (POSIX): the start function and its argument travel in a small block. */
 #include <pthread.h>
 #include <sched.h>
-typedef struct { void (*f)(void *); void *arg; } FlThreadStart;
+typedef struct { void (*f)(void *); void *arg; FlCapture *out; } FlThreadStart;
 static void *thread_start(void *p) {
     FlThreadStart s = *(FlThreadStart *)p;
     free(p);
+    fl_capture = s.out;
     s.f(s.arg);
+    fl_capture = NULL;
+    flint_capture_free(s.out);
     return NULL;
 }
 uint64_t flint_thread_spawn(void (*f)(void *), void *arg) {
@@ -8839,8 +9132,10 @@ uint64_t flint_thread_spawn(void (*f)(void *), void *arg) {
     if (!s) return 0;
     s->f = f;
     s->arg = arg;
+    s->out = fl_capture;
+    if (s->out) __atomic_add_fetch(&s->out->users, 1, __ATOMIC_RELAXED);
     pthread_t t;
-    if (pthread_create(&t, NULL, thread_start, s) != 0) { free(s); return 0; }
+    if (pthread_create(&t, NULL, thread_start, s) != 0) { flint_capture_free(s->out); free(s); return 0; }
     /* A handle is never 0 (0 means the thread did not start). */
     pthread_t *h = malloc(sizeof *h);
     if (!h) { pthread_join(t, NULL); return 0; }
@@ -8980,7 +9275,9 @@ static int64_t fl_env_out(const wchar_t *w, int64_t n, uint8_t *buf, int64_t cap
     return len;
 }
 /* The arguments are split like in Rust and the C library of Microsoft: `\` is special only before `"`. */
+static int fl_only_name;
 int64_t flint_env_arg(int64_t want, uint8_t *buf, int64_t cap) {
+    if (fl_only_name && want > 0) return -1;
     const wchar_t *s = GetCommandLineW();
     wchar_t *out = malloc((wcslen(s) + 1) * sizeof(wchar_t));
     if (!out) return -1;
@@ -9926,6 +10223,70 @@ int32_t flint_net_multicast(int64_t h, int32_t join, const uint8_t *group, uint3
     }
     return r == 0 ? 0 : net_error();
 }
+
+/* ----- `flint test` -----
+   The program with the tests gets: a mark, how many tests run at once, whether their
+   output is captured, and their numbers (`0-4,7`). It runs them in its threads, like the
+   test program of Rust, and tells `flint test` (src/testing.rs) on its standard output, on
+   lines with the mark, which one starts and how it ended. A panic ends only its test. */
+static struct {
+    int32_t (*const *tests)(void);
+    const char *mark;
+    int32_t *list, count, next, hide;
+} fl_tests;
+
+static void fl_test(int32_t i) {
+    FL_OUT_LOCK();
+    printf("\x01%s S %d\n", fl_tests.mark, i);
+    fflush(stdout);
+    FL_OUT_UNLOCK();
+    FlCapture *c = fl_tests.hide ? flint_capture_new() : NULL, *before = flint_capture_set(c);
+    FlProgram run = { fl_tests.tests[i], 0 };
+    FlStr msg = { NULL, 0, 0 };
+    int bad = flint_catch(fl_program, &run, &msg);
+    flint_capture_set(before);
+    FL_OUT_LOCK();
+    int64_t n = c ? c->text.len : 0;
+    printf("\x01%s D %d %d %d %lld %lld\n", fl_tests.mark, i, bad, run.code, (long long)msg.len, (long long)n);
+    if (msg.len) fwrite(msg.data, 1, (size_t)msg.len, stdout);
+    if (n) fwrite(c->text.data, 1, (size_t)n, stdout);
+    fflush(stdout);
+    FL_OUT_UNLOCK();
+    free(msg.data);
+    flint_capture_free(c);
+}
+static void fl_test_worker(void *unused) {
+    (void)unused;
+    for (int32_t k; (k = __atomic_fetch_add(&fl_tests.next, 1, __ATOMIC_RELAXED)) < fl_tests.count;) fl_test(fl_tests.list[k]);
+}
+int32_t flint_test_main(int32_t argc, char **argv, int32_t (*start)(void), int32_t (*const *tests)(void), int32_t total) {
+    flint_env_start(1, argv);
+#ifdef _WIN32
+    fl_only_name = 1;
+#endif
+    int32_t code = flint_main(start);
+    if (code != 0 || argc < 5) return code ? code : 2;
+    fl_tests.tests = tests;
+    fl_tests.mark = argv[1];
+    int32_t threads = atoi(argv[2]);
+    fl_tests.hide = atoi(argv[3]);
+    fl_tests.list = malloc(((size_t)total + 1) * sizeof(int32_t));
+    if (!fl_tests.list) return 2;
+    for (char *p = argv[4]; *p;) {
+        long a = strtol(p, &p, 10), b = a;
+        if (*p == '-') b = strtol(p + 1, &p, 10);
+        for (; a <= b && a < total && fl_tests.count < total; a++) fl_tests.list[fl_tests.count++] = (int32_t)a;
+        if (*p != ',') break;
+        p++;
+    }
+    if (threads > fl_tests.count) threads = fl_tests.count;
+    uint64_t *more = calloc((size_t)(threads > 1 ? threads : 1), sizeof(uint64_t));
+    for (int32_t t = 1; more && t < threads; t++) more[t] = flint_thread_spawn(fl_test_worker, NULL);
+    fl_test_worker(NULL);
+    for (int32_t t = 1; more && t < threads; t++) if (more[t]) flint_thread_join(more[t]);
+    fflush(stdout);
+    return 0;
+}
 "#;
 
 /// The `clang` to call: `FLINT_CLANG`, else `clang` on PATH, else (Windows)
@@ -10041,7 +10402,7 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
         objects.push(rt_obj.to_string_lossy().to_string());
 
         // The start (globals' values, then `main`).
-        let start = start_module(program, project, info, &ctx);
+        let start = start_module(program, project, info, &ctx, opts.tests.as_deref());
         let start_hash = hash(&start);
         let start_obj = opts.build_dir.join("_start.o");
         if !(old.get("@start").is_some_and(|e| e.src == start_hash) && start_obj.is_file()) {

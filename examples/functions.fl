@@ -40,4 +40,11 @@ void fn main() {
     x := a > 5 ? 1 : 0;              // ternary operator
     println("{0}", x);                        // 1
     println("{0}", a % 2 == 0 ? "sudé" : "liché");
+
+    // a function written inside `main`: seen only here, it can call itself
+    println("{0}", fact(4));                  // 24
+    i32 fn fact(i32 n) {
+        if (n < 2) { return 1; }
+        return n * fact(n - 1);
+    }
 }

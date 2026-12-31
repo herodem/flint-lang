@@ -387,7 +387,7 @@ if (cfg(all(unix, not(targetOs = "macos")))) { ... }
 
 `cfg(...)` is a `bool` known while compiling (Rust's `cfg!(...)`, without the `!` like `includeStr`). It can stand wherever `true` can, also in the value of a `const`, in a `const fn` and in `const { }`.
 
-- Conditions: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, the short `windows` and `unix`, and `all(...)`, `any(...)`, `not(...)`. The values are the same words as in Rust; a chip without a system has `targetOs = "none"`.
+- Conditions: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, the short `windows` and `unix`, `test` (only in `flint test`, §18.6), and `all(...)`, `any(...)`, `not(...)`. The values are the same words as in Rust; a chip without a system has `targetOs = "none"`.
 - **It answers for the target of the build**, not for the computer that compiles: `flint build --target ...` or `[target]` in `flint.toml` (§18.4), which `flint check` uses too. `flint run` and the interpreter are for this computer.
 - As in Rust, both ways of `cfg(windows) ? a : b` are checked and compiled, so both must be right on every system. The attribute `#[cfg(...)]`, which leaves out a whole function or module, is not there yet.
 - A value that no system has (`targetOs = "Windows"`) is a warning, like in Rust. An unknown condition (`target_os`) is an error; Rust only warns there, because its programs can add conditions of their own.
@@ -881,6 +881,26 @@ When the solver finds no answer in time, the thing is not proven. Each solver is
 - `req`, `ens` and `result` are not keywords: elsewhere they are ordinary names.
 - Contracts belong to functions and to methods of a plain `impl`; methods of traits cannot have them yet. An `extern "C"` function with a body can have them too; when C calls it, its `req` is always checked.
 
+### 8.6 Functions inside functions
+
+A function can be written in the body of another one, in the same way as anywhere else (Rust's inner `fn`):
+
+```
+void fn main() {
+    println("{0}", fact(4));             // 24
+
+    i32 fn fact(i32 n) {
+        if (n < 2) { return 1; }
+        return n * fact(n - 1);
+    }
+}
+```
+
+- It is seen only in the block it is written in, in all of it: it can be called above the place where it is written, it can call itself, and the functions of one block can call each other. Two functions of one block cannot have the same name; one that has the name of a function from outside hides it there.
+- **It does not see the variables around it**, nor `this`, `Self` and the type parameters of the function around. What it needs, it gets as a parameter; a closure (§8.4) sees the variables, but cannot call itself. It does see the `const`s and functions of the blocks around it, and everything the file sees.
+- It is an ordinary function: it can have its own type parameters, `const`, `unsafe`, `extern "C"`, a contract and attributes, and be used as a value (`f := fact;`). It costs nothing: it is compiled like a function of the file. `pub` is not written on it.
+- As with a function of the file, a variable cannot have its name where it is seen.
+
 ---
 
 ## 9. Structs and enums
@@ -1017,6 +1037,37 @@ f64 fn area(Shape s) {
 - **`match (mut x)`** lends the value for changing (like Rust's `match` on `&mut`): the names of data that is not copied (`List`, `String`, structs) are borrows for changing, so `A(items) => { items.push(1); }` changes the list inside `x`. Numbers, `bool` and other copy data are still copies (`match` does not lend them); to change one, put a new variant in its place after the `match`. `x` must allow changes (a `mut` variable, `mut this`, a `mut` parameter), and nothing else may use it while the names live. A method with `mut this` can return such a borrow: `mut Option<List<i32>> fn items(mut this) { match (mut this) { A(l) => { return Some(mut l); } _ => { return None; } } }`.
 - `match` on a `Result` stays as in section 11 (`Ok(v)` / `Err(e)`).
 
+**Several patterns, short arms.** Like in Rust, `|` puts more patterns into one arm, and an arm that does one thing needs no block:
+
+```
+match (day) {
+    Sat | Sun => println("free"),
+    Fri => { println("almost"); }
+    _ => println("work"),
+}
+```
+
+- Every pattern of an arm must give the same names with the same types, because the arm uses them for all of them: `Circle(r) | Ball(r) => ...`; `Ok(_) | Err(_)` and patterns without data go together freely.
+- Without a block an arm holds one expression (`println(...)`), a change (`Up => y -= 1`), `return x`, `break` or `continue`, and ends with `,` (not needed before `}`). After a block the `,` can be left out.
+
+**`match` with a value.** Where a value is needed, `match` gives the value of the arm that fits, like in Rust:
+
+```
+name := match (day) { Sat => "saturday", Sun => "sunday", _ => "work" };
+area := match (s) {
+    Circle(r) => 3.14 * r * r,
+    Rect { w, h } => w * h,
+    Empty => return 0.0,      // leaves the whole function
+};
+```
+
+- It can stand anywhere an expression can: `f(match (x) { ... })`, `return match (x) { ... };`, a field of a struct, another arm.
+- After `=>` stands either the value or a block `{ ... }` with statements. A block gives no value (unlike in Rust), so here it can only leave: `return` (it always ends the whole function), `break`, `continue`, `panic(...)`. When a value needs more steps, put them into a function or a closure and call it: `Group(n) => groupPrice(n)`.
+- Every arm must give the same type. A number without a type of its own, `None` and similar values take the type from the place (`u8 n = match ...`) or from the other arms. An arm that goes on without a value is an error, and so is a `match` whose arms all leave.
+- The values follow the rules of the place where the `match` stands, as if each was written there: `x := match (d) { Mon => a, _ => b };` borrows `a` or `b` (both, for the compiler); `Mon => own a` gives it away; a new value is marked `own` where that is needed elsewhere too (`x := match (d) { Mon => own make(), ... };`), and at `return` nothing is marked. One arm that borrows and another that makes a new value do not go together.
+- A value cannot borrow something that ends with its arm: in `match (make()) { A(p) => p, ... }` the new value belongs to the arm, write `own p`.
+- In the value of a `const` or a `static` every arm must be just a value. In conditions of contracts (`req` / `ens`) `match` cannot be used yet.
+
 **Copy or move.** An enum **without data** (only variants like `Red`) is copied like a number. An enum **with data** follows the struct rules (section 9.1): it is never copied implicitly – it is borrowed by default and moved with `own`; `copy enum Pos { At(i32, i32), Nowhere }` makes it a copy type, allowed only when all its data are copy types. `copy` on an enum without data is an error ("not needed").
 
 **Numbers.** Only enums without data have numbers. Without `= n` the variants are numbered like in C#: the first is 0, every next one is the previous + 1 (`enum Level { Low = 10, Mid, High }` gives 10, 11, 12). Two variants with the same number are an error. The type after `:` must be an integer type and every number must fit into it; without it the compiler picks `i32` (or `i64` / `u64` when the numbers need it).
@@ -1045,7 +1096,7 @@ Day::fromIndex(6)      // Day::Sun; an index outside 0 .. count - 1 stops the pr
 
 These enums have the built-in trait `Enum` (§16.7), so generic code can use them too: `E fn last<E>() where E : Enum { return E::fromIndex(E::count() - 1); }`. `Set<E>` (§17.6) is built on it.
 
-A recursive enum holds itself through `Box` (§17.7): `enum Tree { Leaf(i32), Node(Box<Tree>, Box<Tree>) }`. Not yet: several patterns in one arm, `match` as an expression.
+A recursive enum holds itself through `Box` (§17.7): `enum Tree { Leaf(i32), Node(Box<Tree>, Box<Tree>) }`.
 
 ### 9.5 Methods and traits on enums
 
@@ -1167,7 +1218,7 @@ There are three ways to handle a `Result`:
 - `Ok(...)` / `Err(...)` take their type from where they go: a return type, a typed variable (`Result<i32, string> r = own Ok(1);`), a parameter. `r := Ok(1);` is an error (the error type is unknown).
 - `Result<T, E>` is a copy type when `T` and `E` are; `Result<i32, string>` is a move type. A function returning it as a new value is therefore written `own Result<i32, string> fn ...`, and keeping a call's result in a variable is marked: `r := own i32::parse(s);`. Inside `match (...)`, `try`, `.or()`, `print` and operators no marker is needed.
 - `match`, `try`, `.or()`, `.unwrap()` and `.expect()` **use the `Result` up**: a variable that owns it cannot be used afterwards (`r` is given away, as with `own r`). A borrowed `Result` must be copied first (`own r.copy()`).
-- `match` counts like `if` for `return` (a function ends on every path when every arm returns) and for moves (a value given away in one arm may have been given away afterwards).
+- `match` counts like `if` for `return` (a function ends on every path when every arm returns) and for moves (a value given away in one arm may have been given away afterwards). It can also give a value: `n := match (r) { Ok(v) => v, Err(_) => 0 };` (§9.4).
 - A `Result` cannot be printed; its fields cannot be accessed.
 
 ### 11.1 Missing values: `Option`
@@ -1271,10 +1322,11 @@ println("{0,-8}|{1,7:N0}|{2,8:F2}", it.name, it.count, it.price);   // print, pa
 | `G` | numbers | the same text as `print` | |
 
 - Without a format, a value is shown exactly like `print` shows it: numbers, `bool`, text, enums, tuples, arrays, slices and `Printable` structs. Functions and `Result` cannot be formatted (compile error, as with `print`).
+- **`{0:?}`** writes the value for the programmer, as its trait **`Debug`** says (`std::fmt::Debug`, like Rust's `{:?}`): text in quotes with escapes (`"a\"b"`, `'\n'`), `2.0` for a float without a fraction, `Some("x")`, `Ok(())`, `[1, 2]`, `{"k": 1}`. A type gets it by `#[derive(Debug)]` (§16.10) or `impl Debug for T { void fn debug(this, mut Writer out) { ... } }`. The built-in types and the types of std have it. The width works too (`{0,10:?}`). `{0}` needs `Printable` and `{0:?}` needs `Debug`, checked for each value when compiling. A borrow has no `Debug` of its own (an `impl` for `&T` does not exist yet): write `*r`. `panic` does not know `{0:?}` (yet).
 - The fewest digits with an exponent, like Rust's `{:e}`: `x.toExpString()` (trait `ToExpString` of `std::heap` for `f32`/`f64`) gives `1.8446744073709552e19`, `1.5e-7`, `1e0`; plain Flint over `toString()`.
 - Rounding of `F`/`N`/`P` is half away from zero, like .NET (`{0:F2}` of 0.125 → `0.13`); the decimal point is always `.` and the separator `,` (culture-independent, like C#'s invariant culture). NaN and infinities give `NaN`, `Infinity`, `-Infinity`.
 - **The text must be known when compiling** (like Rust's `format!`): a literal, a `const` or a `const` parameter of the calling function (`void fn log(const string fmt, i32 x) { println(fmt, x); }`, checked for every call of `log`). A text in a variable is a compile error with a hint; to show it, write `println("{0}", text)`.
-- **Checked while compiling**: a broken placeholder (`{0`, lone `}`, `{x}`), an unknown format, a placeholder number without a value, and a value that no placeholder uses are compile errors at the call ("a check of `println` that runs when compiling fails: ..."). A format that does not fit the type of the value (`D`/`X` on a float, any format on a `string`/`bool`) is found **while running** (a panic), because the check of the text does not see the types of the values.
+- **Checked while compiling**: a broken placeholder (`{0`, lone `}`, `{x}`), an unknown format, a placeholder number without a value, and a value that no placeholder uses are compile errors at the call ("a check of `println` that runs when compiling fails: ..."). A format that does not fit the type of the value (`D`/`X` on a float, any format on a `string`/`bool`) is found **while running** (a panic), because the check asks only for the traits `Printable` and `Debug`.
 - The result is a new `String`, so it is kept with `own` (like `x.toString()`); the values are only read. `println(text, values...)`, `panic(text, values...)` and `out.format(text, values...)` (§16.7) format the same way without making a `String`, so they also work with `--no-heap`.
 - `panic(text, values...)` is still built into the compiler (a library `panic` needs a "never returns" result type, not in Flint yet).
 - **`#[trackCaller]`** before a function or method (Rust's `#[track_caller]`): when the program stops inside it (`panic`, a bad index, overflow...), the message shows the place that **called** it, not the line inside. Through more such functions it is the first caller without the attribute. On a method of a trait it holds for every `impl`. A function used as a value reports its own place, like in Rust.
@@ -1458,6 +1510,19 @@ match (r) {
     Err(e) => { println("failed: {0}", e.message()); }
 }
 ```
+
+- **`assert`, `assertEq`, `assertNe`** (Rust's `assert!`, `assert_eq!`, `assert_ne!`) panic when what they check does not hold, and show the place of the call. They are visible everywhere without `use`, also in a `#![noStd]` module:
+
+```
+assert(hp > 0);                          // panic: assertion failed
+assert(hp > 0, "hp is", hp);             // panic: hp is -5
+assertEq(damage(3), 12);                 // shows both values: left and right
+assertEq(damage(3), 12, "round", n);     // and a text with them
+assertNe(id, 0);
+```
+
+  The values after the condition are the message: they are written one after another with a space between them (no `{0}`; a difference from Rust, where `assert!` is a macro with a format text). They are ordinary variadic functions with `#[trackCaller]` in `std/core.fl`, so anyone can write one. The types compared need `Equatable` and `Debug` (`#[derive(Equatable, Debug)]` is enough, in Rust `PartialEq` and `Debug`) and are shown like `{0:?}`, so text is in quotes. A `Result` cannot be compared yet (use `match`); for a borrow `&T` write `*a`.
+- A value without a type of its own gets it in such a function from the bound `where T : Equatable<U>`: `assertEq(s.len(), 3)` takes `3` as a `usize`, `assertEq(o, None)` knows the type of `None`, `assertEq(list, [1, 2])` lends the array as a slice. This holds for every generic function with a trait that has a type parameter, not only for `assertEq`.
 
 ### 14.5 Bit operators
 
@@ -1996,7 +2061,7 @@ Known exceptions (to be revised): `Copy` and `Enum` are given by the compiler (`
 
 | Trait | Method | Gives | Built-in types that have it |
 |---|---|---|---|
-| `Comparable` | `i32 fn compare(this, Self other)` (negative / 0 / positive) | `<` `>` `<=` `>=` | numbers, `string` |
+| `Comparable` | `i32 fn compare(this, Self other)` (negative / 0 / positive) | `<` `>` `<=` `>=` | numbers, `char`, `string`; in std `bool`, `String`, `Box<T>`, `List<T>`, `Option<T>` (`None` first), arrays, slices and tuples (up to 8) of comparable values, element by element |
 | `Equatable<T = Self>` | `bool fn equals(this, T other)` | `==` `!=`; `T` is the type of the right side (`impl Equatable<i32> for P` gives `p == 5`; `5 == p` needs `impl Equatable<P> for i32`), an array is lent as a slice for it | numbers, `bool`, `string`, enums, pointers, tuples, arrays and slices of equatable values; in std `List<T>` with `T[]` and the other way round |
 | `Printable` | `void fn write(this, mut Writer out)` | `print`, `string::format`, `toString()` | numbers, `bool`, text, enums, tuples and arrays of printable values |
 | `Copy` | – | implicit copies | copy types (section 6.1); declared with `copy struct`, never with `impl` |
@@ -2007,7 +2072,7 @@ Known exceptions (to be revised): `Copy` and `Enum` are given by the compiler (`
 | `Extend<T>` | `void fn extend<I>(mut this, own I items) where I : IntoIterator<Item = T>` | nothing in the language: `list.extend(own other)`, `list.extend(0..<5)` | `List<T>`, `String` (`char`, `string`, `String`), `HashMap<K, V>` (pairs `(K, V)`), `HashSet<T>` |
 | `RangeBounds<T>` | `Bound<T> fn startBound(this)`, `endBound(this)` | nothing in the language: functions take any range (`list.drain(1..)`) | all ranges; `..` only for `usize` |
 | `AsRef<T>` | `T fn asRef(this)` (a cheap borrow as `T`) | nothing in the language: functions take `P path where P : AsRef<Path>` or `C data where C : AsRef<u8[]>` (like Rust) | `string` and `u8[]` as `u8[]`, every array `T[N]` as `T[]`, `string` as `string`; in std also `String`, `List<T>` (as `T[]`), `Path`, `PathBuf` |
-| `Default` | `own Self fn default()` | nothing in the language: generic code calls `T::default()`, `entry(k).orDefault()` | numbers (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), arrays `T[N]` of them; in std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (empty). Own types write it by hand (there is no `derive` of it yet). Differences from Rust: `Option` has none (it is built in and cannot get an `impl` yet), and `i32::default()` cannot be called directly on a built-in type yet (`T::default()` with `T = i32` works) |
+| `Default` | `own Self fn default()` | nothing in the language: generic code calls `T::default()`, `entry(k).orDefault()` | numbers (0), `bool` (`false`), `char` (`'\0'`), `string` (`""`), arrays `T[N]` of them; in std `String`, `List<T>`, `Box<T>`, `HashMap<K, V>`, `HashSet<T>` (empty), `Option<T>` (`None`), tuples (up to 8). Own types get it by `#[derive(Default)]` or by hand. Differences from Rust: `i32::default()` cannot be called directly on a built-in type yet (`T::default()` with `T = i32` works) |
 | `Enum` | `usize fn index(this)` (`E::count()` is `usize` too), and `E::count()`, `E::fromIndex(i)` | position of a variant (§9.4) | every enum without data; never with `impl`. Includes `Copy`, `Equatable`, `Printable` |
 | `Clone` | `own Self fn copy(this)` | `own x.copy()` | every type without `Drop` whose parts all have it (numbers, `bool`, pointers, tuples, arrays, enums, structs); in std also `Box`, `List`, `String`, `heapless::List` |
 | `Fn`, `FnMut`, `FnOnce` | written `bool Fn(i32)` in `where` | calling: `f(x)` with `where F : bool Fn(i32)` (§8.4) | functions and lambdas; never with `impl` |
@@ -2259,14 +2324,14 @@ log();                                // no values: the loop runs 0 times
 - **Ownership**: `Args... args` borrows each value for reading (numbers are copied); `mut Args... args` lends each for changing (call `f(mut a, mut b)`, `foreach (mut a in args) { a = ...; }`, pass on with `f(mut args...)`). `own` packs are not supported yet.
 - `break` leaves the whole loop, `continue` goes on with the next value.
 - Every list of types gets its own compiled copy (`log<string, i32>`), like other generic code. Explicit type arguments (`log<i32>(...)`) are not supported yet; one pack per function.
-- **Methods** can be variadic too, also in traits: `void fn format<Args...>(mut this, const string fmt, Args... args) where Args : Printable;` (called `out.format("{0}", x)`), and functions without `this` (`string::format("{0}", x)`). An `impl` of a trait gives its functions also to a built-in type, called with the type's name like Rust: `impl Format for string` → `string::format(...)`, `impl Default for i32` → `i32::default()`.
+- **Methods** can be variadic too, also in traits: `void fn format<Args...>(mut this, const string fmt, Args... args);` (called `out.format("{0}", x)`), and functions without `this` (`string::format("{0}", x)`). An `impl` of a trait gives its functions also to a built-in type, called with the type's name like Rust: `impl Format for string` → `string::format(...)`, `impl Default for i32` → `i32::default()`.
 - **Speed**: `print`/`println` write the line into a buffer of their thread, which is kept from line to line (memory is allocated only for the first and for longer lines), and give it to the standard output in one write; numbers are written as digits straight into the buffer.
 - This is a **deviation from Rust** (agreed): Rust has no variadic functions (`println!` is a macro there).
 - `print`, `println`, `out.format` and `string::format` are written this way in the standard library (`std/console.fl`, `std/fmt.fl`, `std/heap.fl`), with a `const string` format text checked by a `const { }` block (§5.2), so a program can write its own functions like them:
 
 ```
-pub void fn println<Args...>(const string fmt, Args... args) where Args : Printable {
-    const { checkFormat(fmt, args.len); }   // a wrong text is a compile error at the call
+pub void fn println<Args...>(const string fmt, Args... args) {
+    checkArgs(fmt, args...);   // a `const { }` block for the text and the types of the values: a wrong text is a compile error at the call
     unsafe {
         mut w := own writerNew();
         writeFormat(mut w, fmt, args...);
@@ -2274,6 +2339,37 @@ pub void fn println<Args...>(const string fmt, Args... args) where Args : Printa
     }
 }
 ```
+
+### 16.11 Asking about a type: `if const (T : Trait)`
+
+Generic code may ask whether a type parameter has a trait. The answer is known when compiling, and only the chosen block is compiled for each type:
+
+```
+void fn show<T>(T x) {
+    if const (T : Printable) { println("{0}", x); }         // here `T` has `Printable`
+    else if const (T : Debug) { println("{0:?}", x); }      // here `T` has `Debug`
+    else { println("(nothing to show)"); }
+}
+```
+
+- In the first block the type parameter has the asked traits (`if const (T : A, B)` asks for both) as if they were in the `where`; elsewhere it does not. All blocks are checked once, like other generic code, not again for each type.
+- It asks about a type parameter of the function or of its `impl`, also about that of a pack: in `foreach (a in args)` `if const (Args : Debug)` asks about the type of `a`.
+- **In a `const { }` block** (§5.2) it checks the types at the call. There `foreach (a in args)` goes through the types of the values; `a` itself cannot be used, the values are known only when the program runs:
+
+```
+void fn save<Args...>(Args... args) {
+    const {
+        foreach (a in args) {
+            if const (Args : Hash) { } else { panic("every value must have `Hash`"); }
+        }
+    }
+    ...
+}
+```
+
+- A failing check is an error at the value in the call, with the type and the trait it lacks. `println` tells this way that `{0}` needs `Printable` and `{0:?}` needs `Debug`.
+- The question must be for a trait that types get with `impl` and that has no type arguments and no associated types; `Copy`, `Clone`, `Enum`, `Send`, `Sync`, `Fn`... cannot be asked for (yet).
+- It is a **deviation from Rust** (agreed): stable Rust has no such question (only the unfinished `specialization`).
 
 ---
 
@@ -2330,7 +2426,18 @@ void fn main() { println("{0}", Point { x = 1, y = 2 }.describe()); }    // x y
 - `quote { ... }` is a `TokenStream` with the code in the braces. `#(value)` puts in a value: any type with the trait `ToTokens` (tokens, names, texts and numbers as literals, `Option`, `List`). `#` followed by a parenthesis is the only thing with a meaning of its own.
 - Names in the added code mean what they mean in the file with the `derive`. For everything else write the path from the start, `::describe::Describe`, `::std::heap::List`; such whole paths work in any code and need no `use`.
 - `compileError("text");` in the added code (what `Error.toCompileError()` makes) is an error with that text. Its place, and the place of every other error in the added code, is the place of the token it came from: a field whose type has not the trait is reported at the field.
-- There is no `derive` for the traits of `std::core` yet (`Default`, `Hash`, ...).
+- **Generators of std** (like Rust's; no `use` needed, a `#![noStd]` program and `--no-heap` have them too, the generators run only while compiling):
+
+| `#[derive(...)]` | Adds |
+|---|---|
+| `Equatable` | `==`: all fields are equal; enums: the same variant with equal data |
+| `Comparable` | `<`...: by the fields in their order, the first difference decides; enums by the order of the variants (one without data by its numbers, as in Rust), then by the data |
+| `Hash` | feeds the variant and all fields to the `Hasher`; goes with a derived `==` |
+| `Default` | every field gets its default; an enum needs `#[default]` before one variant without data (`} = Unknown;` of §9.4 is something else, it is for casts) |
+| `Clone` | a `copy()` of every field. Types without `Drop` have `Clone` by themselves; it is for those with `Drop` |
+| `Debug` | the text of `{0:?}`: `Person { id = 1, name = "Eva" }`, `Circle(2.0)`, `Rect { w = 1.0, h = 2.0 }` |
+
+  Every field must have the trait (an error at the field), and `where T : Trait` is added for every type parameter, as in Rust. For a field `&'a T` the value behind it counts. There is no derive for `Printable`: the text for users is written by hand, as `Display` in Rust. A field of a variant may not have the name of a function of the file (a limit of patterns). `Comparable` of two values with NaN gives 0 (`compare` has no "cannot be compared").
 
 ## 17. Modules and the standard library
 
@@ -2449,7 +2556,7 @@ All functions of `std::math` are `const fn`, so they can be used in `const` and 
 
 `std::term` and `std::time` are thin Flint functions over **runtime functions**: the standard library declares them as `extern "C" … fn flint_term_…;` and calls them in `unsafe`, so user code needs no `unsafe`. Native programs get them from the C runtime (`flint_rt.c`: termios on Linux/macOS, `_kbhit`/`_getch`/`Sleep` and VT mode on Windows), the interpreter has the same functions in Rust. Only C functions declared in `std` may take `string` (C gets `const char *p, int64_t n`).
 
-**Threads in the runtime** (the base of `std::thread`, §17.9): the C runtime has `u64 flint_thread_spawn(start, arg)` (starts an OS thread that calls `start(arg)`; 0 when it could not start), `flint_thread_join(handle)` (waits until the thread ends, then frees the handle), `flint_thread_detach(handle)` (the thread runs on by itself, frees the handle), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (whether the thread is cleaning up after a panic) and, for waiting, `flint_thread_wait(p, expected, ms)` (sleeps while the `u32` at `p` is `expected`, `ms < 0`: without a limit) and `flint_thread_wake(p, all)` (WaitOnAddress on Windows, futex on Linux, `__ulock` on macOS); pthreads on Linux/macOS (programs are linked with `-pthread`), `CreateThread` on Windows. Like every C function anyone can declare and call them, with an `extern "C"` start function (§18.2). The interpreter does not start threads yet.
+**Threads in the runtime** (the base of `std::thread`, §17.9): the C runtime has `u64 flint_thread_spawn(start, arg)` (starts an OS thread that calls `start(arg)`; 0 when it could not start), `flint_thread_join(handle)` (waits until the thread ends, then frees the handle), `flint_thread_detach(handle)` (the thread runs on by itself, frees the handle), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (whether the thread is cleaning up after a panic) and, for waiting, `flint_thread_wait(p, expected, ms)` (sleeps while the `u32` at `p` is `expected`, `ms < 0`: without a limit) and `flint_thread_wake(p, all)` (WaitOnAddress on Windows, futex on Linux, `__ulock` on macOS); pthreads on Linux/macOS (programs are linked with `-pthread`), `CreateThread` on Windows. Like every C function anyone can declare and call them, with an `extern "C"` start function (§18.2). The interpreter does not start threads yet. **Where the text of a thread goes:** `flint_capture_new()` makes a capture, `flint_capture_set(c)` sends what this thread prints (`print`, `eprint`, messages of panics) into it instead of the standard output and gives the capture set before (null: none; setting null ends it), threads started from then on write there too, `flint_capture_text(c, buf, cap)` copies the text and gives its length, `flint_capture_free(c)` frees it. `flint test` uses these functions, and any program may.
 
 ```
 extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
@@ -2917,7 +3024,7 @@ Arguments are written after `--`: `flint run main.fl -- --host 7777`. `main` sti
 
 Like Rust's `std::hash`: `trait Hash { void fn hash<H>(this, mut H state) where H : Hasher; }` – a type feeds its data to a `Hasher`; `trait Hasher` has `finish()` → `u64`, `write(u8[])` and default methods `writeU8` ... `writeU64`, `writeUsize`, `writeI8` ... `writeIsize`, `writeLengthPrefix(n)`, `writeStr(s)`. `DefaultHasher` is SipHash-1-3 like Rust's: `DefaultHasher::new()` (keys 0, 0) gives the same numbers as Rust's `DefaultHasher::new()`, `DefaultHasher::withKeys(k0, k1)`.
 
-`Hash` exists for all integers, `bool`, `char`, `string`, `String` (the same as its text), and fixed arrays of hashable values. A struct gets it by hand (there is no `derive` of it yet): feed every field that `==` compares.
+`Hash` exists for all integers, `bool`, `char`, `string`, `String` (the same as its text), and arrays, slices, tuples (up to 8), `Option`, `Box` and `List` of hashable values. An own type gets it by `#[derive(Hash)]` (together with a derived `==`) or by hand: feed every field that `==` compares.
 
 ```
 impl Hash for Point {
@@ -3055,7 +3162,7 @@ println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Fli
 
 - The compiler is written in Rust and uses the libraries `logos` (lexer), `chumsky` (parser), `ariadne` (error messages) and `clap` (command line).
 - Phases: lexer → module loader (reads the files named by `use`, gives names their module) → parser → checker (names, types, mutability, moves, borrows) → interpreter.
-- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), methods of the same name from several traits and `(x as Trait)` (`tests/same_names.rs`), `#[derive]` and generators (`tests/derive.rs`), `std::serde` and JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
+- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), `match` with a value and several patterns in one arm (`tests/match_expr.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), methods of the same name from several traits and `(x as Trait)` (`tests/same_names.rs`), `#[derive]` and generators (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` and JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
 - `flint run` compiles the program to a native executable (like `cargo run`, see 18.1) and runs it; `flint run --interp` runs it in the **tree-walking interpreter**. When clang or the linker is missing, the build fails, or the program uses something the native compiler cannot do yet, `flint run` prints a note on stderr and runs the program in the interpreter. The heap options `--heap-stats`/`--heap-limit` always use the interpreter.
 
 ```
@@ -3242,6 +3349,47 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 - **`#[panicHandler] void fn name(PanicInfo info) { ... }`** (Rust's `#[panic_handler]`; not `unsafe`): called on every panic (overflow, bad index, `panic(...)`, `unwrap` of nothing). It must never return (no `return`, end with a loop that never ends). Only in `#![noStd]` programs, exactly one. `PanicInfo` is a struct of `std::core` with `string message`, `string file`, `u32 line`, `u32 column`; **known exception**: the compiler fills in this library type (like Rust's lang item), listed for the revision of such exceptions.
 - **Example:** `examples/esp32_blink` blinks an LED on an ESP32 (Xtensa) or ESP32-C3 (RISC-V) without ESP-IDF. `hal.fl` has traits like Rust's `embedded-hal` and `embedded-io` (`OutputPin`, `InputPin`, `Read`, `ReadReady`, `Write`, `Clock`, `DelayNs`), `boards/esp32.fl` and `boards/esp32c3.fl` implement them with registers, and `flint.toml` picks the board (`[modules] board = ...`) and the target. ESP-IDF's bootloader (added by `espflash`) does not clear `.bss`, so the flags include `-fno-zero-initialized-in-bss` and the linker scripts refuse anything in `.bss`. `examples/esp32_reaction` is a reaction time game that uses the same board modules: a button (`InputPin`), text to the computer (`Write`) and time (`Clock`). `examples/esp32_guess` is a guess-the-number game played with the computer's keyboard: `b.serial.format(...)`, `b.serial.readReady()` (is there a byte?), `readLine(&mut buf)` (waits for Enter; a line that is too long or not UTF-8 is an error) and `readTyped(&mut buf)` (the same, but it also shows the typed characters and understands Backspace, because `espflash monitor` does neither). There are no interrupts: the ESP32 keeps 128 received bytes and when more come before the program reads them, they are lost.
 
+### 18.6 Tests: `#[test]` and `flint test`
+
+```
+i32 fn damage(i32 force) { return force * 4; }
+
+#[test]
+void fn damageGrows() {
+    assertEq(damage(3), 12);
+}
+
+#[test]
+#[shouldPanic(expected = "out of bounds")]
+void fn badIndex() { ... }
+
+#[test]
+#[ignore = "needs the network"]
+void fn download() { ... }
+
+#[test]
+Result<void, string> fn reads() { ... }      // Err = the test failed
+```
+
+- `#[test]` stands before an ordinary function without parameters that returns `void` or `Result<void, E>` (in general a type with `Termination`, like `main`). A test is in the same file as the code it tries, and sees its private functions too.
+- **Outside `flint test` a test is not in the program** (`flint run`, `flint build`), like in Rust. `flint check` and the editor do check tests. `cfg(test)` is `true` only in `flint test`.
+- **`flint test`** compiles the project and runs the tests of the main file and of the modules it uses; `main` is not called. Then every file of the folder `tests/` next to the main file, as a program of its own that uses the modules of the project with `use` and sees only what is `pub` in them (like `tests/` of Cargo). The exit code is 0 when all passed.
+
+```
+flint test                    all tests of the project (flint.toml)
+flint test physics.fl         the tests of one file and of the modules it uses
+flint test damage             only tests with "damage" in the name (with the module: physics::damageGrows)
+flint test --exact physics::damageGrows
+flint test --ignored          only tests with #[ignore]; --include-ignored: all
+flint test --list             only write the names
+flint test --no-capture       show what the tests print at once, also of passing tests
+flint test --test-threads 1   how many tests run at once
+flint test --interp           in the interpreter; also --release, --no-heap, -l, -L, --link, -I
+```
+
+- What a test prints (`print`, `eprint`, the message of a `panic`, also from threads it started) is shown only when it fails. As in Rust **all tests run in one program, several at once in threads**: a `panic` ends only its test, but the tests share the `static` variables, the environment variables and the current folder. A crash that is not a `panic` (e.g. a write to a wrong address in `unsafe`) ends the whole program; `flint test` then says which tests were running and how many did not start. The interpreter (`--interp`) has no threads, there the tests run one after another.
+- A test runs on this computer, also when the project is for a chip: a `#![noStd]` module can be tried this way without the chip (`flint test logic.fl`), as long as it does not touch its registers.
+
 ---
 
 ## 19. Open questions
@@ -3267,6 +3415,6 @@ extern "C" void fn app_main() { ... }  // the entry point the boot code calls
 - One type for any closure (Rust's `dyn Fn`), e.g. for a list of different closures
 - Generics: generic functions as values, number parameters of enums
 - Heap: `Rc` (shared ownership in one thread), a map and a set on the heap, `drop(x)` and plain blocks `{ }` to end a value earlier, calling `mut` methods on elements (`list[0].push(1)`)
-- Several patterns in one `match` arm, `match` as an expression; short forms for `Option` (`T?`, `?.`, `??`) are possible later
+- Short forms for `Option` (`T?`, `?.`, `??`) are possible later
 - Project file (name, version, dependencies); warnings for unused `use` and for private types in `pub` signatures
 - Scoped threads, `RwLock`, `Weak`; interrupt safety of `static mut` globals

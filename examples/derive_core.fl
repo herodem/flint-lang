@@ -1,0 +1,44 @@
+// #[derive(...)] for the traits of std, `{0:?}` and `if const (T : Trait)`.
+use std::heap::{List, String, HashMap};
+use std::fmt::Debug;
+
+#[derive(Debug, Equatable, Comparable, Hash, Default, Clone)]
+struct Player {
+    String name;
+    i32 score;
+    List<i32> rounds;
+}
+
+#[derive(Debug, Default)]
+enum Move {
+    #[default] Stay,
+    Go(i32, i32),
+    Say { String text },
+}
+
+/// Writes the value as well as its type can: a question about the type, answered when compiling.
+void fn show<T>(T x) {
+    if const (T : Printable) { println("{0}", x); }
+    else if const (T : Debug) { println("{0:?}", x); }
+    else { println("(nothing to show)"); }
+}
+
+struct Secret { i32 code; }
+
+void fn main() {
+    ann := own Player { name = own String::from("Ann"), score = 7, rounds = own List<i32>::of([3, 4]) };
+    bob := own Player { score = 7, name = own String::from("Bob"), rounds = own List<i32>::new() };
+    println("{0:?}", ann);
+    println("{0} {1}", ann == ann.copy(), ann < bob);
+    println("{0:?}", Player::default());
+
+    mut last := own HashMap<Player, Move>::new();
+    last.insert(own ann.copy(), own Move::Go(1, -2));
+    last.insert(own bob, own Move::Say { text = own String::from("hi \"all\"") });
+    println("{0:?}", last.get(ann).isSome());
+    println("{0:?}", Move::default());
+
+    show(ann);
+    show(2.5);
+    show(Secret { code = 1 });
+}

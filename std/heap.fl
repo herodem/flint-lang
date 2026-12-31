@@ -20,6 +20,7 @@
 use std::alloc;
 use std::mem;
 use std::ptr;
+use std::fmt::Debug;
 pub use std::core::Utf8Error;
 
 /// One value on the heap. Use it for recursive types:
@@ -127,6 +128,18 @@ impl<T> Equatable for Box<T> where T : Equatable {
     bool fn equals(this, Box<T> other) {
         return this.get() == other.get();
     }
+}
+
+impl<T> Comparable for Box<T> where T : Comparable {
+    i32 fn compare(this, Box<T> other) { return this.get().compare(other.get()); }
+}
+
+impl<T> Hash for Box<T> where T : Hash {
+    void fn hash<H>(this, mut H state) where H : Hasher { this.get().hash(mut state); }
+}
+
+impl<T> Debug for Box<T> where T : Debug {
+    void fn debug(this, mut Writer out) { this.get().debug(mut out); }
 }
 
 /// A list that grows on the heap (like Rust's `Vec`). Use it like an array:
@@ -529,6 +542,18 @@ impl<T> Equatable for List<T> where T : Equatable {
     bool fn equals(this, List<T> other) { return this.slice() == other.slice(); }
 }
 
+impl<T> Comparable for List<T> where T : Comparable {
+    i32 fn compare(this, List<T> other) { return this.slice().compare(other.slice()); }
+}
+
+impl<T> Hash for List<T> where T : Hash {
+    void fn hash<H>(this, mut H state) where H : Hasher { this.slice().hash(mut state); }
+}
+
+impl<T> Debug for List<T> where T : Debug {
+    void fn debug(this, mut Writer out) { this.slice().debug(mut out); }
+}
+
 /// `list == slice`, also `list == [1, 2]`: an array is lent as a slice.
 impl<T> Equatable<T[]> for List<T> where T : Equatable {
     bool fn equals(this, T[] other) { return this.slice() == other; }
@@ -845,6 +870,19 @@ impl Equatable for String {
     bool fn equals(this, String other) {
         return this.asStr() == other.asStr();
     }
+}
+
+/// `name == "text"`, also where a type must have it: `assertEq(name, "text")`.
+impl Equatable<string> for String {
+    bool fn equals(this, string other) { return this.asStr() == other; }
+}
+
+impl Comparable for String {
+    i32 fn compare(this, String other) { return this.asStr().compare(other.asStr()); }
+}
+
+impl Debug for String {
+    void fn debug(this, mut Writer out) { this.asStr().debug(mut out); }
 }
 
 // ----- HashMap and HashSet (like Rust's `std::collections`) -------------------
@@ -1359,6 +1397,21 @@ impl<K, V> Printable for HashMap<K, V> where K : Printable where V : Printable {
     }
 }
 
+impl<K, V> Debug for HashMap<K, V> where K : Debug where V : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("{");
+        mut first := true;
+        foreach (e in this.entries) {
+            if (!first) { out.write(", "); }
+            first = false;
+            e.k.debug(mut out);
+            out.write(": ");
+            e.value.debug(mut out);
+        }
+        out.write("}");
+    }
+}
+
 /// A set of values without repeats (like Rust's `HashSet`). The values need
 /// `Hash` and `Equatable`; equal values must give the same hash.
 ///
@@ -1486,6 +1539,19 @@ impl<T> Equatable for HashSet<T> where T : Hash, Equatable {
     }
 }
 
+impl<T> Debug for HashSet<T> where T : Debug {
+    void fn debug(this, mut Writer out) {
+        out.write("{");
+        mut first := true;
+        foreach (x in this.items) {
+            if (!first) { out.write(", "); }
+            first = false;
+            x.debug(mut out);
+        }
+        out.write("}");
+    }
+}
+
 impl<T> Printable for HashSet<T> where T : Printable {
     void fn write(this, mut Writer out) {
         out.write("{");
@@ -1543,17 +1609,17 @@ impl<T> Default for HashSet<T> where T : Hash, Equatable {
     own HashSet<T> fn default() { return HashSet<T>::new(); }
 }
 
-use std::fmt::{checkFormat, writeFormat, writerNew};
+use std::fmt::{checkArgs, writeFormat, writerNew};
 
 /// `string::format("{0} and {1}", a, b)`: the formatted text as a new `String`
 /// (like C#'s `string.Format` and Rust's `format!`; the text is checked when compiling).
 pub trait Format {
-    own String fn format<Args...>(const string fmt, Args... args) where Args : Printable;
+    own String fn format<Args...>(const string fmt, Args... args);
 }
 
 impl Format for string {
-    own String fn format<Args...>(const string fmt, Args... args) where Args : Printable {
-        const { checkFormat(fmt, args.len); }
+    own String fn format<Args...>(const string fmt, Args... args) {
+        checkArgs(fmt, args...);
         unsafe {
             mut w := own writerNew();
             writeFormat(mut w, fmt, args...);

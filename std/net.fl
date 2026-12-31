@@ -21,6 +21,7 @@
 // a `SocketAddr`, or a slice of them. Errors are `io::Error`. A socket closes
 // itself when its owner ends. Needs the heap and an operating system.
 
+use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::heap::{List, String};
 use std::io::{Error, ErrorKind, Read, Write};
@@ -1255,3 +1256,19 @@ impl UdpSocket {
     pub own Result<void, Error> fn setNonblocking(this, bool on) { return this.s.set(NONBLOCKING, (i64)on); }
     pub own Result<Option<Error>, Error> fn takeError(this) { return this.s.takeError(); }
 }
+
+impl Debug for Ipv4Addr { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for Ipv6Addr { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for IpAddr { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for SocketAddrV4 { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for SocketAddrV6 { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for SocketAddr { void fn debug(this, mut Writer out) { this.write(mut out); } }
+
+impl Debug for AddrParseError { void fn debug(this, mut Writer out) { out.format("AddrParseError({0:?})", this.what); } }
+
+impl Debug for Shutdown { void fn debug(this, mut Writer out) { out.write(match (this) { Read => "Read", Write => "Write", Both => "Both" }); } }
