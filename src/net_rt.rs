@@ -27,8 +27,8 @@ macro_rules! any {
 }
 
 thread_local! {
-    static SOCKETS: RefCell<HashMap<i64, Sock>> = RefCell::new(HashMap::new());
-    static FOUND: RefCell<HashMap<i64, std::vec::IntoIter<SocketAddr>>> = RefCell::new(HashMap::new());
+    static SOCKETS: RefCell<HashMap<i64, Sock>> = RefCell::new(HashMap::default());
+    static FOUND: RefCell<HashMap<i64, std::vec::IntoIter<SocketAddr>>> = RefCell::new(HashMap::default());
     static LOOKUP_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
     static NEXT: RefCell<i64> = const { RefCell::new(0) };
 }

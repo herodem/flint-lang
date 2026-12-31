@@ -71,7 +71,7 @@ pub(super) fn static_params(program: &Program) -> HashSet<(String, usize)> {
     let mut traits: HashSet<&str> = program.traits.iter().filter(|t| t.methods.iter().any(|m| m.receiver.is_none())).map(|t| t.name.0.as_str()).collect();
     // (`trait Shape : Default`)
     while program.traits.iter().any(|t| t.supers.iter().any(|s| traits.contains(s.0.as_str())) && traits.insert(&t.name.0)) {}
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for imp in program.impls.iter().filter(|i| i.methods.iter().any(|m| m.receiver.is_some())) {
         for (k, arg) in imp.target_args.iter().enumerate() {
             let TypeExpr::Named { name, .. } = &arg.0 else { continue };
@@ -268,7 +268,7 @@ impl Checker {
                 }
                 assoc.push(a.clone());
             }
-            self.traits.insert(name.clone(), TraitInfo { self_param, methods: Vec::new(), defaults: HashSet::new(), span: Some(span.clone()), params: tparams, default_args: Vec::new(), assoc, assoc_bounds: Vec::new(), supers: t.supers.iter().map(|s| s.0.clone()).collect(), method_generics: HashMap::new(), is_unsafe: t.is_unsafe });
+            self.traits.insert(name.clone(), TraitInfo { self_param, methods: Vec::new(), defaults: HashSet::default(), span: Some(span.clone()), params: tparams, default_args: Vec::new(), assoc, assoc_bounds: Vec::new(), supers: t.supers.iter().map(|s| s.0.clone()).collect(), method_generics: HashMap::default(), is_unsafe: t.is_unsafe });
         }
     }
 
@@ -317,7 +317,7 @@ impl Checker {
             if self.struct_ids.contains_key(&t.name.0) || self.enum_ids.contains_key(&t.name.0) {
                 self.err(&t.name.1, format!("`{}` is already the name of a type", t.name.0));
             }
-            let mut scope = HashMap::new();
+            let mut scope = HashMap::default();
             scope.insert("Self".to_string(), GScope::Type(Type::Param(self_param)));
             for (n, p) in &tparams {
                 scope.insert(n.clone(), GScope::Type(Type::Param(*p)));
@@ -333,8 +333,8 @@ impl Checker {
             }
             self.generic_scope.push(scope);
             let mut methods: Vec<(String, MethodSig)> = Vec::new();
-            let mut defaults = HashSet::new();
-            let mut method_generics = HashMap::new();
+            let mut defaults = HashSet::default();
+            let mut method_generics = HashMap::default();
             for m in &t.methods {
                 let (name, span) = &m.func.name;
                 // `void fn hash<H>(this, mut H state) where H : Hasher`: type parameters of the method (like Rust).
@@ -386,7 +386,7 @@ impl Checker {
 
     /// `Self`, the parameters and the associated types of a trait.
     fn trait_scope(&mut self, name: &str) -> HashMap<String, GScope> {
-        let mut scope = HashMap::new();
+        let mut scope = HashMap::default();
         let Some(info) = self.traits.get(name) else { return scope };
         let self_param = info.self_param;
         scope.insert("Self".to_string(), GScope::Type(Type::Param(self_param)));
@@ -555,7 +555,7 @@ impl Checker {
         what: &str,
     ) -> (Vec<(String, GP)>, HashMap<String, GScope>) {
         let mut params: Vec<(String, GP)> = Vec::new();
-        let mut scope = HashMap::new();
+        let mut scope = HashMap::default();
         for (i, g) in generics.iter().enumerate() {
             let (name, span) = &g.name;
             if params.iter().any(|(n, _)| n == name) {
@@ -1702,7 +1702,7 @@ impl Checker {
             return None;
         };
         let mut extra: Vec<(String, GP)> = Vec::new();
-        let mut extra_scope: HashMap<String, GScope> = HashMap::new();
+        let mut extra_scope: HashMap<String, GScope> = HashMap::default();
         let mut extra_outer: Vec<(usize, String, Vec<Type>)> = Vec::new();
         let (params, mut scope, self_ty) = match &generic {
             None if tuple.is_some() => {
@@ -2101,7 +2101,7 @@ impl Checker {
         }
         self.generic_scope.push(scope.clone());
         let self_ty = self.resolve_type(te, false, false).map(|t| t.base);
-        let mut extra = (Vec::new(), HashMap::new());
+        let mut extra = (Vec::new(), HashMap::default());
         let mut extra_outer = Vec::new();
         if !only_trait.is_empty() {
             self.outer_pending.clear();
@@ -3796,7 +3796,7 @@ impl Checker {
         what: &str,
         key: &str,
     ) -> Option<Env> {
-        let g = GenericFn { params: gparams.to_vec(), scope: HashMap::new(), sig: sig.to_vec(), ret: gret };
+        let g = GenericFn { params: gparams.to_vec(), scope: HashMap::default(), sig: sig.to_vec(), ret: gret };
         let what = what.to_string();
         let vars: Vec<GP> = g.params.iter().map(|p| p.1).collect();
         // The type parameters of the `impl` in a call of a method.

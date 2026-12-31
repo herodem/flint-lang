@@ -357,8 +357,8 @@ impl Checker {
         let root = expr_root(&e.0)?;
         self.lookup(root)?;
         let t = self.raw_place_type(e).base;
-        let any = OP_TRAITS.iter().any(|tr| has_impl(t, tr)) || BINARY_TRAITS.iter().any(|tr| has_impl(t, tr.0));
-        (matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) | Type::Result(_)) && any).then_some(t)
+        let any = || OP_TRAITS.iter().any(|tr| has_impl(t, tr)) || BINARY_TRAITS.iter().any(|tr| has_impl(t, tr.0));
+        (matches!(t, Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) | Type::Result(_)) && any()).then_some(t)
     }
 
     /// Checks the place itself (as the receiver of the method it becomes).
@@ -826,7 +826,7 @@ fn call(recv: Spanned<Expr>, method: &str, name_span: Span, args: Vec<Spanned<Ex
 
 /// Rewrites the recorded uses to the methods of the operator traits.
 pub fn lower(mut program: Program, ops: &HashMap<(usize, usize), OpUse>, coerce: &HashMap<(usize, usize), (usize, bool)>, kept: &KeptConsts) -> Program {
-    let mut l = Lower { ops, coerce, opened_iters: HashSet::new(), promoted: Vec::new(), kept, names: Vec::new() };
+    let mut l = Lower { ops, coerce, opened_iters: HashSet::default(), promoted: Vec::new(), kept, names: Vec::new() };
     for f in &mut program.funcs {
         l.block(&mut f.checks);
         l.block(&mut f.body);

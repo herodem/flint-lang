@@ -56,7 +56,7 @@ pub(super) fn check(program: &Program) -> Result<Checked, Vec<Diag>> {
     }
     match check_program(copy) {
         Ok((p, info)) if errors.is_empty() => {
-            let mut all = HashMap::new();
+            let mut all = HashMap::default();
             let methods = p.impls.into_iter().flat_map(|i| {
                 let owner = i.target.0;
                 i.methods.into_iter().map(move |m| (format!("{owner}::{}", m.func.name.0), m.func.body))
@@ -175,7 +175,7 @@ impl Checker {
             return;
         }
         self.live.clear();
-        live_block(&f.body, Live::new(), &mut self.live, None);
+        live_block(&f.body, Live::default(), &mut self.live, None);
         self.enter_globals();
         self.enter_captures();
         self.pack_vars.clear();
@@ -196,8 +196,8 @@ impl Checker {
             }
         }
         self.check_block(req);
-        self.scopes.push(HashMap::new());
-        let mut used = Live::new();
+        self.scopes.push(HashMap::default());
+        let mut used = Live::default();
         for (s, _) in ens {
             if let Stmt::If { cond, .. } = s {
                 expr_uses(&cond.0, &mut used);

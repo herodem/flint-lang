@@ -8,8 +8,8 @@ use super::*;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 thread_local! {
-    static FILES: RefCell<HashMap<i64, std::fs::File>> = RefCell::new(HashMap::new());
-    static DIRS: RefCell<HashMap<i64, std::fs::ReadDir>> = RefCell::new(HashMap::new());
+    static FILES: RefCell<HashMap<i64, std::fs::File>> = RefCell::new(HashMap::default());
+    static DIRS: RefCell<HashMap<i64, std::fs::ReadDir>> = RefCell::new(HashMap::default());
     static NEXT: RefCell<i64> = const { RefCell::new(3) };
 }
 

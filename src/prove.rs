@@ -13,7 +13,7 @@
 //! Numbers are whole numbers without a size here. `a + b` in code is known to fit
 //! into its type (else the program stopped); in a contract nothing is said about it.
 
-use std::collections::{HashMap, HashSet};
+use crate::tables::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::checker::{changes_through, is_generic, Conditions, ExprTypes, Info};
@@ -186,7 +186,7 @@ type Proven = (HashSet<(usize, usize)>, HashMap<(usize, usize), String>);
 
 impl<'p> Prover<'p> {
     fn new(program: &'p Program, info: &'p Info, conditions: &'p HashMap<String, Conditions>, contract_types: &'p ExprTypes) -> Self {
-        let mut fns = HashMap::new();
+        let mut fns = HashMap::default();
         for f in &program.funcs {
             fns.insert(f.name.0.clone(), Callee { func: f, receiver: None, has_body: !f.c_abi && !f.intrinsic });
         }
@@ -209,19 +209,19 @@ impl<'p> Prover<'p> {
             arm_values: Vec::new(),
             dollars: Vec::new(),
             name: String::new(),
-            entry: HashMap::new(),
+            entry: HashMap::default(),
             strict: false,
             in_lambda: false,
-            shared: HashSet::new(),
-            hidden: HashSet::new(),
-            changed: HashSet::new(),
+            shared: HashSet::default(),
+            hidden: HashSet::default(),
+            changed: HashSet::default(),
             in_cond: false,
             check_cond: false,
             trial: 0,
             queue: Vec::new(),
             errors: Vec::new(),
-            indexes: HashMap::new(),
-            calls: HashMap::new(),
+            indexes: HashMap::default(),
+            calls: HashMap::default(),
         }
     }
 
@@ -235,7 +235,7 @@ impl<'p> Prover<'p> {
             }
         }
         // Functions with a contract, and the functions of the program they call.
-        let mut done: HashSet<String> = HashSet::new();
+        let mut done: HashSet<String> = HashSet::default();
         let mut i = 0;
         while i < self.queue.len() {
             let (n, why) = self.queue[i].clone();
@@ -269,7 +269,7 @@ impl<'p> Prover<'p> {
             self.errors.insert(0, d);
         }
         if !self.errors.is_empty() {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             self.errors.retain(|d| seen.insert((key(&d.span), d.msg.clone())));
             self.errors.sort_by_key(|d| d.span.start);
             return Err(self.errors);
@@ -1514,7 +1514,7 @@ impl<'p> Prover<'p> {
             self.demand(n, &e.1);
         }
         let mut lent: Vec<Lent> = Vec::new();
-        let mut env: HashMap<String, Val> = HashMap::new();
+        let mut env: HashMap<String, Val> = HashMap::default();
         if let Some(r) = recv {
             let changes = match known {
                 Some((_, mode)) => mode == Some(Mode::Mut),
@@ -1648,7 +1648,7 @@ impl<'p> Prover<'p> {
 
     /// The term of a condition of a contract with these values of its names.
     fn condition(&mut self, x: &Spanned<Expr>, env: &HashMap<String, Val>, check: bool) -> String {
-        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        let scopes = std::mem::replace(&mut self.scopes, vec![HashMap::default()]);
         let dollars = std::mem::take(&mut self.dollars);
         let saved = (self.in_cond, self.check_cond);
         (self.in_cond, self.check_cond) = (true, check);
@@ -1676,7 +1676,7 @@ impl<'p> Prover<'p> {
         let loops = std::mem::take(&mut self.loops);
         let dollars = std::mem::take(&mut self.dollars);
         let outside = std::mem::replace(&mut self.in_lambda, true);
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for p in &f.params {
             let v = self.fresh(self.var_type(&p.name.1).unwrap_or(Type::Unknown));
             self.declare(&p.name.0, v);
@@ -1707,7 +1707,7 @@ impl<'p> Prover<'p> {
         self.name = name.to_string();
         self.strict = why.is_some();
         self.st = State { vars: Vec::new(), path: "true".into() };
-        self.scopes = vec![HashMap::new()];
+        self.scopes = vec![HashMap::default()];
         self.loops.clear();
         self.in_lambda = false;
         self.entry.clear();
@@ -1787,7 +1787,7 @@ impl<'p> Prover<'p> {
     // ----- statements -----------------------------------------------------
 
     fn block(&mut self, b: &[Spanned<Stmt>]) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for s in b {
             self.stmt(s);
         }
@@ -1859,7 +1859,7 @@ impl<'p> Prover<'p> {
             Stmt::While { cond, body } => self.run_loop(body, Some(cond), &[], true, &mut |_| {}, None),
             Stmt::DoWhile { body, cond } => self.run_loop(body, Some(cond), &[], false, &mut |_| {}, None),
             Stmt::For { init, cond, step, body } => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 for s in init {
                     self.stmt(s);
                 }
@@ -1903,7 +1903,7 @@ impl<'p> Prover<'p> {
             self.st = start.clone();
             let c = if arms.len() == 1 { "true".to_string() } else { self.fresh_bool() };
             self.st.path = self.path_and(&c);
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
             for b in a.names() {
                 let x = self.fresh(self.var_type(&b.1).unwrap_or(Type::Unknown));
                 self.declare(&b.0, x);
@@ -1979,7 +1979,7 @@ impl<'p> Prover<'p> {
             // (Nothing here is reached; `break` must still find its loop.)
             return;
         }
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         self.changes(body, &mut names);
         self.changes(step, &mut names);
         if let Some(c) = cond {
@@ -2037,7 +2037,7 @@ impl<'p> Prover<'p> {
         }
         let before = self.st.clone();
         self.solver.push();
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         bind(self);
         let declares = !self.scopes.pop().unwrap().is_empty();
         self.solver.pop();
@@ -2075,7 +2075,7 @@ impl<'p> Prover<'p> {
         if test_first {
             test(self, &mut ends);
         }
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         bind(self);
         self.block(body);
         self.scopes.pop();
@@ -2223,7 +2223,7 @@ impl<'p> Prover<'p> {
 
     fn guess_term(&mut self, g: &Guess<'p>) -> String {
         if let Guess::Cond(x, args) = g {
-            let mut env = HashMap::new();
+            let mut env = HashMap::default();
             for (n, a) in args {
                 let v = match a {
                     Some(a) => self.only_value(a),
@@ -2301,11 +2301,11 @@ impl<'p> Prover<'p> {
 
     /// Finds the variables that a kept borrow, a lambda or a pointer may change.
     fn look_through(&mut self, f: &Func) {
-        let mut changed = HashSet::new();
+        let mut changed = HashSet::default();
         self.changes(&f.body, &mut changed);
         self.changed = changed;
         // The types of variables by name.
-        let mut tys: HashMap<String, Vec<Ty>> = HashMap::new();
+        let mut tys: HashMap<String, Vec<Ty>> = HashMap::default();
         let mut note = |n: &Spanned<String>, info: &Info| {
             let t = info.types.vars.get(&key(&n.1)).copied().unwrap_or(Ty::unknown());
             tys.entry(n.0.clone()).or_default().push(t);
@@ -2322,7 +2322,7 @@ impl<'p> Prover<'p> {
             Stmt::Match { arms, .. } => arms.iter().flat_map(|a| a.names()).for_each(|n| note(n, info)),
             _ => {}
         });
-        let mut look = Look { p: self, tys, shared: HashSet::new(), hidden: HashSet::new() };
+        let mut look = Look { p: self, tys, shared: HashSet::default(), hidden: HashSet::default() };
         look.block(&f.body);
         let (shared, hidden) = (look.shared, look.hidden);
         self.shared = shared;
@@ -2378,7 +2378,7 @@ impl Look<'_, '_> {
             // The variable itself can change through it, also which array it lends.
             Expr::AddrOf { mutable, raw, inner } if (*mutable && !lent) || *raw => self.hidden.extend(root(inner).map(str::to_string)),
             Expr::Lambda(f) => {
-                let mut names = HashSet::new();
+                let mut names = HashSet::default();
                 self.p.changes(&f.body, &mut names);
                 self.hidden.extend(names);
                 return self.block(&f.body);

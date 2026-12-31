@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use crate::tables::{HashMap, HashSet};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -332,7 +332,7 @@ pub fn run(program: &Program, info: &Info, options: HeapOptions, report: &dyn Fn
         Value::Int(code, _) => code as i32,
         _ => 0,
     };
-    let mut kept = HashSet::new();
+    let mut kept = HashSet::default();
     for g in it.globals.values() {
         it.owned_blocks(&g.borrow(), &mut kept);
     }
@@ -414,12 +414,12 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         .iter()
         .map(|f| (f.name.0.clone(), f))
         .collect();
-    let mut receivers = HashMap::new();
-    let mut drop_types = HashSet::new();
+    let mut receivers = HashMap::default();
+    let mut drop_types = HashSet::default();
     let mut no_drop: HashSet<String> = program.structs.iter().filter(|s| s.union).map(|s| s.name.0.clone()).collect();
-    let mut clone_types = HashSet::new();
-    let mut own_receivers = HashSet::new();
-    let mut trait_params = HashMap::new();
+    let mut clone_types = HashSet::default();
+    let mut own_receivers = HashSet::default();
+    let mut trait_params = HashMap::default();
     for imp in &program.impls {
         let Some(t) = imp.trait_name.as_ref().and_then(|t| program.traits.iter().find(|x| x.name.0 == t.0)) else { continue };
         for m in imp.methods.iter().filter(|m| !m.func.generics.is_empty()) {
@@ -450,7 +450,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         }
     }
     // Default bodies of trait methods, used by the types whose `impl` leaves them out.
-    let mut trait_receivers = HashMap::new();
+    let mut trait_receivers = HashMap::default();
     for t in &program.traits {
         for m in t.methods.iter().filter(|m| m.has_body) {
             if matches!(m.receiver, Some((Mode::Own, _))) {
@@ -479,7 +479,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         })
         .collect();
 
-    let mut lambdas = HashMap::new();
+    let mut lambdas = HashMap::default();
     for f in funcs.values() {
         collect_lambdas_block(&f.checks, &mut lambdas);
         collect_lambdas_block(&f.body, &mut lambdas);
@@ -508,8 +508,8 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         panicking: false,
         report: None,
         dollars: Vec::new(),
-        globals: HashMap::new(),
-        genv: vec![HashMap::new()],
+        globals: HashMap::default(),
+        genv: vec![HashMap::default()],
         default_env: info
             .default_methods
             .iter()
@@ -693,13 +693,13 @@ pub fn const_checks(program: &Program, info: &Info) -> Vec<Diag> {
         }
         needs.extend(more);
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     // First those with `const` parameters and packs, for their calls that do not depend on
     // them (a mistake there is one of the function, not of who calls it).
     let mut keys: Vec<String> = needs.iter().cloned().collect();
     keys.sort_by_key(|k| (!takes_consts(it.funcs[k.as_str()]), k.clone()));
     for k in &keys {
-        it.visit_consts(k, Vec::new(), HashMap::new(), 0, None, &mut seen, &mut errs, 0);
+        it.visit_consts(k, Vec::new(), HashMap::default(), 0, None, &mut seen, &mut errs, 0);
     }
     errs
 }
@@ -747,8 +747,8 @@ pub fn compute_consts(program: &Program, info: &mut Info, uses: &[ConstUse]) -> 
         }
         errs.push(e);
     };
-    let mut none = HashMap::new();
-    let mut values = HashMap::new();
+    let mut none = HashMap::default();
+    let mut values = HashMap::default();
     {
         let Ok(mut it) = interpreter(program, info, HeapOptions::default(), true) else { return errs };
         for &i in &info.global_order {
@@ -876,7 +876,7 @@ impl Interpreter<'_> {
             self.scopes = vec![frame()];
             self.packs.push(pack.clone());
             self.pack_type.push(pack_type.clone());
-            self.genv.push(HashMap::new());
+            self.genv.push(HashMap::default());
             self.known.push(types.clone());
             self.lacks = None;
             let r = self.exec_block(b);
@@ -973,7 +973,7 @@ impl Interpreter<'_> {
                 }
                 None => KnownHere { name: k.name.clone(), traits: k.traits.clone(), param: k.param, at: at.cloned() },
             };
-            let mut given: Known = HashMap::new();
+            let mut given: Known = HashMap::default();
             for (name, k) in self.info.call_traits.get(&(c.span.start, c.span.end)).into_iter().flatten() {
                 given.insert(name.clone(), here(k, None));
             }
@@ -2558,7 +2558,7 @@ impl<'a> Interpreter<'a> {
             if known.is_some_and(|k| k != owner) || !has(owner) || found.iter().any(|(o, _): &(Rc<str>, _)| **o == **owner) {
                 continue;
             }
-            let mut env = HashMap::new();
+            let mut env = HashMap::default();
             if self.value_fits(v, shape, &mut env) {
                 found.push((Rc::from(owner.as_str()), env));
             }
@@ -2574,7 +2574,7 @@ impl<'a> Interpreter<'a> {
     /// and the values of its parameters.
     fn tuple_impl_of(&self, name: &str, has: impl Fn(&str) -> bool) -> Option<(Rc<str>, HashMap<String, i128>)> {
         self.info.tuple_owners.iter().filter(|(o, _)| has(o)).find_map(|(owner, shape)| {
-            let mut env = HashMap::new();
+            let mut env = HashMap::default();
             self.name_fits(name, shape, &mut env).then(|| (Rc::from(owner.as_str()), env))
         })
     }
@@ -3158,7 +3158,7 @@ impl<'a> Interpreter<'a> {
                         values
                     }
                     VariantArgs::Named(fields) => {
-                        let mut values: HashMap<&str, Value> = HashMap::new();
+                        let mut values: HashMap<&str, Value> = HashMap::default();
                         for (fname, v) in fields {
                             let x = self.eval(v)?;
                             // `Right { p = mut a }` with `&'a mut Player p`: the borrow itself.
@@ -3176,7 +3176,7 @@ impl<'a> Interpreter<'a> {
             }
 
             Expr::StructLit { name, fields, .. } => {
-                let mut values: HashMap<&str, Value> = HashMap::new();
+                let mut values: HashMap<&str, Value> = HashMap::default();
                 for (fname, v) in fields {
                     match self.eval(v) {
                         Ok(v) => values.insert(fname.0.as_str(), v),
@@ -3568,14 +3568,14 @@ impl<'a> Interpreter<'a> {
             FnRef::Named(n) => self.default_env.get(n),
             _ => None,
         } {
-            let known = env.get_or_insert_with(HashMap::new);
+            let known = env.get_or_insert_with(HashMap::default);
             for (n, t) in of {
                 known.entry(n.clone()).or_insert(self.rt_number(t));
             }
         }
         // (what `inner(args...)` gave on: the types of the values)
         if let Some(given) = self.next_env.take() {
-            env.get_or_insert_with(HashMap::new).extend(given);
+            env.get_or_insert_with(HashMap::default).extend(given);
         }
         self.next_env = env;
         self.call_func(f, this, values, span)
@@ -3787,7 +3787,7 @@ impl<'a> Interpreter<'a> {
                     (!n.is_empty() && m == method.0).then(|| (k.to_string(), p.to_string(), n.to_string()))
                 });
                 if let Some((key, p, n)) = found {
-                    let mut env = HashMap::new();
+                    let mut env = HashMap::default();
                     env.insert(n, len.parse::<i128>().unwrap_or(0));
                     env.insert(p, self.rt_number(elem));
                     self.next_env = Some(env);
@@ -3798,9 +3798,9 @@ impl<'a> Interpreter<'a> {
             // type arguments, which the call gets in its environment.
             let base = tname.split('<').next().unwrap_or(&tname).to_string();
             // (`Self` in the default body of the trait)
-            self.next_env = Some(HashMap::from([("Self".to_string(), id)]));
+            self.next_env = Some(HashMap::from_iter([("Self".to_string(), id)]));
             if let (Some(inner), Some(params)) = (tname.strip_suffix('>').and_then(|t| t.split_once('<')).map(|x| x.1), self.info.type_params.get(&base)) {
-                let mut env = HashMap::from([("Self".to_string(), id)]);
+                let mut env = HashMap::from_iter([("Self".to_string(), id)]);
                 for (p, a) in params.iter().zip(split_top(inner)) {
                     let v = match a.parse::<i128>() {
                         Ok(n) => n,
@@ -3814,12 +3814,12 @@ impl<'a> Interpreter<'a> {
             if !self.funcs.contains_key(name.as_str()) || self.plain_method(&method.0, span) == Some(false) {
                 // A function of a generic trait (`code[f64]`) or of a blanket impl (`T::code`).
                 if let Some((key, own)) = self.method_variant(&base, &method.0, span) {
-                    let env = self.next_env.get_or_insert_with(HashMap::new);
+                    let env = self.next_env.get_or_insert_with(HashMap::default);
                     if let Some((owner, _)) = crate::ast::split_method(&key).filter(|o| self.info.blanket_methods.get(o.1).is_some_and(|x| x == o.0)) {
                         env.insert(owner.to_string(), id);
                     }
                     let own: Vec<_> = own.into_iter().map(|(n, t)| { let v = t.parse().unwrap_or_else(|_| self.rt_number(&t)); (n, v) }).collect();
-                    self.next_env.get_or_insert_with(HashMap::new).extend(own);
+                    self.next_env.get_or_insert_with(HashMap::default).extend(own);
                     name = key;
                 }
             }
@@ -3997,22 +3997,22 @@ impl<'a> Interpreter<'a> {
             Err(e) => return Err(e),
         };
         if let Some(env) = self.env_of_this(&key, &this) {
-            self.next_env.get_or_insert_with(HashMap::new).extend(env);
+            self.next_env.get_or_insert_with(HashMap::default).extend(env);
         }
         if !own_args.is_empty() {
             let env: Vec<(String, i128)> = own_args.iter().map(|(n, t)| (n.clone(), t.parse().unwrap_or_else(|_| self.rt_number(t)))).collect();
-            self.next_env.get_or_insert_with(HashMap::new).extend(env);
+            self.next_env.get_or_insert_with(HashMap::default).extend(env);
         }
         if let Some(env) = self.default_env.get(&key) {
             let env: Vec<(String, i128)> = env.iter().map(|(n, t)| (n.clone(), self.rt_number(t))).collect();
-            self.next_env.get_or_insert_with(HashMap::new).extend(env);
+            self.next_env.get_or_insert_with(HashMap::default).extend(env);
         }
         if let Some((_, env)) = tuple {
             // The parameters of `impl<A, B> ... for (A, B)`, where the call does not know them.
             let known = self.info.generic_args.get(&(span.start, span.end)).cloned().unwrap_or_default();
             let has = |c: &Self, n: &str| known.iter().any(|(k, a)| k == n && c.knows_arg(a));
             let env: Vec<_> = env.into_iter().filter(|(n, _)| !has(self, n)).collect();
-            self.next_env.get_or_insert_with(HashMap::new).extend(env);
+            self.next_env.get_or_insert_with(HashMap::default).extend(env);
         }
         self.call_func(f, Some(this), values, span)
     }
@@ -4027,7 +4027,7 @@ impl<'a> Interpreter<'a> {
                     Value::Array(items) => items.len() as i128,
                     _ => 0,
                 };
-                return Some(HashMap::from([(len.to_string(), n)]));
+                return Some(HashMap::from_iter([(len.to_string(), n)]));
             }
         }
         let consts = self.info.method_consts.get(key)?;

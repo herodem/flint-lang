@@ -4,7 +4,7 @@
 //! Only a clear `unsat` counts as a proof; anything else (`unknown`, a time limit, an
 //! error, a crash) means "not proven".
 
-use std::collections::HashSet;
+use crate::tables::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -86,7 +86,7 @@ fn find() -> Option<(String, Kind)> {
 
 impl Solver {
     pub fn new() -> Solver {
-        Solver { program: None, process: None, waiting: String::new(), broken: None, missing: false, names: vec![HashSet::new()] }
+        Solver { program: None, process: None, waiting: String::new(), broken: None, missing: false, names: vec![HashSet::default()] }
     }
 
     fn start(&mut self) {
@@ -144,12 +144,12 @@ impl Solver {
     /// Forgets everything (before another function is proven).
     pub fn reset(&mut self) {
         self.waiting.clear();
-        self.names = vec![HashSet::new()];
+        self.names = vec![HashSet::default()];
         self.say(RESET);
     }
 
     pub fn push(&mut self) {
-        self.names.push(HashSet::new());
+        self.names.push(HashSet::default());
         self.say("(push)");
     }
 

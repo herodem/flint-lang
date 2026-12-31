@@ -10,7 +10,7 @@
 //! text (`fn name`, `struct Name`, ...).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::tables::HashMap;
 
 use crate::ast::*;
 use crate::modules::Project;
@@ -214,7 +214,7 @@ impl Walker<'_> {
     }
 
     fn generic_params(&mut self, g: &[GenericParam], wheres: &[WhereClause]) {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         for p in g {
             m.insert(p.name.0.clone(), p.name.1.clone());
             self.refs.push((p.name.1.clone(), p.name.1.clone()));
@@ -343,14 +343,14 @@ impl Walker<'_> {
         self.ty(&f.ret);
         let new_this = this.or(self.this.clone());
         let outer_this = std::mem::replace(&mut self.this, new_this);
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for p in &f.params {
             self.ty(&p.ty);
             self.decl(&p.name);
         }
         f.contracts.req.iter().for_each(|c| self.expr(c));
         // `result` leads to the type of the result.
-        self.scopes.push(HashMap::from([(RESULT.to_string(), f.ret.1.clone())]));
+        self.scopes.push(HashMap::from_iter([(RESULT.to_string(), f.ret.1.clone())]));
         f.contracts.ens.iter().for_each(|c| self.expr(c));
         self.scopes.pop();
         self.block(&f.body);
@@ -360,7 +360,7 @@ impl Walker<'_> {
     }
 
     fn block(&mut self, b: &Block) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for s in b {
             self.stmt(&s.0);
         }
@@ -394,7 +394,7 @@ impl Walker<'_> {
                     self.link(&p.name.1, v);
                 }
             }
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
             // (the first pattern last: the body uses its names)
             for p in arm.pats.iter().rev() {
                 for n in p.bindings.names() {
@@ -449,7 +449,7 @@ impl Walker<'_> {
                 self.block(body);
             }
             Stmt::For { init, cond, step, body } => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 init.iter().for_each(|s| self.stmt(&s.0));
                 if let Some(c) = cond {
                     self.expr(c);
@@ -466,7 +466,7 @@ impl Walker<'_> {
                         self.expr(hi);
                     }
                 }
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 self.decl(var);
                 self.block(body);
                 self.scopes.pop();

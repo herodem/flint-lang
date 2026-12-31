@@ -207,7 +207,7 @@ impl Checker {
     /// A borrow of the value of type `t` in the place `e` behind a borrow (`&mut (*r).x`,
     /// `f(mut *r)`, a method of `*r`). The place was checked before.
     pub(super) fn ref_borrow(&mut self, e: &Spanned<Expr>, t: Ty, mutable: bool, span: &Span) -> (Ty, Vec<Origin>) {
-        self.borrows.insert((e.1.start, e.1.end));
+        self.borrows.insert((e.1.start, e.1.end), ());
         let origins = match self.ref_root(&e.0) {
             Some(root) => {
                 let part = self.part_of(e);

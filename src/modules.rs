@@ -11,7 +11,8 @@
 //! files share one range of byte offsets (each file starts at its own `base`),
 //! so every span tells which file it belongs to.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use crate::tables::{HashMap, HashSet};
 use std::rc::Rc;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +65,7 @@ impl Project {
 
     /// Files reached from `file` through `use` (also `file` itself).
     pub fn reachable(&self, file: usize) -> HashSet<usize> {
-        let mut seen = HashSet::from([file]);
+        let mut seen = HashSet::from_iter([file]);
         let mut todo = vec![file];
         while let Some(f) = todo.pop() {
             for (from, _, to) in &self.links {
@@ -324,16 +325,16 @@ fn load_with(
         read,
         files: Vec::new(),
         mods: Vec::new(),
-        by_module: HashMap::new(),
+        by_module: HashMap::default(),
         links: Vec::new(),
         errors: Vec::new(),
         warnings: Vec::new(),
         asks_sizes: false,
         next_base: 0,
-        reexports: HashMap::new(),
-        glob_exports: HashMap::new(),
-        no_std_modules: HashSet::new(),
-        generator_reexports: HashMap::new(),
+        reexports: HashMap::default(),
+        glob_exports: HashMap::default(),
+        no_std_modules: HashSet::default(),
+        generator_reexports: HashMap::default(),
         clashes: Vec::new(),
         pub_clashes: Vec::new(),
         scanned: 0,
@@ -392,14 +393,14 @@ impl Loader<'_> {
             file: idx,
             tokens: Vec::new(),
             uses: Vec::new(),
-            aliases: HashMap::new(),
-            imports: HashMap::new(),
+            aliases: HashMap::default(),
+            imports: HashMap::default(),
             deps: Vec::new(),
             program: None,
             globs: Vec::new(),
             no_std: false,
             generators: Vec::new(),
-            generator_imports: HashMap::new(),
+            generator_imports: HashMap::default(),
         });
         idx
     }
@@ -1004,6 +1005,7 @@ impl Loader<'_> {
             }
             decl_names.push(x);
         }
+        let mut to_parse = Vec::new();
         for i in (0..self.mods.len()).filter(|i| live.contains(i)) {
             let mut extra = ExtraNames::default();
             extra.methods.extend(decl_names.iter().flat_map(|x| x.generics.iter().cloned()));
@@ -1033,7 +1035,7 @@ impl Loader<'_> {
                 }
             }
             // The names of `use ...::*` (and the prelude), for the parser.
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let mut globbed: Vec<(String, (String, Span))> = Vec::new();
             for g in self.mods[i].globs.clone() {
                 let by_module = &self.by_module;
@@ -1065,7 +1067,11 @@ impl Loader<'_> {
             let f = &self.files[self.mods[i].file];
             // (generated code comes after the end of the file)
             let end = tokens.last().map_or(0, |t| t.1.end).max(f.base + f.src.len());
-            match parser::parse_module(tokens, end, &extra) {
+            to_parse.push((i, tokens, end, extra));
+        }
+        for (i, parsed) in parse_all(to_parse) {
+            let f = &self.files[self.mods[i].file];
+            match parsed {
                 Ok(mut p) => {
                     // The tests of the program, not those of the standard library it uses
                     // (nor of a module that is loaded only to run its generators).
@@ -1087,7 +1093,7 @@ impl Loader<'_> {
         }
 
         // Every top-level item by its full name.
-        let mut table: HashMap<String, ItemInfo> = HashMap::new();
+        let mut table: HashMap<String, ItemInfo> = HashMap::default();
         for m in &self.mods {
             let module = self.files[m.file].module.clone();
             let Some(p) = &m.program else { continue };
@@ -1132,7 +1138,7 @@ impl Loader<'_> {
                     self.errors.push(d);
                 }
             }
-            let mut names: HashMap<String, String> = HashMap::new();
+            let mut names: HashMap<String, String> = HashMap::default();
             if !module.is_empty() {
                 for n in &own {
                     names.insert(n.clone(), qualify(&module, n));
@@ -1142,7 +1148,7 @@ impl Loader<'_> {
                 names.insert(local.clone(), full.clone());
             }
             // `use ...::*` and the prelude: only names not declared or imported here.
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for g in self.mods[i].globs.clone() {
                 let items = |m: &str| -> Vec<String> {
                     table.iter().filter(|(k, v)| v.is_pub && k.rsplit_once("::").is_some_and(|(km, _)| km == m)).map(|(k, _)| k.rsplit_once("::").unwrap().1.to_string()).collect()
@@ -1171,8 +1177,8 @@ impl Loader<'_> {
                 by_module: &self.by_module,
                 ret_mut: Vec::new(),
             this_amp: false,
-                lifetimes: HashMap::new(),
-                stand_ins: HashMap::new(),
+                lifetimes: HashMap::default(),
+                stand_ins: HashMap::default(),
                 inner_fns: BTreeMap::new(),
                 inner_consts: BTreeMap::new(),
                 const_uses: Vec::new(),
@@ -1191,7 +1197,7 @@ impl Loader<'_> {
 
         // The merged program: used modules first (so their globals are set first).
         let mut order = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         fn visit(i: usize, mods: &[Module], seen: &mut HashSet<usize>, order: &mut Vec<usize>) {
             if !seen.insert(i) {
                 return;
@@ -1218,7 +1224,7 @@ impl Loader<'_> {
             asks_sizes: self.asks_sizes,
             asks_traits: Default::default(),
             vis: Visibility::default(),
-            lifetimes: HashMap::new(),
+            lifetimes: HashMap::default(),
         };
         for f in &self.files {
             out.vis.files.push((f.base..f.base + f.src.len(), f.module.clone(), f.name.clone()));
@@ -1325,6 +1331,37 @@ impl Loader<'_> {
         }
     }
 }
+
+/// Parses the files (each with its number, tokens, end and known names), several at a time.
+/// The results are in the order of the files.
+fn parse_all(files: Vec<(usize, Vec<(Token, Span)>, usize, ExtraNames)>) -> Vec<(usize, Result<Program, Vec<Diag>>)> {
+    use std::sync::Mutex;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(files.len());
+    let mut order: Vec<usize> = files.iter().map(|f| f.0).collect();
+    order.sort();
+    // The largest files are taken first (from the end), so that no thread is left alone with one.
+    let mut files = files;
+    files.sort_by_key(|f| f.1.len());
+    let todo = Mutex::new(files);
+    let done = Mutex::new(HashMap::default());
+    let work = || loop {
+        let Some((i, tokens, end, extra)) = todo.lock().unwrap().pop() else { break };
+        let parsed = parser::parse_module(tokens, end, &extra);
+        done.lock().unwrap().insert(i, parsed);
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            // (Without the thread the others do its work.)
+            let _ = std::thread::Builder::new().stack_size(PARSER_STACK).spawn_scoped(s, work);
+        }
+        work();
+    });
+    let mut done = done.into_inner().unwrap();
+    order.into_iter().filter_map(|i| Some((i, done.remove(&i)?))).collect()
+}
+
+/// Like the main thread has; the parser takes more by itself when it needs it.
+const PARSER_STACK: usize = 8 << 20;
 
 fn file_name(files: &[SourceFile], by_module: &HashMap<String, usize>, module: &str) -> String {
     by_module
@@ -1779,7 +1816,7 @@ impl Renamer<'_> {
     /// functions and constants of the blocks around it, but no variables or type parameters.
     /// `depth`: how many of the scopes are around it.
     fn scope_inside(&mut self, depth: usize) -> HashMap<String, Local> {
-        let mut out: HashMap<String, Local> = HashMap::new();
+        let mut out: HashMap<String, Local> = HashMap::default();
         for (n, o) in [("this", Outside::This), ("Self", Outside::SelfType)] {
             out.insert(n.to_string(), Local { name: n.to_string(), what: What::Outside(o) });
         }
@@ -1862,7 +1899,7 @@ impl Renamer<'_> {
                 self.hide(&name.0, &name.0, What::Const(Rc::new((ty.clone(), name.clone(), value.clone())), false));
             }
         }
-        let mut first: HashMap<&str, &Span> = HashMap::new();
+        let mut first: HashMap<&str, &Span> = HashMap::default();
         for (s, _) in b {
             let Stmt::Func(f) = s else { continue };
             let (name, span) = &f.name;
@@ -1931,7 +1968,7 @@ impl Renamer<'_> {
     }
 
     fn push(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
     }
 
     fn pop(&mut self) {

@@ -2,7 +2,7 @@
 //! variables, how the lambda keeps them (borrowed for reading, borrowed for
 //! changing, or given away to it), and calls of values with `Fn`, `FnMut`, `FnOnce`.
 
-use std::collections::{HashMap, HashSet};
+use crate::tables::{HashMap, HashSet};
 
 use super::borrow_parts::place_root;
 use super::*;
@@ -114,7 +114,7 @@ impl FreeVars {
     }
 
     fn block(&mut self, b: &Block) {
-        self.scopes.push(HashSet::new());
+        self.scopes.push(HashSet::default());
         b.iter().for_each(|s| self.stmt(s));
         self.scopes.pop();
     }
@@ -173,7 +173,7 @@ impl FreeVars {
                 self.expr(cond);
             }
             Stmt::For { init, cond, step, body } => {
-                self.scopes.push(HashSet::new());
+                self.scopes.push(HashSet::default());
                 init.iter().for_each(|s| self.stmt(s));
                 if let Some(c) = cond {
                     self.expr(c);
@@ -190,7 +190,7 @@ impl FreeVars {
                         self.expr(hi);
                     }
                 }
-                self.scopes.push(HashSet::from([var.0.clone()]));
+                self.scopes.push(HashSet::from_iter([var.0.clone()]));
                 self.block(body);
                 self.scopes.pop();
             }
@@ -359,7 +359,7 @@ impl Checker {
         }
         if !self.captured.is_empty() {
             // Its own scope, so that the parameters follow after it.
-            self.scopes.push(HashMap::new());
+            self.scopes.push(HashMap::default());
         }
     }
 

@@ -4,7 +4,7 @@
 //! holds is marked with the lifetime it belongs to (`Lt`), so `p.first` borrows only what
 //! `'a` stands for. A type with one lifetime needs no marks: all it holds belongs to it.
 
-use std::collections::{HashMap, HashSet};
+use crate::tables::{HashMap, HashSet};
 
 use super::borrow_parts::place_root;
 use super::*;
@@ -269,7 +269,7 @@ impl Checker {
     pub(super) fn collect_lt_decls(&mut self, program: &Program) {
         let decls = decls(program);
         // How many lifetimes each type has. One that names none but borrows has one.
-        let mut count: HashMap<String, usize> = HashMap::new();
+        let mut count: HashMap<String, usize> = HashMap::default();
         for d in &decls {
             let mut names: Vec<String> = d.lts.iter().map(|n| n.0.clone()).collect();
             let used: Vec<Spanned<String>> = d.data.iter().flat_map(|(_, t)| self.lts_of(t)).filter(|n| n.0 != "static").collect();
@@ -389,7 +389,7 @@ impl Checker {
             self.lt_decls.traits.insert(t.name.0.clone(), t.lts.iter().map(|l| l.0.clone()).collect());
         }
         // Associated types that borrow nothing (`type Error : Error, 'static;`).
-        let mut plain: HashSet<(String, String)> = HashSet::new();
+        let mut plain: HashSet<(String, String)> = HashSet::default();
         for t in &program.traits {
             for b in t.assoc_bounds.iter().filter(|b| b.traits.iter().any(|x| x.0 == crate::types::STATIC)) {
                 plain.insert((t.name.0.clone(), b.param.0.clone()));
@@ -397,7 +397,7 @@ impl Checker {
         }
         let mut wheres: Vec<&WhereClause> = Vec::new();
         let mut errors = Vec::new();
-        let mut found = HashMap::new();
+        let mut found = HashMap::default();
         // What each name of a type means in a signature: its traits, and whether it is a
         // type parameter (not `Self` or a type of the trait).
         type Env = HashMap<String, Vec<TraitLts>>;
@@ -451,13 +451,13 @@ impl Checker {
         let names = |gs: &[GenericParam]| -> HashSet<String> { gs.iter().map(|g| g.name.0.clone()).collect() };
         for f in &program.funcs {
             wheres.extend(&f.wheres);
-            let mut env = Env::new();
+            let mut env = Env::default();
             add(&mut env, &f.generics.iter().collect::<Vec<_>>(), &f.wheres);
             visit(self, &env, &names(&f.generics), f);
         }
         for t in &program.traits {
             wheres.extend(&t.assoc_bounds);
-            let mut env = Env::new();
+            let mut env = Env::default();
             if !t.lts.is_empty() {
                 let own: Vec<TraitLts> = vec![(t.name.0.clone(), t.lts.iter().map(|l| l.0.clone()).collect())];
                 env.insert("Self".to_string(), own.clone());
@@ -474,7 +474,7 @@ impl Checker {
         }
         for imp in &program.impls {
             wheres.extend(&imp.wheres);
-            let mut env = Env::new();
+            let mut env = Env::default();
             add(&mut env, &imp.generics.iter().collect::<Vec<_>>(), &imp.wheres);
             let own = self.impl_lts(imp);
             if !own.is_empty() {

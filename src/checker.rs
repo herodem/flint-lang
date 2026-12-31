@@ -8,7 +8,7 @@
 //! `v := mut list` (mutable borrow). Inside the checker a borrow is a [`Ty`]
 //! whose `reference` is `Shared` or `Mut`.
 
-use std::collections::{HashMap, HashSet};
+use crate::tables::{HashMap, HashSet, Mark, Noted};
 
 use crate::ast::*;
 use crate::error::Diag;
@@ -941,8 +941,8 @@ struct Checker {
     /// The receiver of the method call being checked, when the method borrows `this`.
     call_recv: HashMap<(usize, usize), (Spanned<Expr>, Type, Span, bool)>,
     errors: Vec<Diag>,
-    lit_types: LitTypes,
-    borrows: HashSet<(usize, usize)>,
+    lit_types: Noted<Type>,
+    borrows: Noted<()>,
     slice_refs: HashSet<(usize, usize)>,
     const_copies: HashSet<(usize, usize)>,
     warnings: Vec<Diag>,
@@ -1182,7 +1182,7 @@ struct Checker {
     static_params: HashSet<(String, usize)>,
     /// The trait of each impl of the program.
     impl_traits: Vec<Option<String>>,
-    op_uses: HashMap<(usize, usize), OpUse>,
+    op_uses: Noted<OpUse>,
     kept_consts: op_traits::KeptConsts,
     /// `const`s declared inside functions whose value may be stored in a hidden
     /// global: by variable id, the span of the name, the type and the other such
@@ -1333,7 +1333,7 @@ fn check_program(program: Program) -> Result<(Program, Info), Vec<Diag>> {
         if info.coercions.is_empty() {
             break;
         }
-        lowered = op_traits::lower(lowered, &HashMap::new(), &info.coercions, &Default::default());
+        lowered = op_traits::lower(lowered, &HashMap::default(), &info.coercions, &Default::default());
         info = check_hinted(&lowered, false)?;
     }
     // As the program was written, not as it was lowered.
@@ -1414,7 +1414,7 @@ type LitHints = HashMap<(usize, usize), Type>;
 /// `usize`). A use that needs another integer type is noted, and the program
 /// is checked again with that type for the variable.
 fn check_hinted(program: &Program, sugar: bool) -> Result<Info, Vec<Diag>> {
-    let mut hints = LitHints::new();
+    let mut hints = LitHints::default();
     for _ in 0..16 {
         let mut found = Vec::new();
         let r = check_with(program, sugar, &hints, &mut found);
@@ -1437,48 +1437,48 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         lit_hints: hints.clone(),
         lit_found: Vec::new(),
         lit_target: None,
-        aliases: HashMap::new(),
-        alias_decls: HashMap::new(),
+        aliases: HashMap::default(),
+        alias_decls: HashMap::default(),
         resolving: Vec::new(),
-        struct_ids: HashMap::new(),
-        structs: HashMap::new(),
-        enum_ids: HashMap::new(),
-        enums: HashMap::new(),
-        methods: HashMap::new(),
-        sigs: HashMap::new(),
+        struct_ids: HashMap::default(),
+        structs: HashMap::default(),
+        enum_ids: HashMap::default(),
+        enums: HashMap::default(),
+        methods: HashMap::default(),
+        sigs: HashMap::default(),
         c_fns: program_c_fns(program),
         unsafe_fns: program_unsafe_fns(program),
         in_callee: false,
         c_variadic: program.funcs.iter().filter(|f| f.c_abi && f.variadic).map(|f| f.name.0.clone()).collect(),
         variadic_call: false,
-        free_args: HashMap::new(),
-        unheld_args: HashMap::new(),
+        free_args: HashMap::default(),
+        unheld_args: HashMap::default(),
         c_structs: program.structs.iter().filter(|s| s.c_layout).map(|s| s.name.0.clone()).collect(),
         raw_place: false,
         raw_deref: None,
-        fn_types: HashMap::new(),
+        fn_types: HashMap::default(),
         outer_captures: Vec::new(),
-        captured: HashMap::new(),
+        captured: HashMap::default(),
         closure_lends: None,
         callee_carried: None,
-        closures: HashMap::new(),
-        capture_from: HashMap::new(),
-        capture_uses: HashMap::new(),
-        field_calls: HashSet::new(),
+        closures: HashMap::default(),
+        capture_from: HashMap::default(),
+        capture_uses: HashMap::default(),
+        field_calls: HashSet::default(),
         outer_env: None,
         given_env: None,
-        targs_used: HashSet::new(),
+        targs_used: HashSet::default(),
         scopes: Vec::new(),
         vars: Vec::new(),
         states: Vec::new(),
         loans: Vec::new(),
         next_loan: 0,
-        live: HashMap::new(),
+        live: HashMap::default(),
         ret_ty: Ty::value(Type::Void),
         ret_source: 0,
         ret_named: None,
         ret_trait: None,
-        trait_rets: HashMap::new(),
+        trait_rets: HashMap::default(),
         this_names: Vec::new(),
         lifetimes: program.lifetimes.clone(),
         lt_decls: Default::default(),
@@ -1487,34 +1487,34 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         ret_use: None,
         self_lts: Vec::new(),
         scope_lts: Vec::new(),
-        ties: HashMap::new(),
+        ties: HashMap::default(),
         call_key: None,
-        field_contents: HashSet::new(),
-        lt_reported: HashSet::new(),
+        field_contents: HashSet::default(),
+        lt_reported: HashSet::default(),
         two_phase: false,
         lenders: Vec::new(),
-        call_carried: HashMap::new(),
-        lent_carried: HashMap::new(),
-        deref_recv: HashSet::new(),
-        call_recv: HashMap::new(),
+        call_carried: HashMap::default(),
+        lent_carried: HashMap::default(),
+        deref_recv: HashSet::default(),
+        call_recv: HashMap::default(),
         errors: Vec::new(),
-        lit_types: HashMap::new(),
-        borrows: HashSet::new(),
-        slice_refs: HashSet::new(),
-        const_copies: HashSet::new(),
+        lit_types: Default::default(),
+        borrows: Default::default(),
+        slice_refs: HashSet::default(),
+        const_copies: HashSet::default(),
         warnings: Vec::new(),
         temp_slice: None,
         this_amp: false,
-        kept_borrows: HashSet::new(),
-        borrow_fields: HashSet::new(),
-        borrow_types: HashSet::new(),
-        own_recv_kept: HashMap::new(),
-        own_recv_alone: HashSet::new(),
-        write_through: HashSet::new(),
+        kept_borrows: HashSet::default(),
+        borrow_fields: HashSet::default(),
+        borrow_types: HashSet::default(),
+        own_recv_kept: HashMap::default(),
+        own_recv_alone: HashSet::default(),
+        write_through: HashSet::default(),
         mut_arg: false,
         marker_optional: None,
-        lent_matches: HashSet::new(),
-        match_types: HashMap::new(),
+        lent_matches: HashSet::default(),
+        match_types: HashMap::default(),
         yields: Vec::new(),
         match_strict: None,
         match_ret: None,
@@ -1523,144 +1523,144 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
         chain_recv: false,
         own_lit_site: None,
         own_lit_ty: None,
-        part_hint: HashMap::new(),
+        part_hint: HashMap::default(),
         used_part: None,
         assign_target: false,
         union_quiet: false,
         origins: Vec::new(),
-        builtins: HashSet::new(),
+        builtins: HashSet::default(),
         loops: Vec::new(),
         dollar: 0,
         borrow_copy_at: None,
         global_decls: program.globals.iter().map(|g| (g.name.0.clone(), g.clone())).collect(),
         globals: Vec::new(),
-        global_ids: HashMap::new(),
-        const_ints: HashMap::new(),
+        global_ids: HashMap::default(),
+        const_ints: HashMap::default(),
         const_stack: Vec::new(),
-        effects: HashMap::new(),
+        effects: HashMap::default(),
         expr_types: ExprTypes::default(),
-        method_keys: HashMap::new(),
-        mut_methods: HashSet::new(),
+        method_keys: HashMap::default(),
+        mut_methods: HashSet::default(),
         call_effects: None,
         const_ctx: None,
         global_value: false,
-        const_fns: HashSet::new(),
-        local_const_ints: HashMap::new(),
-        counts: HashMap::new(),
+        const_fns: HashSet::default(),
+        local_const_ints: HashMap::default(),
+        counts: HashMap::default(),
         unsafe_depth: 0,
         asks_sizes: program.asks_sizes,
         asks_traits: program.asks_traits.clone(),
-        arg_traits: HashMap::new(),
-        call_traits: HashMap::new(),
+        arg_traits: HashMap::default(),
+        call_traits: HashMap::default(),
         asm_out: false,
         asm_out_ty: None,
-        ptr_slices: HashSet::new(),
-        ptr_sizes: HashMap::new(),
-        ptr_retypes: HashMap::new(),
-        ptr_elems: HashMap::new(),
-        type_names: HashMap::new(),
+        ptr_slices: HashSet::default(),
+        ptr_sizes: HashMap::default(),
+        ptr_retypes: HashMap::default(),
+        ptr_elems: HashMap::default(),
+        type_names: HashMap::default(),
         generic_scope: Vec::new(),
-        method_generics: HashMap::new(),
-        method_outer: HashMap::new(),
+        method_generics: HashMap::default(),
+        method_outer: HashMap::default(),
         outer_pending: Vec::new(),
-        hint_params: HashSet::new(),
-        generic_fns: HashMap::new(),
-        fn_packs: HashMap::new(),
-        pack_vars: HashSet::new(),
-        const_param_vars: HashSet::new(),
-        const_pack_items: HashSet::new(),
+        hint_params: HashSet::default(),
+        generic_fns: HashMap::default(),
+        fn_packs: HashMap::default(),
+        pack_vars: HashSet::default(),
+        const_param_vars: HashSet::default(),
+        const_pack_items: HashSet::default(),
         cur_fn: String::new(),
         const_calls: Vec::new(),
-        const_params: HashMap::new(),
-        format_fns: HashMap::new(),
+        const_params: HashMap::default(),
+        format_fns: HashMap::default(),
         const_block_vars: None,
-        generic_structs: HashMap::new(),
-        struct_names: HashMap::new(),
-        instances: HashMap::new(),
+        generic_structs: HashMap::default(),
+        struct_names: HashMap::default(),
+        instances: HashMap::default(),
         pending_instances: Vec::new(),
         fields_ready: false,
         too_deep: false,
-        traits: HashMap::new(),
-        trait_impls: HashMap::new(),
+        traits: HashMap::default(),
+        trait_impls: HashMap::default(),
         impl_infos: Vec::new(),
-        bound_args: HashMap::new(),
-        projections: HashMap::new(),
-        proj_ids: HashMap::new(),
-        bound_assoc: HashMap::new(),
+        bound_args: HashMap::default(),
+        projections: HashMap::default(),
+        proj_ids: HashMap::default(),
+        bound_assoc: HashMap::default(),
         impl_assoc: Vec::new(),
         impl_trait_args: Vec::new(),
-        impl_args_at: HashMap::new(),
+        impl_args_at: HashMap::default(),
         chosen_trait: program.consts.chosen.clone(),
             impl_extras: Vec::new(),
-        method_impl: HashMap::new(),
+        method_impl: HashMap::default(),
         tuple_impls: Vec::new(),
         tuple_owners: Vec::new(),
-        blanket_methods: HashMap::new(),
-        generic_args: HashMap::new(),
-        global_args: HashMap::new(),
-        pack_types: HashMap::new(),
-            call_types: HashMap::new(),
-            bound_types: HashSet::new(),
-            variant_types: HashMap::new(),
-        const_uses: HashMap::new(),
-        param_counts: HashMap::new(),
-        method_consts: HashMap::new(),
-        value_results: HashSet::new(),
-        ref_rets: HashSet::new(),
-        static_args: HashMap::new(),
-        amp_uses: HashSet::new(),
-        content_results: HashSet::new(),
-        view_cache: HashMap::new(),
-        deref_cache: HashMap::new(),
+        blanket_methods: HashMap::default(),
+        generic_args: HashMap::default(),
+        global_args: HashMap::default(),
+        pack_types: HashMap::default(),
+            call_types: HashMap::default(),
+            bound_types: HashSet::default(),
+            variant_types: HashMap::default(),
+        const_uses: HashMap::default(),
+        param_counts: HashMap::default(),
+        method_consts: HashMap::default(),
+        value_results: HashSet::default(),
+        ref_rets: HashSet::default(),
+        static_args: HashMap::default(),
+        amp_uses: HashSet::default(),
+        content_results: HashSet::default(),
+        view_cache: HashMap::default(),
+        deref_cache: HashMap::default(),
         deref_peeked: None,
         ref_want: None,
         want_ptr: false,
         ret_mut: false,
         mut_wants_ref: false,
-        deref_views: HashSet::new(),
-        derefs: HashMap::new(),
-        op_uses: HashMap::new(),
+        deref_views: HashSet::default(),
+        derefs: HashMap::default(),
+        op_uses: Default::default(),
         same_names: program.same_names.clone(),
         const_rets: program.consts.rets.clone(),
         static_params: generics::static_params(program),
         impl_traits: program.impls.iter().map(|i| i.trait_name.as_ref().map(|t| t.0.clone())).collect(),
         kept_consts: Default::default(),
-        local_consts: HashMap::new(),
-        lasting_consts: HashSet::new(),
-        coercions: HashMap::new(),
+        local_consts: HashMap::default(),
+        lasting_consts: HashSet::default(),
+        coercions: HashMap::default(),
         op_sugar: sugar,
         one_access: Vec::new(),
-        op_recvs: HashSet::new(),
+        op_recvs: HashSet::default(),
         peek_quiet: false,
         incdec_stmt: None,
-        index_calls: HashMap::new(),
-        index_keys: HashMap::new(),
-        match_reads: HashSet::new(),
-        match_copies: HashSet::new(),
-        index_derefs: HashMap::new(),
-        index_out: HashMap::new(),
+        index_calls: HashMap::default(),
+        index_keys: HashMap::default(),
+        match_reads: HashSet::default(),
+        match_copies: HashSet::default(),
+        index_derefs: HashMap::default(),
+        index_out: HashMap::default(),
         deref_write: false,
-        iter_calls: HashSet::new(),
-        slice_methods: HashMap::new(),
-        slice_owners: HashSet::new(),
-        recv_params: HashMap::new(),
+        iter_calls: HashSet::default(),
+        slice_methods: HashMap::default(),
+        slice_owners: HashSet::default(),
+        recv_params: HashMap::default(),
         rt_enums: Vec::new(),
-        rt_sizes: HashMap::new(),
-        enum_statics: HashMap::new(),
-        trait_calls: HashSet::new(),
-        trait_statics: HashMap::new(),
-        builtin_statics: HashMap::new(),
-        variant_hints: HashMap::new(),
-        variant_defaults: HashMap::new(),
+        rt_sizes: HashMap::default(),
+        enum_statics: HashMap::default(),
+        trait_calls: HashSet::default(),
+        trait_statics: HashMap::default(),
+        builtin_statics: HashMap::default(),
+        variant_hints: HashMap::default(),
+        variant_defaults: HashMap::default(),
         bound_choice: None,
-        struct_targs: HashMap::new(),
-        moves: HashSet::new(),
+        struct_targs: HashMap::default(),
+        moves: HashSet::default(),
         str_arg: false,
         lambda_depth: 0,
         in_contract: false,
         call_expected: None,
-        generic_enums: HashMap::new(),
-        enum_instances: HashMap::new(),
+        generic_enums: HashMap::default(),
+        enum_instances: HashMap::default(),
         pending_enum_instances: Vec::new(),
         variants_ready: false,
         default_methods: Vec::new(),
@@ -1746,8 +1746,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             .collect();
         return Ok(Info {
             const_calls: c.const_calls,
-            no_values: HashMap::new(),
-            values: HashMap::new(),
+            no_values: HashMap::default(),
+            values: HashMap::default(),
             generic_args: c.generic_args,
             global_args: c.global_args,
             pack_types: c.pack_types,
@@ -1792,8 +1792,8 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             moves: c.moves,
             types: c.expr_types,
             contracts: None,
-            proven_calls: HashMap::new(),
-            proven_indexes: HashSet::new(),
+            proven_calls: HashMap::default(),
+            proven_indexes: HashSet::default(),
             closures: c.closures.into_iter().map(|(k, t)| (k, ClosureInfo::new(t, k, &c.capture_from))).collect(),
             capture_uses: c.capture_uses,
             field_calls: c.field_calls,
@@ -1806,14 +1806,14 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
             type_names: c.type_names,
             unions,
             enums,
-            lits: c.lit_types,
+            lits: c.lit_types.into_map(),
             derefs: c.derefs,
-            op_uses: c.op_uses,
+            op_uses: c.op_uses.into_map(),
             kept_consts: c.kept_consts,
             coercions: c.coercions,
             index_calls: c.index_calls,
             index_derefs: c.index_derefs,
-            borrows: c.borrows,
+            borrows: c.borrows.into_map().into_keys().collect(),
             slice_refs: c.slice_refs,
             const_copies: c.const_copies,
             warnings: c.warnings,
@@ -1828,7 +1828,7 @@ fn check_with(program: &Program, sugar: bool, hints: &LitHints, found: &mut Vec<
     }
     found.append(&mut c.lit_found);
     // Loops are checked twice, which can produce the same error twice.
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut errors: Vec<Diag> = c
         .errors
         .into_iter()
@@ -1888,7 +1888,7 @@ fn expr_uses(e: &Expr, live: &mut Live) {
             expr_uses(&a.0, live);
             expr_uses(&b.0, live);
         }
-        Expr::Match { .. } => live_expr(e, live, &mut LiveMap::new(), None),
+        Expr::Match { .. } => live_expr(e, live, &mut LiveMap::default(), None),
         Expr::Call(callee, args) => {
             expr_uses(&callee.0, live);
             for a in args {
@@ -1963,7 +1963,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
             live
         }
         Stmt::Match { value, arms } => {
-            let mut live = Live::new();
+            let mut live = Live::default();
             for arm in arms {
                 let mut l = live_block(&arm.body, out.clone(), map, jumps);
                 for n in arm.pats.iter().flat_map(|p| p.bindings.names()) {
@@ -2062,7 +2062,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
             }
         }
         Stmt::DoWhile { body, cond } => {
-            let mut body_in = Live::new();
+            let mut body_in = Live::default();
             loop {
                 let mut at_cond = out.clone();
                 at_cond.extend(body_in.clone());
@@ -2111,7 +2111,7 @@ fn live_stmt(stmt: &Stmt, out: Live, map: &mut LiveMap, jumps: Option<&Jumps>) -
         Stmt::Break => jumps.map(|j| j.brk.clone()).unwrap_or_default(),
         Stmt::Continue => jumps.map(|j| j.cont.clone()).unwrap_or_default(),
         Stmt::Return(value) => {
-            let mut live = Live::new();
+            let mut live = Live::default();
             if let Some(v) = value {
                 live_expr(&v.0, &mut live, map, jumps);
             }
@@ -2155,7 +2155,7 @@ fn live_expr(e: &Expr, live: &mut Live, map: &mut LiveMap, jumps: Option<&Jumps>
         return expr_uses(e, live);
     }
     if let Expr::Match { value, arms } = e {
-        let mut before = Live::new();
+        let mut before = Live::default();
         for arm in arms {
             let mut l = live_block(&arm.body, live.clone(), map, jumps);
             for n in arm.pats.iter().flat_map(|p| p.bindings.names()) {
@@ -2342,7 +2342,7 @@ fn is_simple(t: Ty) -> bool {
 /// must still be alive (like a Rust type with a lifetime).
 /// See `ProgramInfo::variant_params`.
 fn variant_params(program: &Program) -> HashMap<String, Vec<String>> {
-    let mut all: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all: HashMap<String, Vec<String>> = HashMap::default();
     for imp in program.impls.iter().filter(|i| !i.generics.is_empty() && !i.trait_args.is_empty()) {
         let names = all.entry(crate::ast::variant_name("", &imp.trait_args)).or_default();
         for g in &imp.generics {
@@ -2741,7 +2741,7 @@ impl Checker {
                 }
             }
 
-            let mut seen: HashMap<String, Span> = HashMap::new();
+            let mut seen: HashMap<String, Span> = HashMap::default();
             let mut values: Vec<(i128, String)> = Vec::new();
             let mut variants = Vec::new();
             let mut next: i128 = 0;
@@ -2953,7 +2953,7 @@ impl Checker {
                 self.generic_scope.push(scope.clone());
             }
             let mut fields = Vec::new();
-            let mut names = HashSet::new();
+            let mut names = HashSet::default();
             for f in &s.fields {
                 if !names.insert(f.name.0.clone()) {
                     self.err(&f.name.1, format!("field `{}` is declared twice", f.name.0));
@@ -3119,7 +3119,7 @@ impl Checker {
         }
         for (t, span, word) in named {
             let mut path = Vec::new();
-            if self.contains_type(t, t, &mut path, &mut HashSet::new()) {
+            if self.contains_type(t, t, &mut path, &mut HashSet::default()) {
                 let name = self.type_name(t);
                 let names: Vec<String> = path.iter().map(|i| self.type_name(*i)).collect();
                 let help = if word == "enum" {
@@ -3562,7 +3562,7 @@ impl Checker {
         }
         let ret = self.borrowing_option(ret);
         let mut params = Vec::new();
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for p in &f.params {
             if !names.insert(p.name.0.clone()) {
                 self.err(&p.name.1, format!("parameter `{}` is declared twice", p.name.0));
@@ -4113,7 +4113,7 @@ impl Checker {
     /// `#[unsafe(export)]` functions and statics: C sees `name`, so it must be unique
     /// in the whole program (two modules exporting `init` would clash in the linker).
     fn check_exports(&mut self, program: &Program) {
-        let mut seen: HashMap<String, String> = HashMap::new();
+        let mut seen: HashMap<String, String> = HashMap::default();
         let names = program.funcs.iter().filter(|f| f.export).map(|f| &f.name).chain(program.globals.iter().filter(|g| g.export).map(|g| &g.name));
         for name in names {
             let c = crate::same_names::short(&name.0);
@@ -4253,7 +4253,7 @@ impl Checker {
             return self.run_contracts(f, this, params, ret);
         }
         self.live.clear();
-        let live = live_block(&f.body, Live::new(), &mut self.live, None);
+        let live = live_block(&f.body, Live::default(), &mut self.live, None);
         live_block(&f.checks, live, &mut self.live, None);
         self.enter_globals();
         self.enter_captures();
@@ -5674,7 +5674,7 @@ impl Checker {
             return plain(base);
         }
         self.unaligned(info.packed, base, span, "borrow this value");
-        self.borrows.insert((span.start, span.end));
+        self.borrows.insert((span.start, span.end), ());
         let root_ty = self.vars[info.root].ty;
         let origins = if info.via_borrow && !root_ty.is_ref() {
             self.access_part(info.root, &info.part, Access::Read, span);
@@ -5857,7 +5857,7 @@ impl Checker {
 
     /// Returns `true` when the block always ends with `return`.
     fn check_block(&mut self, block: &Block) -> bool {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         let mut returns = false;
         for (stmt, span) in block {
             self.expire_loans(span);
@@ -6034,7 +6034,7 @@ impl Checker {
                 body,
             } => {
                 // Variables of the header are visible only in the loop.
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 for (s, sp) in init {
                     self.expire_loans(sp);
                     if let Stmt::Let { .. } = s {
@@ -6554,7 +6554,7 @@ impl Checker {
         }
         let packed = self.packed_expr(e);
         self.unaligned(packed, t.base, span, "borrow this value");
-        self.borrows.insert((span.start, span.end));
+        self.borrows.insert((span.start, span.end), ());
         let p = deref_root(e).cloned()?;
         let origins = self.ptr_origins(&p.0, mutable, span);
         let reference = if mutable { RefKind::Mut } else { RefKind::Shared };
@@ -6883,7 +6883,7 @@ impl Checker {
                 body_vars: self.vars.len(),
             });
             if let Some(each) = each {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 self.in_loop_head(|k| k.declare_each(each));
             }
             let ends = self.check_block(body);
@@ -7080,7 +7080,7 @@ impl Checker {
             self.vars[id].param = Some(Mode::Mut);
         }
         if through {
-            self.borrows.insert((var.1.start, var.1.end));
+            self.borrows.insert((var.1.start, var.1.end), ());
         }
         self.hold(id, origins);
     }
@@ -7222,7 +7222,7 @@ impl Checker {
                 (Ty::unknown(), Ty::unknown())
             }
         };
-        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut seen: HashMap<String, Span> = HashMap::default();
         for pat in arms.iter().flat_map(|a| &a.pats) {
             let p = &pat.name;
             if let Some(en) = &pat.enum_name {
@@ -7281,7 +7281,7 @@ impl Checker {
             for way in arm.ways() {
                 let pat = way[0];
                 self.restore(&before);
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 bind(self, pat);
                 let mut names: Vec<(String, Ty)> = self.scopes.last().unwrap().iter().map(|(n, &id)| (n.clone(), self.vars[id].ty)).collect();
                 names.sort_by(|a, b| a.0.cmp(&b.0));
@@ -7366,10 +7366,10 @@ impl Checker {
         let variants = self.enums[&eid].variants.clone();
         let list = |vs: &[VariantInfo]| vs.iter().map(|v| format!("`{}`", v.name)).collect::<Vec<_>>().join(", ");
 
-        let mut seen: HashMap<usize, Span> = HashMap::new();
+        let mut seen: HashMap<usize, Span> = HashMap::default();
         let mut wildcard: Option<Span> = None;
         // The names declared by every pattern (by its place), with their types.
-        let mut pat_binds: HashMap<(usize, usize), Vec<(Spanned<String>, Ty, String)>> = HashMap::new();
+        let mut pat_binds: HashMap<(usize, usize), Vec<(Spanned<String>, Ty, String)>> = HashMap::default();
         for pat in arms.iter().flat_map(|a| &a.pats) {
             let p = &pat.name;
             let mut binds = Vec::new();
@@ -7427,7 +7427,7 @@ impl Checker {
                     }
                 }
                 (VKind::Named(fs), PatBinds::Named(names)) => {
-                    let mut used = HashSet::new();
+                    let mut used = HashSet::default();
                     for n in names {
                         if n.0 == "_" {
                             continue;
@@ -7513,7 +7513,7 @@ impl Checker {
                     if !mut_match {
                         c.match_reads.insert(id);
                     }
-                    c.borrows.insert((name.1.start, name.1.end));
+                    c.borrows.insert((name.1.start, name.1.end), ());
                     let mut kept = origins.clone();
                     if carries_borrow(ty.base) {
                         kept.extend(c.out_of_field(&ename, &field, c.carried(value)));
@@ -7654,7 +7654,7 @@ impl Checker {
                 }
             }
             (VKind::Named(fs), VariantArgs::Named(given)) => {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 for (fname, value) in given {
                     if !seen.insert(fname.0.clone()) {
                         self.err(&fname.1, format!("field `{}` is set twice", fname.0));
@@ -10570,7 +10570,7 @@ impl Checker {
                     .help(format!("create it with a `pub` function of `{short}` in `{file}`, or mark the fields `pub` there"));
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut kept = Vec::new();
         for (fname, value) in fields {
             if !seen.insert(fname.0.clone()) {
@@ -10700,20 +10700,24 @@ impl Checker {
         };
 
         let before = self.snapshot();
-        let (errors, loops, lits, borrows) = (self.errors.len(), self.loops.clone(), self.lit_types.clone(), self.borrows.clone());
-        let (ops, uses) = (self.op_uses.clone(), self.one_access.clone());
+        let (errors, loops, uses) = (self.errors.len(), self.loops.clone(), self.one_access.clone());
+        let noted = self.mark_notes();
         self.yields.push(start.clone());
         let mut left = self.match_stmt(value, arms, span);
         let mut y = self.yields.pop().unwrap();
+        let mut again = None;
         if expected.is_none_or(|t| t.is_unknown()) {
             // `A => 1, B => n`, `A => None, B => Some(n)`: such a value takes its type
             // from the arm that knows it.
             let known = y.got.iter().find(|(t, _, lit)| !lit && !t.is_unknown()).map(|g| g.0);
-            if let Some(t) = known.filter(|k| y.got.iter().any(|(t, _, lit)| t.is_unknown() || *lit && t.base != k.base)) {
+            again = known.filter(|k| y.got.iter().any(|(t, _, lit)| t.is_unknown() || *lit && t.base != k.base));
+        }
+        match again {
+            Some(t) => {
                 self.restore(&before);
                 self.errors.truncate(errors);
-                (self.loops, self.lit_types, self.borrows) = (loops, lits, borrows);
-                (self.op_uses, self.one_access) = (ops, uses);
+                (self.loops, self.one_access) = (loops, uses);
+                self.undo_notes(noted);
                 self.vars[holder].from_param = false;
                 self.vars[holder].param_bits = 0;
                 self.vars[holder].param_marks.clear();
@@ -10721,6 +10725,7 @@ impl Checker {
                 left = self.match_stmt(value, arms, span);
                 y = self.yields.pop().unwrap();
             }
+            None => self.keep_notes(noted),
         }
         self.mut_arg = mut_arg;
 
@@ -11274,7 +11279,9 @@ impl Checker {
         let result = self.method_call(recv, &(chosen.clone(), method.1.clone()), targs, args, false, span, expected);
         // (the call may have chosen one impl of a generic trait itself: `convert[f64]`)
         if self.op_sugar && chosen != method.0 {
-            self.op_uses.entry(at).or_insert(OpUse::Rename(chosen));
+            if !self.op_uses.contains_key(&at) {
+                self.op_uses.insert(at, OpUse::Rename(chosen));
+            }
         }
         result
     }
@@ -12605,7 +12612,7 @@ impl Checker {
             let self_param = info.self_param;
             let sigs = info.methods.clone();
             let own = info.method_generics.clone();
-            let mut scope = HashMap::new();
+            let mut scope = HashMap::default();
             scope.insert("Self".to_string(), GScope::Type(Type::Param(self_param)));
             // `Error::custom("...")` with `type Error : Error;`
             for tr in self.with_supers(&t.name.0).into_iter().rev() {
@@ -12688,6 +12695,23 @@ impl Checker {
         }
     }
 
+    /// From here on, what is noted about places can be taken back (see `Noted`).
+    fn mark_notes(&mut self) -> [Mark; 3] {
+        [self.lit_types.mark(), self.borrows.mark(), self.op_uses.mark()]
+    }
+
+    fn undo_notes(&mut self, [lits, borrows, ops]: [Mark; 3]) {
+        self.lit_types.undo(lits);
+        self.borrows.undo(borrows);
+        self.op_uses.undo(ops);
+    }
+
+    fn keep_notes(&mut self, [lits, borrows, ops]: [Mark; 3]) {
+        self.lit_types.keep(lits);
+        self.borrows.keep(borrows);
+        self.op_uses.keep(ops);
+    }
+
     /// Type of an expression without reporting anything or changing state.
     fn peek_type(&mut self, e: &Spanned<Expr>) -> Ty {
         self.peek_type_in(e, Ctx::Read)
@@ -12703,25 +12727,22 @@ impl Checker {
         let errors = self.errors.len();
         let snap = self.snapshot();
         let next_loan = self.next_loan;
-        let borrows = self.borrows.clone();
-        let lits = self.lit_types.clone();
+        let noted = self.mark_notes();
         let optional = self.marker_optional;
         // (an arm of a `match` may leave a loop)
         let loops = self.loops.clone();
-        let (ops, uses) = (self.op_uses.clone(), self.one_access.clone());
+        let uses = self.one_access.clone();
         let t = match want {
             Some(w) => self.check_expr_expect(e, w, ctx),
             None => self.check_expr(e, None, ctx),
         };
         self.take_origins();
-        self.op_uses = ops;
         self.one_access = uses;
         self.marker_optional = optional;
         self.loops = loops;
-        self.lit_types = lits;
+        self.undo_notes(noted);
         self.restore(&snap);
         self.next_loan = next_loan;
-        self.borrows = borrows;
         let failed = self.errors.len() > errors;
         self.errors.truncate(errors);
         if failed && self.peek_quiet {
@@ -13174,7 +13195,7 @@ impl Checker {
         // the type, the variables they are in, the index of the argument.
         // Behind a borrow (`f(mut *r)`) the variable itself is not known.
         let mut changed: Vec<(Type, Vec<usize>, Option<usize>)> = Vec::new();
-        let mut behind: HashSet<Option<usize>> = HashSet::new();
+        let mut behind: HashSet<Option<usize>> = HashSet::default();
         if let Some((r, t, _, true)) = &call_recv {
             if carries_borrow(*t) {
                 changed.push((*t, self.changed_roots(r, &recv_origins), None));
@@ -13660,7 +13681,7 @@ impl Checker {
     /// Starts a fresh scope that holds only the global variables (and a new
     /// scope for the function's own variables on top of it).
     fn enter_globals(&mut self) {
-        self.scopes = vec![HashMap::new()];
+        self.scopes = vec![HashMap::default()];
         self.vars.clear();
         self.lasting_consts.clear();
         self.states.clear();
@@ -13685,7 +13706,7 @@ impl Checker {
             self.states.push(VarState::Ok);
             self.scopes[0].insert(g.name.clone(), id);
         }
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
     }
 
     /// Checks the names and types of all globals.
@@ -13800,7 +13821,7 @@ impl Checker {
                 self.const_fns.insert(format!("{}::{}", imp.target.0, m.func.name.0));
             }
         }
-        let mut direct: HashMap<String, Effects> = HashMap::new();
+        let mut direct: HashMap<String, Effects> = HashMap::default();
         for f in &program.funcs {
             let mut eff = Effects::default();
             names.block(&f.checks, &mut eff);
@@ -13829,7 +13850,7 @@ impl Checker {
         }
         // Pass the effects of each function to those that call it, until nothing changes.
         let mut total = direct;
-        let mut callers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut callers: HashMap<String, Vec<String>> = HashMap::default();
         for (k, eff) in &total {
             for c in eff.calls.iter().filter(|c| total.contains_key(*c)) {
                 callers.entry(c.clone()).or_default().push(k.clone());
@@ -13995,7 +14016,7 @@ impl Checker {
                 // The value of a constant of a type may stand in several globals
                 // (`Square::BYTES`, `Circle::BYTES`): each has its own type arguments.
                 let made = program.consts.made.contains(&g.name.0);
-                let outer = if made { std::mem::take(&mut self.generic_args) } else { HashMap::new() };
+                let outer = if made { std::mem::take(&mut self.generic_args) } else { HashMap::default() };
                 self.check_const_expr(value, ty.base);
                 if made {
                     let own = std::mem::replace(&mut self.generic_args, outer);
@@ -14431,7 +14452,7 @@ impl Checker {
 
     /// A call must not change (or, for `mut` borrows, read) a `mut` global that is borrowed now.
     fn check_global_loans(&mut self, eff: &Effects, span: &Span, what: &str) {
-        let mut reported = HashSet::new();
+        let mut reported = HashSet::default();
         for loan in self.loans.clone() {
             if self.vars[loan.target].global != Some(GlobalKind::Mut) {
                 continue;

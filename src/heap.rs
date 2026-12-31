@@ -38,7 +38,7 @@ pub(super) struct Heap {
 
 impl Heap {
     pub fn new(options: HeapOptions) -> Heap {
-        Heap { raw: HashMap::new(), allocs: 0, frees: 0, grows: 0, bytes: 0, peak: 0, options }
+        Heap { raw: HashMap::default(), allocs: 0, frees: 0, grows: 0, bytes: 0, peak: 0, options }
     }
 
     /// Takes `n` more bytes; `false` when the heap limit would be exceeded.

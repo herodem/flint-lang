@@ -19,7 +19,8 @@
 //! No program can write the names made here, and messages show them as written
 //! (`same_names::plain`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use crate::tables::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
@@ -552,7 +553,7 @@ impl Resolve<'_> {
             let mut fill = Fill { with: &with, enums: &self.t.enums };
             made.value.iter_mut().for_each(|v| walk_expr(&mut fill, v));
             let place = Where { imp: Some((of.to_string(), args.to_vec(), false)), tr: None, of: f.tr.clone(), params: Vec::new(), bounds: Vec::new() };
-            self.more.push((made, place, HashMap::from([("Self".to_string(), this.0)])));
+            self.more.push((made, place, HashMap::from_iter([("Self".to_string(), this.0)])));
         }
         Some(g)
     }
@@ -563,7 +564,7 @@ impl Resolve<'_> {
         let tr = f.tr.clone()?;
         let name = format!("{}::{}_of", plain_trait(&tr), fn_name(&f.c.name.0));
         self.helpers.entry(name.clone()).or_insert((tr, f.c.name.0.clone()));
-        let with = HashMap::from([(f.target.clone(), this.0.clone())]);
+        let with = HashMap::from_iter([(f.target.clone(), this.0.clone())]);
         let mut args = f.trait_args.clone();
         let mut fill = Fill { with: &with, enums: &self.t.enums };
         args.iter_mut().for_each(|a| walk_ty(&mut fill, a));
@@ -1023,13 +1024,13 @@ pub fn apply(p: &mut Program) -> Vec<Diag> {
     let enums: HashSet<String> = p.enums.iter().map(|e| e.name.0.clone()).collect();
     let aliases: HashMap<String, TypeExpr> = p.aliases.iter().map(|a| (a.name.0.clone(), a.target.0.clone())).collect();
     let mut t = Tables {
-        consts: HashMap::new(),
+        consts: HashMap::default(),
         traits: p.traits.iter().map(|t| (plain_trait(&t.name.0).to_string(), t.consts.iter().map(|c| (c.name.0.clone(), c.name.1.clone())).collect())).collect(),
         supers: p.traits.iter().map(|t| (plain_trait(&t.name.0).to_string(), t.supers.iter().map(|s| s.0.clone()).collect())).collect(),
-        blanket: HashMap::new(),
+        blanket: HashMap::default(),
         decls: p.traits.iter().map(|t| (t.name.0.clone(), t.clone())).collect(),
-        impl_args: HashMap::new(),
-        impls: HashSet::new(),
+        impl_args: HashMap::default(),
+        impls: HashSet::default(),
         aliases,
         structs: p.structs.iter().map(|s| s.name.0.clone()).collect(),
         variants: p.enums.iter().flat_map(|e| e.variants.iter().map(|v| (e.name.0.clone(), v.name.0.clone()))).collect(),
@@ -1051,7 +1052,7 @@ pub fn apply(p: &mut Program) -> Vec<Diag> {
 
     // Traits: a function for every constant; a default value that is the same for
     // every type is kept in a global.
-    let mut default_globals: HashMap<(String, String), String> = HashMap::new();
+    let mut default_globals: HashMap<(String, String), String> = HashMap::default();
     for tr in &mut p.traits {
         let consts = std::mem::take(&mut tr.consts);
         let mut params: Vec<String> = tr.generics.iter().map(|g| g.name.0.clone()).chain(tr.assoc.iter().map(|a| a.0.clone())).collect();
@@ -1067,7 +1068,7 @@ pub fn apply(p: &mut Program) -> Vec<Diag> {
             if let Some(v) = c.value.clone().filter(|v| !depends(&c, v, &params)) {
                 let g = global_name(&tr.name.0, &c.name.0, "");
                 default_globals.insert((tr.name.0.clone(), c.name.0.clone()), g.clone());
-                globals.push((global(&g, &c, v), Where::default(), HashMap::new()));
+                globals.push((global(&g, &c, v), Where::default(), HashMap::default()));
                 value = Some((Expr::Var(g), c.name.1.clone()));
             }
             tr.methods.push(function(&c, fn_name(&c.name.0), value, &t.aliases, &mut p.lifetimes, &mut lowered));
@@ -1086,7 +1087,7 @@ pub fn apply(p: &mut Program) -> Vec<Diag> {
         }
         repeated(&consts, &imp.methods, &mut errors);
         let this = if imp.target_args.is_empty() { imp.target_type() } else { TypeExpr::Generic { name: target.clone(), args: imp.target_args.clone(), mark: Mode::Read } };
-        let mut with = HashMap::from([("Self".to_string(), this)]);
+        let mut with = HashMap::from_iter([("Self".to_string(), this)]);
         let trait_name = imp.trait_name.clone();
         let decl = trait_name.as_ref().and_then(|n| traits.iter().find(|t| t.name.0 == n.0));
         let shown = trait_name.as_ref().map(|n| {
@@ -1119,7 +1120,7 @@ pub fn apply(p: &mut Program) -> Vec<Diag> {
             })
         };
         let mut cycle = Vec::new();
-        let mut first = HashSet::new();
+        let mut first = HashSet::default();
         for c in &consts {
             if !first.insert(c.name.0.clone()) {
                 continue; // reported by `repeated`
@@ -1186,7 +1187,7 @@ pub fn apply(p: &mut Program) -> Vec<Diag> {
 
     // Every use, also in the new globals.
     let vis = p.vis.clone();
-    let mut r = Resolve { t: &t, vis: &vis, at: Where::default(), known: 0, uses: Vec::new(), used: HashMap::new(), calls: false, inside: false, errors, more: Vec::new(), known_made: HashSet::new(), helpers: BTreeMap::new(), fns: BTreeMap::new(), chosen: HashMap::new() };
+    let mut r = Resolve { t: &t, vis: &vis, at: Where::default(), known: 0, uses: Vec::new(), used: HashMap::default(), calls: false, inside: false, errors, more: Vec::new(), known_made: HashSet::default(), helpers: BTreeMap::new(), fns: BTreeMap::new(), chosen: HashMap::default() };
     p.aliases.iter_mut().for_each(|a| walk_ty(&mut r, &mut a.target));
     for s in &mut p.structs {
         r.at.params = s.generics.iter().map(|g| g.name.0.clone()).collect();
@@ -1278,7 +1279,7 @@ pub fn apply(p: &mut Program) -> Vec<Diag> {
     lowered.calls = r.calls;
     p.consts = lowered;
     // (a trait with defaults for its parameters is declared twice, see trait_defaults.rs)
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     errors.retain(|d| seen.insert((d.span.start, d.span.end, d.msg.clone())));
     errors
 }
@@ -1313,7 +1314,7 @@ fn self_consts(value: &Spanned<Expr>) -> Vec<String> {
 fn depends_on_itself(consts: &[(Spanned<String>, Vec<String>)], errors: &mut Vec<Diag>) {
     for (name, needs) in consts {
         let mut todo: Vec<&String> = needs.iter().collect();
-        let mut seen: HashSet<&String> = HashSet::new();
+        let mut seen: HashSet<&String> = HashSet::default();
         while let Some(n) = todo.pop() {
             if *n == name.0 {
                 let mut d = Diag::new(name.1.clone(), format!("the value of `{}` depends on itself", name.0));
@@ -1352,7 +1353,7 @@ fn through_function(tr: &TraitDecl, c: &AssocConst, name: String, t: &Tables, li
     let at = c.name.1.clone();
     let value = Expr::MethodCall { recv: Box::new((Expr::Var(this.clone()), at.clone())), method: (fn_name(&c.name.0), at.clone()), targs: Vec::new(), args: Vec::new(), path: true, of: None };
     let mut f = function(c, name, Some((value, at.clone())), &t.aliases, lifetimes, lowered).func;
-    let mut with = HashMap::from([("Self".to_string(), named(this.clone()))]);
+    let mut with = HashMap::from_iter([("Self".to_string(), named(this.clone()))]);
     with.extend(tr.assoc.iter().map(|a| (a.0.clone(), named(format!("{this}::{}", a.0)))));
     walk_ty(&mut Fill { with: &with, enums: &t.enums }, &mut f.ret);
     let args = tr.generics.iter().map(|g| (named(g.name.0.clone()), g.name.1.clone())).collect();
@@ -1381,7 +1382,7 @@ fn call_through(tr: &TraitDecl, f: &Func, name: String, t: &Tables) -> Func {
     let call = Expr::MethodCall { recv: Box::new((Expr::Var(this.clone()), at.clone())), method: (f.name.0.clone(), at.clone()), targs: own, args: f.params.iter().map(var).collect(), path: true, of: None };
     let mut value = (call, at.clone());
     let mut out = f.clone();
-    let mut with = HashMap::from([("Self".to_string(), named(this.clone()))]);
+    let mut with = HashMap::from_iter([("Self".to_string(), named(this.clone()))]);
     with.extend(tr.assoc.iter().map(|a| (a.0.clone(), named(format!("{this}::{}", a.0)))));
     out.name = (name, at.clone());
     out.checks = Vec::new();

@@ -3,14 +3,58 @@
 use chumsky::error::SimpleReason;
 use chumsky::prelude::*;
 use chumsky::Stream;
-use std::collections::HashSet;
+use crate::tables::HashSet;
 use std::rc::Rc;
 
 use crate::ast::*;
 use crate::error::Diag;
 use crate::lexer::Token;
 
-type PErr = Simple<Token>;
+thread_local! {
+    /// Whether the errors of the parser say what they are about.
+    static TELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An error of the parser. Finding out that one form of the grammar does not fit makes an
+/// error too, and a file without mistakes has thousands of those; nobody reads them. So a
+/// file is first parsed with empty errors, and only one with a mistake is parsed again
+/// with full ones (`parse_module`).
+#[derive(Clone, Debug, PartialEq)]
+struct PErr(Option<Box<Simple<Token>>>);
+
+impl PErr {
+    fn make(full: impl FnOnce() -> Simple<Token>) -> Self {
+        PErr(TELL.get().then(|| Box::new(full())))
+    }
+
+    fn custom<M: ToString>(span: Span, msg: M) -> Self {
+        Self::make(|| Simple::custom(span, msg))
+    }
+}
+
+impl chumsky::Error<Token> for PErr {
+    type Span = Span;
+    type Label = &'static str;
+
+    fn expected_input_found<I: IntoIterator<Item = Option<Token>>>(span: Span, expected: I, found: Option<Token>) -> Self {
+        Self::make(|| Simple::expected_input_found(span, expected, found))
+    }
+
+    fn unclosed_delimiter(open: Span, delimiter: Token, span: Span, expected: Token, found: Option<Token>) -> Self {
+        Self::make(|| Simple::unclosed_delimiter(open, delimiter, span, expected, found))
+    }
+
+    fn with_label(self, label: &'static str) -> Self {
+        PErr(self.0.map(|e| Box::new(e.with_label(label))))
+    }
+
+    fn merge(self, other: Self) -> Self {
+        PErr(match (self.0, other.0) {
+            (Some(a), Some(b)) => Some(Box::new(a.merge(*b))),
+            (a, b) => a.or(b),
+        })
+    }
+}
 
 /// Names of the enums declared in the program. The parser needs them to tell
 /// `(Status)n` (a cast) and `Color::Red` (a variant) from other expressions.
@@ -136,7 +180,7 @@ fn plain_type(t: &TypeExpr) -> &TypeExpr {
 /// `mut *mut u8` where no variable of a body is declared (a function type, a function
 /// without a body): the caller's pointer is lent by `&mut *mut u8`.
 fn no_rebind(at: Span, t: &TypeExpr, what: &str) -> PErr {
-    Simple::custom(at, format!("`mut` in front of `{t}` belongs to a variable, and {what} has none: write `{t}`, or `&mut {t}` to change the caller's variable"))
+    PErr::custom(at, format!("`mut` in front of `{t}` belongs to a variable, and {what} has none: write `{t}`, or `&mut {t}` to change the caller's variable"))
 }
 
 /// Notes on a pointer type written in an old way that it belongs to a variable
@@ -157,7 +201,7 @@ fn old_star() -> impl Parser<Token, Span, Error = PErr> + Clone {
     just(Token::Star)
         .map_with_span(|_, s: Span| s)
         .then(any().map_with_span(|_, s: Span| s).rewind())
-        .try_map(|(star, next), span| if star.end < next.start { Ok(star) } else { Err(Simple::expected_input_found(span, None, None)) })
+        .try_map(|(star, next), span| if star.end < next.start { Ok(star) } else { Err(PErr::expected_input_found(span, None, None)) })
 }
 
 /// A keyword, but not when it is glued to the `*` of an old pointer type.
@@ -166,7 +210,7 @@ fn not_old_ptr(kw: Token) -> impl Parser<Token, (), Error = PErr> + Clone {
         .map_with_span(|_, s: Span| s)
         .then(old_star().rewind().or_not())
         .try_map(|(k, star), span| match star {
-            Some(st) if st.start == k.end => Err(Simple::expected_input_found(span, None, None)),
+            Some(st) if st.start == k.end => Err(PErr::expected_input_found(span, None, None)),
             _ => Ok(()),
         })
 }
@@ -217,7 +261,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                         Ok(a) => args.push(a),
                         Err(l) => {
                             if !args.is_empty() {
-                                emit(Simple::custom(l.1.clone(), format!("lifetimes are written before the types: `<'{}, T>`", l.0)));
+                                emit(PErr::custom(l.1.clone(), format!("lifetimes are written before the types: `<'{}, T>`", l.0)));
                             }
                             lts.push(l);
                         }
@@ -237,7 +281,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .delimited_by(just(Token::LParen), just(Token::RParen))
             .try_map(|t: Spanned<TypeExpr>, span: Span| match plain_type(&t.0) {
                 TypeExpr::Ptr { .. } => Ok(t),
-                _ => Err(Simple::expected_input_found(span, None, None)),
+                _ => Err(PErr::expected_input_found(span, None, None)),
             });
         #[derive(Clone)]
         enum Base {
@@ -352,7 +396,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             if q.end == star.start {
                 Ok((m, q))
             } else {
-                Err(Simple::expected_input_found(span, None, None))
+                Err(PErr::expected_input_found(span, None, None))
             }
         });
         // A `*` without `const` / `mut` behind it is a type only after another
@@ -364,7 +408,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .then(core.clone())
             .validate(|((old, levels, lone), core), _span, emit| {
                 if lone.is_some() {
-                    emit(Simple::custom(
+                    emit(PErr::custom(
                         core.1.clone(),
                         format!(
                             "say whether the data a pointer points to may change: write `*const {0}` (read only) or `*mut {0}` (may be written)",
@@ -408,7 +452,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 if let Some(l) = lt1.or(lt2) {
                     let (form, note) = new_lifetime_form(&l.0, mark, &t.0);
                     let note = note.map(|n| format!(" ({n})")).unwrap_or_default();
-                    emit(Simple::custom(l.1.clone(), format!("a lifetime is written behind `&` or in `<>`, like in Rust: `{form}`{note}")));
+                    emit(PErr::custom(l.1.clone(), format!("a lifetime is written behind `&` or in `<>`, like in Rust: `{form}`{note}")));
                 }
                 (prefix, t)
             })
@@ -466,7 +510,7 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
                 if let Some(ext) = ext {
                     match &mut t.0 {
                         TypeExpr::Func { c_abi, .. } => *c_abi = true,
-                        _ => return Err(Simple::custom(ext, "`extern \"C\"` in a type must be followed by a function type, e.g. `extern \"C\" void fn(*mut void)`")),
+                        _ => return Err(PErr::custom(ext, "`extern \"C\"` in a type must be followed by a function type, e.g. `extern \"C\" void fn(*mut void)`")),
                     }
                     t.1 = ext.start..t.1.end;
                 }
@@ -483,7 +527,7 @@ fn end_semi() -> impl Parser<Token, (), Error = PErr> + Clone {
     just(Token::Semi).ignored().or(just(Token::RBrace)
         .rewind()
         .validate(|_, span: Span, emit| {
-            emit(Simple::custom(
+            emit(PErr::custom(
                 span.start..span.start,
                 "missing `;` – every statement ends with `;`, also the last one before `}`",
             ))
@@ -561,7 +605,7 @@ fn extern_c() -> impl Parser<Token, (), Error = PErr> + Clone {
         .ignore_then(select! { Token::Str(s) => s })
         .validate(|s, span, emit| {
             if s != "C" {
-                emit(Simple::custom(span, format!("unknown ABI \"{s}\"; only `extern \"C\"` is supported")));
+                emit(PErr::custom(span, format!("unknown ABI \"{s}\"; only `extern \"C\"` is supported")));
             }
         })
 }
@@ -579,7 +623,7 @@ fn params() -> impl Parser<Token, Vec<Param>, Error = PErr> + Clone {
 fn generic_params() -> impl Parser<Token, Vec<GenericParam>, Error = PErr> + Clone {
     lt_generic_params().validate(|(lts, params), _span, emit| {
         if let Some((n, at)) = lts.first() {
-            emit(Simple::custom(at.clone(), format!("a lifetime is declared by its first use here, so leave out `'{n}` in `<>` (only a `struct`, an `enum` or a `trait` declares its lifetimes)")));
+            emit(PErr::custom(at.clone(), format!("a lifetime is declared by its first use here, so leave out `'{n}` in `<>` (only a `struct`, an `enum` or a `trait` declares its lifetimes)")));
         }
         params
     })
@@ -608,11 +652,11 @@ fn lt_generic_params() -> impl Parser<Token, (Vec<Spanned<String>>, Vec<GenericP
                     Ok(p) => params.push(p),
                     Err(l) => {
                         if !params.is_empty() {
-                            emit(Simple::custom(l.1.clone(), format!("lifetimes are written before the type parameters: `<'{}, T>`", l.0)));
+                            emit(PErr::custom(l.1.clone(), format!("lifetimes are written before the type parameters: `<'{}, T>`", l.0)));
                         } else if l.0 == "static" {
-                            emit(Simple::custom(l.1.clone(), "`'static` is the whole program; a declared lifetime needs another name"));
+                            emit(PErr::custom(l.1.clone(), "`'static` is the whole program; a declared lifetime needs another name"));
                         } else if lts.iter().any(|x| x.0 == l.0) {
-                            emit(Simple::custom(l.1.clone(), format!("the lifetime `'{}` is declared twice", l.0)));
+                            emit(PErr::custom(l.1.clone(), format!("the lifetime `'{}` is declared twice", l.0)));
                         }
                         lts.push(l);
                     }
@@ -636,7 +680,7 @@ fn split_lts<T>(items: Vec<Result<T, Spanned<String>>>, emit: &mut dyn FnMut(PEr
             Ok(t) => rest.push(t),
             Err(l) => {
                 if !rest.is_empty() {
-                    emit(Simple::custom(l.1.clone(), format!("lifetimes are written before types: `<'{}, T>`", l.0)));
+                    emit(PErr::custom(l.1.clone(), format!("lifetimes are written before types: `<'{}, T>`", l.0)));
                 }
                 lts.push(l);
             }
@@ -665,14 +709,14 @@ fn trait_params() -> impl Parser<Token, (Vec<Spanned<String>>, Vec<GenericParam>
             let (lts, ps) = split_lts(items, &mut |e| emit(e));
             for (i, l) in lts.iter().enumerate() {
                 if l.0 == "static" {
-                    emit(Simple::custom(l.1.clone(), "`'static` is the whole program; a declared lifetime needs another name"));
+                    emit(PErr::custom(l.1.clone(), "`'static` is the whole program; a declared lifetime needs another name"));
                 } else if lts[..i].iter().any(|x| x.0 == l.0) {
-                    emit(Simple::custom(l.1.clone(), format!("the lifetime `'{}` is declared twice", l.0)));
+                    emit(PErr::custom(l.1.clone(), format!("the lifetime `'{}` is declared twice", l.0)));
                 }
             }
             for w in ps.windows(2) {
                 if let (Some(_), None) = (&w[0].default, &w[1].default) {
-                    emit(Simple::custom(w[1].name.1.clone(), "a parameter without a default cannot follow one with a default"));
+                    emit(PErr::custom(w[1].name.1.clone(), "a parameter without a default cannot follow one with a default"));
                 }
             }
             (lts, ps)
@@ -744,7 +788,7 @@ fn bound_args() -> impl Parser<Token, BoundArgs, Error = PErr> + Clone {
             for it in items {
                 match it {
                     Ok(a) if assoc.is_empty() => args.push(a),
-                    Ok((_, at)) => emit(Simple::custom(at, "type arguments are written before associated types: `Trait<T, Item = U>`")),
+                    Ok((_, at)) => emit(PErr::custom(at, "type arguments are written before associated types: `Trait<T, Item = U>`")),
                     Err(a) => assoc.push(a),
                 }
             }
@@ -756,7 +800,7 @@ fn bound_args() -> impl Parser<Token, BoundArgs, Error = PErr> + Clone {
 fn static_bound() -> impl Parser<Token, (Spanned<String>, Vec<Spanned<TypeExpr>>), Error = PErr> + Clone {
     select! { Token::Lifetime(n) => n }.validate(|n, span: Span, emit| {
         if n != "static" {
-            emit(Simple::custom(span.clone(), format!("a type parameter can only be bound by `'static`, not by `'{n}`")));
+            emit(PErr::custom(span.clone(), format!("a type parameter can only be bound by `'static`, not by `'{n}`")));
         }
         ((crate::types::STATIC.to_string(), span), Vec::new())
     })
@@ -782,11 +826,11 @@ where
                 let word = if ens { "ens" } else { "req" };
                 let end = conds.last().map_or(at.end, |e: &Spanned<Expr>| e.1.end);
                 if conds.is_empty() {
-                    emit(Simple::custom(at.clone(), format!("`{word}` needs a condition; `{word} true` asks for nothing")));
+                    emit(PErr::custom(at.clone(), format!("`{word}` needs a condition; `{word} true` asks for nothing")));
                 } else if !(if ens { &c.ens } else { &c.req }).is_empty() {
-                    emit(Simple::custom(at.clone(), format!("`{word}` is written only once; separate its conditions with `,`")));
+                    emit(PErr::custom(at.clone(), format!("`{word}` is written only once; separate its conditions with `,`")));
                 } else if !ens && !c.ens.is_empty() {
-                    emit(Simple::custom(at.clone(), "`req` is written before `ens`"));
+                    emit(PErr::custom(at.clone(), "`req` is written before `ens`"));
                 }
                 c.span = Some(c.span.map_or(at.start, |s| s.start)..end);
                 if ens { &mut c.ens } else { &mut c.req }.extend(conds);
@@ -798,7 +842,7 @@ where
 /// Contracts where their meaning is not decided yet.
 fn refuse_contracts(c: &mut Contracts, what: &str, emit: &mut dyn FnMut(PErr)) {
     if let Some(at) = std::mem::take(c).span {
-        emit(Simple::custom(at, format!("{what} cannot have `req` or `ens` yet; only functions and methods of a plain `impl` can")));
+        emit(PErr::custom(at, format!("{what} cannot have `req` or `ens` yet; only functions and methods of a plain `impl` can")));
     }
 }
 
@@ -809,7 +853,7 @@ fn fn_bound() -> impl Parser<Token, (Spanned<String>, Vec<Spanned<TypeExpr>>), E
         if crate::types::FN_TRAITS.iter().any(|t| t.rsplit("::").next() == Some(n.as_str())) {
             Ok((n, at))
         } else {
-            Err(Simple::expected_input_found(span, None, None))
+            Err(PErr::expected_input_found(span, None, None))
         }
     });
     let param = mode().then(type_expr()).validate(|(m, mut t), _span, emit| {
@@ -991,7 +1035,7 @@ where
     B: Parser<Token, Block, Error = PErr> + Clone + 'static,
     R: Parser<Token, Block, Error = PErr> + Clone + 'static,
 {
-    let brace = just(Token::LBrace).try_map(move |t, span: Span| if braces { Ok(t) } else { Err(Simple::expected_input_found(span, None, None)) });
+    let brace = just(Token::LBrace).try_map(move |t, span: Span| if braces { Ok(t) } else { Err(PErr::expected_input_found(span, None, None)) });
     let literal = select! {
         Token::Int(v) => Expr::Int(v.clone()),
         Token::Float(v) => Expr::Float(v.clone()),
@@ -1025,7 +1069,7 @@ where
     // `move own String fn() => ...` takes the variables it uses. (`move` is a word
     // only here, so a function or a variable can have this name.)
     let moving = ident()
-        .try_map(|(n, _), span: Span| if n == "move" { Ok(()) } else { Err(Simple::expected_input_found(span, None, None)) })
+        .try_map(|(n, _), span: Span| if n == "move" { Ok(()) } else { Err(PErr::expected_input_found(span, None, None)) })
         .ignore_then(just(Token::Own).to(Mode::Own).or(just(Token::Mut).to(Mode::Mut)).map_with_span(|m, span: Span| (m, span)).or_not())
         .then(lambda.clone())
         .map(|(mark, ((mut ret, params), body))| {
@@ -1085,7 +1129,7 @@ where
         if generics.contains(&name) {
             Ok((name, span))
         } else {
-            Err(Simple::expected_input_found(span2, None, None))
+            Err(PErr::expected_input_found(span2, None, None))
         }
     });
     let generic_fields = ident()
@@ -1145,7 +1189,7 @@ where
         if enums_lit.contains(&name) {
             Ok((name, span))
         } else {
-            Err(Simple::expected_input_found(span2, None, None))
+            Err(PErr::expected_input_found(span2, None, None))
         }
     });
     let variant_lit = enum_name
@@ -1222,7 +1266,7 @@ where
             if is_deref_place(&e.0) {
                 Ok(e)
             } else {
-                Err(Simple::expected_input_found(span, None, None))
+                Err(PErr::expected_input_found(span, None, None))
             }
         });
     let deref_postfix_inc = paren_deref
@@ -1358,7 +1402,7 @@ where
             if targs.len() == 1 || methods.contains(&name.0) {
                 Ok((name, targs, Some(call)))
             } else {
-                Err(Simple::expected_input_found(span, None, None))
+                Err(PErr::expected_input_found(span, None, None))
             }
         });
     let named_call = typed_call.or(member_name.then(args.clone().or_not()).map(|(name, call)| (name, Vec::new(), call)));
@@ -1389,7 +1433,7 @@ where
         .then(named_call)
         .try_map(|((of, tr), (name, fn_targs, call)), span: Span| {
             let Some((tr, args)) = chosen_trait(tr) else {
-                return Err(Simple::custom(span, "behind `as` stands the name of a trait: `(Type as Trait)::NAME`"));
+                return Err(PErr::custom(span, "behind `as` stands the name of a trait: `(Type as Trait)::NAME`"));
             };
             let at = span.start..name.1.end;
             let end = call.as_ref().map_or(name.1.end, |c| c.1.end);
@@ -1642,7 +1686,7 @@ where
             if crate::types::Type::from_name(&name).is_some() || enums_cast.contains(&name) {
                 Ok((name, span))
             } else {
-                Err(Simple::expected_input_found(span, None, None))
+                Err(PErr::expected_input_found(span, None, None))
             }
         })
         .delimited_by(just(Token::LParen), just(Token::RParen))
@@ -1653,7 +1697,7 @@ where
         .try_map(|t: Spanned<TypeExpr>, span: Span| match t.0 {
             // (`(&x)` is the borrow of `x` in parentheses, not a cast.)
             TypeExpr::Ptr { amp: false, .. } => Ok(t),
-            _ => Err(Simple::expected_input_found(span, None, None)),
+            _ => Err(PErr::expected_input_found(span, None, None)),
         })
         .map(Prefix::PtrCast);
     let unary_op = choice((
@@ -1781,7 +1825,7 @@ where
         just(t.clone())
             .map_with_span(|_, s: Span| s)
             .then(just(t).map_with_span(|_, s: Span| s))
-            .try_map(|(a, b), span| if a.end == b.start { Ok(()) } else { Err(Simple::expected_input_found(span, None, None)) })
+            .try_map(|(a, b), span| if a.end == b.start { Ok(()) } else { Err(PErr::expected_input_found(span, None, None)) })
     };
     let shift = sum
         .clone()
@@ -1948,11 +1992,11 @@ fn compound_op() -> impl Parser<Token, BinOp, Error = PErr> + Clone {
         just(Token::Lt)
             .map_with_span(|_, s: Span| s)
             .then(just(Token::Le).map_with_span(|_, s: Span| s))
-            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shl) } else { Err(Simple::expected_input_found(span, None, None)) }),
+            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shl) } else { Err(PErr::expected_input_found(span, None, None)) }),
         just(Token::Gt)
             .map_with_span(|_, s: Span| s)
             .then(just(Token::Ge).map_with_span(|_, s: Span| s))
-            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shr) } else { Err(Simple::expected_input_found(span, None, None)) }),
+            .try_map(|(a, b), span| if a.end == b.start { Ok(BinOp::Shr) } else { Err(PErr::expected_input_found(span, None, None)) }),
     ))
 }
 
@@ -1986,7 +2030,7 @@ where
                 .then(ident())
                 .validate(|(old, v): (bool, Spanned<String>), span: Span, emit| {
                     if old {
-                        emit(Simple::custom(span, format!("{TYPE_DOT_MSG}; write `::{}` in the pattern", v.0)));
+                        emit(PErr::custom(span, format!("{TYPE_DOT_MSG}; write `::{}` in the pattern", v.0)));
                     }
                     v
                 })
@@ -2014,7 +2058,7 @@ where
         let Some((op, value)) = set else { return Ok(Stmt::Value(e)) };
         let place = expr_to_place(&e);
         if place.is_none() && !is_deref_place(&e.0) {
-            return Err(Simple::custom(e.1, "this cannot be changed: only a variable or a part of it can stand before `=`"));
+            return Err(PErr::custom(e.1, "this cannot be changed: only a variable or a part of it can stand before `=`"));
         }
         let value = match op {
             Some(op) => {
@@ -2044,7 +2088,7 @@ fn settle(b: &mut Block, arm: bool, emit: &mut dyn FnMut(PErr)) {
         match s {
             Stmt::Match { arms, .. } => arms.iter_mut().for_each(|a| settle_arm(a, false, emit)),
             Stmt::Value(e) => {
-                emit(if arm { Simple::custom(e.1.clone(), ARM_BLOCK) } else { missing_semi(span.end) });
+                emit(if arm { PErr::custom(e.1.clone(), ARM_BLOCK) } else { missing_semi(span.end) });
                 let Stmt::Value(e) = std::mem::replace(s, Stmt::Break) else { unreachable!() };
                 *s = Stmt::Expr(e);
             }
@@ -2066,7 +2110,7 @@ fn settle_arm(a: &mut MatchArm, value: bool, emit: &mut dyn FnMut(PErr)) {
 }
 
 fn missing_semi(at: usize) -> PErr {
-    Simple::custom(at..at, "missing `;` – every statement ends with `;`, also the last one before `}`")
+    PErr::custom(at..at, "missing `;` – every statement ends with `;`, also the last one before `}`")
 }
 
 fn stmt_parser<S, E, B, R, F>(stmt: S, expr: E, block: B, raw_block: R, inner_fn: F) -> impl Parser<Token, Spanned<Stmt>, Error = PErr> + Clone
@@ -2224,7 +2268,7 @@ where
         if is_deref_place(&e.0) {
             Ok(e)
         } else {
-            Err(Simple::expected_input_found(span, None, None))
+            Err(PErr::expected_input_found(span, None, None))
         }
     });
     let deref_assign = deref_target
@@ -2344,7 +2388,7 @@ where
                 .map_with_span(|s, span: Span| (s, span))
                 // `using (DATA.lock())`: the value needs a name.
                 .or(expr.clone().validate(|e, span: Span, emit| {
-                    emit(Simple::custom(
+                    emit(PErr::custom(
                         span.clone(),
                         "`using` needs a named variable: write `using (g := own ...) { }`",
                     ));
@@ -2398,7 +2442,7 @@ where
             }
             match crate::ast::expr_to_place(&value) {
                 Some(place) => Ok(AsmOperand { dir, reg, value, place: Some(place) }),
-                None => Err(Simple::custom(span, "the result of `asm` goes into a variable or a field (`out(reg) x`)")),
+                None => Err(PErr::custom(span, "the result of `asm` goes into a variable or a field (`out(reg) x`)")),
             }
         }),
     ));
@@ -2549,10 +2593,10 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
         )
         .validate(|(((((u, ret), name), (params, variadic)), contracts), body), span, emit| {
             if variadic && body.is_some() {
-                emit(Simple::custom(span, "a Flint function cannot take `...`; only C functions declared without a body can"));
+                emit(PErr::custom(span, "a Flint function cannot take `...`; only C functions declared without a body can"));
             }
             if let (Some(u), None) = (&u, &body) {
-                emit(Simple::custom(u.clone(), "`unsafe` is not needed: a C function without a body is always called inside `unsafe`"));
+                emit(PErr::custom(u.clone(), "`unsafe` is not needed: a C function without a body is always called inside `unsafe`"));
             }
             (((((u, ret), name), (params, variadic)), contracts), body)
         })
@@ -2619,12 +2663,12 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
         .then(c_func.clone().or(func.clone()))
         .validate(|((attrs, p), f), _span, emit| {
             if let Some(p) = p {
-                emit(Simple::custom(p, "`pub` is not written on a function inside another one: only the block it is written in sees it"));
+                emit(PErr::custom(p, "`pub` is not written on a function inside another one: only the block it is written in sees it"));
             }
             let test = attrs.iter().find(|a| a.name.0 == "test").map(|a| a.span.clone());
-            match apply_attrs(attrs, Item::Func(f), &mut |span, msg| emit(Simple::custom(span, msg))) {
+            match apply_attrs(attrs, Item::Func(f), &mut |span, msg| emit(PErr::custom(span, msg))) {
                 Item::Func(f) if f.test.is_some() => {
-                    emit(Simple::custom(test.unwrap_or(f.name.1.clone()), "a function inside another one cannot be a test: `flint test` cannot call it; write it outside"));
+                    emit(PErr::custom(test.unwrap_or(f.name.1.clone()), "a function inside another one cannot be a test: `flint test` cannot call it; write it outside"));
                     f
                 }
                 Item::Func(f) => f,
@@ -2829,7 +2873,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
         // (after the choice: an error inside `or` would make it look at the other form)
         .validate(|((r, lt, amp, wrong), ps), _, emit| {
             if let Some((at, text)) = wrong {
-                emit(Simple::custom(at, text));
+                emit(PErr::custom(at, text));
             }
             ((r, lt, amp), ps)
         })
@@ -2887,7 +2931,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
                 refuse_rebind(&mut m.func.params, &mut |e| emit(e));
                 refuse_contracts(&mut m.func.contracts, "a method without a body", emit);
             }
-            method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
+            method_attrs(attrs, &mut m.func, &mut |span, msg| emit(PErr::custom(span, msg)));
             m
         });
     // `const i32 MAX_HP = 100;` in an `impl`, `const u32 SIDES;` in a trait.
@@ -2902,12 +2946,12 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
         .validate(|((((pub_span, is_static), mut ty), name), value), _span, emit| {
             ty.0.mark_ptr_slot(false);
             if let Some(at) = is_static {
-                emit(Simple::custom(at, format!("a `static` cannot stand inside an `impl` or a trait: write `const` here, or declare `static {} {} = ...;` outside", ty.0, name.0)));
+                emit(PErr::custom(at, format!("a `static` cannot stand inside an `impl` or a trait: write `const` here, or declare `static {} {} = ...;` outside", ty.0, name.0)));
             }
             match take_mark(&mut ty.0) {
                 Mode::Read => {}
-                Mode::Mut => emit(Simple::custom(ty.1.start..ty.1.start + 3, format!("a `const` never changes, so it cannot be `mut`: write `const {} {}`", ty.0, name.0))),
-                Mode::Own => emit(Simple::custom(ty.1.start..ty.1.start + 3, format!("a constant always owns its value; write `const {} {}` without `own`", ty.0, name.0))),
+                Mode::Mut => emit(PErr::custom(ty.1.start..ty.1.start + 3, format!("a `const` never changes, so it cannot be `mut`: write `const {} {}`", ty.0, name.0))),
+                Mode::Own => emit(PErr::custom(ty.1.start..ty.1.start + 3, format!("a constant always owns its value; write `const {} {}` without `own`", ty.0, name.0))),
             }
             AssocConst { ty, name, value, pub_span }
         });
@@ -2982,7 +3026,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
                 }
             }
             if let (Some(at), None) = (&unsafe_at, &trait_name) {
-                emit(Simple::custom(at.clone(), "only an `impl` of a trait can be `unsafe` (`unsafe impl Send for ...`); mark the methods with `unsafe` instead"));
+                emit(PErr::custom(at.clone(), "only an `impl` of a trait can be `unsafe` (`unsafe impl Send for ...`); mark the methods with `unsafe` instead"));
             }
             let mut methods = Vec::new();
             let mut assoc = Vec::new();
@@ -3070,7 +3114,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
         })
         .validate(|(attrs, mut m), _span, emit| {
             refuse_contracts(&mut m.func.contracts, "a method of a trait", emit);
-            method_attrs(attrs, &mut m.func, &mut |span, msg| emit(Simple::custom(span, msg)));
+            method_attrs(attrs, &mut m.func, &mut |span, msg| emit(PErr::custom(span, msg)));
             m
         });
     let trait_decl = unsafe_kw
@@ -3129,7 +3173,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
     let old_kw = ident().try_map(|(n, span): Spanned<String>, _| match n.as_str() {
         "inline" => Ok(Kw::Inline),
         "readonly" => Ok(Kw::Readonly),
-        _ => Err(Simple::custom(span, "")),
+        _ => Err(PErr::custom(span, "")),
     });
     let global_kw = const_kw()
         .to(Kw::Const)
@@ -3233,7 +3277,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             .then(pub_kw.clone())
             .then(c_block_fn)
             .validate(|((attrs, p), f), _span, emit| {
-                let item = apply_attrs(attrs, Item::Func(f), &mut |span, msg| emit(Simple::custom(span, msg)));
+                let item = apply_attrs(attrs, Item::Func(f), &mut |span, msg| emit(PErr::custom(span, msg)));
                 (p.is_some(), item)
             })
             .repeated()
@@ -3258,9 +3302,9 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
                 .map(Item::Asm),
         )))
         .validate(|((attrs, p), item), _span, emit| {
-            let item = apply_attrs(attrs, item, &mut |span, msg| emit(Simple::custom(span, msg)));
+            let item = apply_attrs(attrs, item, &mut |span, msg| emit(PErr::custom(span, msg)));
             if let (Some(p), Item::Impl(_)) = (&p, &item) {
-                emit(Simple::custom(
+                emit(PErr::custom(
                     p.clone(),
                     "`pub` is not written on `impl`; mark the methods inside it with `pub`",
                 ));
@@ -3287,7 +3331,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             asks_traits: Default::default(),
             warnings: Vec::new(),
             vis: Visibility::default(),
-            lifetimes: std::collections::HashMap::new(),
+            lifetimes: crate::tables::HashMap::default(),
         };
         for (is_pub, item) in items.into_iter().flatten() {
             if is_pub {
@@ -3374,10 +3418,15 @@ pub fn parse_module(mut tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNam
         .collect();
     let methods: HashSet<String> = generics.iter().chain(&extra.methods).cloned().collect();
     mark_of_trait(&mut tokens);
-    let stream = Stream::from_iter(end..end + 1, tokens.into_iter());
-    program(Rc::new(enums), Rc::new(generics), Rc::new(structs), Rc::new(methods))
-        .parse(stream)
-        .map_err(|errors| errors.into_iter().map(to_diag).collect())
+    let parser = program(Rc::new(enums), Rc::new(generics), Rc::new(structs), Rc::new(methods));
+    let parse = |tokens: Vec<(Token, Span)>| parser.parse(Stream::from_iter(end..end + 1, tokens.into_iter()));
+    TELL.set(false);
+    if let Ok(p) = parse(tokens.clone()) {
+        return Ok(p);
+    }
+    // There is a mistake: once more, to say what it is.
+    TELL.set(true);
+    parse(tokens).map_err(|errors| errors.into_iter().filter_map(|e| e.0).map(|e| to_diag(*e)).collect())
 }
 
 /// The built-in `enum Option<T> { Some(T), None }`. Its spans are empty, so it
@@ -3404,7 +3453,7 @@ pub fn option_decl(param: &str) -> EnumDecl {
     }
 }
 
-fn to_diag(e: PErr) -> Diag {
+fn to_diag(e: Simple<Token>) -> Diag {
     let found = e
         .found()
         .map(|t| t.to_string())

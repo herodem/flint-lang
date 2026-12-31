@@ -16,7 +16,8 @@
 //! their methods (`foreach`, operators); the other method gets the new name.
 
 use crate::ast::{base_method_name, Expr, Program};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use crate::tables::{HashMap, HashSet};
 
 /// Stands before the name of the trait in the new name of a method.
 pub const SAME_MARK: char = '\u{2BA}';
@@ -77,7 +78,7 @@ impl crate::assoc_consts::Rewrite for Chosen<'_> {
 /// Gives the methods that would meet in one type names of their own.
 pub fn apply(p: &mut Program) -> SameNames {
     // For each type (roughly: all slices, all tuples together) the traits with a method of the name.
-    let mut have: HashMap<(String, String), BTreeSet<Option<String>>> = HashMap::new();
+    let mut have: HashMap<(String, String), BTreeSet<Option<String>>> = HashMap::default();
     let supplied: HashMap<&str, Vec<&str>> = p.traits.iter().map(|t| (t.name.0.as_str(), t.methods.iter().map(|m| m.func.name.0.as_str()).collect())).collect();
     for imp in &p.impls {
         let target = if imp.target_tuple.is_some() {
@@ -96,16 +97,16 @@ pub fn apply(p: &mut Program) -> SameNames {
             have.entry((target.to_string(), m.to_string())).or_default().insert(tr.map(|t| plain_trait(t).to_string()));
         }
     }
-    let mut renamed: HashSet<(String, String)> = HashSet::new();
+    let mut renamed: HashSet<(String, String)> = HashSet::default();
     for ((_, m), traits) in have {
         if traits.len() > 1 {
             renamed.extend(traits.into_iter().flatten().filter(|t| !t.starts_with("std::core::")).map(|t| (t, m.clone())));
         }
     }
     if renamed.is_empty() {
-        return SameNames::new();
+        return SameNames::default();
     }
-    let mut out = SameNames::new();
+    let mut out = SameNames::default();
     for t in &mut p.traits {
         let tr = t.name.0.clone();
         for m in &mut t.methods {

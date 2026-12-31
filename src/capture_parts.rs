@@ -4,7 +4,7 @@
 //! `p.score`, so the interpreter and the native compiler have nothing more to know. The call of a
 //! function in a field (`button.onClick()`) becomes a call of that field here too.
 
-use std::collections::{HashMap, HashSet};
+use crate::tables::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::checker::{field_of, Info};

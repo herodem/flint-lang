@@ -14,7 +14,8 @@
 //! reported as "not yet supported by the native compiler".
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use crate::tables::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -613,7 +614,7 @@ impl TypeSizes {
         // (which file a type comes from makes no difference here)
         let whole = SourceFile { name: String::new(), path: PathBuf::new(), module: String::new(), src: String::new(), base: 0, origin: None };
         let project = Project { files: vec![whole], links: Vec::new() };
-        TypeSizes { ctx: program_ctx(program, &project, info, &HashSet::from([0]), &mut Vec::new()) }
+        TypeSizes { ctx: program_ctx(program, &project, info, &HashSet::from_iter([0]), &mut Vec::new()) }
     }
 
     /// The size of the type with this name at run time (`Checker::rt_full_name`, `type_text`).
@@ -2120,7 +2121,7 @@ impl<'a> Gen<'a> {
     }
 
     fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         self.owned.push(Vec::new());
     }
 
@@ -7183,15 +7184,15 @@ fn new_gen<'a>(
         n: 0,
         cur: "entry".into(),
         terminated: false,
-        scopes: vec![HashMap::new()],
+        scopes: vec![HashMap::default()],
         loops: Vec::new(),
         arm_values: Vec::new(),
         no_value: false,
         owned: vec![Vec::new()],
-        parts: HashMap::new(),
+        parts: HashMap::default(),
         temps: Vec::new(),
         dollars: Vec::new(),
-        unaligned: HashSet::new(),
+        unaligned: HashSet::default(),
         sig: sig.clone(),
         hint: None,
         want_addr: false,
@@ -7407,7 +7408,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
     // image; the rest is set by the module's init function. A program without the C
     // `main` of `flint build` (e.g. on a microcontroller) has only the data.
     let decls: HashMap<&str, &GlobalDecl> = program.globals.iter().map(|d| (d.name.0.as_str(), d)).collect();
-    let mut data: HashMap<String, (String, String)> = HashMap::new();
+    let mut data: HashMap<String, (String, String)> = HashMap::default();
     {
         let sig = Sig { ret: Ty::Void, how: Ret::Value, params: Vec::new(), c: false, track: None, req_only: false };
         let mut g = new_gen(project, info, ctx, file, &mut st, &mut externs, &sig, Vec::new());
@@ -7519,7 +7520,7 @@ fn emit_module(program: &Program, project: &Project, info: &Info, ctx: &Ctx, fil
         }
     }
     // Instances of generic code (they may ask for more instances).
-    let mut done: HashSet<String> = HashSet::new();
+    let mut done: HashSet<String> = HashSet::default();
     loop {
         let helper = st.helpers.iter().find(|(k, _)| !done.contains(*k)).map(|(k, v)| (k.clone(), v.clone()));
         if let Some((name, (kind, t))) = helper {
@@ -8004,7 +8005,7 @@ fn interface(program: &Program, project: &Project, file: usize) -> String {
         lines.push(format!("enum {} {:?} {:?} {:?} {{{}}}", e.name.0, e.copy.is_some(), e.repr.as_ref().map(|r| &r.0), e.default.as_ref().map(|d| &d.0), vs.join(";")));
     }
     for g in program.globals.iter().filter(|g| g.name.1.start < g.name.1.end && module_of(project, g.name.1.start) == file) {
-        let value = g.value.as_ref().and_then(|v| const_int(&v.0, &HashMap::new()));
+        let value = g.value.as_ref().and_then(|v| const_int(&v.0, &HashMap::default()));
         lines.push(format!("global {:?} {:?} {} {value:?}", g.kind, g.ty.as_ref().map(|t| t.0.to_string()), g.name.0));
     }
     // (`if const (T : Trait)` depends on them, also without methods)
@@ -8028,7 +8029,7 @@ fn impl_target(imp: &ImplBlock) -> TypeExpr {
 fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet<usize>, errs: &mut Vec<Diag>) -> Ctx {
     let mut ctx = Ctx {
         closures: RefCell::default(),
-        structs: RefCell::new(HashMap::new()),
+        structs: RefCell::new(HashMap::default()),
         aligned: {
             let structs = program.structs.iter().map(|s| (&s.name.0, &s.align));
             let enums = program.enums.iter().map(|e| (&e.name.0, &e.align));
@@ -8042,9 +8043,9 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
         packed: program.structs.iter().filter(|s| s.packed).map(|s| s.name.0.clone()).collect(),
         borrow_fields: info.borrow_fields.clone(),
         borrow_types: info.borrow_types.clone(),
-        gstructs: HashMap::new(),
-        insts: RefCell::new(HashMap::new()),
-        gfns: HashMap::new(),
+        gstructs: HashMap::default(),
+        insts: RefCell::new(HashMap::default()),
+        gfns: HashMap::default(),
         defaults: info.default_methods.iter().cloned().collect(),
         slice_owners: {
             let mut v: Vec<String> = info.slice_owners.iter().cloned().collect();
@@ -8084,7 +8085,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
             })
             .collect(),
         open_traits: RefCell::default(),
-        trait_impls: program.impls.iter().filter_map(|i| Some((i.trait_name.as_ref()?.0.clone(), i))).fold(HashMap::new(), |mut m: HashMap<_, Vec<_>>, (tr, i)| {
+        trait_impls: program.impls.iter().filter_map(|i| Some((i.trait_name.as_ref()?.0.clone(), i))).fold(HashMap::default(), |mut m: HashMap<_, Vec<_>>, (tr, i)| {
             m.entry(tr).or_default().push((i.generics.iter().map(|g| g.name.0.clone()).collect(), impl_target(i), i.wheres.clone()));
             m
         }),
@@ -8106,18 +8107,18 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
                 let targs: Vec<TypeExpr> = i.trait_args.iter().map(|a| a.0.clone()).collect();
                 i.assoc.iter().map(move |(a, te)| ((i.target.0.clone(), tr.clone(), a.0.clone()), (gs.clone(), target.clone(), te.0.clone(), targs.clone(), i.wheres.clone())))
             })
-            .fold(HashMap::new(), |mut m: HashMap<_, Vec<_>>, (k, v)| {
+            .fold(HashMap::default(), |mut m: HashMap<_, Vec<_>>, (k, v)| {
                 m.entry(k).or_default().push(v);
                 m
             }),
-        enums: HashMap::new(),
-        fns: HashMap::new(),
-        c_fns: HashMap::new(),
-        c_variadic: HashSet::new(),
+        enums: HashMap::default(),
+        fns: HashMap::default(),
+        c_fns: HashMap::default(),
+        c_variadic: HashSet::default(),
         drop_types: program.impls.iter().filter(|i| i.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::Drop")).map(|i| i.target.0.clone()).collect(),
         clone_types: program.impls.iter().filter(|i| i.trait_name.as_ref().is_some_and(|t| t.0 == "std::core::Clone")).map(|i| i.target.0.clone()).collect(),
-        globals: HashMap::new(),
-        consts: HashMap::new(),
+        globals: HashMap::default(),
+        consts: HashMap::default(),
         aliases: program.aliases.iter().map(|a| (a.name.0.clone(), a.target.0.clone())).collect(),
     };
     for &i in &info.global_order {
@@ -8151,7 +8152,7 @@ fn program_ctx(program: &Program, project: &Project, info: &Info, mods: &HashSet
     }
     // Fields may hold other structs: resolve until nothing changes (no
     // recursion is possible without the heap).
-    let mut ok: HashSet<String> = HashSet::new();
+    let mut ok: HashSet<String> = HashSet::default();
     for _ in 0..=structs.len() {
         for s in &structs {
             if ok.contains(&s.name.0) {
@@ -8261,7 +8262,7 @@ struct Entry {
 }
 
 fn read_cache(path: &Path) -> HashMap<String, Entry> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let Ok(text) = std::fs::read_to_string(path) else { return map };
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -10316,7 +10317,7 @@ pub fn const_uses(program: &Program, project: &Project, info: &Info) -> BTreeSet
     let mut ctx = program_ctx(program, project, info, &mods, &mut errs);
     ctx.no_std = crate::modules::NO_STD.load(std::sync::atomic::Ordering::Relaxed);
     for i in (0..project.files.len()).filter(|i| mods.contains(i)) {
-        let _ = emit_module(program, project, info, &ctx, i, &HashMap::new(), &mut uses);
+        let _ = emit_module(program, project, info, &ctx, i, &HashMap::default(), &mut uses);
     }
     uses
 }
@@ -10340,8 +10341,8 @@ pub fn build(program: &Program, project: &Project, info: &Info, opts: &Options) 
         }
     }
     let n = project.files.len();
-    let mut code = HashMap::new();
-    let small: HashMap<String, SmallFn> = if opts.release { (0..n).filter(|i| mods.contains(i)).flat_map(|i| small_fns(program, project, i)).collect() } else { HashMap::new() };
+    let mut code = HashMap::default();
+    let small: HashMap<String, SmallFn> = if opts.release { (0..n).filter(|i| mods.contains(i)).flat_map(|i| small_fns(program, project, i)).collect() } else { HashMap::default() };
     for i in (0..n).filter(|i| mods.contains(i)) {
         match emit_module(program, project, info, &ctx, i, &small, &mut BTreeSet::new()) {
             Ok(c) => {

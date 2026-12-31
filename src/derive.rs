@@ -525,7 +525,7 @@ impl Loader<'_> {
 
     /// The modules that the main file reaches.
     pub(super) fn live(&self) -> HashSet<usize> {
-        let mut seen = HashSet::from([0]);
+        let mut seen = HashSet::from_iter([0]);
         let mut todo = vec![0];
         while let Some(i) = todo.pop() {
             for &d in &self.mods[i].deps {
@@ -762,7 +762,7 @@ impl Loader<'_> {
                 .map(|g| (i, g))
                 .or_else(|| self.generator(m.generator_imports.get(name)?))
                 .or_else(|| {
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     m.globs.iter().find_map(|g| self.globbed_generator(g, name, &mut seen))
                 }),
         };

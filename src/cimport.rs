@@ -6,7 +6,8 @@
 //! declarations. The module is cached in `build/c/<name>.fl` and made again
 //! only when the header (or a file it includes) changes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use crate::tables::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -524,11 +525,11 @@ fn add_record(n: &Json, name: &str, recs: &mut Vec<Record>, records: &mut HashMa
 
 fn generate(ast: &Json, macros: &str) -> String {
     let top = ast.items("inner");
-    let mut typedefs: HashMap<String, String> = HashMap::new();
+    let mut typedefs: HashMap<String, String> = HashMap::default();
     let mut recs: Vec<Record> = Vec::new();
-    let mut rec_ids: HashMap<String, usize> = HashMap::new(); // clang id → record
-    let mut records: HashMap<String, usize> = HashMap::new();
-    let mut enums: HashSet<String> = HashSet::new();
+    let mut rec_ids: HashMap<String, usize> = HashMap::default(); // clang id → record
+    let mut records: HashMap<String, usize> = HashMap::default();
+    let mut enums: HashSet<String> = HashSet::default();
     let mut enum_consts: Vec<(String, i128)> = Vec::new();
     let mut funcs: Vec<&Json> = Vec::new();
 
@@ -587,10 +588,10 @@ fn generate(ast: &Json, macros: &str) -> String {
     }
 
     // Flint names: functions first, then structs, constants and type names.
-    let mut taken: HashSet<String> = HashSet::new();
+    let mut taken: HashSet<String> = HashSet::default();
     let mut skipped: BTreeMap<String, String> = BTreeMap::new();
     let mut fn_out: Vec<(String, String)> = Vec::new();
-    let mut fn_names: HashSet<String> = HashSet::new();
+    let mut fn_names: HashSet<String> = HashSet::default();
     for f in &funcs {
         if let Some(name) = f.str("name") {
             if usable(name) && !RESERVED.contains(&name) {
@@ -608,7 +609,7 @@ fn generate(ast: &Json, macros: &str) -> String {
     let types = Types { typedefs: &typedefs, records: &records, names: &names, enums: &enums };
 
     // Functions.
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     for f in &funcs {
         let Some(name) = f.str("name") else { continue };
         if !usable(name) || !seen.insert(name.to_string()) {
@@ -643,7 +644,7 @@ fn generate(ast: &Json, macros: &str) -> String {
         };
         let mut params = Vec::new();
         let mut bad = None;
-        let mut pnames: HashSet<String> = HashSet::new();
+        let mut pnames: HashSet<String> = HashSet::default();
         for (i, p) in f.items("inner").iter().filter(|p| p.str("kind") == Some("ParmVarDecl")).enumerate() {
             let t = types.resolve(p.qual().unwrap_or(""), 0);
             match check(&t) {
@@ -696,7 +697,7 @@ fn generate(ast: &Json, macros: &str) -> String {
     let in_union: HashSet<String> = recs.iter().filter(|r| r.union).flat_map(|r| &r.fields).filter_map(|f| by_value(&types.resolve(&f.1, 0))).collect();
     let mut out = String::new();
     let mut struct_out = Vec::new();
-    let mut struct_seen = HashSet::new();
+    let mut struct_seen = HashSet::default();
     for (i, r) in recs.iter().enumerate() {
         let name = &names[i];
         // Every struct is written (also `_IO_FILE`): other declarations may point to it.
@@ -715,7 +716,7 @@ fn generate(ast: &Json, macros: &str) -> String {
             }
         } else {
             text.push('\n');
-            let mut fnames = HashSet::new();
+            let mut fnames = HashSet::default();
             for (f, t) in r.fields.iter().zip(field_types[i].iter_mut()) {
                 let mut n = safe(&f.0);
                 if !fnames.insert(n.clone()) {
@@ -734,7 +735,7 @@ fn generate(ast: &Json, macros: &str) -> String {
 
     // Constants: enum values, then `#define NAME value`.
     let mut const_out = Vec::new();
-    let mut ints: HashMap<String, (i128, &'static str)> = HashMap::new();
+    let mut ints: HashMap<String, (i128, &'static str)> = HashMap::default();
     for (name, v) in &enum_consts {
         if !usable(name) || taken.contains(name) || RESERVED.contains(&name.as_str()) {
             continue;

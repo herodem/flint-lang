@@ -8,7 +8,7 @@
 //! (see `types::implements` and `trait_args_of`). `modules` makes the two
 //! declarations; this file turns the uses to the right one.
 
-use std::collections::HashMap;
+use crate::tables::HashMap;
 
 use crate::ast::*;
 use crate::types::TRAIT_MARK;
@@ -51,7 +51,7 @@ fn complete(params: &Params, tr: &str, args: &mut Vec<Spanned<TypeExpr>>, this: 
     }
     let mut full: Vec<Spanned<TypeExpr>> = Vec::new();
     let mut plain = params.iter().all(|p| p.1.is_some());
-    let only_self = HashMap::from([("Self".to_string(), this.clone())]);
+    let only_self = HashMap::from_iter([("Self".to_string(), this.clone())]);
     let mut known = only_self.clone();
     for (i, (name, default)) in params.iter().enumerate() {
         let default = default.as_ref().map(|d| (fill(&d.0, &known), span.clone()));
@@ -112,7 +112,7 @@ pub fn default_body_args<'a>(p: &'a Program, method: &str, default: &str) -> Vec
     // The plain declaration of a trait with defaults.
     let marked = format!("{tr}{TRAIT_MARK}");
     let Some(t) = p.traits.iter().find(|t| t.name.0 == marked) else { return Vec::new() };
-    let mut known = HashMap::from([("Self".to_string(), imp.target_type())]);
+    let mut known = HashMap::from_iter([("Self".to_string(), imp.target_type())]);
     let mut out = Vec::new();
     for g in &t.generics {
         let Some(d) = &g.default else { continue };

@@ -21,7 +21,7 @@
 //! TOML is read: `[section]`, `key = "text"`, `key = ["a", "b"]` (also over
 //! several lines), `true`/`false`, numbers and `#` comments.
 
-use std::collections::HashMap;
+use crate::tables::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "flint.toml";
@@ -147,7 +147,7 @@ enum Value {
 
 /// `(section, key)` → (line, value).
 fn parse_toml(text: &str) -> Result<HashMap<(String, String), (usize, Value)>, String> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut section = String::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;

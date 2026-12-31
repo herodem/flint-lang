@@ -1,6 +1,6 @@
 //! Abstract syntax tree of a Flint program.
 
-use std::collections::{HashMap, HashSet};
+use crate::tables::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 

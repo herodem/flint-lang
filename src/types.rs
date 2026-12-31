@@ -1,7 +1,8 @@
 //! Built-in types of Flint.
 
-use std::collections::HashMap;
+use crate::tables::HashMap;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -701,7 +702,7 @@ pub fn register_struct(name: &str, copy: bool) -> usize {
 
 thread_local! {
     /// The structs marked `#[packed]` (also instances of generic ones).
-    static PACKED: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
+    static PACKED: RefCell<crate::tables::HashSet<usize>> = RefCell::new(crate::tables::HashSet::default());
 }
 
 pub fn set_packed(id: usize) {
@@ -714,7 +715,7 @@ pub fn is_packed(id: usize) -> bool {
 
 thread_local! {
     /// The structs declared with `union` (also instances of generic ones).
-    static UNIONS: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
+    static UNIONS: RefCell<crate::tables::HashSet<usize>> = RefCell::new(crate::tables::HashSet::default());
 }
 
 pub fn set_union(id: usize) {
@@ -740,7 +741,7 @@ pub fn union_part(t: Type) -> bool {
 
 thread_local! {
     /// `#[align(N)]` of structs (also instances of generic ones) and enums.
-    static ALIGN: RefCell<std::collections::HashMap<Type, u64>> = RefCell::new(std::collections::HashMap::new());
+    static ALIGN: RefCell<crate::tables::HashMap<Type, u64>> = RefCell::new(crate::tables::HashMap::default());
 }
 
 /// Sets `#[align(n)]` of a `Type::Struct` or `Type::Enum`.
@@ -847,7 +848,7 @@ pub fn struct_is_copy(id: usize) -> bool {
 
 thread_local! {
     /// The types of the fields of every struct (set once they are known).
-    static STRUCT_FIELDS: RefCell<std::collections::HashMap<usize, Vec<Type>>> = RefCell::new(std::collections::HashMap::new());
+    static STRUCT_FIELDS: RefCell<crate::tables::HashMap<usize, Vec<Type>>> = RefCell::new(crate::tables::HashMap::default());
 }
 
 pub fn set_struct_fields(id: usize, types: Vec<Type>) {
@@ -994,14 +995,15 @@ thread_local! {
     static CONSTS: RefCell<Vec<(String, Type)>> = const { RefCell::new(Vec::new()) };
     /// For every struct made from a generic struct (`Pair<i32, string>`): the
     /// struct it was made from (its template) and the arguments.
-    static INSTANCES: RefCell<std::collections::HashMap<usize, (usize, Vec<GArg>)>> = RefCell::new(std::collections::HashMap::new());
+    static INSTANCES: RefCell<crate::tables::HashMap<usize, (usize, Vec<GArg>)>> = RefCell::new(crate::tables::HashMap::default());
     /// `impl Trait for Struct` declarations: the trait, the struct (template) and,
     /// for every argument of a generic struct, the traits it must have for the
     /// impl to apply (`impl<T> Printable for Box<T> where T : Printable`).
-    static IMPL_RULES: RefCell<Vec<(String, usize, Vec<Vec<String>>)>> = const { RefCell::new(Vec::new()) };
+    /// They are kept by the trait and the key, because they are asked for all the time.
+    static IMPL_RULES: RefCell<HashMap<String, HashMap<usize, Rc<Vec<Vec<Vec<String>>>>>>> = RefCell::new(HashMap::default());
     /// For every enum made from a generic enum (`Option<i32>`): the enum it was
     /// made from (its template) and the arguments.
-    static ENUM_INSTANCES: RefCell<std::collections::HashMap<usize, (usize, Vec<GArg>)>> = RefCell::new(std::collections::HashMap::new());
+    static ENUM_INSTANCES: RefCell<crate::tables::HashMap<usize, (usize, Vec<GArg>)>> = RefCell::new(crate::tables::HashMap::default());
 }
 
 /// Numbers of enums in keys shared with structs (methods, impls) start here,
@@ -1373,7 +1375,7 @@ thread_local! {
     /// borrow: `own Result<Self, i32> fn read(string<'a> text);`.
     static LENDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// `V::Value` → `V`, the trait and the name.
-    static PROJECTED_FROM: RefCell<HashMap<usize, (usize, String, String)>> = RefCell::new(HashMap::new());
+    static PROJECTED_FROM: RefCell<HashMap<usize, (usize, String, String)>> = RefCell::new(HashMap::default());
     /// The types of a trait whose values borrow the value they were made from: `Iter` of
     /// `own Iter<'a> fn iter(&'a this);`.
     static LENT_PARTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
@@ -1460,8 +1462,8 @@ pub fn lacks_auto(t: Type, tr: &str, seen: &mut Vec<(Type, bool)>) -> Option<Vec
         Type::Tuple(id) => tuple_elems(id),
         Type::Result(id) => <[Type; 2]>::from(result_types(id)).to_vec(),
         Type::Struct(_) | Type::Enum(_) => {
-            let rules: Vec<Vec<Vec<String>>> = IMPL_RULES.with(|r| r.borrow().iter().filter(|(n, k, _)| n == tr && Some(*k) == type_key(t)).map(|r| r.2.clone()).collect());
-            if let Some(rule) = rules.first() {
+            let rules = type_key(t).and_then(|k| impl_rules(tr, k));
+            if let Some(rule) = rules.as_ref().and_then(|r| r.first()) {
                 if has_impl(t, tr) {
                     return None;
                 }
@@ -1491,18 +1493,17 @@ pub fn lacks_auto(t: Type, tr: &str, seen: &mut Vec<(Type, bool)>) -> Option<Vec
 
 /// Whether there is an `impl` of `tr` for the type, whatever it asks of the arguments.
 pub fn has_rule_for(t: Type, tr: &str) -> bool {
-    IMPL_RULES.with(|r| r.borrow().iter().any(|(n, k, _)| n == tr && Some(*k) == type_key(t)))
+    type_key(t).is_some_and(|k| impl_rules(tr, k).is_some())
+}
+
+/// What each `impl` of `tr` for this key asks of the arguments, if there is one.
+fn impl_rules(tr: &str, key: usize) -> Option<Rc<Vec<Vec<Vec<String>>>>> {
+    IMPL_RULES.with(|r| r.borrow().get(tr)?.get(&key).cloned())
 }
 
 /// Whether an `impl` of `tr` for the type with this key (template) fits the arguments.
 fn has_rule(key: usize, args: &[GArg], tr: &str) -> bool {
-    let rules: Vec<Vec<Vec<String>>> = IMPL_RULES.with(|r| {
-        r.borrow()
-            .iter()
-            .filter(|(n, s, _)| n == tr && *s == key)
-            .map(|(_, _, b)| b.clone())
-            .collect()
-    });
+    let Some(rules) = impl_rules(tr, key) else { return false };
     rules.iter().any(|bounds| {
         bounds.iter().zip(args.iter()).all(|(need, arg)| match arg {
             GArg::Type(a) => need.iter().all(|b| implements(*a, b)),
@@ -1592,7 +1593,7 @@ pub fn instance_of(sid: usize) -> Option<(usize, Vec<GArg>)> {
 }
 
 pub fn add_impl_rule(trait_name: &str, template: usize, arg_bounds: Vec<Vec<String>>) {
-    IMPL_RULES.with(|t| t.borrow_mut().push((trait_name.to_string(), template, arg_bounds)))
+    IMPL_RULES.with(|t| Rc::make_mut(t.borrow_mut().entry(trait_name.to_string()).or_default().entry(template).or_default()).push(arg_bounds))
 }
 
 /// Whether values of this type can be printed and turned into text.

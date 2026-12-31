@@ -19,6 +19,7 @@ mod prove;
 mod report;
 mod same_names;
 mod solver;
+mod tables;
 mod testing;
 mod trait_defaults;
 mod types;
