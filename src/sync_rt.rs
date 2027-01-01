@@ -44,8 +44,9 @@ impl Interpreter<'_> {
     }
 
     /// The atomic functions of std::core (`atomicLoad(p, order)`...) on the
-    /// value the pointer points to. The interpreter runs one thread, so every
-    /// operation is simply done on the value in its place.
+    /// value the pointer points to. Only one thread runs at a time and
+    /// the turn does not change inside, so every operation is simply done on the value in
+    /// its place (as if with `SeqCst`).
     pub(super) fn atomic_intrinsic(&mut self, name: &str, args: Vec<Value>, span: &Span) -> RResult<Value> {
         let mut args = args.into_iter().map(deref);
         let p = args.next().expect("checker guarantees the pointer");

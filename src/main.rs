@@ -5,8 +5,11 @@ mod ast;
 mod checker;
 mod capture_parts;
 mod cfg;
+mod cfg_attr;
+mod cfg_query;
 mod cimport;
 mod complete;
+mod const_args;
 mod defs;
 mod error;
 mod fmt;
@@ -19,6 +22,7 @@ mod native;
 mod parser;
 mod project;
 mod prove;
+mod rename;
 mod repair;
 mod report;
 mod same_names;
@@ -204,6 +208,19 @@ enum Command {
         #[command(flatten)]
         at: Position,
     },
+    /// Gives the name at a position another one in the whole project: the changes, as JSON
+    /// (for editors). Without `--to` only the name and its place, when it can be renamed
+    Rename {
+        #[command(flatten)]
+        at: Position,
+        /// The new name
+        #[arg(long, value_name = "NAME")]
+        to: Option<String>,
+        /// Another file with changes that are not saved: the length of its text in bytes, a
+        /// colon and its path. The text comes on stdin, before the program
+        #[arg(long, value_name = "BYTES:PATH")]
+        unsaved: Vec<String>,
+    },
     /// The names that can be written at a position, as JSON (for editors: code completion);
     /// the file may be unfinished
     Complete {
@@ -212,7 +229,7 @@ enum Command {
     },
 }
 
-/// A position in a file, for `flint def`, `flint refs` and `flint complete`.
+/// A position in a file, for `flint def`, `flint refs`, `flint rename` and `flint complete`.
 #[derive(clap::Args)]
 struct Position {
     file: PathBuf,
@@ -251,6 +268,8 @@ fn main() -> ExitCode {
     let mut query: Option<(usize, usize, bool)> = None;
     // `flint complete`: line and column.
     let mut completing: Option<(usize, usize)> = None;
+    // `flint rename`: line, column, the new name and the files that are not saved.
+    let mut renaming: Option<(usize, usize, Option<String>, Vec<String>)> = None;
     let mut list_trusted = false;
     let mut testing: Option<testing::Options> = None;
     let mut test_interp = false;
@@ -290,6 +309,11 @@ fn main() -> ExitCode {
         Command::Complete { at } => {
             set_includes(at.include);
             completing = Some((at.line, at.col));
+            (Some(at.file), false, true, at.path, at.no_heap)
+        }
+        Command::Rename { at, to, unsaved } => {
+            set_includes(at.include);
+            renaming = Some((at.line, at.col, to, unsaved));
             (Some(at.file), false, true, at.path, at.no_heap)
         }
         Command::Refs { at } => {
@@ -382,7 +406,7 @@ fn main() -> ExitCode {
     } else {
         std::fs::read_to_string(&file)
     };
-    let text = match read {
+    let mut text = match read {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: cannot read `{}`: {e}", file.display());
@@ -395,6 +419,29 @@ fn main() -> ExitCode {
         (None, true) => std::env::current_dir().unwrap_or_default().join("stdin.fl"),
         (None, false) => file.clone(),
     };
+    if let Some((line, col, to, unsaved)) = renaming {
+        let plain = |p: &Path| std::fs::canonicalize(p).map(project::plain_path).unwrap_or_else(|_| p.to_path_buf());
+        let mut texts = Vec::new();
+        for u in &unsaved {
+            let part = u.split_once(':').and_then(|(n, p)| Some((n.parse::<usize>().ok().filter(|n| text.is_char_boundary(*n))?, p)));
+            let Some((n, path)) = part else {
+                eprintln!("error: `--unsaved {u}`: the length of a text on stdin and a path are expected (`120:src/a.fl`)");
+                return ExitCode::from(2);
+            };
+            let rest = text.split_off(n);
+            texts.push((plain(Path::new(path)), std::mem::replace(&mut text, rest)));
+        }
+        let file = plain(&real);
+        cfg_query::look_at(&text, line, col);
+        texts.push((file.clone(), text));
+        let (root, main) = match &config {
+            Some(c) => (c.main.parent().map(Path::to_path_buf).unwrap_or_default(), c.main.clone()),
+            None => (modules::project_root(&file), modules::project_root(&file).join("main.fl")),
+        };
+        let world = rename::World { main: main.is_file().then(|| plain(&main)), root: plain(&root), std_dir: modules::find_std(), file, texts, known: Default::default() };
+        println!("{}", world.answer(line, col, to.as_deref()));
+        return ExitCode::SUCCESS;
+    }
     // A file of `tests/` finds the modules of the project, not of its own folder.
     let tests_folder = if run && testing.is_none() { None } else { testing::tests_folder(&real, config.as_ref().and_then(|c| c.main.parent())) };
     let shown = if from_stdin && as_path.is_none() { "<stdin>".to_string() } else { real.display().to_string() };
@@ -407,113 +454,104 @@ fn main() -> ExitCode {
         }
     };
 
-    let look_at_cursor = || {
-        if let Some((line, col)) = completing {
-            complete::start(&real, line, col);
-        }
-    };
-    look_at_cursor();
     // `check` of a file of a project (a folder with `main.fl`) checks the
     // whole program, so that the file is checked as the module it is.
-    let mut loaded = None;
-    if !run {
-        let (root, main_file) = match &config {
-            Some(c) => (c.main.parent().map(Path::to_path_buf).unwrap_or_default(), c.main.clone()),
-            None => {
-                let root = modules::project_root(&real);
-                let main_file = root.join("main.fl");
-                (root, main_file)
+    let load_program = || -> Loaded {
+        let look_at_cursor = || {
+            if let Some((line, col)) = completing {
+                complete::start(&real, line, col);
             }
         };
-        if main_file.is_file() && !same_file(&main_file, &real) {
-            if let Ok(main_src) = std::fs::read_to_string(&main_file) {
-                let (project, result) =
-                    modules::load(&main_file, &main_file.display().to_string(), main_src, &root, std_dir.clone(), &reader, true);
-                if let Some(focus) = project.files.iter().position(|f| f.path == real || same_file(&f.path, &real)) {
-                    loaded = Some((project, result, focus));
+        look_at_cursor();
+        let mut regions_of_main = Vec::new();
+        if !run {
+            let (root, main_file) = match &config {
+                Some(c) => (c.main.parent().map(Path::to_path_buf).unwrap_or_default(), c.main.clone()),
+                None => {
+                    let root = modules::project_root(&real);
+                    let main_file = root.join("main.fl");
+                    (root, main_file)
+                }
+            };
+            if main_file.is_file() && !same_file(&main_file, &real) {
+                if let Ok(main_src) = std::fs::read_to_string(&main_file) {
+                    let (project, result) = modules::load(&main_file, &main_file.display().to_string(), main_src, &root, std_dir.clone(), &reader, true);
+                    if let Some(focus) = project.files.iter().position(|f| f.path == real || same_file(&f.path, &real)) {
+                        return Loaded { project, result, focus, regions_of_main };
+                    }
+                    regions_of_main = project.regions;
                 }
             }
         }
-    }
-    let (project, result, focus) = match loaded {
-        Some(l) => l,
-        None => {
-            let root = match &tests_folder {
-                Some((root, _)) => root.clone(),
-                None => real.parent().map(Path::to_path_buf).unwrap_or_default(),
-            };
-            look_at_cursor();
-            let (project, result) = modules::load(&real, &shown, text.clone(), &root, std_dir, &reader, !run);
-            (project, result, 0)
-        }
+        let root = match &tests_folder {
+            Some((root, _)) => root.clone(),
+            None => real.parent().map(Path::to_path_buf).unwrap_or_default(),
+        };
+        look_at_cursor();
+        let (project, result) = modules::load(&real, &shown, text.clone(), &root, std_dir.clone(), &reader, !run);
+        Loaded { project, result, focus: 0, regions_of_main }
     };
 
-    if completing.is_some() {
-        println!("{}", result.map_or("[]".to_string(), |p| complete::answer(&project, &p)));
+    if completing.is_some() || query.is_some() {
+        let (line, col) = completing.or(query.map(|q| (q.0, q.1))).unwrap_or_default();
+        cfg_query::look_at(&text, line, col);
+        if let Some((_, _, true)) = query {
+            println!("{}", cfg_query::references(&load_program, &real, line, col));
+            return ExitCode::SUCCESS;
+        }
+        let Loaded { project, result, focus, .. } = cfg_query::load_with_file(&load_program);
+        match query {
+            Some(_) => println!("{}", answer_query(&project, result, focus, line, col)),
+            None => println!("{}", result.map_or("[]".to_string(), |p| complete::answer(&project, &p))),
+        }
         return ExitCode::SUCCESS;
     }
-    if let Some((line, col, refs)) = query {
-        println!("{}", answer_query(&project, result, focus, line, col, refs));
-        return ExitCode::SUCCESS;
-    }
+    let Loaded { project, result, focus, .. } = load_program();
+
+    let compiled = compile(&project, result);
+    // A program that asks `cfg(test)` is another one with its tests: both are checked.
+    let other = if !run && cfg::ASKED_TEST.load(std::sync::atomic::Ordering::Relaxed) { check_without_tests(&load_program, json) } else { Found::default() };
 
     let report_all = |diags: &[error::Diag]| {
         if json {
-            println!("{}", json_for(&project, focus, diags, "error"));
+            print_json(json_for(&project, focus, diags, "error"), &other.errors);
             return;
         }
         for d in diags {
             report_one(&project, d, "Error");
         }
-        eprintln!("{} error(s) found", diags.len());
+        let mut count = diags.len();
+        let seen = texts(&project, diags, focus, json, "Error");
+        for e in other.errors.iter().filter(|e| !seen.contains(e)) {
+            eprint!("{e}");
+            count += 1;
+        }
+        eprintln!("{count} error(s) found");
     };
 
-    let program = match result {
-        Ok(p) => p,
+    let (program, info) = match compiled {
+        Ok(c) => c,
         Err(diags) => {
             report_all(&diags);
             return ExitCode::from(1);
         }
     };
-    let found = program.warnings.clone();
-    let (program, mut info) = match checker::check(program) {
-        Ok((p, mut i)) => {
-            i.warnings.splice(0..0, found);
-            (p, i)
-        }
-        Err(diags) => {
-            report_all(&diags);
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(diags) = prove::run(&program, &mut info) {
-        report_all(&diags);
+    if !other.errors.is_empty() {
+        report_all(&[]);
         return ExitCode::from(1);
     }
 
-    // (The proofs follow whole variables, so only now.)
-    let program = capture_parts::split(program, &mut info);
-
-    // The values of constants, computed now: a value that has an error stops the compiler.
-    let uses: Vec<_> = if program.consts.calls { native::const_uses(&program, &project, &info).into_iter().collect() } else { Vec::new() };
-    let errors = std::thread::scope(|s| {
-        let compute = || interp::compute_consts(&program, &mut info, &uses);
-        std::thread::Builder::new().stack_size(INTERPRETER_STACK).spawn_scoped(s, compute).expect("failed to start the interpreter thread").join()
-    });
-    if let Ok(errors) = errors {
-        if !errors.is_empty() {
-            report_all(&errors);
-            return ExitCode::from(1);
-        }
-    }
-
     if !run && json {
-        println!("{}", json_for(&project, focus, &info.warnings, "warning"));
+        print_json(json_for(&project, focus, &info.warnings, "warning"), &other.warnings);
         return ExitCode::SUCCESS;
     }
-    for w in &info.warnings {
+    // (a file of `tests/` runs after the main file, which already told about the others)
+    let only_own = testing.is_some() && tests_folder.is_some();
+    for w in info.warnings.iter().filter(|w| !only_own || project.file_at(project.resolve(w).span.start) == focus) {
         report_one(&project, w, "Warning");
     }
+    let seen = texts(&project, &info.warnings, focus, json, "Warning");
+    other.warnings.iter().filter(|w| !seen.contains(w)).for_each(|w| eprint!("{w}"));
     if !run {
         println!("OK: no errors found in `{shown}`");
         if list_trusted {
@@ -548,10 +586,16 @@ fn main() -> ExitCode {
         *a = std::iter::once(file.clone().into_os_string()).chain(program_args).collect();
     }
 
+    let report = panic_report(&project);
+    // (an error in another thread than the first one)
+    let end = |d: &error::Diag, _| {
+        report_one(&project, d, "Runtime error");
+        std::process::exit(1);
+    };
     let result = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(INTERPRETER_STACK)
-            .spawn_scoped(s, || interp::run(&program, &info, heap, &|d| report_one(&project, d, "Runtime error")))
+            .spawn_scoped(s, || interp::run(&program, &info, heap, interp::Host { report: &report, end: &end }))
             .expect("failed to start the interpreter thread")
             .join()
     });
@@ -568,6 +612,88 @@ fn main() -> ExitCode {
             ExitCode::from(101)
         }
     }
+}
+
+/// A program that was read, with the file that is asked about.
+struct Loaded {
+    project: modules::Project,
+    result: Result<ast::Program, Vec<error::Diag>>,
+    focus: usize,
+    /// When the program of the main file does not reach the file: its parts with `#[cfg(...)]`.
+    regions_of_main: Vec<cfg_attr::Region>,
+}
+
+/// Checks a program that was read, proves it and computes its constants.
+fn compile(project: &modules::Project, result: Result<ast::Program, Vec<error::Diag>>) -> Result<(ast::Program, checker::Info), Vec<error::Diag>> {
+    let program = result?;
+    let found = program.warnings.clone();
+    let (program, mut info) = checker::check(program)?;
+    info.warnings.splice(0..0, found);
+    prove::run(&program, &mut info)?;
+
+    // (The proofs follow whole variables, so only now.)
+    let program = capture_parts::split(program, &mut info);
+
+    // The values of constants, computed now: a value that has an error stops the compiler.
+    let uses: Vec<_> = if program.consts.calls { native::const_uses(&program, project, &info).into_iter().collect() } else { Vec::new() };
+    let errors = std::thread::scope(|s| {
+        let compute = || interp::compute_consts(&program, &mut info, &uses);
+        std::thread::Builder::new().stack_size(INTERPRETER_STACK).spawn_scoped(s, compute).expect("failed to start the interpreter thread").join()
+    });
+    match errors {
+        Ok(errors) if !errors.is_empty() => Err(errors),
+        _ => Ok((program, info)),
+    }
+}
+
+/// Messages of a program as they are written (texts, or JSON objects).
+#[derive(Default)]
+struct Found {
+    errors: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn texts(project: &modules::Project, diags: &[error::Diag], focus: usize, json: bool, kind: &str) -> Vec<String> {
+    if json {
+        return json_for(project, focus, diags, &kind.to_lowercase());
+    }
+    let text = |d| {
+        let mut out = Vec::new();
+        write_one(project, d, kind, &mut out);
+        String::from_utf8_lossy(&out).to_string()
+    };
+    diags.iter().map(text).collect()
+}
+
+/// The messages of the program, and those of `other` that are not among them.
+fn print_json(mut items: Vec<String>, other: &[String]) {
+    for x in other {
+        if !items.contains(x) {
+            items.push(x.clone());
+        }
+    }
+    println!("[{}]", items.join(","));
+}
+
+/// The messages of the program as it is without its tests (`flint run`, `flint build`).
+fn check_without_tests(load: &(dyn Fn() -> Loaded + Sync), json: bool) -> Found {
+    let set = |t| *modules::TESTS.lock().unwrap_or_else(|e| e.into_inner()) = t;
+    set(modules::Tests::LeaveOut);
+    // (A thread of its own: the checker keeps its tables of types per thread.)
+    let found = on_thread(|| {
+        let Loaded { project, result, focus, .. } = load();
+        match compile(&project, result) {
+            Ok((_, info)) => Found { errors: Vec::new(), warnings: texts(&project, &info.warnings, focus, json, "Warning") },
+            Err(errors) => Found { errors: texts(&project, &errors, focus, json, "Error"), warnings: Vec::new() },
+        }
+    });
+    set(modules::Tests::Check);
+    found
+}
+
+/// Runs `f` on a thread with the stack that the compiler needs.
+fn on_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| std::thread::Builder::new().stack_size(INTERPRETER_STACK).spawn_scoped(s, f).expect("failed to start a thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
 }
 
 /// `flint check --trusted`: the functions marked `#[proof(trusted)]`, with their contracts.
@@ -694,55 +820,40 @@ fn run_tests(project: &modules::Project, program: &ast::Program, info: &checker:
             if let Some(f) = &folder {
                 let _ = std::env::set_current_dir(f);
             }
-            testing::run(project, &tests, left, options, &mut |list, _, on| interpret_tests(project, program, info, &tests, list, options, heap, on))
+            testing::run(project, &tests, left, options, &mut |list, threads, on| interpret_tests(project, program, info, &tests, list, threads, options, heap, on))
         }
     };
     ExitCode::from(if ok { 0 } else { 1 })
 }
 
-/// Runs the tests of `list` in the interpreter, one after another.
+/// Shows a panic of a program in the interpreter, or adds it to the captured text.
+fn panic_report(project: &modules::Project) -> impl Fn(&error::Diag, Option<&mut Vec<u8>>) + Sync + '_ {
+    move |d, text| match text {
+        Some(t) => write_one(project, d, "Runtime error", t),
+        None => report_one(project, d, "Runtime error"),
+    }
+}
+
+/// Runs the tests of `list` in the interpreter, `threads` at once.
 #[allow(clippy::too_many_arguments)]
-fn interpret_tests(project: &modules::Project, program: &ast::Program, info: &checker::Info, tests: &[testing::Test], list: &[usize], options: &testing::Options, heap: interp::HeapOptions, on: &mut dyn FnMut(testing::Event)) {
+fn interpret_tests(project: &modules::Project, program: &ast::Program, info: &checker::Info, tests: &[testing::Test], list: &[usize], threads: usize, options: &testing::Options, heap: interp::HeapOptions, on: &mut dyn FnMut(testing::Event)) {
     let names: Vec<String> = list.iter().map(|&i| checker::test_exit(&tests[i].name)).collect();
-    let capture = |on: bool| interp::CAPTURE.lock().ok().and_then(|mut c| std::mem::replace(&mut *c, on.then(Vec::new)));
-    let report = |d: &error::Diag| {
-        if let Ok(mut c) = interp::CAPTURE.lock() {
-            if let Some(c) = c.as_mut() {
-                return write_one(project, d, "Runtime error", c);
+    interp::run_tests(program, info, heap, &names, threads, !options.no_capture, &panic_report(project), &mut |e| {
+        on(match e {
+            interp::TestEvent::Start(k) => testing::Event::Start(list[k]),
+            interp::TestEvent::Done(k, r, text) => {
+                let (code, panic) = match r {
+                    Ok(c) => (c, None),
+                    Err(d) => (1, Some(d.msg.trim_start_matches("panic: ").to_string())),
+                };
+                testing::Event::Done(list[k], testing::Done { panic, code, text: String::from_utf8_lossy(&text).to_string() })
             }
-        }
-        report_one(project, d, "Runtime error");
-    };
-    // (the events are sent on from here: `on` stays in this thread)
-    let (send, events) = std::sync::mpsc::channel();
-    let start_send = send.clone();
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(INTERPRETER_STACK)
-            .spawn_scoped(s, move || {
-                let mut start = |k: usize| {
-                    capture(!options.no_capture);
-                    let _ = start_send.send(testing::Event::Start(list[k]));
-                };
-                let mut done = |k: usize, r: Result<i32, error::Diag>| {
-                    let text = capture(false).map(|t| String::from_utf8_lossy(&t).to_string()).unwrap_or_default();
-                    let (code, panic) = match r {
-                        Ok(c) => (c, None),
-                        Err(d) => (1, Some(d.msg.trim_start_matches("panic: ").to_string())),
-                    };
-                    let _ = send.send(testing::Event::Done(list[k], testing::Done { panic, code, text }));
-                };
-                if let Err(d) = interp::run_tests(program, info, heap, &names, &report, &mut start, &mut done) {
-                    let before = capture(false).unwrap_or_default();
-                    eprint!("{}", String::from_utf8_lossy(&before));
-                    report_one(project, &d, "Runtime error");
-                    let _ = send.send(testing::Event::Lost("the test program ended".to_string()));
-                }
-            })
-            .expect("failed to start the interpreter thread");
-        for e in events {
-            on(e);
-        }
+            interp::TestEvent::Lost(d, before) => {
+                eprint!("{}", String::from_utf8_lossy(&before));
+                report_one(project, &d, "Runtime error");
+                testing::Event::Lost("the test program ended".to_string())
+            }
+        })
     });
 }
 
@@ -890,9 +1001,9 @@ fn write_one(project: &modules::Project, d: &error::Diag, kind: &str, out: &mut 
     report::report(&f.name, &f.src, &local(project, i, d), kind, out);
 }
 
-/// The errors of file `focus` as JSON (for editors). An error in a file that
+/// The errors of file `focus` as JSON objects (for editors). An error in a file that
 /// `focus` uses is shown at the `use` that leads to it.
-fn json_for(project: &modules::Project, focus: usize, diags: &[error::Diag], severity: &str) -> String {
+fn json_for(project: &modules::Project, focus: usize, diags: &[error::Diag], severity: &str) -> Vec<String> {
     let reach = project.reachable(focus);
     let f = &project.files[focus];
     let mut out = Vec::new();
@@ -901,7 +1012,8 @@ fn json_for(project: &modules::Project, focus: usize, diags: &[error::Diag], sev
         let i = project.file_at(d.span.start);
         if i == focus {
             out.push(local(project, focus, d));
-        } else if reach.contains(&i) {
+        } else if reach.contains(&i) && severity != "warning" {
+            // (a warning is shown only in its own file: this one is fine)
             let link = project
                 .links
                 .iter()
@@ -959,28 +1071,24 @@ fn offset_of(project: &modules::Project, focus: usize, line: usize, col: usize) 
     f.base + complete::offset(&f.src, line, col)
 }
 
-/// The answer of `flint def` (a location with hover text, or `null`) or of
-/// `flint refs` (a list of locations).
+/// The answer of `flint def`: a location with hover text, or `null`. (`flint refs`: see
+/// cfg_query.rs.)
 fn answer_query(
     project: &modules::Project,
     result: Result<ast::Program, Vec<error::Diag>>,
     focus: usize,
     line: usize,
     col: usize,
-    refs: bool,
 ) -> String {
     let offset = offset_of(project, focus, line, col);
     let program = result.ok();
     let found = program.as_ref().map(|p| {
         defs::start();
         let _ = checker::check(p.clone());
-        defs::collect(p)
+        defs::collect(p, project)
     });
     // `use physics;` / `use std::heap::{List}`: the module's file, or the item named.
     if let Some((_, _, target)) = project.links.iter().find(|(from, span, _)| *from == focus && span.start <= offset && offset <= span.end) {
-        if refs {
-            return "[]".to_string();
-        }
         let f = &project.files[focus];
         let word = defs::word_at(&f.src, offset - f.base).unwrap_or_default();
         let t = &project.files[*target];
@@ -994,28 +1102,20 @@ fn answer_query(
         let hover = format!("module `{}`\n\n*{}*", t.module, t.name.replace('\\', "/"));
         return format!("{{\"location\":{},\"hover\":{}}}", json_location(project, &span), report::json_str(&hover));
     }
-    match (found, refs) {
-        (Some(r), false) => match r.at(offset) {
+    match found {
+        Some(r) => match r.at(offset) {
             Some((_, def)) => {
                 let hover = defs::hover_text(project, def, r.type_of(def));
                 format!("{{\"location\":{},\"hover\":{}}}", json_location(project, def), report::json_str(&hover))
             }
             None => "null".to_string(),
         },
-        (Some(r), true) => match r.at(offset) {
-            Some((_, def)) => {
-                let items: Vec<String> = r.uses_of(def).iter().filter(|s| project.origin_at(s.start).is_none()).map(|s| json_location(project, s)).collect();
-                format!("[{}]", items.join(","))
-            }
-            None => "[]".to_string(),
-        },
-        (None, false) => match defs::find_by_text(project, focus, offset) {
+        None => match defs::find_by_text(project, focus, offset) {
             Some(def) => {
                 let hover = defs::hover_text(project, &def, None);
                 format!("{{\"location\":{},\"hover\":{}}}", json_location(project, &def), report::json_str(&hover))
             }
             None => "null".to_string(),
         },
-        (None, true) => "[]".to_string(),
     }
 }

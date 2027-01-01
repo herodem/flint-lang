@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::*;
 use crate::lexer::Token;
+use crate::modules::auto_use::{Edit, Found};
 use crate::modules::Project;
 use crate::repair::{self, Tokens, MARK};
-use crate::report::json_str;
+use crate::report::{json_range, json_str};
 use crate::tables::HashSet;
 
 /// What is written at the cursor.
@@ -41,12 +42,15 @@ pub struct Item {
     pub name: String,
     pub kind: &'static str,
     pub detail: String,
+    pub doc: String,
     /// Where it is declared (for its `//` comments).
     pub decl: Option<Span>,
     /// What is written instead of the name, as a snippet.
     pub insert: Option<String>,
     /// Smaller numbers come first.
     pub group: u8,
+    /// What a new `use` brings, and the change of the file that writes it.
+    pub new_use: Option<(String, Edit)>,
 }
 
 /// A method found by the checker: whose it is, and its types.
@@ -84,6 +88,10 @@ pub struct State {
     pub methods: Vec<Method>,
     pub vars: Vec<(String, String, bool)>,
     pub arms: Vec<Item>,
+    /// Names that need a `use` first.
+    pub unused: Option<Found>,
+    /// The `use` that the name before the `::` needs.
+    pub needs_use: Option<(String, Edit)>,
 }
 
 thread_local! {
@@ -108,6 +116,8 @@ pub fn start(file: &Path, line: usize, col: usize) {
         methods: Vec::new(),
         vars: Vec::new(),
         arms: Vec::new(),
+        unused: None,
+        needs_use: None,
     };
     STATE.with(|s| *s.borrow_mut() = Some(state));
 }
@@ -335,7 +345,12 @@ pub fn answer(project: &Project, program: &Program) -> String {
     match context {
         Context::Nothing => {}
         Context::Member => a.members(),
-        Context::Path { segs, root } => a.path(&segs, root),
+        Context::Path { segs, root } => {
+            a.path(&segs, root);
+            if let Some(u) = a.s.needs_use.take() {
+                a.items.iter_mut().for_each(|i| i.new_use = Some(u.clone()));
+            }
+        }
         Context::Fields { path, given } => {
             if !a.fields(&path, &given) {
                 a.all_names();
@@ -647,6 +662,22 @@ impl Answer<'_> {
         for k in KEYWORDS {
             self.add(k, "keyword", String::new(), 4);
         }
+        self.unused();
+    }
+
+    /// The names that need a `use`; those the file has already mean something else here.
+    fn unused(&mut self) {
+        let Some(found) = self.s.unused.take() else { return };
+        let have: HashSet<String> = self.items.iter().map(|i| i.name.clone()).collect();
+        let files = Project { files: found.files, links: Vec::new(), names: Vec::new(), regions: Vec::new() };
+        for u in found.names.into_iter().filter(|u| !have.contains(&u.name)) {
+            let (detail, doc) = match &u.decl {
+                Some(at) => crate::defs::declaration(&files, at),
+                None => (format!("module {}", u.path), String::new()),
+            };
+            let insert = if u.kind == "function" { call_snippet(&u.name, !u.no_params as usize) } else { None };
+            self.items.push(Item { name: u.name, kind: u.kind, detail, doc, insert, group: 5, new_use: Some((u.path, u.edit)), ..Item::default() });
+        }
     }
 
     /// Whether the cursor is after the name of `f` and before the next method.
@@ -685,16 +716,17 @@ impl Answer<'_> {
     fn json(mut self) -> String {
         let plain = |n: &str| !n.is_empty() && n.chars().all(is_word) || n.chars().all(|c| c.is_ascii_digit());
         self.items.retain(|i| plain(&i.name));
-        self.items.sort_by(|a, b| (a.group, &a.name).cmp(&(b.group, &b.name)));
+        self.items.sort_by(|a, b| (a.group, &a.name, a.new_use.as_ref().map(|u| &u.0)).cmp(&(b.group, &b.name, b.new_use.as_ref().map(|u| &u.0))));
         let mut seen = HashSet::default();
-        self.items.retain(|i| seen.insert(i.name.clone()));
+        self.items.retain(|i| seen.insert((i.name.clone(), i.new_use.as_ref().map(|u| u.0.clone()))));
+        let src = self.project.files.iter().find(|f| cursor_file(&self.s.file, &f.path)).map(|f| f.src.clone());
         let items: Vec<String> = self
             .items
             .iter()
             .map(|i| {
                 let (decl, doc) = match &i.decl {
                     Some(d) if !d.is_empty() => crate::defs::declaration(self.project, d),
-                    _ => Default::default(),
+                    _ => (String::new(), i.doc.clone()),
                 };
                 let detail = crate::report::tidy_text(if i.detail.is_empty() { &decl } else { &i.detail });
                 let mut out = format!("{{\"name\":{},\"kind\":\"{}\",\"group\":{}", json_str(&i.name), i.kind, i.group);
@@ -702,6 +734,9 @@ impl Answer<'_> {
                     if !text.is_empty() {
                         out.push_str(&format!(",\"{key}\":{}", json_str(text)));
                     }
+                }
+                if let (Some((path, e)), Some(src)) = (&i.new_use, &src) {
+                    out.push_str(&format!(",\"use\":{{\"path\":{},\"range\":{},\"text\":{}}}", json_str(path), json_range(src, &e.at), json_str(&e.text)));
                 }
                 out.push('}');
                 out

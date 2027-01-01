@@ -90,10 +90,10 @@ pub fn json_range(src: &str, span: &std::ops::Range<usize>) -> String {
     )
 }
 
-/// Diagnostics as a JSON array (used by `flint check --json` and editors).
+/// Diagnostics as JSON objects (used by `flint check --json` and editors).
 /// Lines and columns start at 0.
-pub fn to_json(src: &str, diags: &[Diag], severity: &str) -> String {
-    let items: Vec<String> = diags
+pub fn to_json(src: &str, diags: &[Diag], severity: &str) -> Vec<String> {
+    diags
         .iter()
         .map(|d| {
             let d = &tidy_diag(d);
@@ -117,6 +117,5 @@ pub fn to_json(src: &str, diags: &[Diag], severity: &str) -> String {
                 notes.join(",")
             )
         })
-        .collect();
-    format!("[{}]", items.join(","))
+        .collect()
 }

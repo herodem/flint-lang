@@ -513,6 +513,7 @@ struct P { String name; i32 age; }
 own P fn mk(i32 a) { return P { name = own String::from("x"), age = a }; }
 own S fn ms() { return S::E; }
 void fn two(P p, i32 n) { }
+void fn log() { }
 i32 fn bump(mut P p) { p.age += 1; return 1; }
 void fn eat(own S s) { }
 void fn eatP(own P s) { }
@@ -533,7 +534,7 @@ fn every_arm_gives_a_value_of_one_type() {
     main_err(r#"x := match (d) { Mon => 1, Tue => "a", _ => 2 };"#, &["every arm of `match` must give the same type", "this is `string`, the first arm gives `i32`"]);
     main_err(r#"i32 y = match (d) { Mon => 1, _ => "s" };"#, &["mismatched types", "expected `i32`, found `string`"]);
     main_err(r#"a := own mk(1); x := match (d) { Mon => a, _ => own mk(2) };"#, &["one arm of `match` borrows a variable and another one makes a new value", "this is a new value"]);
-    main_err(r#"x := match (d) { Mon => { print("a"); } _ => 1 };"#, &["this arm gives no value, but the value of the `match` is used", "put them into a function or a closure"]);
+    main_err(r#"x := match (d) { Mon => { print("a"); } _ => 1 };"#, &["this arm gives no value, but the value of the `match` is used"]);
     main_err(r#"x := match (d) { _ => return };"#, &["no arm of this `match` gives a value", "every arm leaves"]);
     main_err(r#"x := match (d) { Mon => 1, Tue => 2 };"#, &["`match` must handle every variant of `Day`, missing: `Sat`"]);
 }
@@ -565,9 +566,113 @@ fn ownership_and_borrows_in_arms() {
     main_err(r#"x := match (d) { Mon => mk(1), _ => P { name = own String::from("q"), age = 1 } };"#, &["write `own mk(...)`", "write `own P { ... }`"]);
 }
 
+/// `{ ...; value }`: the last line of a block without `;` is the value of the arm.
+#[test]
+fn values_of_blocks() {
+    both(
+        r#"
+enum Day { Mon, Tue, Sat }
+struct P { String name; i32 age; }
+struct D { i32 id; }
+impl Drop for D { void fn drop(mut this) { print("-{0} ", this.id); } }
+own D fn d(i32 i) { return D { id = i }; }
+own P fn mk(i32 a) { return P { name = own String::from("Eva"), age = a }; }
+void fn show(P p) { print("{0} ", p.name); }
+own D fn give(Day k) {
+    return match (k) { Mon => { x := own d(60); print("a "); x } _ => { d(61) } };
+}
+own String fn join(Day k, i32 n) {
+    return match (k) {
+        Mon => {
+            mut s := own String::new();
+            foreach (i in 0..<n) { s += "a"; }
+            s
+        }
+        _ => String::from("b"),
+    };
+}
+Result<i32, string> fn sum(string a, Day k) {
+    n := match (k) { Mon => try i32::parse(a), Tue => { m := try i32::parse(a); m * 2 } _ => 0 };
+    return Ok(n);
+}
+void fn main() {
+    k := Day::Sat;
+    s := match (k) { Sat => { print("hurá "); "sobota" } _ => "jiný" };
+    print("{0}\n", s);
+    x := match (k) { Sat => { t := own d(5); print("t{0} ", t.id); own t }, _ => own d(6) };
+    print("x{0}\n", x.id);
+    y := match (k) { Sat => { t := own d(7); u := own d(8); t.id + u.id } _ => 0 };
+    print("y{0}\n", y);
+    g := own give(Day::Mon);
+    print("g{0}\n", g.id);
+    a := own mk(30);
+    b := own mk(40);
+    who := match (k) { Sat => { print("b "); b } _ => a };
+    show(who);
+    show(match (k) { Sat => { q := 1; a } _ => b });
+    // a `match` as the last line of a block, and another one in it
+    n := match (k) {
+        Mon => 1,
+        _ => {
+            z := y + 1;
+            match (z > 3 ? Day::Mon : Day::Tue) {
+                Mon => { w := z * 2; w }
+                Tue => { return; }
+                _ => 0,
+            }
+        }
+    };
+    print("{0}\n", n);
+    mut total := 0;
+    foreach (i in 0..<6) {
+        total += match (i % 2 == 0 ? Day::Mon : Day::Sat) {
+            Mon => { h := i * 10; if (h > 30) { break; } h }
+            _ => { print("c "); continue; }
+        };
+    }
+    print("{0} {1} {2} {3}\n", total, join(Day::Mon, 3), sum("5", Day::Tue).or(-1), sum("x", Day::Tue).or(-1));
+    i := match (k) { Mon => { print("no"); 0 } _ => { print("yes "); 2 } };
+    arr := [10, 20, 30];
+    u8 small = match (k) { Mon => 1, _ => { v := 5; 200 } };
+    print("{0} {1}\n", arr[i], small);
+    f := i32 fn(i32 q) => match (k) { Mon => q, _ => { r := q * i32::parse("3").or(0); r + 1 } };
+    print("{0}\n", f(5));
+    o := match (k) { Mon => { print("n"); None } _ => { c := 4; Some(c) } };
+    print("{0}\n", o);
+}
+"#,
+        concat!(
+            "hurá sobota\n",
+            "t5 x5\n",
+            "-8 -7 y15\n",
+            "a g60\n",
+            "b Eva Eva 32\n",
+            "c c 20 aaa 10 -1\n",
+            "yes 30 200\n",
+            "16\n",
+            "Some(4)\n",
+            "-60 -5 ",
+        ),
+    );
+}
+
+#[test]
+fn mistakes_in_blocks_with_a_value() {
+    main_err(r#"x := match (d) { Mon => { print("a"); "sobota"; } _ => "b" };"#, &["the `;` after this value throws it away", "remove the `;`"]);
+    main_err(r#"x := match (d) { Mon => { print("a"); } _ => 1 };"#, &["this arm gives no value", "`{ ...; value }`"]);
+    main_err(r#"x := match (d) { Mon => { log(); match (d) { Mon => 1, _ => { 2; } } } _ => 1 };"#, &["the `;` after this value throws it away"]);
+    main_err(r#"x := match (d) { Mon => { log(); 5 } _ => "s" };"#, &["every arm of `match` must give the same type"]);
+    main_err(r#"x := match (d) { Mon => { p := own mk(1); p } _ => return };"#, &["the value of this arm borrows `p`, which ends with the arm", "`own p`"]);
+    main_err(r#"x := match (d) { Mon => { a := 5; &a } _ => return };"#, &["give the value itself (`a`)"]);
+    main_err(r#"x := match (d) { Mon => { log(); log() } _ => 1 };"#, &["this gives no value, but the value of the `match` is used"]);
+    // Only the arms of a `match` whose value is used have it.
+    main_err(r#"f := i32 fn() => { 5 };"#, &["missing `;`"]);
+    main_err(r#"match (d) { Mon => { log(); 5 } _ => {} }"#, &["missing `;`"]);
+    main_err(r#"x := match (d) { Mon => { if (1 < 2) { 5 } else { 6 } } _ => 1 };"#, &["missing `;`"]);
+}
+
 #[test]
 fn what_cannot_be_written_in_arms() {
-    main_err(r#"x := match (d) { Mon => { a := 1; a } _ => 2 };"#, &["a block `{ ... }` of an arm gives no value", "into a function or a closure"]);
     main_err(r#"match (d) { Mon => { print("a") } _ => {} }"#, &["missing `;`"]);
     main_err(r#"mut i := 0; while (match (d) { Mon => break, _ => i < 3 }) { i += 1; }"#, &["`break` cannot be used in the head of a loop"]);
     main_err(r#"match (d) { Mon => 1 + 1 = 2, _ => {} }"#, &["this cannot be changed"]);

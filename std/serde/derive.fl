@@ -17,7 +17,7 @@
 // the field gets its default.
 
 use std::heap::{List, String};
-use std::procMacro::{TokenStream, Error, Item, Field, Fields, Attribute, Ident, Span, Generics, StructDef, EnumDef, Variant, parseItem};
+use std::procMacro::{TokenStream, Error, Field, Fields, Attribute, Ident, Span, Generics, StructDef, EnumDef, parseItem};
 
 #[deriveMacro(Serialize, attributes(serde))]
 pub own TokenStream fn deriveSerialize(TokenStream input) {

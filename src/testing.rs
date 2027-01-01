@@ -3,7 +3,7 @@
 //! As in Rust, one program runs all tests, in several threads, and a panic ends only its
 //! test. The program (`flint_test_main` in the C runtime) says on lines with a mark which
 //! test starts and how it ended, with the text it printed; this file writes the report.
-//! The interpreter has no threads: it runs the tests one after another.
+//! The interpreter does the same in its own threads (threads_rt.rs).
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};

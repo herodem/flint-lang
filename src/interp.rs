@@ -26,7 +26,10 @@ mod net_rt;
 mod sync_rt;
 #[path = "deref_rt.rs"]
 mod deref_rt;
+#[path = "threads_rt.rs"]
+mod threads_rt;
 pub use heap::HeapOptions;
+pub use threads_rt::{run_tests, Host, TestEvent};
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -237,35 +240,37 @@ enum Flow {
 
 type RResult<T> = Result<T, Diag>;
 
+/// One thread of the program. What all its threads share is behind an `Rc`; only the
+/// thread whose turn it is touches any of it (see threads_rt.rs).
 struct Interpreter<'a> {
     /// Functions by name; struct functions as `Type::name`.
-    funcs: HashMap<String, &'a Func>,
-    lambdas: HashMap<(usize, usize), &'a Func>,
+    funcs: Rc<HashMap<String, &'a Func>>,
+    lambdas: Rc<HashMap<(usize, usize), &'a Func>>,
     /// Field names of every struct, in declaration order.
-    struct_fields: HashMap<&'a str, Vec<&'a str>>,
-    copy_structs: HashSet<&'a str>,
+    struct_fields: Rc<HashMap<&'a str, Vec<&'a str>>>,
+    copy_structs: Rc<HashSet<&'a str>>,
     /// Every enum by name.
-    enums: HashMap<String, Rc<EnumRt>>,
+    enums: Rc<HashMap<String, Rc<EnumRt>>>,
     /// For every method: does it borrow `this` (`this` / `mut this`)?
-    receivers: HashMap<(String, String), bool>,
+    receivers: Rc<HashMap<(String, String), bool>>,
     info: &'a Info,
     scopes: Vec<Scope>,
     /// The simulated heap (`std::heap`).
-    heap: heap::Heap,
+    heap: Rc<RefCell<heap::Heap>>,
     /// Temporary values lent to a call (`f(makeList())`): they live until the
     /// end of the statement, like in Rust.
     temps: Vec<Slot>,
     /// Structs with `impl Drop` (their `drop` runs when the owner ends).
-    drop_types: HashSet<String>,
+    drop_types: Rc<HashSet<String>>,
     /// Structs with `impl NoDrop` and unions: their fields are never cleaned up.
-    no_drop: HashSet<String>,
+    no_drop: Rc<HashSet<String>>,
     /// Types with `impl Clone`: `x.copy()` calls it.
-    clone_types: HashSet<String>,
+    clone_types: Rc<HashSet<String>>,
     /// `extern` methods (built into the interpreter), by the address of their declaration.
     /// Methods that take `own this`.
-    own_receivers: HashSet<*const Func>,
+    own_receivers: Rc<HashSet<*const Func>>,
     /// The type parameters of a method that the trait calls otherwise: `(here, in the trait)`.
-    trait_params: HashMap<*const Func, Vec<(String, String)>>,
+    trait_params: Rc<HashMap<*const Func, Vec<(String, String)>>>,
     depth: usize,
     /// The `Err` passed on by `try`, on its way out of the current function.
     propagating: Option<Value>,
@@ -278,20 +283,20 @@ struct Interpreter<'a> {
     ended: bool,
     /// The program cleans up after a panic.
     panicking: bool,
-    /// Shows a panic that the program catches.
-    report: Option<&'a dyn Fn(&Diag)>,
+    /// Shows panics that the program catches, and ends the program.
+    host: Option<Host<'a>>,
     /// The value of `$` for each enclosing `[ ]` (the last index), innermost last.
     dollars: Vec<i128>,
     /// Global variables (one slot each, for the whole run).
-    globals: HashMap<String, Slot>,
+    globals: Rc<HashMap<String, Slot>>,
     /// Values of the constant parameters (`N`) of each running generic function, innermost last.
     genv: Vec<HashMap<String, i128>>,
     /// What the parameters of a generic trait stand for in its default bodies, by the
     /// name of the method (`S::twice[f64]`: `T` is `f64`).
-    default_env: HashMap<String, Vec<(String, String)>>,
+    default_env: Rc<HashMap<String, Vec<(String, String)>>>,
     /// Names of types that are not in `Info::rt_enums` (seen only in values); their
     /// numbers go on after those.
-    more_types: RefCell<Vec<String>>,
+    more_types: Rc<RefCell<Vec<String>>>,
     /// For every running call: the name of its pack parameter (`args` of `Args... args`).
     packs: Vec<Option<String>>,
     /// And the name of its pack of types (`Args`).
@@ -301,29 +306,40 @@ struct Interpreter<'a> {
     /// What the closure called next keeps: names and values for the scope of its body.
     next_captures: Vec<(String, Value)>,
     /// Globals whose value cannot be computed, and why.
-    failed: HashMap<String, Diag>,
+    failed: Rc<HashMap<String, Diag>>,
     /// What `Info::generic_args` says in the value of the global that is computed now.
     global_args: Option<&'a HashMap<(usize, usize), Vec<(String, ConstArg)>>>,
     program: &'a Program,
-    /// The sizes of types (`mem::sizeOf<T>()`), when the program asks for one.
     /// Answers of `if const (T : Trait)`: the type's name and where the question is.
-    has_traits: RefCell<HashMap<(String, usize), bool>>,
+    has_traits: Rc<RefCell<HashMap<(String, usize), bool>>>,
+    /// Answers of `mem::sizeOf<T>()` by the type's name.
+    known_sizes: Rc<RefCell<HashMap<String, Option<u64>>>>,
     /// The type parameter of a pack and the value `foreach` is at.
     pack_item: Option<(String, Value)>,
     /// While `const { }` blocks run: the types of the type parameters.
     known: Vec<Known>,
     /// The last question of a `const { }` block, when the answer was no.
     lacks: Option<(KnownHere, String)>,
+    /// The sizes of types, when the program asks for one. (Every thread has its own: the
+    /// tables of types in types.rs are per thread too.)
     sizes: std::cell::OnceCell<crate::native::TypeSizes>,
+    /// The threads of the program, and whose turn it is.
+    threads: Rc<threads_rt::Threads>,
+    /// The number of this thread (the first one has 1).
+    thread: u64,
+    /// Statements since this thread last looked whether others want to run.
+    ticks: u32,
+    /// Where the text of this thread goes instead of the output.
+    capture: Option<threads_rt::Capture>,
 }
 
 /// Elements `start .. start + len` of the array at `path` in a slot.
 type Window = (Slot, Vec<usize>, usize, usize);
 
 /// Runs `main` (or `entry`) and returns the process exit code (`void fn main()` gives 0).
-pub fn run(program: &Program, info: &Info, options: HeapOptions, report: &dyn Fn(&Diag)) -> Result<i32, Diag> {
+pub fn run(program: &Program, info: &Info, options: HeapOptions, host: Host) -> Result<i32, Diag> {
     let mut it = interpreter(program, info, options, false)?;
-    it.report = Some(report);
+    it.host = Some(host);
     let main = it.funcs.get(crate::checker::MAIN_EXIT).or(it.funcs.get("main"));
     let main = *main.expect("checker guarantees `main`");
     let result = it.call_func(main, None, Vec::new(), &main.name.1);
@@ -332,52 +348,16 @@ pub fn run(program: &Program, info: &Info, options: HeapOptions, report: &dyn Fn
         Value::Int(code, _) => code as i32,
         _ => 0,
     };
+    // The end of `main` ends the program: its turn is never given on, so threads that are
+    // still running stop where they are. (What they own is not a leak.)
     let mut kept = HashSet::default();
-    for g in it.globals.values() {
-        it.owned_blocks(&g.borrow(), &mut kept);
-    }
-    it.heap.report(&kept);
-    Ok(code)
-}
-
-/// What `print` and `eprint` write while a test runs (`None`: the ordinary output).
-pub static CAPTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
-
-/// Writes a text of the program to the standard output or error, or into the capture.
-fn write_out(text: &str, to_err: bool) {
-    if let Ok(mut c) = CAPTURE.lock() {
-        if let Some(c) = c.as_mut() {
-            c.extend_from_slice(text.as_bytes());
-            return;
+    if it.threads.alone() {
+        for g in it.globals.values() {
+            it.owned_blocks(&g.borrow(), &mut kept);
         }
     }
-    if to_err { eprint!("{text}") } else { print!("{text}") }
-}
-
-/// `flint test --interp`: runs the functions one after another in one program, so they
-/// share its `static`s (as in the native program). `done` gets the exit code or the panic.
-/// An error is one that ends the program.
-pub fn run_tests(program: &Program, info: &Info, options: HeapOptions, tests: &[String], report: &dyn Fn(&Diag), start: &mut dyn FnMut(usize), done: &mut dyn FnMut(usize, Result<i32, Diag>)) -> Result<(), Diag> {
-    let mut it = interpreter(program, info, options, false)?;
-    it.report = Some(report);
-    for (k, name) in tests.iter().enumerate() {
-        let f = it.funcs[name.as_str()];
-        start(k);
-        let state = it.state();
-        let result = it.call_func(f, None, Vec::new(), &f.name.1);
-        rt::stop_terminal();
-        done(k, match result {
-            Ok(Value::Int(code, _)) => Ok(code as i32),
-            Ok(_) => Ok(0),
-            Err(e) if it.ended => return Err(e),
-            Err(e) => {
-                it.go_on(state);
-                report(&e);
-                Err(e)
-            }
-        });
-    }
-    Ok(())
+    it.heap.borrow().report(&kept, it.threads.alone());
+    Ok(code)
 }
 
 /// Generators of `#[derive(...)]` are running: what they print goes to the standard
@@ -485,32 +465,32 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         collect_lambdas_block(&f.body, &mut lambdas);
     }
     let mut it = Interpreter {
-        funcs,
-        lambdas,
-        struct_fields,
-        copy_structs: program.structs.iter().filter(|s| s.copy).map(|s| s.name.0.as_str()).collect(),
-        enums: info.enums.iter().map(|(n, e)| (n.clone(), Rc::new(e.clone()))).collect(),
-        receivers,
+        funcs: Rc::new(funcs),
+        lambdas: Rc::new(lambdas),
+        struct_fields: Rc::new(struct_fields),
+        copy_structs: Rc::new(program.structs.iter().filter(|s| s.copy).map(|s| s.name.0.as_str()).collect()),
+        enums: Rc::new(info.enums.iter().map(|(n, e)| (n.clone(), Rc::new(e.clone()))).collect()),
+        receivers: Rc::new(receivers),
         info,
         scopes: Vec::new(),
-        heap: heap::Heap::new(options),
+        heap: Rc::new(RefCell::new(heap::Heap::new(options))),
         temps: Vec::new(),
-        drop_types,
-        no_drop,
-        clone_types,
-        own_receivers,
-        trait_params,
+        drop_types: Rc::new(drop_types),
+        no_drop: Rc::new(no_drop),
+        clone_types: Rc::new(clone_types),
+        own_receivers: Rc::new(own_receivers),
+        trait_params: Rc::new(trait_params),
         depth: 0,
         propagating: None,
         jump: None,
         arm_value: None,
         ended: false,
         panicking: false,
-        report: None,
+        host: None,
         dollars: Vec::new(),
-        globals: HashMap::default(),
+        globals: Rc::default(),
         genv: vec![HashMap::default()],
-        default_env: info
+        default_env: Rc::new(info
             .default_methods
             .iter()
             .map(|(m, d)| {
@@ -522,20 +502,25 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
                 (m.clone(), this.into_iter().chain(args).collect::<Vec<_>>())
             })
             .filter(|(_, e)| !e.is_empty())
-            .collect(),
-        more_types: RefCell::new(Vec::new()),
+            .collect()),
+        more_types: Rc::default(),
         packs: vec![None],
         pack_type: vec![None],
         next_env: None,
         next_captures: Vec::new(),
-        failed: info.no_values.clone(),
+        failed: Rc::new(info.no_values.clone()),
         global_args: None,
         program,
-        has_traits: RefCell::default(),
+        has_traits: Rc::default(),
+        known_sizes: Rc::default(),
         pack_item: None,
         known: Vec::new(),
         lacks: None,
         sizes: std::cell::OnceCell::new(),
+        threads: Rc::new(threads_rt::Threads::new()),
+        thread: 1,
+        ticks: 0,
+        capture: None,
     };
     // The globals get their values (known when compiling) before `main`, each
     // after the ones it uses.
@@ -549,7 +534,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
         let v = match v {
             Ok(v) => v,
             Err(d) if keep_failed => {
-                it.failed.insert(g.name.0.clone(), d);
+                Rc::make_mut(&mut it.failed).insert(g.name.0.clone(), d);
                 continue;
             }
             Err(d) => return Err(d),
@@ -563,7 +548,7 @@ fn interpreter<'a>(program: &'a Program, info: &'a Info, options: HeapOptions, k
             (_, v) => deref(v),
         };
         it.scopes.clear();
-        it.globals.insert(g.name.0.clone(), slot(v));
+        Rc::make_mut(&mut it.globals).insert(g.name.0.clone(), slot(v));
     }
     Ok(it)
 }
@@ -1428,24 +1413,17 @@ impl<'a> Interpreter<'a> {
             self.genv.pop();
             self.depth -= 1;
             let name = f.name.0.rsplit("::").next().unwrap_or(&f.name.0);
-            // The standard library's runtime functions (`std::term`, `std::time`).
-            if f.name.0.starts_with("std::") {
-                if name == "flint_thread_wait" {
-                    return self.thread_wait(args, call_span);
-                }
-                if name == "flint_thread_panicking" {
-                    return Ok(Value::Bool(self.panicking));
+            // The runtime functions, whoever declares them (as in a native program).
+            if name.starts_with("flint_") {
+                if let Some(v) = self.thread_fn(name, &args, call_span)? {
+                    return Ok(v);
                 }
                 if let Some(v) = self.runtime_fn(name, args) {
                     return Ok(v);
                 }
-                if name.starts_with("flint_thread_") {
-                    return Err(runtime_error(
-                        call_span,
-                        "the interpreter does not run threads yet; `flint run` without `--interp` (or `flint build`) runs them in a native program".to_string(),
-                    ));
+                if f.name.0.starts_with("std::") {
+                    return Err(runtime_error(call_span, format!("the interpreter has no runtime function `{name}`")));
                 }
-                return Err(runtime_error(call_span, format!("the interpreter has no runtime function `{name}`")));
             }
             return Err(runtime_error(
                 call_span,
@@ -1474,8 +1452,14 @@ impl<'a> Interpreter<'a> {
             }
             if f.name.0 == "std::mem::sizeOf" {
                 let t = size_type.map(|id| self.rt_name(id)).unwrap_or_default();
-                let sizes = self.sizes.get_or_init(|| crate::native::TypeSizes::new(self.program, self.info));
-                return match sizes.size_of(&t) {
+                let known = self.known_sizes.borrow().get(&t).copied();
+                let size = known.unwrap_or_else(|| {
+                    let sizes = self.sizes.get_or_init(|| crate::native::TypeSizes::new(self.program, self.info));
+                    let size = sizes.size_of(&t);
+                    self.known_sizes.borrow_mut().insert(t.clone(), size);
+                    size
+                });
+                return match size {
                     Some(n) => Ok(Value::UInt(n as u128, Type::Usize)),
                     None if t.is_empty() => Err(runtime_error(call_span, "the interpreter does not know the type here; the native compiler does (`flint run`)".to_string())),
                     None => Err(runtime_error(call_span, format!("the interpreter does not know the size of `{t}`; the native compiler does (`flint run`)"))),
@@ -1598,7 +1582,10 @@ impl<'a> Interpreter<'a> {
     fn exec_block(&mut self, block: &Block) -> RResult<Flow> {
         self.scopes.push(Scope::default());
         let mut result = Ok(Flow::Normal);
+        // (also for a loop with an empty body)
+        self.tick();
         for (stmt, _) in block {
+            self.tick();
             let mark = self.temps.len();
             let r = match self.exec_stmt(stmt) {
                 // An arm of a `match` inside an expression left it.
@@ -3519,25 +3506,6 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Sleeps while `*p == expected`: here no other thread could change it.
-    fn thread_wait(&mut self, args: Vec<Value>, span: &Span) -> RResult<Value> {
-        let mut args = args.into_iter().map(deref);
-        let mut arg = || args.next().expect("checker guarantees the arguments");
-        let (p, expected, ms) = (arg(), heap::int(arg()), heap::int(arg()));
-        let (s, path) = self.ptr_target(p, span)?;
-        let now = heap::int(deref(at(&s.borrow(), &path).clone()));
-        if now != expected {
-            return Ok(Value::Bool(true));
-        }
-        if ms < 0 {
-            let mut d = runtime_error(span, "the program would wait forever (a deadlock): no other thread can end this waiting");
-            d.help("the interpreter runs only one thread; `flint run` without `--interp` (or `flint build`) makes a native program with threads");
-            return Err(d);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-        Ok(Value::Bool(false))
-    }
-
     /// How deep the running functions are, for `go_on` after a panic.
     fn state(&self) -> [usize; 4] {
         [self.scopes.len(), self.depth, self.genv.len(), self.packs.len()]
@@ -3566,9 +3534,7 @@ impl<'a> Interpreter<'a> {
             return Err(e);
         }
         self.go_on(state);
-        if let Some(report) = self.report {
-            report(&e);
-        }
+        self.report(&e);
         let text = self.new_string(e.msg.trim_start_matches("panic: ").to_string(), span)?;
         let Value::Ref(s, path) = message else { unreachable!("checker guarantees a `mut` text") };
         let old = std::mem::replace(at_mut(&mut s.borrow_mut(), &path), text);
@@ -4776,7 +4742,7 @@ impl Interpreter<'_> {
                 if newline {
                     t.push('\n');
                 }
-                write_out(&t, name == "writerPrintErr" || GENERATING.load(std::sync::atomic::Ordering::Relaxed));
+                self.write_out(&t, name == "writerPrintErr" || GENERATING.load(std::sync::atomic::Ordering::Relaxed));
                 Ok(Value::Void)
             }
             "writerText" => Ok(Value::Str(text(&out))),

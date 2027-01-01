@@ -90,7 +90,7 @@ fn text_literal(s: &str) -> String {
 }
 
 /// The index of the bracket that closes the one at `i`.
-fn closing(t: &[(Token, Span)], i: usize) -> Option<usize> {
+pub(super) fn closing(t: &[(Token, Span)], i: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (k, (tok, _)) in t.iter().enumerate().skip(i) {
         match tok {
@@ -752,10 +752,15 @@ impl Loader<'_> {
 
     /// The generator that `name` in `#[derive(name)]` of file `i` means.
     fn find_generator(&mut self, i: usize, name: &str, call: &Span) -> Option<(usize, usize)> {
+        // (for the warning about a `use` that nothing needs)
+        let mut written = std::mem::take(&mut self.mods[i].written);
         let m = &self.mods[i];
         let found = match name.split_once("::") {
             Some((alias, rest)) => match m.aliases.get(alias) {
-                Some((module, _)) => self.generator(&format!("{module}::{rest}")),
+                Some((module, _)) => {
+                    written.modules.insert(alias.to_string());
+                    self.generator(&format!("{module}::{rest}"))
+                }
                 None => self.generator(name),
             },
             None => m
@@ -763,12 +768,19 @@ impl Loader<'_> {
                 .iter()
                 .position(|g| g.name == name)
                 .map(|g| (i, g))
-                .or_else(|| self.generator(m.generator_imports.get(name)?))
+                .or_else(|| {
+                    let full = m.generator_imports.get(name)?;
+                    written.generators.insert(full.clone());
+                    self.generator(full)
+                })
                 .or_else(|| {
                     let mut seen = HashSet::default();
-                    m.globs.iter().find_map(|g| self.globbed_generator(g, name, &mut seen))
+                    m.globs.iter().find_map(|g| self.globbed_generator(g, name, &mut seen).inspect(|_| {
+                        written.globs.insert(g.clone());
+                    }))
                 }),
         };
+        self.mods[i].written = written;
         match found {
             Some((j, _)) if j == i => {
                 let mut d = Diag::new(call.clone(), format!("the generator of `{name}` is in this file, so it cannot be used here"));
@@ -823,11 +835,12 @@ impl Loader<'_> {
         let flags = [&NO_STD, &NO_MAIN, &NO_HEAP, &HEAP_SIZES];
         let saved: Vec<bool> = flags.iter().map(|f| f.swap(false, Relaxed)).collect();
         let triple = crate::cfg::TRIPLE.lock().ok().and_then(|mut t| t.take());
+        let assumed = crate::cfg::ASSUMED.lock().ok().and_then(|mut t| t.take());
         let entry = self.root.join("derive.fl#");
         let mut active = self.active.clone();
         active.extend(targets.iter().map(|t| t.0.clone()));
         let (project, result, cycle) = load_with(&entry, "generators", src, &self.root, self.std_dir.clone(), self.read, false, active);
-        let done: Result<Vec<String>, (Vec<Diag>, Option<usize>)> = match result {
+        let done: Result<(Vec<String>, Vec<Diag>), (Vec<Diag>, Option<usize>)> = match result {
             Err(d) => Err((d, None)),
             Ok(program) => std::thread::scope(|s| {
                 // (A thread of its own: the checker keeps its tables of types per thread.)
@@ -836,7 +849,8 @@ impl Loader<'_> {
                     crate::prove::run(&program, &mut info).map_err(|d| (d, None))?;
                     let program = crate::capture_parts::split(program, &mut info);
                     let names: Vec<String> = (0..jobs.len()).map(|k| format!("flintJob{k}")).collect();
-                    crate::interp::run_generators(&program, &info, &names).map_err(|(k, d)| (vec![d], Some(k)))
+                    let codes = crate::interp::run_generators(&program, &info, &names).map_err(|(k, d)| (vec![d], Some(k)))?;
+                    Ok((codes, info.warnings))
                 };
                 let t = std::thread::Builder::new().stack_size(crate::INTERPRETER_STACK).spawn_scoped(s, run).expect("a thread for the generators");
                 t.join().unwrap_or_else(|_| Err((vec![Diag::new(0..0, "internal error: the generators crashed")], None)))
@@ -848,8 +862,14 @@ impl Loader<'_> {
         if let Ok(mut t) = crate::cfg::TRIPLE.lock() {
             *t = triple;
         }
+        if let Ok(mut t) = crate::cfg::ASSUMED.lock() {
+            *t = assumed;
+        }
         let (diags, job) = match done {
-            Ok(codes) => return Ok(codes),
+            Ok((codes, warnings)) => {
+                self.adopt_warnings(&project, &warnings);
+                return Ok(codes);
+            }
             Err(e) => e,
         };
         if cycle {
@@ -877,6 +897,24 @@ impl Loader<'_> {
             self.errors.push(d);
         }
         Err(Failed::Told)
+    }
+
+    /// The warnings about the project's files with generators, which are not part of the
+    /// program itself (`finish` finds those of the others).
+    fn adopt_warnings(&mut self, project: &Project, warnings: &[Diag]) {
+        let live = self.live();
+        for d in warnings {
+            let d = project.resolve(d);
+            let f = &project.files[project.file_at(d.span.start)];
+            let here = self.files.iter().position(|h| h.path == f.path);
+            if here.is_none_or(|i| live.contains(&i)) || f.module.starts_with("std::") {
+                continue;
+            }
+            let d = self.adopt(project, &d);
+            if !self.warnings.iter().any(|w| w.span == d.span && w.msg == d.msg) {
+                self.warnings.push(d);
+            }
+        }
     }
 
     /// A message about a file of the program with the generators, with places in the files here.

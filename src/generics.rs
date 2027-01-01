@@ -1464,6 +1464,26 @@ impl Checker<'_> {
         self.check_bounds(params, &env, span, owner).then_some(out)
     }
 
+    /// Computes the number for the parameter `name`. It is computed like the length of an
+    /// array, but a mistake is told about the parameter.
+    fn const_arg(&mut self, name: &str, value: impl FnOnce(&mut Self) -> Length) -> Length {
+        let from = self.errors.len();
+        let v = value(self);
+        let what = format!("the value of `{name}`");
+        let plain = |t: &mut String| {
+            for old in ["the length of this array", "the length of an array", "the length of the array", "a length"] {
+                *t = t.replace(old, &what);
+            }
+            *t = t.replace("`i32[100]`, `i32[MAX * 2]`", "`16`, `{ MAX * 2 }`");
+        };
+        for d in &mut self.errors[from..] {
+            plain(&mut d.msg);
+            d.label.iter_mut().chain(&mut d.help).for_each(plain);
+            d.notes.iter_mut().for_each(|n| plain(&mut n.1));
+        }
+        v
+    }
+
     /// `resolve_gargs` without the traits.
     pub(super) fn resolve_targs(&mut self, params: &[(String, GP)], args: &[Spanned<TypeExpr>], span: &Span, owner: &str, slices: bool) -> Option<Vec<GArg>> {
         if args.len() != params.len() {
@@ -1492,6 +1512,11 @@ impl Checker<'_> {
                     None => ok = false,
                 },
                 GP::Const(c) => {
+                    let (cname, cty) = const_param(*c);
+                    let calc = match &a.0 {
+                        TypeExpr::Value { calc, .. } => Some((**calc).clone()),
+                        _ => None,
+                    };
                     let text = match &a.0 {
                         TypeExpr::Named { name, mark: Mode::Read, legacy: None } => Some(name.clone()),
                         _ => None,
@@ -1503,8 +1528,12 @@ impl Checker<'_> {
                                 out.push(GArg::Len(PARAM_LEN + c2));
                                 continue;
                             }
-                            _ if self.global_decls.contains_key(&t) => match self.const_len(&t, &a.1) {
-                                Length::Number(v) => Some(v),
+                            _ if self.global_decls.contains_key(&t) || self.lookup(&t).is_some() => match self.const_arg(&cname, |c| c.const_len(&t, &a.1)) {
+                                Length::Number(v) => {
+                                    // (the native compiler takes only a number here)
+                                    self.note_length(&a.1, &t, v);
+                                    Some(v)
+                                }
                                 _ => {
                                     ok = false;
                                     continue;
@@ -1512,9 +1541,15 @@ impl Checker<'_> {
                             },
                             _ => None,
                         },
-                        None => None,
+                        None => match calc.map(|e| self.const_arg(&cname, |c| c.calc_len(&e))) {
+                            Some(Length::Number(v)) => Some(v),
+                            Some(_) => {
+                                ok = false;
+                                continue;
+                            }
+                            None => None,
+                        },
                     };
-                    let (cname, cty) = const_param(*c);
                     match n {
                         Some(v) if v >= 0 && v <= i32::MAX as i128 && fits(v, cty) => out.push(GArg::Len(v as usize)),
                         Some(v) => {
@@ -1524,7 +1559,7 @@ impl Checker<'_> {
                         }
                         None => {
                             self.err(&a.1, format!("`{pname}` needs a number known when compiling, e.g. `16`"))
-                                .help(format!("`{cname}` is a constant parameter (`{cty} {cname}`): write a number or an integer constant"));
+                                .help(format!("`{cname}` is a constant parameter (`{cty} {cname}`): write a number, an integer constant or a computation in `{{ }}` (`{{ MAX * 2 }}`)"));
                             ok = false;
                         }
                     }
@@ -1612,7 +1647,7 @@ impl Checker<'_> {
                 }
                 TypeExpr::Tuple { elems, .. } => elems.iter().for_each(|a| names(&a.0, out)),
                 TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => names(&elem.0, out),
-                TypeExpr::Func { .. } => {}
+                TypeExpr::Func { .. } | TypeExpr::Value { .. } => {}
             }
         }
         let mut used = Vec::new();
@@ -2435,6 +2470,9 @@ impl Checker<'_> {
             }
         };
         let tname = self.method_owner(t, &name.0);
+        if crate::defs::enabled() {
+            crate::defs::record(&name.1, crate::defs::Target::Method(tname.clone(), name.0.clone()));
+        }
         self.check_method_vis(&tname, name);
         let Some(&i) = self.method_impl.get(&(template, name.0.clone())) else {
             return Some(sig);

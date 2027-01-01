@@ -67,9 +67,10 @@ impl Heap {
 
     /// When the program ends: leaks, and the numbers with `--heap-stats`.
     /// `kept`: blocks that still belong to a `static` (never freed, like in Rust).
-    pub fn report(&self, kept: &HashSet<u64>) {
+    /// `leaks`: whether to look for leaks at all.
+    pub fn report(&self, kept: &HashSet<u64>, leaks: bool) {
         let lost: Vec<&Raw> = self.raw.iter().filter(|(k, _)| !kept.contains(&(**k as u64))).map(|(_, b)| b).collect();
-        if !lost.is_empty() {
+        if leaks && !lost.is_empty() {
             // The size of a place whose type is not known is taken from a value in it.
             let size = |b: &Raw| {
                 b.elem.unwrap_or_else(|| match &*b.data.borrow() {
@@ -124,7 +125,7 @@ impl Interpreter<'_> {
         };
         if name == "alloc" {
             let count = int(arg()) as usize;
-            return Ok(to_ptr(self.heap.raw_alloc(count, elem).as_ref()));
+            return Ok(to_ptr(self.heap.borrow_mut().raw_alloc(count, elem).as_ref()));
         }
         // `p` must be what `alloc` gave.
         let Value::Ptr(p) = arg() else { unreachable!("checker guarantees a pointer") };
@@ -143,7 +144,8 @@ impl Interpreter<'_> {
         };
         let key = Rc::as_ptr(&s) as usize;
         let at_start = matches!(&p, Ptr::Var { path, index: Some(0), .. } if path.is_empty());
-        let Some(raw) = self.heap.raw.get(&key).filter(|_| at_start) else {
+        let mut heap = self.heap.borrow_mut();
+        let Some(raw) = heap.raw.get(&key).filter(|_| at_start) else {
             return Err(wrong(format!("`{name}`: the pointer does not come from `alloc`"), "nothing was allocated there"));
         };
         if raw.count != count {
@@ -151,21 +153,21 @@ impl Interpreter<'_> {
         }
         let bytes = raw.elem.unwrap_or(8);
         if name == "dealloc" {
-            self.heap.raw.remove(&key);
-            self.heap.bytes -= count as u64 * bytes;
-            self.heap.frees += 1;
+            heap.raw.remove(&key);
+            heap.bytes -= count as u64 * bytes;
+            heap.frees += 1;
             return Ok(Value::Void);
         }
         let new = int(arg()) as usize;
         let elem = raw.elem;
-        self.heap.bytes -= count as u64 * bytes;
-        let Some(data) = self.heap.raw_alloc(new, elem) else {
-            self.heap.bytes += count as u64 * bytes;
+        heap.bytes -= count as u64 * bytes;
+        let Some(data) = heap.raw_alloc(new, elem) else {
+            heap.bytes += count as u64 * bytes;
             return Ok(to_ptr(None));
         };
-        self.heap.allocs -= 1;
-        self.heap.grows += 1;
-        self.heap.raw.remove(&key);
+        heap.allocs -= 1;
+        heap.grows += 1;
+        heap.raw.remove(&key);
         if let (Value::Array(from), Value::Array(to)) = (&mut *s.borrow_mut(), &mut *data.borrow_mut()) {
             for (a, b) in from.iter_mut().zip(to.iter_mut()) {
                 *b = std::mem::replace(a, Value::Void);
@@ -180,7 +182,7 @@ impl Interpreter<'_> {
             Value::Ptr(Ptr::Var { slot, .. }) => {
                 let Some(s) = slot.upgrade() else { return };
                 let key = Rc::as_ptr(&s) as usize;
-                if self.heap.raw.contains_key(&key) && out.insert(key as u64) {
+                if self.heap.borrow().raw.contains_key(&key) && out.insert(key as u64) {
                     self.owned_blocks(&s.borrow(), out);
                 }
             }

@@ -493,6 +493,7 @@ fn part_of(p: &Program, body: Block, at: &Span, all_std: bool) -> Program {
         globals: Vec::new(),
         global_asm: Vec::new(),
         warnings: Vec::new(),
+        open_uses: Default::default(),
         asks_sizes: p.asks_sizes,
         asks_traits: p.asks_traits.clone(),
         vis: Visibility { library: true, ..p.vis.clone() },
@@ -644,8 +645,32 @@ pub(super) fn write_lengths(p: &mut Program, lengths: &HashMap<String, i128>) {
 
 struct Write<'a>(&'a HashMap<String, i128>);
 
+impl Write<'_> {
+    /// `List<u8, MAX>`, `List<u8, { MAX * 2 }>`
+    fn args(&self, args: &mut [Spanned<TypeExpr>]) {
+        for a in args {
+            let key = match &a.0 {
+                TypeExpr::Named { name, .. } => place_key(&a.1, name),
+                TypeExpr::Value { calc, .. } => expr_key(calc),
+                _ => continue,
+            };
+            if let Some(n) = self.0.get(&key) {
+                a.0 = TypeExpr::Named { name: n.to_string(), mark: Mode::Read, legacy: None };
+            }
+        }
+    }
+}
+
 impl Rewrite for Write<'_> {
     fn expr(&mut self, e: &mut Spanned<Expr>) {
+        match &mut e.0 {
+            Expr::GenericFn { targs, .. } | Expr::StructLit { targs, .. } | Expr::MethodCall { targs, .. } => self.args(targs),
+            Expr::Path { targs, fn_targs, .. } | Expr::Variant { targs, fn_targs, .. } => {
+                self.args(targs);
+                self.args(fn_targs);
+            }
+            _ => {}
+        }
         if let Expr::ArrayRepeat { counts, .. } = &mut e.0 {
             for c in counts.iter_mut().filter(|c| !matches!(c.0, Expr::Int(_))) {
                 if let Some(n) = self.0.get(&expr_key(c)) {
@@ -664,16 +689,7 @@ impl Rewrite for Write<'_> {
                     *calc = None;
                 }
             }
-            // `List<u8, MAX>`
-            TypeExpr::Generic { args, .. } => {
-                for (a, span) in args {
-                    if let TypeExpr::Named { name, .. } = a {
-                        if let Some(n) = self.0.get(&place_key(span, name)) {
-                            *name = n.to_string();
-                        }
-                    }
-                }
-            }
+            TypeExpr::Generic { args, .. } => self.args(args),
             _ => {}
         }
     }

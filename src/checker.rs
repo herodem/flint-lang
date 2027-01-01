@@ -12,6 +12,7 @@ use crate::tables::{HashMap, HashSet, Mark, Noted};
 
 use crate::ast::*;
 use crate::error::Diag;
+use crate::modules::unused_use::{self, Picked};
 
 #[path = "generics.rs"]
 mod generics;
@@ -168,6 +169,8 @@ pub struct Info {
     pub const_copies: HashSet<(usize, usize)>,
     /// What is allowed but probably not meant.
     pub warnings: Vec<Diag>,
+    /// Whose methods the calls mean, for `unused_use::report`.
+    pub picked: Picked,
     /// Where a borrow kept in an `Option` is taken out (`Some(v) =>` names,
     /// `x.unwrap()` calls): the value there is the borrow itself.
     pub kept_borrows: HashSet<(usize, usize)>,
@@ -738,8 +741,9 @@ struct Yield {
     holder: usize,
     /// The values: type, place, and whether it is a number without a type of its own.
     got: Vec<(Ty, Span, bool)>,
-    /// The arms that go on without a value.
-    silent: Vec<Span>,
+    /// The arms that go on without a value: the pattern, and the last expression of the
+    /// block when it has a value but a `;` after it.
+    silent: Vec<(Span, Option<Span>)>,
     /// The place of the value checked last.
     tail: (usize, usize),
 }
@@ -965,6 +969,8 @@ struct Checker<'p> {
     slice_refs: HashSet<(usize, usize)>,
     const_copies: HashSet<(usize, usize)>,
     warnings: Vec<Diag>,
+    /// `None`: nobody asks (see `Info::picked`).
+    picked: Option<Picked>,
     /// `&mk()[0..1]`: the array is a new value, which lives for the statement.
     /// Holds the type of the elements, when it is known from the context.
     temp_slice: Option<Option<Type>>,
@@ -1293,6 +1299,8 @@ enum EachVar<'a> {
 pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
     const_lens::start();
     let mut program = program;
+    let open = program.open_uses.clone();
+    let methods = if open.wait() { unused_use::trait_methods(&program) } else { HashMap::default() };
     add_main_exit(&mut program);
     add_test_exits(&mut program);
     let found = contracts::check(&program);
@@ -1305,6 +1313,7 @@ pub fn check(program: Program) -> Result<(Program, Info), Vec<Diag>> {
             let more: Vec<Diag> = warnings.into_iter().filter(|w| !info.warnings.iter().any(|i| i.span == w.span && i.msg == w.msg)).collect();
             info.warnings.extend(more);
             info.contracts = contracts;
+            info.warnings.extend(unused_use::report(&open, &info.picked, &methods));
             (p, info)
         }
         (Ok(_), Err(errors)) => return Err(errors),
@@ -1342,12 +1351,13 @@ fn is_const_call(e: &Expr) -> bool {
 
 /// `source`: the program as it was written, when `program` is another one made of it.
 fn check_program(mut program: Program, source: Option<&Program>) -> Result<(Program, Info), Vec<Diag>> {
-    let info = check_hinted(&program, source.unwrap_or(&program), true)?;
+    let mut info = check_hinted(&program, source.unwrap_or(&program), true)?;
     const_lens::write_lengths(&mut program, &info.lengths);
     if info.op_uses.is_empty() && info.coercions.is_empty() {
         return Ok((program, info));
     }
     let warnings = info.warnings.clone();
+    let picked = std::mem::take(&mut info.picked);
     let mut lowered = op_traits::lower(program, &info.op_uses, &info.coercions, &info.kept_consts);
     let mut info = check_hinted(&lowered, &lowered, false)?;
     // A coercion found only now (inside code that `lower` wrote) is put in too.
@@ -1360,6 +1370,7 @@ fn check_program(mut program: Program, source: Option<&Program>) -> Result<(Prog
     }
     // As the program was written, not as it was lowered.
     info.warnings = warnings;
+    info.picked = picked;
     Ok((lowered, info))
 }
 
@@ -1530,6 +1541,7 @@ fn check_with(program: &Program, source: &Program, sugar: bool, hints: &LitHints
         slice_refs: HashSet::default(),
         const_copies: HashSet::default(),
         warnings: Vec::new(),
+        picked: program.open_uses.wait().then(Picked::default),
         temp_slice: None,
         this_amp: false,
         kept_borrows: HashSet::default(),
@@ -1847,6 +1859,7 @@ fn check_with(program: &Program, source: &Program, sugar: bool, hints: &LitHints
             slice_refs: c.slice_refs,
             const_copies: c.const_copies,
             warnings: c.warnings,
+            picked: c.picked.unwrap_or_default(),
             kept_borrows: c.kept_borrows,
             lent_matches: c.lent_matches,
             match_types: c.match_types,
@@ -3258,6 +3271,11 @@ impl Checker<'_> {
         let t = match te {
             // The lifetime says only what the value borrows; the type is the same.
             TypeExpr::Lifetime { inner, .. } => return self.resolve_type(inner, allow_void, is_return),
+            TypeExpr::Value { text, .. } => {
+                self.err(span, format!("expected a type, found the number `{text}`"))
+                    .help("only a constant parameter (`usize N` in `<T, usize N>`) takes a number");
+                return None;
+            }
             TypeExpr::Named { .. } | TypeExpr::Tuple { .. } | TypeExpr::Generic { .. } | TypeExpr::Array { .. } => {
                 let (t, mark) = match te {
                     TypeExpr::Array { elem, len, calc, mark } => {
@@ -7979,7 +7997,7 @@ impl Checker<'_> {
                 TypeExpr::Tuple { elems, .. } => elems.iter().for_each(|e| names(&e.0, out)),
                 TypeExpr::Generic { args, .. } => args.iter().for_each(|e| names(&e.0, out)),
                 TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => names(&elem.0, out),
-                TypeExpr::Func { .. } => {}
+                TypeExpr::Func { .. } | TypeExpr::Value { .. } => {}
             }
         }
         let mut out = Vec::new();
@@ -10726,7 +10744,7 @@ impl Checker<'_> {
         (t, origins)
     }
 
-    /// `match (value) { A => x, B => y }` where a value is needed.
+    /// `match (value) { A => x, B => { ...; y } }` where a value is needed.
     fn match_expr(&mut self, value: &Spanned<Expr>, arms: &[MatchArm], span: &Span, expected: Option<Ty>, ctx: Ctx) -> (Ty, Vec<Origin>) {
         let key = (span.start, span.end);
         let strict = self.match_strict.take() == Some(key) && expected.is_some_and(|t| !t.is_unknown());
@@ -10802,9 +10820,15 @@ impl Checker<'_> {
         }
         self.mut_arg = mut_arg;
 
-        for at in &y.silent {
+        for (at, thrown) in &y.silent {
+            if let Some(e) = thrown {
+                self.err(e, "the `;` after this value throws it away, but the value of the `match` is used")
+                    .label("the value of this arm?")
+                    .help("the value of a block is its last line without `;`: remove the `;`");
+                continue;
+            }
             self.err(at, "this arm gives no value, but the value of the `match` is used")
-                .help("write the value right after `=>`; if it needs more steps, put them into a function or a closure and call it there. A block `{ ... }` gives no value, it can only leave (`return`, `break`, `continue`, `panic`)");
+                .help("end the block with the value, without `;` (`{ ...; value }`), or leave with `return`, `break`, `continue` or `panic(...)`");
         }
         // (`match (e) { }` on an enum without variants never gives anything)
         let left = left || arms.is_empty();
@@ -10817,8 +10841,16 @@ impl Checker<'_> {
         let origins = self.origins_of(holder);
         self.loans.retain(|l| l.holder != Some(holder));
 
-        let known: Vec<&(Ty, Span, bool)> = y.got.iter().filter(|g| !g.0.is_unknown()).collect();
-        let Some((first, _, _)) = known.first().copied().cloned() else {
+        let mut known: Vec<&(Ty, Span, bool)> = y.got.iter().filter(|g| !g.0.is_unknown()).collect();
+        if known.iter().any(|g| g.0.base != Type::Void) {
+            for (_, at, _) in known.iter().filter(|g| g.0.base == Type::Void) {
+                self.err(at, "this gives no value, but the value of the `match` is used")
+                    .label("this is `void`")
+                    .help("the arm has to end with a value (`{ ...; value }`), or leave with `return`, `break`, `continue` or `panic(...)`");
+            }
+            known.retain(|g| g.0.base != Type::Void);
+        }
+        let Some((first, first_at, _)) = known.first().copied().cloned() else {
             self.lent_matches.remove(&key);
             return unknown();
         };
@@ -10831,6 +10863,10 @@ impl Checker<'_> {
                     self.err(at, "every arm of `match` must give the same type").label(format!("this is `{o}`, the first arm gives `{first}`"));
                 }
             } else if (o.reference == RefKind::None) != (first.reference == RefKind::None) && !view {
+                // (a value that ends with its arm is reported already)
+                if self.errors.iter().any(|d| d.span == *at || d.span == first_at) {
+                    continue;
+                }
                 self.err(at, "one arm of `match` borrows a variable and another one makes a new value")
                     .label(if o.is_ref() { "this is borrowed" } else { "this is a new value" })
                     .help("use `own x.copy()` where a variable is borrowed (or `own x` to give it away), so every arm gives a new value");
@@ -10915,7 +10951,11 @@ impl Checker<'_> {
         let gives = matches!(arm.body.last(), Some((Stmt::Value(_), _)));
         if !left && !gives {
             let at = arm.pats[0].name.1.clone();
-            self.yields.last_mut().unwrap().silent.push(at);
+            let thrown = match arm.body.last() {
+                Some((Stmt::Expr(e), _)) => self.expr_types.of(e).filter(|t| t.base != Type::Void).map(|_| e.1.clone()),
+                _ => None,
+            };
+            self.yields.last_mut().unwrap().silent.push((at, thrown));
         }
         if let (VarState::Dangling(name, decl), Some(at)) = (self.states[holder].clone(), value) {
             let copied = self.vars.iter().any(|v| v.decl == decl && v.ty.is_copy());
@@ -11777,15 +11817,23 @@ impl Checker<'_> {
             }
             _ => None,
         };
+        if found.is_some() && self.picked.is_some() {
+            // (a method of a `where` is there without the trait's `use`, as in Rust)
+            let of = sid.or_else(|| (!matches!(b, Type::Param(p) if self.param_trait(p, &method.0).is_some())).then_some(b));
+            let tr = of.and_then(|t| match self.method_key(t, &method.0) {
+                Some(k) => self.impl_traits.get(*self.method_impl.get(&(k, method.0.clone()))?)?.clone(),
+                None => self.blanket_names(t, &method.0).first().and_then(|n| self.blanket_methods.get(n)).map(|b| b.0.clone()),
+            });
+            if let Some(picked) = &mut self.picked {
+                picked.entry((method.1.start, method.1.end)).or_default().extend(tr.map(|t| unused_use::plain_trait(&t).to_string()));
+            }
+        }
         if found.is_some() && crate::defs::enabled() {
-            match (sid, b) {
-                (Some(t), _) => crate::defs::record(&method.1, crate::defs::Target::Method(self.method_owner(t, &method.0), method.0.clone())),
-                (None, Type::Param(p)) => {
-                    if let Some(tr) = self.param_trait(p, &method.0) {
-                        crate::defs::record(&method.1, crate::defs::Target::TraitMethod(tr, method.0.clone()));
-                    }
+            // (a method of a type is recorded by `type_method`)
+            if let (None, Type::Param(p)) = (sid, b) {
+                if let Some(tr) = self.param_trait(p, &method.0) {
+                    crate::defs::record(&method.1, crate::defs::Target::TraitMethod(tr, method.0.clone()));
                 }
-                _ => {}
             }
         }
         let Some(sig) = found else {

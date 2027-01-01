@@ -5,7 +5,6 @@
 
 use ui;
 use ui::{App, Window, Column, Row, Label, TextField, Checkbox, Button};
-use std::heap::String;
 
 void fn main() {
     mut app := own App::new().unwrap();

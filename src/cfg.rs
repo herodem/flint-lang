@@ -12,10 +12,69 @@ use crate::ast::Span;
 pub static TRIPLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// What is compiled for, in the words of Rust.
+#[derive(Clone, PartialEq)]
 struct Target {
     os: &'static str,
     arch: String,
     bits: u32,
+}
+
+/// What the conditions are answered for.
+#[derive(Clone, PartialEq)]
+pub struct Setting {
+    target: Target,
+    test: bool,
+}
+
+/// A setting that is not the one of the build: editors look at code that is left out now.
+pub static ASSUMED: std::sync::Mutex<Option<Setting>> = std::sync::Mutex::new(None);
+
+/// Whether some condition asked for `test`: then the program with its tests is another one.
+pub static ASKED_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Setting {
+    /// `test`: whether the tests of the file are part of the program.
+    pub fn current(test: bool) -> Setting {
+        match ASSUMED.lock().ok().and_then(|a| a.clone()) {
+            Some(a) => Setting { test: a.test && test, ..a },
+            None => Setting { target: Target::current(), test },
+        }
+    }
+
+    pub fn test(&self) -> bool {
+        self.test
+    }
+
+    fn holds(&self, conditions: &[Vec<(Token, Span)>]) -> bool {
+        conditions.iter().all(|c| {
+            let mut errors = Vec::new();
+            c.len() > 1 && answer(c, 0, self, &mut errors, &mut Vec::new()).0 && errors.is_empty()
+        })
+    }
+
+    /// The setting closest to this one in which all the conditions hold.
+    pub fn with(&self, conditions: &[Vec<(Token, Span)>]) -> Option<Setting> {
+        let t = &self.target;
+        let first = |mine: &str, all: &[&'static str]| -> Vec<&'static str> {
+            let common = ["windows", "linux", "macos", "none"];
+            let rest = all.iter().filter(|x| **x != mine);
+            let (a, b): (Vec<&str>, Vec<&str>) = rest.partition(|x| common.contains(x));
+            all.iter().filter(|x| **x == mine).copied().chain(a).chain(b).collect()
+        };
+        for os in first(t.os, OS) {
+            for arch in first(&t.arch, ARCH) {
+                for bits in [t.bits, 96 - t.bits.clamp(32, 64), 16] {
+                    for test in [self.test, !self.test] {
+                        let s = Setting { target: Target { os, arch: arch.to_string(), bits }, test };
+                        if s.holds(conditions) {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 impl Target {
@@ -125,7 +184,7 @@ const FAMILY: &[&str] = &["unix", "wasm", "windows"];
 const BITS: &[&str] = &["16", "32", "64"];
 
 const EXAMPLE: &str = "`cfg(targetOs = \"windows\")`";
-const NAMES: &str = "it knows `targetOs`, `targetFamily`, `targetArch`, `targetPointerWidth` (`name = \"value\"`), `windows`, `unix`, `test`, `all(...)`, `any(...)` and `not(...)`";
+pub const NAMES: &str = "it knows `targetOs`, `targetFamily`, `targetArch`, `targetPointerWidth` (`name = \"value\"`), `windows`, `unix`, `test`, `true`, `false`, `all(...)`, `any(...)` and `not(...)`";
 
 /// Whether `cfg` at `tokens[k]` is this question, and not the name of a field, a method
 /// or a variable (`x.cfg(1)`, `cfg["port"]`).
@@ -136,7 +195,7 @@ pub fn is_cfg(tokens: &[(Token, Span)], k: usize) -> bool {
 }
 
 /// The answer of `cfg(...)` at `tokens[k]`, and the token after its `)`.
-pub fn answer(tokens: &[(Token, Span)], k: usize, errors: &mut Vec<Diag>, warnings: &mut Vec<Diag>) -> (bool, usize) {
+pub fn answer(tokens: &[(Token, Span)], k: usize, setting: &Setting, errors: &mut Vec<Diag>, warnings: &mut Vec<Diag>) -> (bool, usize) {
     if k > 0 && tokens[k - 1].0 == Token::Fn {
         let mut d = Diag::new(tokens[k].1.clone(), "a function cannot be named `cfg`");
         d.help(format!("`cfg(...)` asks what the program is compiled for: {EXAMPLE}"));
@@ -144,7 +203,7 @@ pub fn answer(tokens: &[(Token, Span)], k: usize, errors: &mut Vec<Diag>, warnin
         // (the name stays, so the rest is read as a function)
         return (false, k);
     }
-    let mut p = Reader { tokens, at: k + 2, end: k + 1, target: Target::current(), warnings };
+    let mut p = Reader { tokens, at: k + 2, end: k + 1, setting, warnings };
     let r = p.condition().and_then(|v| {
         p.take(&Token::Comma);
         if p.take(&Token::RParen) { Ok(v) } else { Err(p.wrong("one condition")) }
@@ -173,7 +232,7 @@ struct Reader<'a> {
     at: usize,
     /// The last token that was read.
     end: usize,
-    target: Target,
+    setting: &'a Setting,
     warnings: &'a mut Vec<Diag>,
 }
 
@@ -195,12 +254,20 @@ impl Reader<'_> {
     }
 
     fn condition(&mut self) -> Result<bool, Diag> {
+        for (word, value) in [(Token::True, true), (Token::False, false)] {
+            if self.take(&word) {
+                return Ok(value);
+            }
+        }
         let Some((Token::Ident(name), span)) = self.tokens.get(self.at).cloned() else { return Err(self.wrong("a condition")) };
         self.end = self.at;
         self.at += 1;
         match name.as_str() {
-            "test" => Ok(crate::modules::tests() == crate::modules::Tests::Run),
-            "windows" | "unix" => Ok(self.target.families().contains(&name.as_str())),
+            "test" => {
+                ASKED_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(self.setting.test)
+            }
+            "windows" | "unix" => Ok(self.setting.target.families().contains(&name.as_str())),
             "all" | "any" | "not" => {
                 if !self.take(&Token::LParen) {
                     return Err(self.wrong(&format!("conditions in parentheses after `{name}`")));
@@ -230,10 +297,10 @@ impl Reader<'_> {
                 self.end = self.at;
                 self.at += 1;
                 let (known, yes) = match name.as_str() {
-                    "targetOs" => (OS, self.target.os == value),
-                    "targetFamily" => (FAMILY, self.target.families().contains(&value.as_str())),
-                    "targetArch" => (ARCH, self.target.arch == value),
-                    _ => (BITS, self.target.bits.to_string() == value),
+                    "targetOs" => (OS, self.setting.target.os == value),
+                    "targetFamily" => (FAMILY, self.setting.target.families().contains(&value.as_str())),
+                    "targetArch" => (ARCH, self.setting.target.arch == value),
+                    _ => (BITS, self.setting.target.bits.to_string() == value),
                 };
                 // Rust warns too: such a condition is never true.
                 if !yes && !known.contains(&value.as_str()) {

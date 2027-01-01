@@ -28,7 +28,7 @@
 // - The keys of a map are names of elements (or `@name`).
 
 use std::fmt::Debug;
-use std::heap::{List, String, HashMap};
+use std::heap::{List, String};
 use std::ptr;
 use std::serde::ser;
 use std::serde::de;

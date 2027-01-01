@@ -340,13 +340,10 @@ void fn main() {
     }
 }
 
-/// The server in its own thread (native programs only).
+/// The server in its own thread.
 #[test]
 fn server_in_a_thread() {
-    if !has_clang() {
-        return;
-    }
-    let out = run_native(
+    let out = run_both(
         r#"
 use std::heap::String;
 use std::io::{Read, Write};

@@ -14,8 +14,8 @@
 // `Send`, and `spawn` does not take it.
 //
 // Written in plain Flint over the C runtime's `flint_thread_*` functions
-// (pthreads on Linux/macOS, Win32 threads on Windows). The interpreter does not run
-// threads (`flint run` builds a native program).
+// (pthreads on Linux/macOS, Win32 threads on Windows). The interpreter has the same
+// functions; its threads take turns, so only one runs at a time.
 
 use std::alloc;
 use std::panic;

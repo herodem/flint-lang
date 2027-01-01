@@ -57,21 +57,41 @@ fn check_err(src: &str) -> String {
     err
 }
 
-/// Runs the program natively (the interpreter does not run threads): its output.
-/// Without clang there is nothing to run, and it gives `None`.
-fn run_native(src: &str) -> Option<(String, String)> {
-    if !have_clang() {
-        return None;
-    }
-    let (ok, out, err) = run_mode(src, false);
-    assert!(ok, "native run failed:\n{err}");
-    Some((out, err))
+/// Runs the program in the interpreter and (with clang) natively, side by side: the
+/// output is `want` in both. Gives what they wrote to stderr.
+fn expect(src: &str, want: &str) -> Vec<String> {
+    expect_n(src, 1, &|_| want.to_string())
 }
 
-fn expect(src: &str, want: &str) {
-    if let Some((out, _)) = run_native(src) {
-        assert_eq!(out, want);
-    }
+/// `TIMES` in the program is `n`, and 20 times less in the interpreter, which is slow.
+fn expect_n(src: &str, n: usize, want: &(dyn Fn(usize) -> String + Sync)) -> Vec<String> {
+    let modes: &[bool] = if have_clang() { &[true, false] } else { &[true] };
+    let times = |interp: bool| if interp { n.div_ceil(20) } else { n };
+    std::thread::scope(|s| {
+        let runs: Vec<_> = modes.iter().map(|&i| s.spawn(move || (i, run_mode(&src.replace("TIMES", &times(i).to_string()), i)))).collect();
+        runs.into_iter()
+            .map(|r| {
+                let (interp, (ok, out, err)) = r.join().unwrap();
+                assert!(ok, "interpreter: {interp}, it failed:\n{out}{err}");
+                assert_eq!(out, want(times(interp)), "interpreter: {interp}\n{err}");
+                assert!(!err.contains("leak"), "{err}");
+                err
+            })
+            .collect()
+    })
+}
+
+/// A program that ends with an error in both: what they wrote.
+fn fails(src: &str) -> Vec<(String, String)> {
+    let modes: &[bool] = if have_clang() { &[true, false] } else { &[true] };
+    modes
+        .iter()
+        .map(|&interp| {
+            let (ok, out, err) = run_mode(src, interp);
+            assert!(!ok, "interpreter: {interp}, it should fail:\n{out}{err}");
+            (out, err)
+        })
+        .collect()
 }
 
 #[test]
@@ -98,7 +118,7 @@ void fn main() {
 
 #[test]
 fn a_panic_ends_only_its_thread() {
-    let src = r#"
+    let errs = expect(r#"
 use std::thread;
 struct D { i32 n; }
 impl Drop for D { void fn drop(mut this) { println("drop {0}", this.n); } }
@@ -108,9 +128,8 @@ void fn main() {
     match (own t.join()) { Ok(x) => { println("{0}", x); } Err(e) => { println("caught {0}", e.message()); } }
     println("goes on");
 }
-"#;
-    if let Some((out, err)) = run_native(src) {
-        assert_eq!(out, "drop 1\ncaught thread 1\ngoes on\n");
+"#, "drop 1\ncaught thread 1\ngoes on\n");
+    for err in errs {
         assert!(err.contains("thread 1"), "the message is printed: {err}");
     }
 }
@@ -118,7 +137,7 @@ void fn main() {
 #[test]
 fn arc_shares_one_value() {
     // The value ends once, with its last owner; no memory is left behind.
-    expect(r#"
+    expect_n(r#"
 use std::heap::List;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -129,7 +148,7 @@ void fn main() {
     mut List<thread::JoinHandle<void>> hs = own List::new();
     for (mut i := 0; i < 8; i++) {
         mine := own total.copy();
-        hs.push(own thread::spawn(move void fn() => { for (mut k := 0; k < 10000; k++) { *mine.lock().unwrap() += 1; } }));
+        hs.push(own thread::spawn(move void fn() => { for (mut k := 0; k < TIMES; k++) { *mine.lock().unwrap() += 1; } }));
     }
     while (hs.len() > 0) { hs.pop().unwrap().join().unwrap(); }
     println("{0} {1}", *total.lock().unwrap(), total.strongCount());
@@ -141,7 +160,7 @@ void fn main() {
     match (own a.tryUnwrap()) { Ok(d) => { println("alone {0}", d.n); } Err(_) => { println("no"); } }
     println("end");
 }
-"#, "80000 1\n2 true 1 true\nalone 2\ndrop 2\nend\n");
+"#, 10000, &|n| format!("{} 1\n2 true 1 true\nalone 2\ndrop 2\nend\n", 8 * n));
 }
 
 #[test]
@@ -193,7 +212,7 @@ void fn main() {
 
 #[test]
 fn channels_send_values_to_one_receiver() {
-    expect(r#"
+    expect_n(r#"
 use std::heap::List;
 use std::sync::mpsc;
 use std::thread;
@@ -222,14 +241,14 @@ void fn main() {
     mut List<thread::JoinHandle<void>> hs = own List::new();
     for (mut i := 0; i < 4; i++) {
         q := own p.copy();
-        hs.push(own thread::spawn(move void fn() => { for (mut k := 0; k < 25000; k++) { q.send(1).unwrap(); } }));
+        hs.push(own thread::spawn(move void fn() => { for (mut k := 0; k < TIMES; k++) { q.send(1).unwrap(); } }));
     }
     drop(own p);
     mut sum := 0;
     foreach (v in c) { sum += v; }
     println("{0}", sum);
 }
-"#, "a0\na1\na2\nb\ntrue true\ntrue\ngot 1\ndrop 1\ndrop 2\nback 3\ndrop 3\n100000\n");
+"#, 25000, &|n| format!("a0\na1\na2\nb\ntrue true\ntrue\ngot 1\ndrop 1\ndrop 2\nback 3\ndrop 3\n{}\n", 4 * n));
 }
 
 #[test]
@@ -362,4 +381,112 @@ void fn main() {{ need(5); }}
 fn threads_example_runs() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/threads.fl")).unwrap();
     expect(&src, "200000\n5 letters\nthe thread failed: something went wrong\ntotal 5\ngot 1\ngot 4\ngot 9\n");
+}
+
+/// Threads that wait for each other: with sleeping, with an empty loop, with messages
+/// there and back, and with a handle that is not joined.
+#[test]
+fn threads_run_while_others_wait() {
+    expect(r#"
+use std::heap::List;
+use std::sync::{Atomic, LazyLock};
+use std::sync::mpsc;
+use std::thread;
+use std::time;
+static Atomic<i32> STEP = own Atomic::new(0);
+static LazyLock<String> NAME = own LazyLock::new(slowly);
+own String fn slowly() { println("made once"); time::sleep(30); return String::from("lazy"); }
+void fn main() {
+    // Four times 200 ms at the same time.
+    start := time::now();
+    mut List<thread::JoinHandle<usize>> hs = own List::new();
+    for (mut i := 0; i < 4; i++) { hs.push(own thread::spawn(usize fn() => { time::sleep(200); return NAME.len(); })); }
+    while (hs.len() > 0) { println("{0}", hs.pop().unwrap().join().unwrap()); }
+    println("{0}", time::now() - start < 700);
+
+    a := own thread::spawn(void fn() => { while (STEP.load(Ordering::SeqCst) != 1) { } STEP = 2; });
+    STEP = 1;
+    while (STEP.load(Ordering::SeqCst) != 2) { }
+    a.join().unwrap();
+
+    ask, questions := own mpsc::channel<i32>();
+    answer, answers := own mpsc::channel<i32>();
+    b := own thread::spawn(move void fn() => { foreach (q in questions) { answer.send(q * q).unwrap(); } });
+    mut sum := 0;
+    for (mut i := 0; i < 100; i++) { ask.send(i).unwrap(); sum += answers.recv().unwrap(); }
+    drop(own ask);
+    b.join().unwrap();
+    println("{0}", sum);
+
+    c := own thread::spawn(void fn() => { time::sleep(60000); println("never"); });
+    println("{0}", c.isFinished());
+}
+"#, "made once\n4\n4\n4\n4\ntrue\n328350\nfalse\n");
+}
+
+/// What std::thread is made of is for everyone, also in the interpreter.
+#[test]
+fn runtime_functions_are_for_everyone() {
+    let head = r#"
+use std::sync::{Atomic, Ordering};
+extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) f, *mut void arg);
+extern "C" void fn flint_thread_join(u64 handle);
+extern "C" bool fn flint_thread_wait(*const u32 p, u32 expected, i64 ms);
+extern "C" void fn flint_thread_wake(*const u32 p, bool all);
+"#;
+    expect(&format!("{head}{}", r#"
+extern "C" void fn work(*mut void arg) {
+    unsafe {
+        p := (*mut u32)arg;
+        while (atomicLoad(p, Ordering::SeqCst) == 0) { flint_thread_wait(p, 0, -1); }
+        atomicAdd(p, 10, Ordering::SeqCst);
+    }
+}
+void fn main() {
+    mut u32[2] cells = [0, 0];
+    unsafe {
+        println("{0}", flint_thread_wait(&cells[1], 0, 20));
+        println("{0}", flint_thread_wait(&cells[1], 5, -1));
+        a := flint_thread_spawn(work, (*mut void)&mut cells[0]);
+        b := flint_thread_spawn(work, (*mut void)&mut cells[0]);
+        atomicStore(&mut cells[0], 1, Ordering::SeqCst);
+        flint_thread_wake(&cells[0], true);
+        flint_thread_join(a);
+        flint_thread_join(b);
+    }
+    println("{0}", cells);
+}
+"#), "false\ntrue\n[21, 0]\n");
+    // A panic that leaves the start function ends the program, whatever `main` does.
+    for (out, err) in fails(&format!("{head}{}", r#"
+extern "C" void fn work(*mut void arg) { panic("lost"); }
+void fn main() {
+    unsafe { flint_thread_spawn(work, (*mut void)8); }
+    while (true) { }
+}
+"#)) {
+        assert!(out.is_empty() && err.contains("panic: lost"), "{out}{err}");
+    }
+}
+
+/// A native program would hang; the interpreter knows that nobody can end the waiting.
+#[test]
+fn the_interpreter_finds_a_deadlock() {
+    let (ok, out, err) = run_mode(r#"
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time;
+void fn main() {
+    a := own Arc::new(own Mutex::new(1));
+    b := own Arc::new(own Mutex::new(2));
+    a2 := own a.copy();
+    b2 := own b.copy();
+    t := own thread::spawn(move void fn() => { x := own a2.lock().unwrap(); time::sleep(50); y := own b2.lock().unwrap(); });
+    x := own b.lock().unwrap();
+    time::sleep(50);
+    y := own a.lock().unwrap();
+    println("not here");
+}
+"#, true);
+    assert!(!ok && out.is_empty() && err.contains("would wait forever (a deadlock)"), "{out}{err}");
 }

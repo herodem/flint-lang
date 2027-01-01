@@ -26,6 +26,8 @@ pub struct Program {
     pub global_asm: Vec<(String, Span)>,
     /// What the loader found that is allowed but probably not meant.
     pub warnings: Vec<crate::error::Diag>,
+    /// Names brought in by `use` that their files do not write (see unused_use.rs).
+    pub open_uses: crate::modules::unused_use::OpenUses,
     /// The program asks for sizes of types (`mem::sizeOf<T>()`): the interpreter then
     /// passes the type of every type parameter along.
     pub asks_sizes: bool,
@@ -402,6 +404,13 @@ pub enum TypeExpr {
         calc: Option<Box<Spanned<Expr>>>,
         mark: Mode,
     },
+    /// A computed number for a constant parameter, only among type arguments:
+    /// `List<u8, { MAX * 2 }>`. `text` is how it is written. The checker computes it and puts
+    /// the number there (`Named`).
+    Value {
+        text: String,
+        calc: Box<Spanned<Expr>>,
+    },
     /// A raw pointer, written in front and read left to right: `*mut i32` – a
     /// pointer to an `i32` that may be written through it (`writable`). Whether
     /// the pointer itself may change is said by the variable (`mut *mut i32 p`).
@@ -509,6 +518,7 @@ impl std::fmt::Display for TypeExpr {
         match self {
             TypeExpr::Lifetime { names, inner } => f.write_str(&with_lifetimes(names, &inner.0)),
             TypeExpr::Named { name, mark, .. } => write!(f, "{}{name}", mark_prefix(*mark)),
+            TypeExpr::Value { text, .. } => f.write_str(text),
             TypeExpr::Tuple { elems, mark } => {
                 let elems: Vec<String> = elems.iter().map(|e| e.0.to_string()).collect();
                 write!(f, "{}({})", mark_prefix(*mark), elems.join(", "))
@@ -1216,7 +1226,7 @@ pub const OF_TRAIT: &str = "\u{2BA}as";
 pub fn type_expr_text(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Lifetime { inner, .. } => type_expr_text(&inner.0),
-        TypeExpr::Named { name, .. } => name.clone(),
+        TypeExpr::Named { name, .. } | TypeExpr::Value { text: name, .. } => name.clone(),
         TypeExpr::Tuple { elems, .. } => format!("({})", elems.iter().map(|e| type_expr_text(&e.0)).collect::<Vec<_>>().join(", ")),
         TypeExpr::Generic { name, args, .. } => format!("{name}<{}>", args.iter().map(|e| type_expr_text(&e.0)).collect::<Vec<_>>().join(", ")),
         TypeExpr::Array { elem, len, .. } => format!("{}[{}]", type_expr_text(&elem.0), len.as_ref().map(|l| l.0.as_str()).unwrap_or("")),

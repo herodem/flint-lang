@@ -191,7 +191,7 @@ impl Checker<'_> {
         if !written.contains(&MARK) {
             return;
         }
-        let item = |name: &str, detail: String, insert: String, group: u8| Item { name: name.to_string(), kind: "variant", detail, insert: Some(insert), group, decl: None };
+        let item = |name: &str, detail: String, insert: String, group: u8| Item { name: name.to_string(), kind: "variant", detail, insert: Some(insert), group, ..Item::default() };
         let mut out: Vec<Item> = Vec::new();
         for v in variants.iter().filter(|v| !written.contains(&v.name.as_str())) {
             let text = variant_example("Option", v);

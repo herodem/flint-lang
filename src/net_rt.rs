@@ -3,10 +3,14 @@
 //! native.rs). An address comes as 28 bytes (see std/net.fl), results as
 //! numbers: >= 0, or minus the system's error code.
 
-use super::fs_rt::{code, int, num, read_bytes, write_values};
+use super::fs_rt::{code, int, num, read_bytes, table, write_values};
+use super::threads_rt::Threads;
 use super::*;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicI64;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 enum Sock {
@@ -26,23 +30,23 @@ macro_rules! any {
     };
 }
 
+// Open sockets and lists of found addresses by their handles; every thread of the program
+// may use them.
+static SOCKETS: Mutex<BTreeMap<i64, Arc<Sock>>> = Mutex::new(BTreeMap::new());
+static FOUND: Mutex<BTreeMap<i64, std::vec::IntoIter<SocketAddr>>> = Mutex::new(BTreeMap::new());
+static NEXT: AtomicI64 = AtomicI64::new(1);
+
 thread_local! {
-    static SOCKETS: RefCell<HashMap<i64, Sock>> = RefCell::new(HashMap::default());
-    static FOUND: RefCell<HashMap<i64, std::vec::IntoIter<SocketAddr>>> = RefCell::new(HashMap::default());
     static LOOKUP_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
-    static NEXT: RefCell<i64> = const { RefCell::new(0) };
 }
 
 fn new_handle() -> i64 {
-    NEXT.with(|n| {
-        *n.borrow_mut() += 1;
-        *n.borrow()
-    })
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn add(s: Sock) -> i64 {
     let h = new_handle();
-    SOCKETS.with(|t| t.borrow_mut().insert(h, s));
+    table(&SOCKETS).insert(h, Arc::new(s));
     h
 }
 
@@ -55,12 +59,13 @@ fn unsupported() -> std::io::Error {
     system_error(10042, 42, 92)
 }
 
-fn with<R>(h: &Value, f: impl FnOnce(&mut Sock) -> std::io::Result<R>) -> std::io::Result<R> {
-    let h = num(h) as i64;
-    SOCKETS.with(|t| match t.borrow_mut().get_mut(&h) {
-        Some(s) => f(s),
+/// Does something with a socket; other threads run meanwhile, as it may wait.
+fn with_socket<R: Send>(threads: &Threads, h: &Value, f: impl FnOnce(&Sock) -> std::io::Result<R> + Send) -> std::io::Result<R> {
+    let found = table(&SOCKETS).get(&(num(h) as i64)).cloned();
+    match found {
+        Some(s) => threads.away(|| f(&s)),
         None => Err(system_error(10038, 9, 9)),
-    })
+    }
 }
 
 fn unpack(p: &Value) -> Option<SocketAddr> {
@@ -106,7 +111,7 @@ fn micros(d: Option<Duration>) -> i64 {
 }
 
 /// The options of std/net.fl.
-fn set(s: &mut Sock, option: i128, v: i64) -> std::io::Result<()> {
+fn set(s: &Sock, option: i128, v: i64) -> std::io::Result<()> {
     match (option, s) {
         (1, s) => any!(s, x => x.set_nonblocking(v != 0)),
         (2, Sock::Stream(x)) => x.set_nodelay(v != 0),
@@ -123,7 +128,7 @@ fn set(s: &mut Sock, option: i128, v: i64) -> std::io::Result<()> {
     }
 }
 
-fn get(s: &mut Sock, option: i128) -> std::io::Result<i64> {
+fn get(s: &Sock, option: i128) -> std::io::Result<i64> {
     Ok(match (option, s) {
         (2, Sock::Stream(x)) => x.nodelay()? as i64,
         (3, s) => any!(s, x => x.ttl())? as i64,
@@ -141,20 +146,19 @@ fn get(s: &mut Sock, option: i128) -> std::io::Result<i64> {
 }
 
 /// Calls the network runtime function `name`, or `None` when there is none.
-pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
+pub(super) fn net_fn(threads: &Threads, name: &str, args: &[Value]) -> Option<Value> {
     let r64 = |r: std::io::Result<i64>| int(r.unwrap_or_else(|e| -code(&e)), Type::I64);
     let r32 = |r: std::io::Result<()>| int(r.map(|_| 0).unwrap_or_else(|e| code(&e)), Type::I32);
     let at = |i: usize| num(&args[i]);
-    // Both ends of a connection live in this one thread: what waits in the
-    // output is shown before the program may wait for the network.
+    // What waits in the output is shown before the program may wait for the network.
     let _ = std::io::stdout().flush();
     Some(match name {
         "flint_net_lookup" => {
             let host = String::from_utf8(read_bytes(&args[0], at(1) as usize)?).ok()?;
-            match (host.as_str(), 0u16).to_socket_addrs() {
+            match threads.away(|| (host.as_str(), 0u16).to_socket_addrs()) {
                 Ok(list) => {
                     let h = new_handle();
-                    FOUND.with(|t| t.borrow_mut().insert(h, list));
+                    table(&FOUND).insert(h, list);
                     int(h, Type::I64)
                 }
                 Err(e) => match e.raw_os_error() {
@@ -169,14 +173,14 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
             }
         }
         "flint_net_lookup_next" => {
-            let next = FOUND.with(|t| t.borrow_mut().get_mut(&(at(0) as i64)).and_then(|l| l.next()));
+            let next = table(&FOUND).get_mut(&(at(0) as i64)).and_then(|l| l.next());
             if let Some(a) = next {
                 pack(&args[1], a);
             }
             int(next.is_some() as i64, Type::I32)
         }
         "flint_net_lookup_end" => {
-            FOUND.with(|t| t.borrow_mut().remove(&(at(0) as i64)));
+            table(&FOUND).remove(&(at(0) as i64));
             Value::Void
         }
         "flint_net_lookup_error" => {
@@ -190,10 +194,11 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         }
         "flint_net_connect" => {
             let a = unpack(&args[0])?;
-            let s = match at(1) {
+            let us = at(1);
+            let s = threads.away(|| match us {
                 0 => TcpStream::connect(a),
                 us => TcpStream::connect_timeout(&a, Duration::from_micros(us as u64)),
-            };
+            });
             r64(s.map(|s| add(Sock::Stream(s))).map_err(|e| {
                 // Rust's own error of a timeout has no number.
                 if e.kind() == std::io::ErrorKind::TimedOut { system_error(10060, 60, 110) } else { e }
@@ -202,7 +207,7 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         "flint_net_listen" => r64(TcpListener::bind(unpack(&args[0])?).map(|l| add(Sock::Listener(l)))),
         "flint_net_udp" => r64(UdpSocket::bind(unpack(&args[0])?).map(|u| add(Sock::Udp(u)))),
         "flint_net_accept" => {
-            let r = with(&args[0], |s| match s {
+            let r = with_socket(threads, &args[0], |s| match s {
                 Sock::Listener(l) => l.accept(),
                 _ => Err(unsupported()),
             });
@@ -213,7 +218,7 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         }
         "flint_net_udp_connect" => {
             let a = unpack(&args[1])?;
-            r32(with(&args[0], |s| match s {
+            r32(with_socket(threads, &args[0], |s| match s {
                 Sock::Udp(u) => u.connect(a),
                 _ => Err(unsupported()),
             }))
@@ -221,9 +226,9 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         "flint_net_recv" => {
             let mut buf = vec![0u8; at(2) as usize];
             let peek = at(3) != 0;
-            let r = with(&args[0], |s| match s {
+            let r = with_socket(threads, &args[0], |s| match s {
                 Sock::Stream(s) if peek => s.peek(&mut buf),
-                Sock::Stream(s) => s.read(&mut buf),
+                Sock::Stream(s) => (&*s).read(&mut buf),
                 Sock::Udp(s) if peek => s.peek(&mut buf),
                 Sock::Udp(s) => s.recv(&mut buf),
                 Sock::Listener(_) => Err(unsupported()),
@@ -235,8 +240,8 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         }
         "flint_net_send" => {
             let buf = read_bytes(&args[1], at(2) as usize)?;
-            r64(with(&args[0], |s| match s {
-                Sock::Stream(s) => s.write(&buf),
+            r64(with_socket(threads, &args[0], |s| match s {
+                Sock::Stream(s) => (&*s).write(&buf),
                 Sock::Udp(s) => s.send(&buf),
                 Sock::Listener(_) => Err(unsupported()),
             })
@@ -245,7 +250,7 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         "flint_net_recv_from" => {
             let mut buf = vec![0u8; at(2) as usize];
             let peek = at(3) != 0;
-            let r = with(&args[0], |s| match s {
+            let r = with_socket(threads, &args[0], |s| match s {
                 Sock::Udp(s) if peek => s.peek_from(&mut buf),
                 Sock::Udp(s) => s.recv_from(&mut buf),
                 _ => Err(unsupported()),
@@ -259,7 +264,7 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         "flint_net_send_to" => {
             let buf = read_bytes(&args[1], at(2) as usize)?;
             let a = unpack(&args[3])?;
-            r64(with(&args[0], |s| match s {
+            r64(with_socket(threads, &args[0], |s| match s {
                 Sock::Udp(s) => s.send_to(&buf, a),
                 _ => Err(unsupported()),
             })
@@ -267,7 +272,7 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
         }
         "flint_net_addr" => {
             let peer = at(1) != 0;
-            let r = with(&args[0], |s| match s {
+            let r = with_socket(threads, &args[0], |s| match s {
                 Sock::Stream(s) if peer => s.peer_addr(),
                 Sock::Udp(s) if peer => s.peer_addr(),
                 Sock::Listener(_) if peer => Err(unsupported()),
@@ -281,13 +286,13 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
                 1 => Shutdown::Write,
                 _ => Shutdown::Both,
             };
-            r32(with(&args[0], |s| match s {
+            r32(with_socket(threads, &args[0], |s| match s {
                 Sock::Stream(s) => s.shutdown(how),
                 _ => Err(unsupported()),
             }))
         }
         "flint_net_clone" => {
-            let r = with(&args[0], |s| {
+            let r = with_socket(threads, &args[0], |s| {
                 Ok(match s {
                     Sock::Stream(s) => Sock::Stream(s.try_clone()?),
                     Sock::Listener(s) => Sock::Listener(s.try_clone()?),
@@ -297,18 +302,24 @@ pub(super) fn net_fn(name: &str, args: &[Value]) -> Option<Value> {
             r64(r.map(add))
         }
         "flint_net_close" => {
-            SOCKETS.with(|t| t.borrow_mut().remove(&(at(0) as i64)));
+            table(&SOCKETS).remove(&(at(0) as i64));
             int(0, Type::I32)
         }
-        "flint_net_set" => r32(with(&args[0], |s| set(s, at(1), at(2) as i64))),
-        "flint_net_get" => r32(with(&args[0], |s| get(s, at(1))).map(|v| {
-            write_values(&args[2], &[v as i128], Type::I64);
-        })),
+        "flint_net_set" => {
+            let (option, v) = (at(1), at(2) as i64);
+            r32(with_socket(threads, &args[0], |s| set(s, option, v)))
+        }
+        "flint_net_get" => {
+            let option = at(1);
+            r32(with_socket(threads, &args[0], |s| get(s, option)).map(|v| {
+                write_values(&args[2], &[v as i128], Type::I64);
+            }))
+        }
         "flint_net_multicast" => {
             let join = at(1) != 0;
             let group = unpack(&args[2])?.ip();
             let iface = at(3) as u32;
-            r32(with(&args[0], |s| match (s, group) {
+            r32(with_socket(threads, &args[0], |s| match (s, group) {
                 (Sock::Udp(s), IpAddr::V4(g)) if join => s.join_multicast_v4(&g, &Ipv4Addr::from(iface)),
                 (Sock::Udp(s), IpAddr::V4(g)) => s.leave_multicast_v4(&g, &Ipv4Addr::from(iface)),
                 (Sock::Udp(s), IpAddr::V6(g)) if join => s.join_multicast_v6(&g, iface),

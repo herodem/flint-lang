@@ -221,7 +221,7 @@ impl Checker<'_> {
             }
         }
         match &t.0 {
-            TypeExpr::Named { .. } | TypeExpr::Func { .. } => {}
+            TypeExpr::Named { .. } | TypeExpr::Func { .. } | TypeExpr::Value { .. } => {}
             TypeExpr::Tuple { elems: ts, .. } | TypeExpr::Generic { args: ts, .. } => ts.iter().for_each(|e| self.lt_use_into(e, false, out)),
             TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.lt_use_into(elem, false, out),
         }
@@ -239,7 +239,7 @@ impl Checker<'_> {
             out.extend(l.names.iter().cloned());
         }
         match &t.0 {
-            TypeExpr::Named { .. } | TypeExpr::Func { .. } => {}
+            TypeExpr::Named { .. } | TypeExpr::Func { .. } | TypeExpr::Value { .. } => {}
             TypeExpr::Tuple { elems: ts, .. } | TypeExpr::Generic { args: ts, .. } => ts.iter().for_each(|e| self.lts_into(e, out)),
             TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.lts_into(elem, out),
         }
@@ -375,7 +375,7 @@ impl Checker<'_> {
             TypeExpr::Array { len: None, .. } => here(t),
             TypeExpr::Array { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.unnamed_borrow(elem, count),
             TypeExpr::Tuple { elems: ts, .. } | TypeExpr::Generic { args: ts, .. } => ts.iter().find_map(|t| self.unnamed_borrow(t, count)),
-            TypeExpr::Named { .. } | TypeExpr::Func { .. } => None,
+            TypeExpr::Named { .. } | TypeExpr::Func { .. } | TypeExpr::Value { .. } => None,
         }
     }
 
@@ -420,7 +420,7 @@ impl Checker<'_> {
                     TypeExpr::Named { name, .. } => out.push((name, &t.1)),
                     TypeExpr::Generic { args: ts, .. } | TypeExpr::Tuple { elems: ts, .. } => ts.iter().for_each(|t| walk(t, out)),
                     TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => walk(elem, out),
-                    TypeExpr::Func { .. } => {}
+                    TypeExpr::Func { .. } | TypeExpr::Value { .. } => {}
                 }
             }
             let mut names = Vec::new();
@@ -1154,6 +1154,6 @@ fn borrows_as_written(t: &TypeExpr, count: &HashMap<String, usize>) -> bool {
         TypeExpr::Array { len: None, .. } | TypeExpr::Ptr { amp: true, .. } => true,
         TypeExpr::Array { elem, .. } => borrows_as_written(&elem.0, count),
         TypeExpr::Lifetime { .. } => true,
-        TypeExpr::Ptr { .. } | TypeExpr::Func { .. } => false,
+        TypeExpr::Ptr { .. } | TypeExpr::Func { .. } | TypeExpr::Value { .. } => false,
     }
 }

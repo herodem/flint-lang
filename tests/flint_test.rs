@@ -90,7 +90,7 @@ fn one_program() {
     let src = "use std::sync::{Atomic, Ordering};\nstatic Atomic<i32> SEEN = own Atomic::new(0);\n\
         #[test] void fn c() { assertEq(SEEN.load(Ordering::SeqCst), 2); }\n#[test] void fn a() { SEEN += 1; panic(\"first\"); }\n#[test] void fn b() { SEEN += 1; }\n";
     let dir = project(&[("main.fl", src)]);
-    for args in [&["test", "main.fl", "--test-threads", "1"][..], &["test", "main.fl", "--interp"]] {
+    for args in [&["test", "main.fl", "--test-threads", "1"][..], &["test", "main.fl", "--interp", "--test-threads", "1"]] {
         let (ok, out, err) = flint(&dir, args);
         assert!(!ok && out.contains("test a ... FAILED\ntest b ... ok\ntest c ... ok\n"), "{out}{err}");
     }
@@ -100,10 +100,13 @@ fn one_program() {
         #[test] void fn child() { h := own thread::spawn(void fn() => { println(\"from child\"); }); h.join().unwrap(); }\n\
         #[test] void fn failing() { h := own thread::spawn(void fn() => { println(\"from other\"); }); h.join().unwrap(); assert(false); }\n";
     let dir = project(&[("main.fl", src)]);
-    let (_, out, err) = flint(&dir, &["test", "main.fl", "--test-threads", "2"]);
-    assert!(out.contains("3 passed; 1 failed") && !out.contains("from child") && out.contains("---- failing ----\nfrom other\n"), "{out}{err}");
-    let (_, out, _) = flint(&dir, &["test", "main.fl", "--no-capture"]);
-    assert!(out.contains("from child"), "{out}");
+    for interp in [&[][..], &["--interp"]] {
+        let run = |more: &[&str]| flint(&dir, &[&["test", "main.fl"], interp, more].concat());
+        let (_, out, err) = run(&["--test-threads", "2"]);
+        assert!(out.contains("3 passed; 1 failed") && !out.contains("from child") && out.contains("---- failing ----\nfrom other\n"), "{out}{err}");
+        let (_, out, _) = run(&["--no-capture"]);
+        assert!(out.contains("from child"), "{out}");
+    }
 }
 
 #[test]
@@ -114,6 +117,19 @@ fn crash() {
     assert!(!ok && out.contains("test a ... ok\ntest b ... FAILED\n") && err.contains("1 test(s) did not run"), "{out}{err}");
 }
 
+/// In the interpreter: an error that ends the program, in a test and in a thread of a test.
+#[test]
+fn crash_in_the_interpreter() {
+    let head = "extern \"C\" u64 fn flint_thread_spawn(extern \"C\" void fn(*mut void) f, *mut void arg);\n\
+        extern \"C\" void fn bad(*mut void arg) { panic(\"in C\"); }\nstruct D { i32 x; }\nimpl Drop for D { void fn drop(mut this) { panic(\"again\"); } }\n";
+    for (body, msg) in [("d := own D { x = 1 }; panic(\"one\");", "again"), ("unsafe { flint_thread_spawn(bad, (*mut void)8); } while (true) { }", "in C")] {
+        let src = format!("{head}#[test] void fn a() {{ }}\n#[test] void fn b() {{ {body} }}\n#[test] void fn c() {{ }}\n");
+        let dir = project(&[("main.fl", &src)]);
+        let (ok, out, err) = flint(&dir, &["test", "main.fl", "--interp", "--test-threads", "1"]);
+        assert!(!ok && out.contains("test a ... ok\ntest b ... FAILED\n") && err.contains(msg) && err.contains("1 test(s) did not run"), "{out}{err}");
+    }
+}
+
 /// The functions `flint test` captures the output with are for everyone.
 #[test]
 fn own_capture() {
@@ -122,8 +138,10 @@ fn own_capture() {
         void fn main() { unsafe {\n  c := flint_capture_new(); before := flint_capture_set(c);\n  println(\"hidden\"); eprint(\"too\");\n\
           flint_capture_set(before); mut u8[20] b = [0; 20];\n  println(\"{0} {1}\", flint_capture_text(c, &mut b[0], 20), b[0]);\n  flint_capture_free(c);\n} }\n";
     let dir = project(&[("main.fl", src)]);
-    let (ok, out, err) = flint(&dir, &["run", "main.fl"]);
-    assert!(ok && out == "10 104\n" && err.is_empty(), "{out}{err}");
+    for args in [&["run", "main.fl"][..], &["run", "main.fl", "--interp"]] {
+        let (ok, out, err) = flint(&dir, args);
+        assert!(ok && out == "10 104\n" && err.is_empty(), "{out}{err}");
+    }
 }
 
 /// The second value takes its type from the first one, like in Rust.

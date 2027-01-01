@@ -1236,14 +1236,17 @@ fn runtime_threads() {
             }\n\
             println(\"{0} {1} {2}\", HITS.load(Ordering::SeqCst), slots, hs[0] != 0);\n\
         }\n";
-    let dir = project(&[("main.fl", fl)]);
-    let (code, out, err) = flint_run(&dir, &[]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(out, "0.50\n0.50\n0.50\n0.50\n400000 [10, 20, 30, 40] true\n");
+    // (the interpreter is slow: fewer steps)
+    for (args, steps) in [(&[][..], 100000), (&["--interp"], 2000)] {
+        let dir = project(&[("main.fl", &fl.replace("i < 100000", &format!("i < {steps}")))]);
+        let (code, out, err) = flint_run(&dir, args);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, format!("0.50\n0.50\n0.50\n0.50\n{} [10, 20, 30, 40] true\n", 4 * steps));
+    }
 }
 
 /// `std::thread`: `spawn(void fn())` and `join()`; a handle dropped without
-/// `join()` lets the thread run on; the interpreter says it does not run threads.
+/// `join()` lets the thread run on; the same in the interpreter.
 #[test]
 fn std_thread_spawn_and_join() {
     if !have_clang() {
@@ -1272,9 +1275,11 @@ fn std_thread_spawn_and_join() {
     let (code, out, err) = flint_run(&dir, &[]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "hello from a thread\n600000\n");
-    let (code, _, err) = flint_run(&dir, &["--interp"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("the interpreter does not run threads yet"), "{err}");
+    // (the interpreter is slow: fewer steps)
+    let dir = project(&[("main.fl", &fl.replace("i < 100000", "i < 2000"))]);
+    let (code, out, err) = flint_run(&dir, &["--interp"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "hello from a thread\n12000\n");
 }
 
 /// Small things found while writing examples/esp32_blink: `Ok(v)` of a

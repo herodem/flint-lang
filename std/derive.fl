@@ -8,8 +8,8 @@
 // they are written. The type parameters get the trait as a bound (`T : Equatable`).
 // They are ordinary generators (`std::procMacro`): the same can be written in any program.
 
-use std::heap::{List, String};
-use std::procMacro::{TokenStream, Error, Item, Field, Fields, Ident, Span, StructDef, EnumDef, Variant, parseItem};
+use std::heap::List;
+use std::procMacro::{TokenStream, Error, Item, Field, Fields, Ident, Span, EnumDef, Variant, parseItem};
 
 /// `==`: all fields are equal; an enum has the same variant with equal data.
 #[deriveMacro(Equatable)]

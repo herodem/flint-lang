@@ -83,6 +83,11 @@ pub fn walk_ty(v: &mut dyn Rewrite, t: &mut Spanned<TypeExpr>) {
     v.ty(t);
     match &mut t.0 {
         TypeExpr::Named { .. } => {}
+        TypeExpr::Value { calc, .. } => {
+            v.counts(true);
+            walk_expr(v, calc);
+            v.counts(false);
+        }
         TypeExpr::Tuple { elems, .. } => elems.iter_mut().for_each(|e| walk_ty(v, e)),
         TypeExpr::Generic { args, .. } => args.iter_mut().for_each(|e| walk_ty(v, e)),
         TypeExpr::Array { elem, calc, .. } => {
@@ -1477,7 +1482,7 @@ fn function(c: &AssocConst, name: String, value: Option<Spanned<Expr>>, aliases:
             }
             lowered.rets.insert(key(&ret.1));
         }
-        TypeExpr::Ptr { .. } | TypeExpr::Func { .. } | TypeExpr::Lifetime { .. } => {}
+        TypeExpr::Ptr { .. } | TypeExpr::Func { .. } | TypeExpr::Lifetime { .. } | TypeExpr::Value { .. } => {}
     }
     let at = c.name.1.clone();
     Method {

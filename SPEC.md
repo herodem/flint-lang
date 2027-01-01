@@ -398,11 +398,38 @@ if (cfg(all(unix, not(targetOs = "macos")))) { ... }
 
 `cfg(...)` is a `bool` known while compiling (Rust's `cfg!(...)`, without the `!` like `includeStr`). It can stand wherever `true` can, also in the value of a `const`, in a `const fn` and in `const { }`.
 
-- Conditions: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, the short `windows` and `unix`, `test` (only in `flint test`, §18.6), and `all(...)`, `any(...)`, `not(...)`. The values are the same words as in Rust; a chip without a system has `targetOs = "none"`.
+- Conditions: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, the short `windows` and `unix`, `test` (the program with its tests, §18.6), `true` and `false`, and `all(...)`, `any(...)`, `not(...)`. The values are the same words as in Rust; a chip without a system has `targetOs = "none"`.
 - **It answers for the target of the build**, not for the computer that compiles: `flint build --target ...` or `[target]` in `flint.toml` (§18.4), which `flint check` uses too. `flint run` and the interpreter are for this computer.
-- As in Rust, both ways of `cfg(windows) ? a : b` are checked and compiled, so both must be right on every system. The attribute `#[cfg(...)]`, which leaves out a whole function or module, is not there yet.
+- As in Rust, both ways of `cfg(windows) ? a : b` are checked and compiled, so both must be right on every system. To leave out a part of the program, use the attribute `#[cfg(...)]` (§5.6).
 - A value that no system has (`targetOs = "Windows"`) is a warning, like in Rust. An unknown condition (`target_os`) is an error; Rust only warns there, because its programs can add conditions of their own.
 - Only `cfg(` is taken: `cfg` can be the name of a variable or a field, but not of a function.
+
+### 5.6 Leaving out a part of the program: `#[cfg(...)]`
+
+```
+#[cfg(windows)]
+use c "windows.h";
+
+#[cfg(windows)]
+i32 fn openFile(string path) { ... }
+
+#[cfg(unix)]
+i32 fn openFile(string path) { ... }
+
+#[cfg(test)]
+use std::heap::HashMap;   // only the tests need it
+```
+
+`#[cfg(condition)]` before a part of a program, as in Rust: when the condition does not hold, the program is read as if the part was not there. The conditions are those of §5.5.
+
+- **Where it can stand**: before a declaration (also `use`, `type`, a whole `impl`, `extern "C" { }`), a member of an `impl` or a trait, a statement or a block in a function, a field of a struct, a variant of an enum, an arm of a `match`, a parameter, a type parameter (`fn f<T, #[cfg(unix)] U>`), an argument, a field in `Point { ... }` and an element of an array or a tuple. Nowhere else: not before a single value (`x := #[cfg(unix)] 5;`), before `else` or inside the `{ }` of a `use`.
+- **Several of them** before one part must all hold. The order with other attributes does not matter.
+- `#![cfg(windows)]` at the start of a file is for the whole file; when it does not hold, the file is empty.
+- **What is left out is still read, but not checked**: the syntax must be right, but nothing in it is looked up. No file of a `use` is loaded, `includeStr` reads nothing, `compileError("...");` says nothing, and unknown types, attributes and conditions in it are no mistake.
+- Generators (`#[derive(...)]`) get a struct without the fields that are left out, and may write `#[cfg(...)]` into their code.
+- **`#[cfg(test)]`** is for what only tests need: it is not in `flint run` and `flint build`. When a program asks for `test` anywhere, `flint check` and the editor check it twice, with its tests and without them, like `cargo check --all-targets`.
+- Editors see the code that is left out too: Go to Definition and completion work in it as if its condition held, and Find All References and renaming also find the uses in it. A name in code that cannot be compiled under any target here (`#[cfg(false)]`, a missing C header) is only offered to be renamed.
+- Not there yet: `cfgAttr` (Rust's `cfg_attr`, an attribute with a condition) and conditions of one's own.
 
 ---
 
@@ -1073,10 +1100,10 @@ area := match (s) {
 ```
 
 - It can stand anywhere an expression can: `f(match (x) { ... })`, `return match (x) { ... };`, a field of a struct, another arm.
-- After `=>` stands either the value or a block `{ ... }` with statements. A block gives no value (unlike in Rust), so here it can only leave: `return` (it always ends the whole function), `break`, `continue`, `panic(...)`. When a value needs more steps, put them into a function or a closure and call it: `Group(n) => groupPrice(n)`.
+- After `=>` stands either the value or a block `{ ... }` with statements. The value of a block is its last line without `;`, like in Rust: `Sat => { println("hurrah"); "saturday" }`; a `match` as the last line gives its value too. A block can also leave: `return` (it always ends the whole function), `break`, `continue`, `panic(...)`. A `;` after the last value is an error with a hint, because the arm would give nothing. Only the arms of a `match` whose value is used have such a last line: functions, closures, `if` and the arms of a `match` statement do not (unlike in Rust), there every statement ends with `;`.
 - Every arm must give the same type. A number without a type of its own, `None` and similar values take the type from the place (`u8 n = match ...`) or from the other arms. An arm that goes on without a value is an error, and so is a `match` whose arms all leave.
 - The values follow the rules of the place where the `match` stands, as if each was written there: `x := match (d) { Mon => a, _ => b };` borrows `a` or `b` (both, for the compiler); `Mon => own a` gives it away; a new value is marked `own` where that is needed elsewhere too (`x := match (d) { Mon => own make(), ... };`), and at `return` nothing is marked. One arm that borrows and another that makes a new value do not go together.
-- A value cannot borrow something that ends with its arm: in `match (make()) { A(p) => p, ... }` the new value belongs to the arm, write `own p`.
+- A value cannot borrow something that ends with its arm: in `{ p := own make(); p }` and in `match (make()) { A(p) => p, ... }` the value belongs to the arm, write `own p` (at `return` just `p`, as elsewhere).
 - In the value of a `const` or a `static` every arm must be just a value. In conditions of contracts (`req` / `ens`) `match` cannot be used yet.
 
 **Copy or move.** An enum **without data** (only variants like `Red`) is copied like a number. An enum **with data** follows the struct rules (section 9.1): it is never copied implicitly – it is borrowed by default and moved with `own`; `copy enum Pos { At(i32, i32), Nowhere }` makes it a copy type, allowed only when all its data are copy types. `copy` on an enum without data is an error ("not needed").
@@ -1894,7 +1921,16 @@ mut s := own Stack<u8, 16> { items = [0; 16], count = 0 };
 ```
 
 - `N` can be an array length (`T[N]`, `[v; N]`) and a value of its type inside the code.
-- An argument is a number or an integer constant (`List<u8, 16>`, `List<u8, MAX>`), or found from array lengths.
+- An argument is a number or an integer constant (`List<u8, 16>`, `List<u8, MAX>`), a computation in `{ }`, or it is found from array lengths:
+
+```
+List<u8, { MAX * 2 }> a = own List::new();
+b := own List<u8, { seats(5) }>::new();                  // `const usize fn seats(...)`
+List<u8, { MAX > 10 ? 64 : 16 }> c = own List::new();
+```
+
+- **Only a number and a name stand there directly, everything else in `{ }`**, as in Rust, because `<` and `>` are also comparisons. This holds the same for types, functions and methods (`r.read<u8, { MAX * 2 }>(d)`). Without `{ }` it is an error that shows where to put them. In `{ }` stands one computation, without a `;`. (The length of an array needs no `{ }`: `i32[MAX * 2]`, §5.2.)
+- As in the length of an array (§5.2), a type parameter can only stand alone: `Buf<N>`, not `Buf<N * 2>`.
 - A struct's number parameter need not be the length of a field: `struct Buf<usize N> { usize used; }`. A lambda cannot use `N` (yet).
 
 ### 16.6 Traits
@@ -2487,6 +2523,12 @@ use std::math as m;                 // a module under a shorter name: m::sqrt(2.
 - A local variable or parameter hides a name brought in by `use`.
 - `use std::math::*;` brings in every `pub` name of the module (also the names it passes on). A file's own declarations and its other `use` win over names of `*`.
 - `pub use` passes names on: `geo.fl` with `pub use geo::shapes::{Point, len as size};` and `pub use geo::units::*;` lets other files write `use geo::Point;`, `use geo::*;` or `geo::size(p)`. A private item stays private. `pub use` of a whole module (`pub use geo::shapes;`) and `pub use c "..."` are not supported.
+- **Unused `use`**: a name that nothing in the file needs is a warning (*"unused `use`: `std::fs`"*), like Rust's `unused_imports`; the program still runs. `flint check` and `flint run` show the warnings of all files of the project, the editor those of the open file; `std` is left out.
+  - A trait counts as used when the file calls one of its methods, also when it does not write its name, as in Rust. (Flint finds the method without the `use` too.)
+  - Names in the code that a `#[derive(...)]` adds count, and so does the generator.
+  - `pub use` is for other files, so it is never reported.
+  - `use` also brings the file into the program, like Rust's `mod`. When nothing else brings it and it does something without being named (an `impl` for a type from elsewhere whose method is called, a function exported to C, `#[panicHandler]`, tests), the `use` is needed.
+  - `flint run` and `flint build` leave the tests out (§18.6), so there a `use` only for tests is reported, as in Rust. Write `#[cfg(test)]` before it (§5.6); the warning says so.
 - **The prelude**: every file sees the names of `std::prelude` (`std/prelude.fl`) as if it started with `use std::prelude::*;`. It is ordinary Flint: `pub use std::core::*;` (`std/core.fl`: the traits, `drop`, `WriteFormat`, `Ordering`...), `pub use std::heap::{String, Format};` and `pub use std::console::{print, println, eprint, eprintln};`. With `--no-heap` the prelude is `std::preludeNoHeap` (`std::core` and `print`/`println`, no `String`/`string::format`); in a `#![noStd]` module it is `std::core` (no printing).
 
 ### 17.3 `pub`
@@ -2567,7 +2609,7 @@ All functions of `std::math` are `const fn`, so they can be used in `const` and 
 
 `std::term` and `std::time` are thin Flint functions over **runtime functions**: the standard library declares them as `extern "C" … fn flint_term_…;` and calls them in `unsafe`, so user code needs no `unsafe`. Native programs get them from the C runtime (`flint_rt.c`: termios on Linux/macOS, `_kbhit`/`_getch`/`Sleep` and VT mode on Windows), the interpreter has the same functions in Rust. Only C functions declared in `std` may take `string` (C gets `const char *p, int64_t n`).
 
-**Threads in the runtime** (the base of `std::thread`, §17.9): the C runtime has `u64 flint_thread_spawn(start, arg)` (starts an OS thread that calls `start(arg)`; 0 when it could not start), `flint_thread_join(handle)` (waits until the thread ends, then frees the handle), `flint_thread_detach(handle)` (the thread runs on by itself, frees the handle), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (whether the thread is cleaning up after a panic) and, for waiting, `flint_thread_wait(p, expected, ms)` (sleeps while the `u32` at `p` is `expected`, `ms < 0`: without a limit) and `flint_thread_wake(p, all)` (WaitOnAddress on Windows, futex on Linux, `__ulock` on macOS); pthreads on Linux/macOS (programs are linked with `-pthread`), `CreateThread` on Windows. Like every C function anyone can declare and call them, with an `extern "C"` start function (§18.2). The interpreter does not start threads yet. **Where the text of a thread goes:** `flint_capture_new()` makes a capture, `flint_capture_set(c)` sends what this thread prints (`print`, `eprint`, messages of panics) into it instead of the standard output and gives the capture set before (null: none; setting null ends it), threads started from then on write there too, `flint_capture_text(c, buf, cap)` copies the text and gives its length, `flint_capture_free(c)` frees it. `flint test` uses these functions, and any program may.
+**Threads in the runtime** (the base of `std::thread`, §17.9): the C runtime has `u64 flint_thread_spawn(start, arg)` (starts an OS thread that calls `start(arg)`; 0 when it could not start), `flint_thread_join(handle)` (waits until the thread ends, then frees the handle), `flint_thread_detach(handle)` (the thread runs on by itself, frees the handle), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (whether the thread is cleaning up after a panic) and, for waiting, `flint_thread_wait(p, expected, ms)` (sleeps while the `u32` at `p` is `expected`, `ms < 0`: without a limit) and `flint_thread_wake(p, all)` (WaitOnAddress on Windows, futex on Linux, `__ulock` on macOS); pthreads on Linux/macOS (programs are linked with `-pthread`), `CreateThread` on Windows. Like every C function anyone can declare and call them, with an `extern "C"` start function (§18.2). The interpreter has all of these too, for every program that declares them. **Where the text of a thread goes:** `flint_capture_new()` makes a capture, `flint_capture_set(c)` sends what this thread prints (`print`, `eprint`, messages of panics) into it instead of the standard output and gives the capture set before (null: none; setting null ends it), threads started from then on write there too, `flint_capture_text(c, buf, cap)` copies the text and gives its length, `flint_capture_free(c)` frees it. `flint test` uses these functions, and any program may.
 
 ```
 extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
@@ -2820,7 +2862,7 @@ void fn log(i32 x) {
 - Through the guard `.field` / `.method()` reach the value (§16.7), `*g` is the whole value (`*COUNT.lock().unwrap() += 1;`); changes need a `mut` guard variable. The lock opens when the guard ends (its `Drop`).
 - The guard borrows its `Mutex`: while it lives, the `Mutex` cannot be changed or given away, and a function cannot return a guard of its own local `Mutex`. A guard and a `Mutex` cannot be copied, and a guard stays in its thread (it is not `Send`).
 - **Poisoning** (like Rust): when a thread panics while it holds the guard, the value may be half changed. From then on `lock()` gives `Err`, so `.unwrap()` panics in the other threads too, instead of using a broken value. `e.intoInner()` gives the guard all the same.
-- A thread that locks a `Mutex` it already holds would wait forever; it panics instead (Rust leaves open which of the two happens). In the interpreter this holds for every wait that nobody can end.
+- A thread that locks a `Mutex` it already holds would wait forever; it panics instead (Rust leaves open which of the two happens). In the interpreter this holds for every wait that nobody can end: when all threads of the program wait without a time limit, one of them panics (a native program would hang).
 
 **`Condvar`** – waiting until another thread changes something in a `Mutex` (like Rust's). `wait` opens the lock, sleeps, and locks it again when it is woken:
 
@@ -2917,7 +2959,7 @@ void fn main() {
 - **A panic ends only its own thread** (like Rust): the message is printed, the thread cleans up what it owns, and `join()` gives `Err(e)` with `e.message()`. The other threads go on.
 - A `JoinHandle` dropped without `join()` lets the thread run on by itself; when `main` ends the program ends, also its other threads.
 - Plain Flint (`std/thread.fl`) over the runtime's `flint_thread_*` functions (§17.5), with an `extern "C"` start function (§18.2); nothing in it is reserved for the standard library.
-- Only native programs run threads; in the interpreter (`flint run --interp`) `spawn` stops with a runtime error. Scoped threads (Rust's `thread::scope`) come later.
+- **In the interpreter** (`flint run --interp`) threads work the same, with the same results. They are threads of the system too, but they take turns: only one runs at a time, and it lets another one in after some statements and whenever it waits (`sleep`, `join`, a lock, a file, the network). So they do not make a calculation faster there. Scoped threads (Rust's `thread::scope`) come later.
 
 **Channels: `std::sync::mpsc`** (like Rust's: many senders, one receiver). A value that is sent belongs to the receiver:
 
@@ -3173,7 +3215,7 @@ println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Fli
 
 - The compiler is written in Rust and uses the libraries `logos` (lexer), `chumsky` (parser), `ariadne` (error messages) and `clap` (command line).
 - Phases: lexer → module loader (reads the files named by `use`, gives names their module) → parser → checker (names, types, mutability, moves, borrows) → interpreter.
-- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), `match` with a value and several patterns in one arm (`tests/match_expr.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), array lengths computed when compiling (`tests/const_lens.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), methods of the same name from several traits and `(x as Trait)` (`tests/same_names.rs`), `#[derive]` and generators (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` and JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
+- Tests: `cargo test` runs the examples, the borrowing rules (`tests/borrowing.rs`), the forms of `main` (`tests/main_fn.rs`), tuples, `Result` and conversions (`tests/tuples_results.rs`), loops (`tests/loops.rs`), `copy struct` and plain structs (`tests/copy_struct.rs`), casts (`tests/casts.rs`), arrays, slices and `foreach` (`tests/arrays.rs`), enums (`tests/enums.rs`), `match` with a value and several patterns in one arm (`tests/match_expr.rs`), global variables, `const`, `const fn` and variables set later (`tests/globals.rs`), array lengths computed when compiling (`tests/const_lens.rs`), computed numbers among type arguments (`tests/const_args.rs`), pointers and `unsafe` (`tests/pointers.rs`), generics and traits (`tests/generics.rs`), methods of the same name from several traits and `(x as Trait)` (`tests/same_names.rs`), `#[derive]` and generators (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` and JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` for things of types and names of types (`tests/type_dot.rs`), `Option`, generic enums, methods and traits on enums and default trait methods (`tests/options.rs`), modules, `use`, `pub` and `std` (`tests/modules.rs`), the warning about an unused `use` (`tests/unused_use.rs`), `List`, `Set`, `String<N>` of `std::heapless` and the features behind them (`tests/heapless.rs`), the heap and `Drop` (`tests/heap.rs`), `string` and `String`, `Printable` with `Writer`, formatting in `print` (`tests/strings.rs`), the native compiler and its cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatic dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), blocks of their own and `drop` (`tests/blocks.rs`), clean-up and what it borrows (`tests/drop_check.rs`), two-phase borrows (`tests/two_phase.rs`), indexers (`tests/index.rs`), `std::json` and `match (mut x)` (`tests/std_json.rs`).
 - `flint run` compiles the program to a native executable (like `cargo run`, see 18.1) and runs it; `flint run --interp` runs it in the **tree-walking interpreter**. When clang or the linker is missing, the build fails, or the program uses something the native compiler cannot do yet, `flint run` prints a note on stderr and runs the program in the interpreter. The heap options `--heap-stats`/`--heap-limit` always use the interpreter.
 
 ```
@@ -3383,7 +3425,7 @@ Result<void, string> fn reads() { ... }      // Err = the test failed
 ```
 
 - `#[test]` stands before an ordinary function without parameters that returns `void` or `Result<void, E>` (in general a type with `Termination`, like `main`). A test is in the same file as the code it tries, and sees its private functions too.
-- **Outside `flint test` a test is not in the program** (`flint run`, `flint build`), like in Rust. `flint check` and the editor do check tests. `cfg(test)` is `true` only in `flint test`.
+- **Outside `flint test` a test is not in the program** (`flint run`, `flint build`), like in Rust. `flint check` and the editor do check tests. `cfg(test)` is `true` in the program with its tests: in `flint test`, and in one of the two checks of `flint check` (§5.6).
 - **`flint test`** compiles the project and runs the tests of the main file and of the modules it uses; `main` is not called. Then every file of the folder `tests/` next to the main file, as a program of its own that uses the modules of the project with `use` and sees only what is `pub` in them (like `tests/` of Cargo). The exit code is 0 when all passed.
 
 ```
@@ -3398,7 +3440,7 @@ flint test --test-threads 1   how many tests run at once
 flint test --interp           in the interpreter; also --release, --no-heap, -l, -L, --link, -I
 ```
 
-- What a test prints (`print`, `eprint`, the message of a `panic`, also from threads it started) is shown only when it fails. As in Rust **all tests run in one program, several at once in threads**: a `panic` ends only its test, but the tests share the `static` variables, the environment variables and the current folder. A crash that is not a `panic` (e.g. a write to a wrong address in `unsafe`) ends the whole program; `flint test` then says which tests were running and how many did not start. The interpreter (`--interp`) has no threads, there the tests run one after another.
+- What a test prints (`print`, `eprint`, the message of a `panic`, also from threads it started) is shown only when it fails. As in Rust **all tests run in one program, several at once in threads**: a `panic` ends only its test, but the tests share the `static` variables, the environment variables and the current folder. A crash that is not a `panic` (e.g. a write to a wrong address in `unsafe`) ends the whole program; `flint test` then says which tests were running and how many did not start. The same holds in the interpreter (`--interp`); its threads take turns (§17.9).
 - A test runs on this computer, also when the project is for a chip: a `#![noStd]` module can be tried this way without the chip (`flint test logic.fl`), as long as it does not touch its registers.
 
 ### 18.7 Formatting: `flint fmt`
@@ -3419,6 +3461,17 @@ flint fmt -                   the text from stdin to stdout (for editors; --path
 - **Comments** stay where they are. Comments behind code that stand below each other in one column keep a common column. At most one blank line in a row stays, and none after `{` or before `}`.
 - Line ends (`\n` or `\r\n`) stay as in the first line of the file.
 - A file with a mistake in its syntax is reported and left as it is (exit code 1). The result is read again before it is written: it must have the same tokens and comments.
+
+### 18.8 Renaming: `flint rename`
+
+`flint rename` gives a name another one in the whole project. It is made for editors (in VS Code `F2`): it changes no file, it writes the changes as JSON.
+
+- It knows what a name refers to from the same check as `flint check`, so a field, a method and a variable of one name are told apart. Texts and comments stay.
+- The project is the main file with its modules and also the files the main file does not use (`tests/`, examples).
+- Names that are one go together: a method (constant, type) of a trait in all its `impl`s; a field of a variant and its name in patterns `Rect { w, h } =>`.
+- The changed program is checked again before the answer. When the new name is taken, or some name would mean something else than before, `flint rename` says where and changes nothing.
+- These stay as they are: names of the standard library (also methods a type has for its traits), names from C and those C calls (`#[unsafe(export)]`), `main`, and modules (a module is called like its file).
+- What only the running program sees does not follow, e.g. the names in JSON made by `#[derive(Serialize)]`: they change with the field.
 
 ---
 
@@ -3446,5 +3499,5 @@ flint fmt -                   the text from stdin to stdout (for editors; --path
 - Generics: generic functions as values, number parameters of enums
 - Heap: `Rc` (shared ownership in one thread), a map and a set on the heap, `drop(x)` and plain blocks `{ }` to end a value earlier, calling `mut` methods on elements (`list[0].push(1)`)
 - Short forms for `Option` (`T?`, `?.`, `??`) are possible later
-- Project file (name, version, dependencies); warnings for unused `use` and for private types in `pub` signatures
+- Project file (name, version, dependencies); warnings for private types in `pub` signatures
 - Scoped threads, `RwLock`, `Weak`; interrupt safety of `static mut` globals

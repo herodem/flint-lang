@@ -398,11 +398,38 @@ if (cfg(all(unix, not(targetOs = "macos")))) { ... }
 
 `cfg(...)` je `bool` známý při překladu (v Rustu `cfg!(...)`, tady bez `!` jako `includeStr`). Může stát všude, kde může stát `true`, i v hodnotě `const`, v `const fn` a v `const { }`.
 
-- Podmínky: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, krátké `windows` a `unix`, `test` (jen při `flint test`, §18.6), a `all(...)`, `any(...)`, `not(...)`. Hodnoty jsou stejná slova jako v Rustu; čip bez systému má `targetOs = "none"`.
+- Podmínky: `targetOs = "linux"`, `targetFamily = "unix"`, `targetArch = "x86_64"`, `targetPointerWidth = "64"`, krátké `windows` a `unix`, `test` (program s testy, §18.6), `true` a `false`, a `all(...)`, `any(...)`, `not(...)`. Hodnoty jsou stejná slova jako v Rustu; čip bez systému má `targetOs = "none"`.
 - **Odpovídá podle cíle překladu**, ne podle počítače, který překládá: `flint build --target ...` nebo `[target]` ve `flint.toml` (§18.4), podle kterého se řídí i `flint check`. `flint run` a interpret jsou pro tento počítač.
-- Jako v Rustu se u `cfg(windows) ? a : b` kontrolují a překládají obě větve, takže obě musí být správně na každém systému. Atribut `#[cfg(...)]`, který vynechá celou funkci nebo modul, zatím není.
+- Jako v Rustu se u `cfg(windows) ? a : b` kontrolují a překládají obě větve, takže obě musí být správně na každém systému. Část programu vynechá atribut `#[cfg(...)]` (§5.6).
 - Hodnota, kterou žádný systém nemá (`targetOs = "Windows"`), je varování, jako v Rustu. Neznámá podmínka (`target_os`) je chyba; Rust tam jen varuje, protože jeho programy si mohou přidat vlastní podmínky.
 - Bere se jen `cfg(`: `cfg` může být jméno proměnné nebo pole, ale ne funkce.
+
+### 5.6 Vynechání části programu: `#[cfg(...)]`
+
+```
+#[cfg(windows)]
+use c "windows.h";
+
+#[cfg(windows)]
+i32 fn openFile(string path) { ... }
+
+#[cfg(unix)]
+i32 fn openFile(string path) { ... }
+
+#[cfg(test)]
+use std::heap::HashMap;   // potřebují ho jen testy
+```
+
+`#[cfg(podmínka)]` před částí programu, jako v Rustu: když podmínka neplatí, program se čte, jako by tam ta část nebyla. Podmínky jsou stejné jako v §5.5.
+
+- **Kde může stát**: před deklarací (i `use`, `type`, celým `impl`, `extern "C" { }`), členem `impl` nebo traitu, příkazem nebo blokem ve funkci, polem structu, variantou enumu, ramenem `match`, parametrem, typovým parametrem (`fn f<T, #[cfg(unix)] U>`), argumentem, polem v `Point { ... }` a prvkem pole nebo tuplu. Jinde ne: ne před samotnou hodnotou (`x := #[cfg(unix)] 5;`), před `else` ani uvnitř `{ }` u `use`.
+- **Když jich je před jednou částí víc**, musí platit všechny. Na pořadí s jinými atributy nezáleží.
+- `#![cfg(windows)]` na začátku souboru platí pro celý soubor; když neplatí, je soubor prázdný.
+- **Vynechaná část se přečte, ale nekontroluje**: musí být správně zapsaná, ale nic se v ní nedohledává. Soubor z `use` se nenačte, `includeStr` nic nečte, `compileError("...");` nic nehlásí a neznámé typy, atributy a podmínky v ní nejsou chyba.
+- Generátory (`#[derive(...)]`) dostanou struct bez vynechaných polí a samy můžou `#[cfg(...)]` do svého kódu napsat.
+- **`#[cfg(test)]`** je pro to, co potřebují jen testy: při `flint run` a `flint build` v programu není. Když se program někde ptá na `test`, zkontroluje ho `flint check` i editor dvakrát, s testy a bez nich, jako `cargo check --all-targets`.
+- Editor vidí i vynechaný kód: přechod na definici a našeptávání v něm fungují, jako by jeho podmínka platila, a hledání odkazů i přejmenování najdou i použití v něm. Jméno v kódu, který se tu nedá přeložit pro žádný cíl (`#[cfg(false)]`, chybějící hlavičkový soubor C), se k přejmenování jen nabídne.
+- Zatím není: `cfgAttr` (v Rustu `cfg_attr`, atribut s podmínkou) a vlastní podmínky.
 
 ---
 
@@ -1073,10 +1100,10 @@ area := match (s) {
 ```
 
 - Může stát všude, kde výraz: `f(match (x) { ... })`, `return match (x) { ... };`, pole struktury, jiná větev.
-- Za `=>` je buď hodnota, nebo blok `{ ... }` s příkazy. Blok hodnotu nevrací (jinak než v Rustu), takže tady smí jen odejít: `return` (vždycky ukončí celou funkci), `break`, `continue`, `panic(...)`. Když hodnota potřebuje víc kroků, dej je do funkce nebo closure a zavolej ji: `Group(n) => groupPrice(n)`.
+- Za `=>` je buď hodnota, nebo blok `{ ... }` s příkazy. Hodnota bloku je jeho poslední řádek bez `;`, jako v Rustu: `Sat => { println("hurá"); "sobota" }`; hodnotu dá i `match` na posledním řádku. Blok může také odejít: `return` (vždycky ukončí celou funkci), `break`, `continue`, `panic(...)`. `;` za poslední hodnotou je chyba s radou, protože by větev nedala nic. Takový poslední řádek mají jen větve `match`, jehož hodnota se použije: funkce, uzávěry, `if` a větve `match` jako příkazu ho nemají (jinak než v Rustu), tam končí `;` každý příkaz.
 - Všechny větve musí dát stejný typ. Číslo bez vlastního typu, `None` a podobné hodnoty dostanou typ podle místa (`u8 n = match ...`) nebo podle ostatních větví. Větev, která pokračuje a hodnotu nedá, je chyba, stejně jako `match`, ze kterého všechny větve odejdou.
 - Hodnoty se řídí pravidly místa, kde `match` stojí, jako by tam byla napsaná každá z nich: `x := match (d) { Mon => a, _ => b };` si půjčí `a` nebo `b` (pro kompilátor obě); `Mon => own a` ji předá; nová hodnota má `own` tam, kde ho potřebuje i jinde (`x := match (d) { Mon => own make(), ... };`), a u `return` se nepíše nic. Větev, která půjčuje, a větev, která tvoří novou hodnotu, nejdou dohromady.
-- Hodnota si nesmí půjčit něco, co končí s její větví: v `match (make()) { A(p) => p, ... }` patří nová hodnota větvi, napiš `own p`.
+- Hodnota si nesmí půjčit něco, co končí s její větví: v `{ p := own make(); p }` i v `match (make()) { A(p) => p, ... }` patří hodnota větvi, napiš `own p` (u `return` jen `p`, jako jinde).
 - V hodnotě `const` nebo `static` smí mít každá větev jen hodnotu. V podmínkách kontraktů (`req` / `ens`) `match` zatím použít nejde.
 
 **Kopie, nebo přesun.** Enum **bez dat** (jen varianty jako `Red`) se kopíruje jako číslo. Enum **s daty** se řídí pravidly struktur (kapitola 9.1): nikdy se nekopíruje sám – ve výchozím stavu se půjčuje a pomocí `own` přesouvá; `copy enum Pos { At(i32, i32), Nowhere }` z něj udělá kopírovací typ, ale jen když jsou všechna jeho data kopírovací. `copy` u enumu bez dat je chyba („není potřeba“).
@@ -1894,7 +1921,16 @@ mut s := own Stack<u8, 16> { items = [0; 16], count = 0 };
 ```
 
 - `N` může být délka pole (`T[N]`, `[v; N]`) a uvnitř kódu hodnota svého typu.
-- Argument je číslo nebo celočíselná konstanta (`List<u8, 16>`, `List<u8, MAX>`), nebo se zjistí z délek polí.
+- Argument je číslo nebo celočíselná konstanta (`List<u8, 16>`, `List<u8, MAX>`), výpočet v `{ }`, nebo se zjistí z délek polí:
+
+```
+List<u8, { MAX * 2 }> a = own List::new();
+b := own List<u8, { seats(5) }>::new();                  // `const usize fn seats(...)`
+List<u8, { MAX > 10 ? 64 : 16 }> c = own List::new();
+```
+
+- **Přímo tam stojí jen číslo a jméno, všechno ostatní v `{ }`**, jako v Rustu, protože `<` a `>` jsou i porovnání. Platí to stejně pro typy, funkce i metody (`r.read<u8, { MAX * 2 }>(d)`). Bez `{ }` je to chyba, která ukáže, kam je dát. V `{ }` stojí jeden výpočet bez středníku. (Délka pole `{ }` nepotřebuje: `i32[MAX * 2]`, §5.2.)
+- Stejně jako v délce pole (§5.2) smí typový parametr stát jen sám: `Buf<N>`, ne `Buf<N * 2>`.
 - Číselný parametr struktury nemusí být délkou žádného pole: `struct Buf<usize N> { usize used; }`. Lambda `N` použít nemůže (zatím).
 
 ### 16.6 Traity
@@ -2487,6 +2523,12 @@ use std::math as m;                 // modul pod kratším jménem: m::sqrt(2.0)
 - Lokální proměnná nebo parametr zakryje jméno přinesené přes `use`.
 - `use std::math::*;` přinese všechna `pub` jména modulu (i ta, která předává dál). Vlastní deklarace souboru a jeho další `use` mají před jmény z `*` přednost.
 - `pub use` předává jména dál: `geo.fl` s `pub use geo::shapes::{Point, len as size};` a `pub use geo::units::*;` dovolí jiným souborům psát `use geo::Point;`, `use geo::*;` nebo `geo::size(p)`. Soukromá položka zůstane soukromá. `pub use` celého modulu (`pub use geo::shapes;`) a `pub use c "..."` nejdou.
+- **Nepoužité `use`**: jméno, které v souboru nic nepotřebuje, je varování (*"unused `use`: `std::fs`"*), jako `unused_imports` v Rustu; program se přesto spustí. `flint check` a `flint run` ukážou varování všech souborů projektu, editor ta z otevřeného souboru; `std` se vynechává.
+  - Trait se počítá jako použitý, když soubor volá některou jeho metodu, i když jeho jméno nenapíše, jako v Rustu. (Flint tu metodu najde i bez `use`.)
+  - Počítají se i jména v kódu, který přidá `#[derive(...)]`, a sám generátor.
+  - `pub use` je pro jiné soubory, takže se nehlásí nikdy.
+  - `use` také přidá soubor do programu, jako `mod` v Rustu. Když ho nepřidá nic jiného a soubor dělá něco beze jména (`impl` pro typ odjinud, jehož metoda se volá, funkce pro C, `#[panicHandler]`, testy), je `use` potřeba.
+  - `flint run` a `flint build` testy vynechávají (§18.6), takže tam se `use` jen pro testy hlásí, jako v Rustu. Napiš před něj `#[cfg(test)]` (§5.6); varování to poradí.
 - **Prelude**: každý soubor vidí jména `std::prelude` (`std/prelude.fl`), jako by začínal `use std::prelude::*;`. Je to obyčejný Flint: `pub use std::core::*;` (`std/core.fl`: traity, `drop`, `WriteFormat`, `Ordering`...), `pub use std::heap::{String, Format};` a `pub use std::console::{print, println, eprint, eprintln};`. S `--no-heap` je prelude `std::preludeNoHeap` (`std::core` a `print`/`println`, bez `String`/`string::format`); v modulu `#![noStd]` je to `std::core` (bez výpisu).
 
 ### 17.3 `pub`
@@ -2567,7 +2609,7 @@ Všechny funkce `std::math` jsou `const fn`, takže je jde použít v hodnotách
 
 `std::term` a `std::time` jsou tenké funkce ve Flintu nad **funkcemi runtime**: standardní knihovna je deklaruje jako `extern "C" … fn flint_term_…;` a volá je v `unsafe`, takže uživatelský kód `unsafe` nepotřebuje. Nativní programy je mají z C runtime (`flint_rt.c`: termios na Linuxu/macOS, `_kbhit`/`_getch`/`Sleep` a režim VT na Windows), interpret má stejné funkce v Rustu. Jen C funkce deklarované v `std` smějí brát `string` (C dostane `const char *p, int64_t n`).
 
-**Vlákna v runtime** (základ `std::thread`, §17.9): C runtime má `u64 flint_thread_spawn(start, arg)` (spustí vlákno OS, které zavolá `start(arg)`; 0, když se nespustilo), `flint_thread_join(handle)` (počká na konec vlákna a uvolní handle), `flint_thread_detach(handle)` (vlákno běží dál samo, handle se uvolní), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (jestli vlákno uklízí po panice) a pro čekání `flint_thread_wait(p, expected, ms)` (spí, dokud je `u32` na adrese `p` rovno `expected`, `ms < 0`: bez omezení) a `flint_thread_wake(p, all)` (WaitOnAddress na Windows, futex na Linuxu, `__ulock` na macOS); pthreads na Linuxu/macOS (programy se linkují s `-pthread`), `CreateThread` na Windows. Jako každou C funkci je může deklarovat a volat kdokoli, se startovní funkcí `extern "C"` (§18.2). Interpret vlákna zatím nespouští. **Kam jde text vlákna:** `flint_capture_new()` vytvoří záznam, `flint_capture_set(c)` do něj místo na standardní výstup pošle, co toto vlákno vypisuje (`print`, `eprint`, zprávy `panic`), a vrátí dřívější záznam (null: žádný; nastavením null to skončí), vlákna spuštěná od té chvíle píšou tamtéž, `flint_capture_text(c, buf, cap)` zkopíruje text a vrátí jeho délku, `flint_capture_free(c)` záznam uvolní. Používá je `flint test` a smí je použít každý program.
+**Vlákna v runtime** (základ `std::thread`, §17.9): C runtime má `u64 flint_thread_spawn(start, arg)` (spustí vlákno OS, které zavolá `start(arg)`; 0, když se nespustilo), `flint_thread_join(handle)` (počká na konec vlákna a uvolní handle), `flint_thread_detach(handle)` (vlákno běží dál samo, handle se uvolní), `flint_thread_yield()`, `flint_thread_id()`, `flint_thread_panicking()` (jestli vlákno uklízí po panice) a pro čekání `flint_thread_wait(p, expected, ms)` (spí, dokud je `u32` na adrese `p` rovno `expected`, `ms < 0`: bez omezení) a `flint_thread_wake(p, all)` (WaitOnAddress na Windows, futex na Linuxu, `__ulock` na macOS); pthreads na Linuxu/macOS (programy se linkují s `-pthread`), `CreateThread` na Windows. Jako každou C funkci je může deklarovat a volat kdokoli, se startovní funkcí `extern "C"` (§18.2). Interpret je má všechny taky, pro každý program, který je deklaruje. **Kam jde text vlákna:** `flint_capture_new()` vytvoří záznam, `flint_capture_set(c)` do něj místo na standardní výstup pošle, co toto vlákno vypisuje (`print`, `eprint`, zprávy `panic`), a vrátí dřívější záznam (null: žádný; nastavením null to skončí), vlákna spuštěná od té chvíle píšou tamtéž, `flint_capture_text(c, buf, cap)` zkopíruje text a vrátí jeho délku, `flint_capture_free(c)` záznam uvolní. Používá je `flint test` a smí je použít každý program.
 
 ```
 extern "C" u64 fn flint_thread_spawn(extern "C" void fn(*mut void) start, *mut void arg);
@@ -2820,7 +2862,7 @@ void fn log(i32 x) {
 - Přes strážce `.pole` / `.metoda()` dosáhnou na hodnotu (§16.7), `*g` je celá hodnota (`*COUNT.lock().unwrap() += 1;`); změny potřebují proměnnou strážce s `mut`. Zámek se otevře, když strážce skončí (jeho `Drop`).
 - Strážce si půjčuje svůj `Mutex`: dokud žije, `Mutex` nejde změnit ani předat dál a funkce nemůže vrátit strážce svého lokálního `Mutex`. Strážce ani `Mutex` nejde zkopírovat a strážce zůstává ve svém vlákně (není `Send`).
 - **Otrávení** (poisoning, jako v Rustu): když vlákno zpanikaří a drží přitom strážce, může být hodnota změněná jen napůl. Od té chvíle vrací `lock()` `Err`, takže `.unwrap()` zpanikaří i v ostatních vláknech, místo aby použila rozbitou hodnotu. `e.intoInner()` strážce přesto vydá.
-- Vlákno, které zamyká `Mutex`, jenž už samo drží, by čekalo navždy; místo toho zpanikaří (Rust nechává otevřené, co z toho se stane). V interpretu to platí pro každé čekání, které nemá kdo ukončit.
+- Vlákno, které zamyká `Mutex`, jenž už samo drží, by čekalo navždy; místo toho zpanikaří (Rust nechává otevřené, co z toho se stane). V interpretu to platí pro každé čekání, které nemá kdo ukončit: když všechna vlákna programu čekají bez časového limitu, jedno z nich zpanikaří (nativní program by zůstal viset).
 
 **`Condvar`** – čekání, až jiné vlákno něco změní v `Mutex` (jako v Rustu). `wait` zámek odemkne, usne, a když ho někdo vzbudí, zase zamkne:
 
@@ -2917,7 +2959,7 @@ void fn main() {
 - **Panika ukončí jen své vlákno** (jako v Rustu): vypíše se zpráva, vlákno uklidí, co vlastní, a `join()` vrátí `Err(e)` s `e.message()`. Ostatní vlákna běží dál.
 - `JoinHandle` zahozený bez `join()` nechá vlákno běžet samo; když skončí `main`, skončí program i jeho ostatní vlákna.
 - Obyčejný Flint (`std/thread.fl`) nad funkcemi runtime `flint_thread_*` (§17.5) se startovní funkcí `extern "C"` (§18.2); nic v něm není vyhrazené pro standardní knihovnu.
-- Vlákna běží jen v nativních programech; v interpretu (`flint run --interp`) skončí `spawn` chybou za běhu. Vlákna s rozsahem (`thread::scope` z Rustu) přijdou později.
+- **V interpretu** (`flint run --interp`) fungují vlákna stejně a se stejným výsledkem. Jsou to také vlákna systému, ale střídají se: běží vždy jen jedno a dalšímu dá slovo po několika příkazech a vždy, když samo čeká (`sleep`, `join`, zámek, soubor, síť). Výpočet se tam tedy vlákny nezrychlí. Vlákna s rozsahem (`thread::scope` z Rustu) přijdou později.
 
 **Kanály: `std::sync::mpsc`** (jako v Rustu: mnoho odesílatelů, jeden příjemce). Odeslaná hodnota patří příjemci:
 
@@ -3173,7 +3215,7 @@ println("{0}", own xml::toString(l).unwrap());     // <Link href="flint.dev">Fli
 
 - Kompilátor je napsaný v Rustu a používá knihovny `logos` (lexer), `chumsky` (parser), `ariadne` (chybové hlášky) a `clap` (příkazová řádka).
 - Fáze: lexer → načtení modulů (přečte soubory z `use`, dá jménům jejich modul) → parser → checker (jména, typy, měnitelnost, přesuny, výpůjčky) → interpret.
-- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), `match` s hodnotou a více vzorů v jedné větvi (`tests/match_expr.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), délky polí spočítané při překladu (`tests/const_lens.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), metody stejného jména z více traitů (`tests/same_names.rs`), `#[derive]` a generátory (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` a JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
+- Testy: `cargo test` spustí příklady, pravidla výpůjček (`tests/borrowing.rs`), tvary `main` (`tests/main_fn.rs`), n-tice, `Result` a převody (`tests/tuples_results.rs`), cykly (`tests/loops.rs`), `copy struct` a obyčejné struktury (`tests/copy_struct.rs`), přetypování (`tests/casts.rs`), pole, slicy a `foreach` (`tests/arrays.rs`), enumy (`tests/enums.rs`), `match` s hodnotou a více vzorů v jedné větvi (`tests/match_expr.rs`), globální proměnné, `const`, `const fn` a proměnné nastavené později (`tests/globals.rs`), délky polí spočítané při překladu (`tests/const_lens.rs`), výpočty v číselných argumentech (`tests/const_args.rs`), ukazatele a `unsafe` (`tests/pointers.rs`), generika a traity (`tests/generics.rs`), metody stejného jména z více traitů (`tests/same_names.rs`), `#[derive]` a generátory (`tests/derive.rs`, `tests/derive_core.rs`), `if const` (`tests/if_const.rs`), `std::serde` a JSON (`tests/serde.rs`), `std::xml` (`tests/xml.rs`), `::` u věcí typů a jména typů (`tests/type_dot.rs`), `Option`, generické enumy, metody a traity u enumů a výchozí metody traitů (`tests/options.rs`), moduly, `use`, `pub` a `std` (`tests/modules.rs`), varování na nepoužité `use` (`tests/unused_use.rs`), `List`, `Set`, `String<N>` z `std::heapless` a prvky jazyka pod nimi (`tests/heapless.rs`), halda a `Drop` (`tests/heap.rs`), `string` a `String`, `Printable` s `Writer`, formátování v `print` (`tests/strings.rs`), nativní překladač a jeho cache (`tests/native.rs`), `std::term`/`time`/`random` (`tests/runtime.rs`), automatická dereference (`tests/deref.rs`), `std::sync` (`tests/sync.rs`), samostatné bloky a `drop` (`tests/blocks.rs`), úklid a co si půjčuje (`tests/drop_check.rs`), dvoufázové výpůjčky (`tests/two_phase.rs`), indexery (`tests/index.rs`), `std::json` a `match (mut x)` (`tests/std_json.rs`).
 - `flint run` přeloží program do nativního spustitelného souboru (jako `cargo run`, viz 18.1) a spustí ho; `flint run --interp` ho spustí v **interpretu procházejícím strom**. Když chybí clang nebo linker, překlad selže, nebo program používá něco, co nativní překladač ještě neumí, `flint run` vypíše poznámku na stderr a spustí program v interpretu. Přepínače haldy `--heap-stats`/`--heap-limit` vždy používají interpret.
 
 ```
@@ -3383,7 +3425,7 @@ Result<void, string> fn reads() { ... }      // Err = test neprošel
 ```
 
 - `#[test]` stojí před obyčejnou funkcí bez parametrů, která vrací `void` nebo `Result<void, E>` (obecně typ s `Termination`, jako `main`). Test je ve stejném souboru jako kód, který zkouší, a vidí i jeho soukromé funkce.
-- **Mimo `flint test` test v programu není** (`flint run`, `flint build`), jako v Rustu. `flint check` a editor testy kontrolují. `cfg(test)` je `true` jen při `flint test`.
+- **Mimo `flint test` test v programu není** (`flint run`, `flint build`), jako v Rustu. `flint check` a editor testy kontrolují. `cfg(test)` je `true` v programu s testy: při `flint test` a v jedné ze dvou kontrol `flint check` (§5.6).
 - **`flint test`** přeloží projekt a spustí testy hlavního souboru a modulů, které používá; `main` se nevolá. Pak každý soubor ze složky `tests/` vedle hlavního souboru jako samostatný program, který moduly projektu používá přes `use` a vidí jen jejich `pub` (jako `tests/` v Cargu). Návratový kód je 0, když všechny prošly.
 
 ```
@@ -3398,7 +3440,7 @@ flint test --test-threads 1   kolik testů běží najednou
 flint test --interp           v interpretu; dál --release, --no-heap, -l, -L, --link, -I
 ```
 
-- Výpis testu (`print`, `eprint`, zpráva `panic`, i z vláken, která spustil) se ukáže, jen když neprojde. Jako v Rustu **běží všechny testy v jednom programu, víc najednou ve vláknech**: `panic` ukončí jen svůj test, ale `static` proměnné, proměnné prostředí a aktuální složku mají testy společné. Pád, který není `panic` (třeba zápis na špatnou adresu v `unsafe`), ukončí celý program; `flint test` pak řekne, které testy zrovna běžely a kolik jich nezačalo. Interpret (`--interp`) vlákna nemá, testy v něm běží po jednom.
+- Výpis testu (`print`, `eprint`, zpráva `panic`, i z vláken, která spustil) se ukáže, jen když neprojde. Jako v Rustu **běží všechny testy v jednom programu, víc najednou ve vláknech**: `panic` ukončí jen svůj test, ale `static` proměnné, proměnné prostředí a aktuální složku mají testy společné. Pád, který není `panic` (třeba zápis na špatnou adresu v `unsafe`), ukončí celý program; `flint test` pak řekne, které testy zrovna běžely a kolik jich nezačalo. Totéž platí v interpretu (`--interp`); jeho vlákna se střídají (§17.9).
 - Test běží na tomto počítači, i když je projekt pro čip: modul s `#![noStd]` jde takhle vyzkoušet bez čipu (`flint test logic.fl`), pokud nesahá na jeho registry.
 
 ### 18.7 Formátování: `flint fmt`
@@ -3419,6 +3461,17 @@ flint fmt -                   text ze stdin na stdout (pro editory; --path řík
 - **Komentáře** zůstávají na místě. Komentáře za kódem, které stojí pod sebou v jednom sloupci, mají společný sloupec i potom. Zůstane nejvýš jeden prázdný řádek za sebou a žádný za `{` ani před `}`.
 - Konce řádků (`\n` nebo `\r\n`) zůstanou jako na prvním řádku souboru.
 - Soubor s chybou syntaxe se ohlásí a nechá být (návratový kód 1). Výsledek se před zápisem znovu přečte: musí mít stejné tokeny a komentáře.
+
+### 18.8 Přejmenování: `flint rename`
+
+`flint rename` dá jménu jiné jméno v celém projektu. Je pro editory (ve VS Code `F2`): sám žádný soubor nemění, změny vypíše jako JSON.
+
+- Co jméno znamená, ví ze stejné kontroly jako `flint check`, takže rozliší pole, metodu a proměnnou stejného jména. Texty a komentáře zůstanou.
+- Projekt je hlavní soubor s moduly a také soubory, které hlavní soubor nepoužívá (`tests/`, příklady).
+- Jména, která jsou jedno, se mění spolu: metoda (konstanta, typ) traitu ve všech jeho `impl`; pole varianty a jeho jméno ve vzorech `Rect { w, h } =>`.
+- Změněný program se před odpovědí znovu zkontroluje. Když je nové jméno obsazené, nebo by některé jméno znamenalo něco jiného než dřív, `flint rename` řekne kde a nezmění nic.
+- Nemění se: jména ze standardní knihovny (i metody, které typ má kvůli jejím traitům), jména z C a ta, která volá C (`#[unsafe(export)]`), `main` a moduly (modul se jmenuje jako jeho soubor).
+- Co vidí až běžící program, si pohlídejte sami, např. jména v JSON z `#[derive(Serialize)]`: změní se s polem.
 
 ---
 
@@ -3446,5 +3499,5 @@ flint fmt -                   text ze stdin na stdout (pro editory; --path řík
 - Generika: generické funkce jako hodnoty, číselné parametry enumů
 - Halda: `Rc` (sdílené vlastnictví), mapa a množina na haldě, `drop(x)` a samostatné bloky `{ }` pro dřívější úklid, volání `mut` metod na prvcích (`list[0].push(1)`)
 - Později možné zkratky pro `Option` (`T?`, `?.`, `??`)
-- Projektový soubor (jméno, verze, závislosti); varování pro nepoužité `use` a pro soukromé typy v `pub` signaturách
+- Projektový soubor (jméno, verze, závislosti); varování pro soukromé typy v `pub` signaturách
 - Vlákna s rozsahem, `RwLock`, `Weak`; bezpečnost `static mut` při přerušeních

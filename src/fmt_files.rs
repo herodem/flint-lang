@@ -144,7 +144,7 @@ fn files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 
 /// Without `build`, `target`, hidden folders, links and other projects (folders with their
 /// own `flint.toml`).
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot open `{}`: {e}", dir.display()))?;
     for e in entries.flatten() {
         let (path, name) = (e.path(), e.file_name().to_string_lossy().to_string());

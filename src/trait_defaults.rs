@@ -25,6 +25,8 @@ fn fill(t: &TypeExpr, with: &HashMap<String, TypeExpr>) -> TypeExpr {
     let mut t = t.clone();
     fn go(t: &mut TypeExpr, with: &HashMap<String, TypeExpr>) {
         match t {
+            // (a computed number uses no type of the trait)
+            TypeExpr::Value { .. } => {}
             TypeExpr::Named { name, .. } => {
                 if let Some(other) = with.get(name) {
                     *t = other.clone();

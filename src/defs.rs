@@ -10,7 +10,7 @@
 //! text (`fn name`, `struct Name`, ...).
 
 use std::cell::RefCell;
-use crate::tables::HashMap;
+use crate::tables::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::modules::Project;
@@ -70,6 +70,11 @@ pub fn record_type(at: &Span, ty: String) {
     });
 }
 
+/// A trait without the mark of its declaration with parameters (see trait_defaults.rs).
+fn plain_trait(tr: &str) -> &str {
+    tr.trim_end_matches(crate::types::TRAIT_MARK)
+}
+
 /// `Pair<i32>` → `Pair`.
 fn base(name: &str) -> &str {
     if name.starts_with('(') {
@@ -94,6 +99,14 @@ struct Index {
     variants: HashMap<(String, String), Span>,
     /// (enum, variant, field) of `Rect { f64 w, f64 h }`.
     variant_fields: HashMap<(String, String, String), Span>,
+    /// `type Shapes = List<Shape>;`: the name the alias stands for.
+    aliases: HashMap<String, String>,
+    /// (trait, type) of `type Output;` in a trait.
+    assoc: HashMap<(String, String), Span>,
+    /// The traits of an associated type (`type Error : Error;`), by its place.
+    assoc_bounds: HashMap<usize, Vec<String>>,
+    /// The traits each trait asks for (`trait DerefMut : Deref`).
+    supers: HashMap<String, Vec<String>>,
 }
 
 impl Index {
@@ -110,6 +123,11 @@ impl Index {
         p.traits.iter().for_each(|t| item(&t.name));
         p.funcs.iter().for_each(|f| item(&f.name));
         p.globals.iter().for_each(|g| item(&g.name));
+        for a in &p.aliases {
+            if let TypeExpr::Named { name, .. } | TypeExpr::Generic { name, .. } = &a.target.0 {
+                x.aliases.insert(a.name.0.clone(), name.clone());
+            }
+        }
         for s in &p.structs {
             for f in &s.fields {
                 x.fields.insert((s.name.0.clone(), f.name.0.clone()), f.name.1.clone());
@@ -129,8 +147,17 @@ impl Index {
         }
         for t in &p.traits {
             for m in &t.methods {
-                x.trait_methods.insert((t.name.0.clone(), m.func.name.0.clone()), m.func.name.1.clone());
+                x.trait_methods.insert((plain_trait(&t.name.0).to_string(), m.func.name.0.clone()), m.func.name.1.clone());
             }
+            for a in &t.assoc {
+                x.assoc.insert((plain_trait(&t.name.0).to_string(), a.0.clone()), a.1.clone());
+            }
+            for w in &t.assoc_bounds {
+                if let Some(a) = t.assoc.iter().find(|a| a.0 == w.param.0) {
+                    x.assoc_bounds.insert(a.1.start, w.traits.iter().map(|t| t.0.clone()).collect());
+                }
+            }
+            x.supers.insert(plain_trait(&t.name.0).to_string(), t.supers.iter().map(|s| plain_trait(&s.0).to_string()).collect());
         }
         for imp in &p.impls {
             let target = base(&imp.target.0).to_string();
@@ -138,15 +165,63 @@ impl Index {
                 x.methods.entry((target.clone(), m.func.name.0.clone())).or_insert(m.func.name.1.clone());
             }
             if let Some(t) = &imp.trait_name {
-                x.impl_traits.push((target, t.0.clone()));
+                x.impl_traits.push((target, plain_trait(&t.0).to_string()));
             }
         }
         x
     }
 
+    /// The type a name stands for, through `type Name = ...;`.
+    fn owner<'a>(&'a self, ty: &'a str) -> &'a str {
+        let mut ty = base(ty);
+        for _ in 0..16 {
+            match self.aliases.get(ty) {
+                Some(t) => ty = base(t),
+                None => break,
+            }
+        }
+        ty
+    }
+
+    /// The trait among `traits` and those they ask for that has the associated type `name`.
+    fn assoc_type(&self, traits: &[String], name: &str) -> Option<Span> {
+        let mut all: Vec<&str> = traits.iter().map(|t| plain_trait(t)).collect();
+        let mut i = 0;
+        while let Some(t) = all.get(i).copied() {
+            if let Some(s) = self.assoc.get(&(t.to_string(), name.to_string())) {
+                return Some(s.clone());
+            }
+            for s in self.supers.get(t).into_iter().flatten() {
+                if !all.contains(&s.as_str()) {
+                    all.push(s);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The method `name` of the traits `traits` and of those they ask for.
+    fn method_of_traits(&self, traits: &[String], name: &str) -> Option<Span> {
+        let mut all: Vec<&str> = traits.iter().map(|t| plain_trait(t)).collect();
+        let mut i = 0;
+        while let Some(t) = all.get(i).copied() {
+            if let Some(s) = self.trait_methods.get(&(t.to_string(), name.to_string())) {
+                return Some(s.clone());
+            }
+            for s in self.supers.get(t).into_iter().flatten() {
+                if !all.contains(&s.as_str()) {
+                    all.push(s);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// A method of a type: its own, or a default method of a trait it implements.
     fn method(&self, ty: &str, m: &str) -> Option<Span> {
-        let ty = base(ty);
+        let ty = self.owner(ty);
         if let Some(s) = self.methods.get(&(ty.to_string(), m.to_string())) {
             return Some(s.clone());
         }
@@ -156,11 +231,15 @@ impl Index {
             .find_map(|(_, tr)| self.trait_methods.get(&(tr.clone(), m.to_string())).cloned())
     }
 
+    fn variant(&self, ty: &str, v: &str) -> Option<Span> {
+        self.variants.get(&(self.owner(ty).to_string(), v.to_string())).cloned()
+    }
+
     fn target(&self, t: &Target) -> Option<Span> {
         match t {
             Target::Field(s, f) => self.fields.get(&(base(s).to_string(), f.clone())).cloned(),
             Target::Method(ty, m) => self.method(ty, m),
-            Target::TraitMethod(tr, m) => self.trait_methods.get(&(tr.clone(), m.clone())).cloned(),
+            Target::TraitMethod(tr, m) => self.trait_methods.get(&(plain_trait(tr).to_string(), m.clone())).cloned(),
             Target::Variant(e, v) => self.variants.get(&(base(e).to_string(), v.clone())).cloned(),
         }
     }
@@ -176,6 +255,15 @@ struct Walker<'a> {
     /// Type parameters `<T>` in scope.
     generics: Vec<HashMap<String, Span>>,
     this: Option<Span>,
+    /// What `Self` is: the type of the `impl`, or nothing in a trait.
+    self_type: Option<String>,
+    /// The traits `Self` has here, and those of each type parameter.
+    bounds: Vec<HashMap<String, Vec<String>>>,
+    /// Declarations that are one name: a method of an `impl` and of its trait, a name in
+    /// `Rect { w, h } =>` and the field.
+    same: Vec<(Span, Span)>,
+    /// The names in the braces of a pattern, by the place of its variant.
+    patterns: Vec<(Span, Vec<Spanned<String>>)>,
 }
 
 impl Walker<'_> {
@@ -220,31 +308,95 @@ impl Walker<'_> {
             self.refs.push((p.name.1.clone(), p.name.1.clone()));
         }
         self.generics.push(m);
+        let mut bounds: HashMap<String, Vec<String>> = HashMap::default();
         for w in wheres {
-            let d = self.type_name(&w.param.0);
-            self.link(&w.param.1, d);
+            bounds.entry(w.param.0.clone()).or_default().extend(w.traits.iter().map(|t| t.0.clone()));
+        }
+        self.bounds.push(bounds);
+        g.iter().filter_map(|p| p.default.as_ref()).for_each(|t| self.ty(t));
+        self.wheres(wheres);
+    }
+
+    fn end_params(&mut self) {
+        self.generics.pop();
+        self.bounds.pop();
+    }
+
+    fn wheres(&mut self, wheres: &[WhereClause]) {
+        for w in wheres {
+            self.type_use(&w.param.0, &w.param.1);
             for t in &w.traits {
-                let d = self.idx.items.get(&t.0).cloned();
-                self.link(&t.1, d);
+                self.trait_use(t);
+            }
+            w.trait_args.iter().flatten().for_each(|t| self.ty(t));
+            for (tr, assoc) in w.traits.iter().zip(&w.assoc) {
+                for (name, t) in assoc {
+                    let d = self.idx.assoc_type(std::slice::from_ref(&tr.0), &name.0);
+                    self.link(&name.1, d);
+                    self.ty(t);
+                }
             }
         }
     }
 
+    fn trait_use(&mut self, t: &Spanned<String>) {
+        let d = self.idx.items.get(&t.0).or_else(|| self.idx.items.get(plain_trait(&t.0))).cloned();
+        self.link(&t.1, d);
+    }
+
+    /// The traits a type parameter or `Self` has here.
+    fn traits_of(&self, name: &str) -> Vec<String> {
+        self.bounds.iter().filter_map(|b| b.get(name)).flatten().cloned().collect()
+    }
+
+    /// The traits of `T::Error`: what the traits of `T` ask of it.
+    fn assoc_bounds(&self, name: &str) -> Vec<String> {
+        let mut out = self.traits_of(name);
+        if let Some((of, item)) = name.rsplit_once("::") {
+            let of = if of.contains("::") { self.assoc_bounds(of) } else { self.traits_of(of) };
+            if let Some(d) = self.idx.assoc_type(&of, item) {
+                out.extend(self.idx.assoc_bounds.get(&d.start).into_iter().flatten().cloned());
+            }
+        }
+        out
+    }
+
+    /// A name of a type, also `T::Item`: an associated type.
+    fn type_use(&mut self, name: &str, at: &Span) {
+        if let Some((of, item)) = name.rsplit_once("::") {
+            let traits = self.traits_of(of);
+            let traits = if traits.is_empty() && of.contains("::") { self.assoc_bounds(of) } else { traits };
+            if of == "Self" || !traits.is_empty() || self.generics.iter().any(|g| g.contains_key(of)) {
+                let d = self.type_name(of);
+                self.link(at, d);
+                let d = self.idx.assoc_type(&traits, item);
+                self.link(at, d);
+                return;
+            }
+        }
+        let d = self.type_name(name);
+        self.link(at, d);
+    }
+
     fn ty(&mut self, t: &Spanned<TypeExpr>) {
         match &t.0 {
-            TypeExpr::Named { name, .. } => {
-                let d = self.type_name(name);
-                self.link(&t.1, d);
-            }
+            TypeExpr::Named { name, .. } => self.type_use(name, &t.1),
             TypeExpr::Generic { name, args, .. } => {
-                let d = self.type_name(name);
-                self.link(&t.1, d);
+                self.type_use(name, &t.1);
                 args.iter().for_each(|a| self.ty(a));
             }
             TypeExpr::Tuple { elems, .. } => elems.iter().for_each(|a| self.ty(a)),
+            TypeExpr::Value { calc, .. } => self.expr(calc),
             TypeExpr::Array { elem, calc: Some(c), .. } => {
                 self.ty(elem);
                 self.expr(c);
+            }
+            TypeExpr::Array { elem, len: Some(len), .. } => {
+                self.ty(elem);
+                match self.generics.iter().rev().find_map(|g| g.get(&len.0).cloned()) {
+                    Some(d) => self.link(&len.1, Some(d)),
+                    None => self.name_use(&len.0, &len.1),
+                }
             }
             TypeExpr::Array { elem, .. } | TypeExpr::Ptr { elem, .. } | TypeExpr::Lifetime { inner: elem, .. } => self.ty(elem),
             TypeExpr::Func { ret, params, .. } => {
@@ -266,7 +418,7 @@ impl Walker<'_> {
                 self.ty(&f.ty);
                 self.refs.push((f.name.1.clone(), f.name.1.clone()));
             }
-            self.generics.pop();
+            self.end_params();
         }
         for e in &p.enums {
             if e.name.1.start == e.name.1.end {
@@ -291,25 +443,74 @@ impl Walker<'_> {
                 let v = self.idx.variants.get(&(e.name.0.clone(), d.0.clone())).cloned();
                 self.link(&d.1, v);
             }
-            self.generics.pop();
+            self.end_params();
         }
         for t in &p.traits {
             self.refs.push((t.name.1.clone(), t.name.1.clone()));
+            t.supers.iter().for_each(|s| self.trait_use(s));
+            self.generic_params(&t.generics, &[]);
+            // The associated types are names of types inside the trait.
+            let mut names: HashMap<String, Span> = HashMap::default();
+            let mut all: Vec<&str> = vec![plain_trait(&t.name.0)];
+            let mut i = 0;
+            while let Some(tr) = all.get(i).copied() {
+                for ((of, name), at) in &self.idx.assoc {
+                    if of == tr {
+                        names.entry(name.clone()).or_insert(at.clone());
+                    }
+                }
+                all.extend(self.idx.supers.get(tr).into_iter().flatten().map(String::as_str).filter(|s| !all.contains(s)).collect::<Vec<_>>());
+                i += 1;
+            }
+            self.generics.push(names);
+            self.refs.extend(t.assoc.iter().map(|a| (a.1.clone(), a.1.clone())));
+            let mut bounds: HashMap<String, Vec<String>> = HashMap::default();
+            bounds.insert("Self".to_string(), vec![t.name.0.clone()]);
+            for w in &t.assoc_bounds {
+                bounds.entry(w.param.0.clone()).or_default().extend(w.traits.iter().map(|t| t.0.clone()));
+            }
+            self.bounds.push(bounds);
+            self.wheres(&t.assoc_bounds);
             for m in &t.methods {
                 self.method(m);
             }
+            self.end_params();
+            self.end_params();
         }
         for imp in &p.impls {
             self.generic_params(&imp.generics, &imp.wheres);
+            self.self_type = Some(imp.target.0.clone());
+            self.bounds.push(HashMap::from_iter([("Self".to_string(), imp.trait_name.iter().map(|t| t.0.clone()).collect())]));
+            self.generics.push(HashMap::default());
             if let Some(t) = &imp.trait_name {
-                let d = self.idx.items.get(&t.0).cloned();
-                self.link(&t.1, d);
+                self.trait_use(t);
+                imp.trait_args.iter().for_each(|a| self.ty(a));
+                for (name, ty) in &imp.assoc {
+                    self.refs.push((name.1.clone(), name.1.clone()));
+                    if let Some(d) = self.idx.assoc_type(std::slice::from_ref(&t.0), &name.0) {
+                        self.same.push((name.1.clone(), d));
+                    }
+                    self.ty(ty);
+                }
+                for m in &imp.methods {
+                    let name = &m.func.name;
+                    if let Some(d) = self.idx.trait_methods.get(&(plain_trait(&t.0).to_string(), base_method_name(&name.0).to_string())) {
+                        self.same.push((name.1.clone(), d.clone()));
+                    }
+                }
             }
             match &imp.target_tuple {
                 Some(t) => self.ty(t),
                 None => {
-                    let d = self.type_name(&imp.target.0);
+                    // (`Point[]`, `T[N]`: the element)
+                    let d = self.type_name(imp.target.0.split('[').next().unwrap_or_default());
                     self.link(&imp.target.1, d);
+                    if let Some(n) = imp.target.0.strip_suffix(']').and_then(|t| t.split_once('[')).map(|t| t.1).filter(|n| !n.is_empty()) {
+                        let d = self.type_name(n);
+                        let end = imp.target.1.end - 1;
+                        let n = n.trim_end_matches('\u{2B9}').len(); // (see `modules::PARAM_MARK`)
+                        self.link(&(end - n..end), d);
+                    }
                 }
             }
             imp.target_args.iter().for_each(|a| self.ty(a));
@@ -318,7 +519,9 @@ impl Walker<'_> {
                 // (references of the trait method find it).
                 self.method(m);
             }
-            self.generics.pop();
+            self.self_type = None;
+            self.end_params();
+            self.end_params();
         }
         for f in &p.funcs {
             self.func(f, None);
@@ -360,7 +563,7 @@ impl Walker<'_> {
         self.block(&f.body);
         self.scopes.pop();
         self.this = outer_this;
-        self.generics.pop();
+        self.end_params();
     }
 
     fn block(&mut self, b: &Block) {
@@ -375,7 +578,9 @@ impl Walker<'_> {
         if crate::assoc_consts::is_const_name(name) {
             return; // `Player::MAX_HP`: see `collect`
         }
-        let d = self.local(name).or_else(|| self.idx.items.get(name).cloned());
+        // (a `const` parameter `usize N` is a value too)
+        let param = || self.generics.iter().rev().find_map(|g| g.get(name).cloned()).filter(|d| !self.idx.assoc.values().any(|a| a == d));
+        let d = self.local(name).or_else(param).or_else(|| self.idx.items.get(name).cloned());
         self.link(at, d);
     }
 
@@ -394,8 +599,19 @@ impl Walker<'_> {
                 if let Some(en) = &p.enum_name {
                     let d = self.type_name(&en.0);
                     self.link(&en.1, d);
-                    let v = self.idx.variants.get(&(base(&en.0).to_string(), p.name.0.clone())).cloned();
+                    let v = self.idx.variant(&en.0, &p.name.0);
                     self.link(&p.name.1, v);
+                }
+                if let PatBinds::Named(names) = &p.bindings {
+                    self.patterns.push((p.name.1.clone(), names.clone()));
+                }
+            }
+            // `A(n) | B(n)`: one name for the body.
+            for p in arm.pats.iter().skip(1) {
+                for n in p.bindings.names() {
+                    if let Some(first) = arm.pats[0].bindings.names().into_iter().find(|f| f.0 == n.0) {
+                        self.same.push((n.1.clone(), first.1.clone()));
+                    }
                 }
             }
             self.scopes.push(HashMap::default());
@@ -496,17 +712,27 @@ impl Walker<'_> {
 
     /// `Type::name`: a function of the type, or a variant of an enum.
     fn type_member(&mut self, ty: &str, name: &Spanned<String>) {
-        let d = self.idx.method(ty, &name.0).or_else(|| self.idx.variants.get(&(base(ty).to_string(), name.0.clone())).cloned());
+        let traits = self.assoc_bounds(ty);
+        let own = if ty == "Self" { self.self_type.clone() } else { None };
+        let ty = own.as_deref().unwrap_or(ty);
+        let d = self.idx.method(ty, &name.0).or_else(|| self.idx.variant(ty, &name.0)).or_else(|| self.idx.method_of_traits(&traits, &name.0));
+        // `Shape::area(s)`: the method of a trait.
+        let d = d.or_else(|| self.idx.method_of_traits(&[ty.to_string()], &name.0));
         self.link(&name.1, d);
     }
 
     fn expr(&mut self, e: &Spanned<Expr>) {
         match &e.0 {
             Expr::Spread(n) => self.name_use(n, &e.1),
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined | Expr::HasTrait(_) => {}
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) | Expr::Bytes(_) | Expr::Dollar | Expr::Undefined => {}
+            Expr::HasTrait(w) => self.wheres(std::slice::from_ref(&**w)),
             Expr::Var(n) => self.name_use(n, &e.1),
             Expr::Own(i) | Expr::MutOf(i) | Expr::Unary(_, i) | Expr::Try(i) | Expr::Deref(i) => self.expr(i),
-            Expr::Legacy { inner, .. } | Expr::Cast { inner, .. } | Expr::AddrOf { inner, .. } => self.expr(inner),
+            Expr::Cast { ty, inner } => {
+                self.type_use(&ty.0, &ty.1);
+                self.expr(inner);
+            }
+            Expr::Legacy { inner, .. } | Expr::AddrOf { inner, .. } => self.expr(inner),
             Expr::MutRef(p) => self.place(p),
             Expr::IncDec { place, .. } => self.place(place),
             Expr::Binary(l, _, r) => {
@@ -546,7 +772,7 @@ impl Walker<'_> {
                 self.link(&name.1, d);
                 targs.iter().for_each(|t| self.ty(t));
                 for (f, v) in fields {
-                    let d = self.idx.fields.get(&(base(&name.0).to_string(), f.0.clone())).cloned();
+                    let d = self.idx.fields.get(&(self.idx.owner(&name.0).to_string(), f.0.clone())).cloned();
                     self.link(&f.1, d);
                     self.expr(v);
                 }
@@ -561,8 +787,7 @@ impl Walker<'_> {
                 targs.iter().for_each(|t| self.ty(t));
                 match &recv.0 {
                     Expr::Var(tn) if *path && self.local(tn).is_none() => {
-                        let d = self.type_name(tn);
-                        self.link(&recv.1, d);
+                        self.type_use(tn, &recv.1);
                         self.type_member(tn, method);
                     }
                     _ => self.expr(recv),
@@ -570,8 +795,7 @@ impl Walker<'_> {
                 args.iter().for_each(|a| self.expr(a));
             }
             Expr::Variant { ty, targs, variant, fn_targs, args } => {
-                let d = self.type_name(&ty.0);
-                self.link(&ty.1, d);
+                self.type_use(&ty.0, &ty.1);
                 targs.iter().chain(fn_targs).for_each(|t| self.ty(t));
                 self.type_member(&ty.0, variant);
                 match args {
@@ -579,7 +803,7 @@ impl Walker<'_> {
                     VariantArgs::Tuple(v, _) => v.iter().for_each(|x| self.expr(x)),
                     VariantArgs::Named(v) => {
                         for (f, x) in v {
-                            let d = self.idx.variant_fields.get(&(base(&ty.0).to_string(), variant.0.clone(), f.0.clone())).cloned();
+                            let d = self.idx.variant_fields.get(&(self.idx.owner(&ty.0).to_string(), variant.0.clone(), f.0.clone())).cloned();
                             self.link(&f.1, d);
                             self.expr(x);
                         }
@@ -592,8 +816,7 @@ impl Walker<'_> {
             }
             Expr::DerefIncDec { target, .. } => self.expr(target),
             Expr::Path { ty, targs, name, fn_targs } => {
-                let d = self.type_name(&ty.0);
-                self.link(&ty.1, d);
+                self.type_use(&ty.0, &ty.1);
                 targs.iter().chain(fn_targs).for_each(|t| self.ty(t));
                 self.type_member(&ty.0, name);
             }
@@ -612,11 +835,16 @@ impl Walker<'_> {
 /// and the types of variables.
 pub struct Refs {
     pub pairs: Vec<(Span, Span)>,
+    /// Declarations that are one name (see `Walker::same`).
+    pub same: Vec<(Span, Span)>,
+    /// The places of declarations that more than one function sees (all but variables and
+    /// type parameters).
+    pub shared: HashSet<usize>,
     types: HashMap<(usize, usize), String>,
 }
 
 /// Collects the references of a checked program (call `start` before checking it).
-pub fn collect(program: &Program) -> Refs {
+pub fn collect(program: &Program, project: &Project) -> Refs {
     let rec = take();
     let idx = Index::new(program);
     let mut w = Walker {
@@ -625,12 +853,33 @@ pub fn collect(program: &Program) -> Refs {
         scopes: Vec::new(),
         generics: Vec::new(),
         this: None,
+        self_type: None,
+        bounds: Vec::new(),
+        same: Vec::new(),
+        patterns: Vec::new(),
     };
     w.program(program);
     let mut pairs = w.refs;
+    let mut same = w.same;
+    // `Shape::Rect { w, h } =>`, `Rect { w, h } =>`: the names are those of the fields.
+    if !w.patterns.is_empty() {
+        let variants: HashMap<(usize, usize), &(String, String)> = idx.variants.iter().map(|(k, s)| ((s.start, s.end), k)).collect();
+        let mut of: HashMap<(usize, usize), &(String, String)> = pairs.iter().filter_map(|(u, d)| Some(((u.start, u.end), *variants.get(&(d.start, d.end))?))).collect();
+        let short: Vec<(Span, Span)> = rec.uses.iter().filter(|(_, t)| matches!(t, Target::Variant(..))).filter_map(|(u, t)| Some((u.clone(), idx.target(t)?))).collect();
+        of.extend(short.iter().filter_map(|(u, d)| Some(((u.start, u.end), *variants.get(&(d.start, d.end))?))));
+        for (at, names) in &w.patterns {
+            let Some((e, v)) = of.get(&(at.start, at.end)) else { continue };
+            for n in names {
+                if let Some(d) = idx.variant_fields.get(&(e.clone(), v.clone(), n.0.clone())) {
+                    same.push((n.1.clone(), d.clone()));
+                }
+            }
+        }
+    }
     for (at, t) in &rec.uses {
         if let Some(d) = idx.target(t) {
-            if d.start < d.end {
+            // (the methods of operators have no name where they are used)
+            if d.start < d.end && project.text(at).is_some_and(|t| t.starts_with(|c: char| c.is_alphabetic() || c == '_')) {
                 pairs.push((at.clone(), d));
             }
         }
@@ -642,10 +891,18 @@ pub fn collect(program: &Program) -> Refs {
             pairs.push((ty_at.clone(), d.clone()));
         }
     }
-    // A method of `impl Trait for Type` also leads to the method of the trait.
+    // `use physics::Body;`, `use physics::{Body as B};`
+    for (at, full) in &project.names {
+        if let Some(d) = idx.items.get(full) {
+            pairs.push((at.clone(), d.clone()));
+        }
+    }
     pairs.sort_by_key(|p| (p.0.start, p.0.end));
     pairs.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    Refs { pairs, types: rec.types }
+    let mut shared: HashSet<usize> = idx.items.values().map(|s| s.start).collect();
+    shared.extend(idx.methods.values().chain(idx.trait_methods.values()).chain(idx.fields.values()).chain(idx.variants.values()).chain(idx.variant_fields.values()).chain(idx.assoc.values()).map(|s| s.start));
+    shared.extend(program.consts.uses.iter().map(|u| u.3.start));
+    Refs { pairs, same, shared, types: rec.types }
 }
 
 impl Refs {
@@ -655,17 +912,6 @@ impl Refs {
             .iter()
             .filter(|(u, _)| u.start <= offset && offset <= u.end)
             .min_by_key(|(u, d)| (u.end - u.start, (d == u) as u8))
-    }
-
-    /// All uses of a declaration (with the declaration itself).
-    pub fn uses_of(&self, def: &Span) -> Vec<Span> {
-        let mut v: Vec<Span> = self.pairs.iter().filter(|(_, d)| d == def).map(|(u, _)| u.clone()).collect();
-        if !v.contains(def) {
-            v.push(def.clone());
-        }
-        v.sort_by_key(|s| s.start);
-        v.dedup();
-        v
     }
 
     pub fn type_of(&self, def: &Span) -> Option<&String> {

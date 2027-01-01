@@ -14,7 +14,6 @@
 //
 // SDL3 gives the window, the keyboard, the mouse and coloured rectangles,
 // SDL3_ttf the letters. Everything else is in this file.
-use sdl;
 use sdl::*;
 use std::heap::List;
 use std::math;

@@ -1,5 +1,6 @@
 // Flint for VS Code: runs `flint check --json -` and shows the errors in the editor;
 // `flint def` / `flint refs` answer Go to Definition, hover and Find All References,
+// `flint rename` answers Rename Symbol (F2),
 // `flint complete` lists the names for code completion, `flint fmt -` answers Format Document.
 'use strict';
 
@@ -214,8 +215,9 @@ async function runFile(interp) {
  * declared, with hover text), `flint refs` (all its uses) or `flint complete`
  * (the names that can be written there). The unsaved text
  * of the document is sent on stdin. Resolves to the parsed JSON, or `null`.
+ * `more`: arguments of the command, and the texts that come before the document.
  */
-function query(command, document, position, token) {
+function query(command, document, position, token, more = { args: [], text: '' }) {
     return new Promise(resolve => {
         if (document.uri.scheme !== 'file') {
             resolve(null);
@@ -223,7 +225,7 @@ function query(command, document, position, token) {
         }
         const exe = compilerPath(document);
         const args = [command, '--path', document.uri.fsPath,
-            '--line', String(position.line), '--col', String(position.character), '-'];
+            '--line', String(position.line), '--col', String(position.character), ...more.args, '-'];
         if (config().get('noHeap')) {
             args.splice(1, 0, '--no-heap');
         }
@@ -258,7 +260,7 @@ function query(command, document, position, token) {
             token.onCancellationRequested(() => child.kill());
         }
         child.stdin.on('error', () => { /* handled in 'close' */ });
-        child.stdin.end(document.getText());
+        child.stdin.end(more.text + document.getText());
     });
 }
 
@@ -308,6 +310,52 @@ const referenceProvider = {
     }
 };
 
+/**
+ * Asks `flint rename` about the name at `position`, with a new name or without one.
+ * Other files with changes that are not saved go along, because the compiler reads the
+ * rest of the project from the disk. The answer is an error when the name must stay.
+ */
+async function askRename(document, position, token, to) {
+    const args = to === undefined ? [] : [`--to=${to}`];
+    let text = '';
+    for (const other of vscode.workspace.textDocuments) {
+        if (other !== document && other.isDirty && other.languageId === 'flint' && other.uri.scheme === 'file') {
+            const t = other.getText();
+            args.push(`--unsaved=${Buffer.byteLength(t, 'utf8')}:${other.uri.fsPath}`);
+            text += t;
+        }
+    }
+    const answer = await query('rename', document, position, token, { args, text });
+    if (!answer) {
+        throw new Error('the compiler gave no answer. Is it a version with `flint rename`? See the "Flint" output for details.');
+    }
+    if (answer.error) {
+        throw new Error(answer.error);
+    }
+    return answer;
+}
+
+const renameProvider = {
+    async prepareRename(document, position, token) {
+        const answer = await askRename(document, position, token);
+        return { range: toRange(answer.range), placeholder: answer.name };
+    },
+    async provideRenameEdits(document, position, newName, token) {
+        const answer = await askRename(document, position, token, newName);
+        const edit = new vscode.WorkspaceEdit();
+        for (const e of answer.edits) {
+            // The compiler does not know what this one refers to: VS Code shows a preview.
+            const ask = e.sure ? undefined : {
+                needsConfirmation: true,
+                label: 'May be the same name',
+                description: 'in code that the compiler cannot follow'
+            };
+            edit.replace(vscode.Uri.file(e.file), toRange(e.range), e.text, ask);
+        }
+        return edit;
+    }
+};
+
 const KINDS = {
     field: 'Field', method: 'Method', function: 'Function', variant: 'EnumMember',
     constant: 'Constant', struct: 'Struct', enum: 'Enum', trait: 'Interface',
@@ -326,7 +374,12 @@ function alreadyWritten(insert, rest) {
 }
 
 function toCompletion(item, rest) {
-    const c = new vscode.CompletionItem(item.name, vscode.CompletionItemKind[KINDS[item.kind] || 'Text']);
+    // A name that the file does not have yet comes with the `use` that brings it.
+    const label = item.use ? { label: item.name, description: `use ${item.use.path}` } : item.name;
+    const c = new vscode.CompletionItem(label, vscode.CompletionItemKind[KINDS[item.kind] || 'Text']);
+    if (item.use) {
+        c.additionalTextEdits = [new vscode.TextEdit(toRange(item.use.range), item.use.text)];
+    }
     c.sortText = `${item.group}${item.name}`;
     if (item.detail) {
         c.detail = item.detail;
@@ -417,6 +470,7 @@ function activate(context) {
         vscode.languages.registerDefinitionProvider(selector, definitionProvider),
         vscode.languages.registerHoverProvider(selector, hoverProvider),
         vscode.languages.registerReferenceProvider(selector, referenceProvider),
+        vscode.languages.registerRenameProvider(selector, renameProvider),
         vscode.languages.registerCompletionItemProvider(selector, completionProvider, '.', ':'),
         vscode.languages.registerDocumentFormattingEditProvider({ language: 'flint' }, formattingProvider),
         vscode.commands.registerCommand('flint.run', () => runFile(false)),

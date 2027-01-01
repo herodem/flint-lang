@@ -613,7 +613,7 @@ impl TypeSizes {
     pub fn new(program: &Program, info: &Info) -> TypeSizes {
         // (which file a type comes from makes no difference here)
         let whole = SourceFile { name: String::new(), path: PathBuf::new(), module: String::new(), src: String::new(), base: 0, origin: None };
-        let project = Project { files: vec![whole], links: Vec::new() };
+        let project = Project { files: vec![whole], links: Vec::new(), names: Vec::new(), regions: Vec::new() };
         TypeSizes { ctx: program_ctx(program, &project, info, &HashSet::from_iter([0]), &mut Vec::new()) }
     }
 
@@ -1207,7 +1207,7 @@ impl Ctx {
 fn mark_of(t: &TypeExpr) -> Mode {
     match t {
         TypeExpr::Named { mark, .. } | TypeExpr::Tuple { mark, .. } | TypeExpr::Generic { mark, .. } | TypeExpr::Array { mark, .. } | TypeExpr::Ptr { mark, .. } => *mark,
-        TypeExpr::Func { .. } => Mode::Read,
+        TypeExpr::Func { .. } | TypeExpr::Value { .. } => Mode::Read,
         TypeExpr::Lifetime { inner, .. } => mark_of(&inner.0),
     }
 }

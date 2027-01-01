@@ -97,6 +97,8 @@ enum Role {
     Generic,
     /// The `)` of `(u8)x`.
     Cast,
+    /// A `<` that compares, inside type arguments.
+    Compare,
     /// The `]` of `#[...]`.
     Attribute,
     /// The `#` and `)` of `#(value)` in a `quote`.
@@ -179,11 +181,15 @@ impl Roles {
             Token::LBrace => true,
             _ => return,
         };
+        // `count<MAX < 5 ? 1 : 2>`: the inner `<` with spaces around it compares.
+        let compares = |r: &Roles, k: usize| r.glued[i] && k + 1 < r.t.len() && !r.glued[k] && !r.glued[k + 1];
+        let mut compared = Vec::new();
         let mut open = vec![i];
         let mut marks = vec![i];
         let mut k = i + 1;
         while let Some(&start) = open.last() {
             match self.at(k) {
+                Token::Lt if compares(self, k) => compared.push(k),
                 Token::Lt if matches!(self.before(k), Token::Ident(_) | Token::RParen) && k > start + 1 => {
                     open.push(k);
                     marks.push(k);
@@ -192,10 +198,13 @@ impl Roles {
                     open.pop();
                     marks.push(k);
                 }
-                Token::LParen | Token::LBracket => k = self.pair[k],
+                // (`List<u8, { MAX > 10 ? 64 : 16 }>`)
+                Token::LParen | Token::LBracket | Token::LBrace => k = self.pair[k],
                 Token::Ident(_) | Token::ColonColon | Token::Comma | Token::Lifetime(_) | Token::Amp | Token::Mut | Token::Const | Token::Star => {}
                 Token::Int(_) | Token::Char(_) | Token::True | Token::False | Token::Own | Token::Fn | Token::Colon | Token::Plus | Token::Minus => {}
                 Token::Eq | Token::Ellipsis | Token::Hash => {}
+                // `List<u8, MAX / 2>`
+                Token::Slash | Token::Percent | Token::Pipe | Token::Caret | Token::Question | Token::Dot | Token::Bang | Token::EqEq | Token::NotEq | Token::Ge | Token::Le => {}
                 _ => return,
             }
             k += 1;
@@ -210,6 +219,9 @@ impl Roles {
         if fits && (declared || matches!(self.before(i), Token::Impl | Token::LBrace) || !spaced) {
             for m in marks {
                 self.role[m] = Role::Generic;
+            }
+            for c in compared {
+                self.role[c] = Role::Compare;
             }
         }
     }

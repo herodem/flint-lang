@@ -15,7 +15,10 @@ thread_local! {
     static TELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The parser of expressions, for the length in a type (`i32[MAX * 2]`): expressions
     /// contain types and types contain expressions.
+    /// (Also for a computation among type arguments: `List<u8, { MAX * 2 }>`.)
     static LENGTH: std::cell::RefCell<Option<Recursive<'static, Token, Spanned<Expr>, PErr>>> = const { std::cell::RefCell::new(None) };
+    /// The computations among type arguments, see `const_args`.
+    static CALC: std::cell::RefCell<crate::const_args::Found> = std::cell::RefCell::default();
 }
 
 /// An error of the parser. Finding out that one form of the grammar does not fit makes an
@@ -250,17 +253,13 @@ fn type_expr() -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone {
             .or(mut_word().to(Mode::Mut))
             .map(|m| (m, None));
         // `Result<i32, string>` – type arguments; `(i32, string)` – a tuple.
-        // A number is an argument for a constant parameter: `List<u8, 16>`.
-        let number_arg = select! { Token::Int(v) => v.clone() }.map_with_span(|v, span| {
-            (TypeExpr::Named { name: v, mark: Mode::Read, legacy: None }, span)
-        });
         let lifetime = select! { Token::Lifetime(n) => n.clone() }.map_with_span(|n, span: Span| (n, span));
         // `<'a, T>`: the lifetimes come first. (`'a string` is the old form of `string<'a>`,
         // so a lifetime is one of its own only before `,` and `>`.)
         let own_lt = lifetime.clone().then_ignore(just(Token::Comma).or(just(Token::Gt)).rewind());
         let type_args = own_lt
             .map(Err)
-            .or(ty.clone().or(number_arg).map(Ok))
+            .or(type_arg(ty.clone()).map(Ok))
             .separated_by(just(Token::Comma))
             .at_least(1)
             .delimited_by(just(Token::Lt), just(Token::Gt))
@@ -789,12 +788,9 @@ fn bounds() -> impl Parser<Token, Vec<Bound>, Error = PErr> + Clone {
 /// `<'a>`, `<Q>`, `<Item = T>`: lifetimes and type arguments of a trait in a bound, then
 /// associated types.
 fn bound_args() -> impl Parser<Token, BoundArgs, Error = PErr> + Clone {
-    let number_arg = select! { Token::Int(v) => v.clone() }.map_with_span(|v, span| {
-        (TypeExpr::Named { name: v, mark: Mode::Read, legacy: None }, span)
-    });
     let assoc = ident().then_ignore(just(Token::Eq)).then(type_expr()).map(Err);
     assoc
-        .or(type_expr().or(number_arg).map(Ok))
+        .or(type_arg(type_expr()).map(Ok))
         .map(Ok)
         .or(lifetime().map(Err))
         .separated_by(just(Token::Comma))
@@ -888,13 +884,68 @@ fn fn_bound() -> impl Parser<Token, (Spanned<String>, Vec<Spanned<TypeExpr>>), E
         .map_with_span(|((ret, name), params), span: Span| (name, vec![(TypeExpr::Func { ret: Box::new(ret), params, c_abi: false }, span)]))
 }
 
+const CALC_MSG: &str = "a computation among type arguments must stand in `{ }`";
+const CALC_HELP: &str = "only a number and a name stand there directly: `List<u8, 16>`, `List<u8, MAX>`, but `List<u8, { MAX * 2 }>`, `List<u8, { seats(5) }>`";
+
+/// One argument in `<...>`: a type (`ty`), or a number for a constant parameter: `16`,
+/// `{ MAX * 2 }`, `{ seats(5) }`.
+fn type_arg<P>(ty: P) -> impl Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone
+where
+    P: Parser<Token, Spanned<TypeExpr>, Error = PErr> + Clone,
+{
+    let expr = LENGTH.with_borrow(|l| l.clone()).unwrap_or_else(Recursive::declare);
+    let named = |name: String, span: Span| (TypeExpr::Named { name, mark: Mode::Read, legacy: None }, span);
+    let number = just(Token::Minus).or_not().then(select! { Token::Int(v) => v.clone() }).map_with_span(move |(minus, v), span: Span| match minus {
+        None => named(v, span),
+        Some(_) => {
+            let v = Box::new((Expr::Int(v), span.start + 1..span.end));
+            (TypeExpr::Value { text: "...".to_string(), calc: Box::new((Expr::Unary(UnOp::Neg, v), span.clone())) }, span)
+        }
+    });
+    // `const_args::find` knows where a computation starts and how long it is.
+    let calc = any()
+        .rewind()
+        .try_map(|_, span: Span| CALC.with_borrow(|c| c.get(&span.start).copied()).ok_or_else(|| PErr::expected_input_found(span, None, None)))
+        .then_with(|n| any().map_with_span(|t: Token, s: Span| (t, s)).repeated().exactly(n))
+        .validate(move |mut tokens: Vec<(Token, Span)>, span: Span, emit| {
+            let zero = |s: &Span| (TypeExpr::Value { text: "...".to_string(), calc: Box::new((Expr::Int("0".to_string()), s.clone())) }, s.clone());
+            if tokens[0].0 != Token::LBrace || tokens[tokens.len() - 1].0 != Token::RBrace {
+                emit(PErr::custom(span.clone(), CALC_MSG));
+                return zero(&span);
+            }
+            tokens.remove(0);
+            // `{ MAX * 2; }`
+            if let Some(i) = tokens.iter().position(|t| t.0 == Token::Semi) {
+                let last = i + 2 == tokens.len();
+                emit(PErr::custom(tokens[i].1.clone(), match last {
+                    true => "the computation in `{ }` is a value, so no `;` stands behind it: remove the `;`",
+                    false => "only one computation can stand in `{ }` among type arguments, without a `;`; for more steps call a `const fn`",
+                }));
+                return zero(&span);
+            }
+            // `{ N }` is the same as `N`.
+            match &tokens[..tokens.len() - 1] {
+                [(Token::Int(n) | Token::Ident(n), at)] => return named(n.clone(), at.clone()),
+                [(Token::Ident(of), a), (Token::ColonColon, _), (Token::Ident(n), b)] => return named(format!("{of}::{n}"), a.start..b.end),
+                _ => {}
+            }
+            let end = tokens.last().map_or(span.end, |t| t.1.end);
+            let value = match expr.clone().then_ignore(just(Token::RBrace)).then_ignore(chumsky::primitive::end()).parse(Stream::from_iter(end..end + 1, tokens.into_iter())) {
+                Ok(e) => e,
+                Err(errors) => {
+                    errors.into_iter().for_each(&mut *emit);
+                    (Expr::Int("0".to_string()), span.clone())
+                }
+            };
+            // (the loader puts the text there, as for the length of an array)
+            (TypeExpr::Value { text: "...".to_string(), calc: Box::new(value) }, span)
+        });
+    calc.or(ty).or(number)
+}
+
 /// Type arguments in an expression: `<i32>`, `<u8, 16>`.
 fn type_args() -> impl Parser<Token, Vec<Spanned<TypeExpr>>, Error = PErr> + Clone {
-    let number_arg = select! { Token::Int(v) => v.clone() }.map_with_span(|v, span| {
-        (TypeExpr::Named { name: v, mark: Mode::Read, legacy: None }, span)
-    });
-    type_expr()
-        .or(number_arg)
+    type_arg(type_expr())
         .separated_by(just(Token::Comma))
         .at_least(1)
         .delimited_by(just(Token::Lt), just(Token::Gt))
@@ -903,11 +954,7 @@ fn type_args() -> impl Parser<Token, Vec<Spanned<TypeExpr>>, Error = PErr> + Clo
 /// `<'de, T>` in the header of an `impl`; no type arguments give `None`.
 #[allow(clippy::type_complexity)]
 fn lt_type_args() -> impl Parser<Token, (Vec<Spanned<String>>, Option<Vec<Spanned<TypeExpr>>>), Error = PErr> + Clone {
-    let number_arg = select! { Token::Int(v) => v.clone() }.map_with_span(|v, span| {
-        (TypeExpr::Named { name: v, mark: Mode::Read, legacy: None }, span)
-    });
-    type_expr()
-        .or(number_arg)
+    type_arg(type_expr())
         .map(Ok)
         .or(lifetime().map(Err))
         .separated_by(just(Token::Comma))
@@ -1073,7 +1120,7 @@ fn set_mark(t: &mut TypeExpr, m: Mode) {
         | TypeExpr::Generic { mark, .. }
         | TypeExpr::Array { mark, .. }
         | TypeExpr::Ptr { mark, .. } => *mark = m,
-        TypeExpr::Func { .. } => {}
+        TypeExpr::Func { .. } | TypeExpr::Value { .. } => {}
         TypeExpr::Lifetime { inner, .. } => set_mark(&mut inner.0, m),
     }
 }
@@ -1085,7 +1132,7 @@ fn take_mark(t: &mut TypeExpr) -> Mode {
         TypeExpr::Named { mark, .. } | TypeExpr::Tuple { mark, .. } | TypeExpr::Generic { mark, .. } | TypeExpr::Array { mark, .. } | TypeExpr::Ptr { mark, .. } => {
             std::mem::replace(mark, Mode::Read)
         }
-        TypeExpr::Func { .. } => Mode::Read,
+        TypeExpr::Func { .. } | TypeExpr::Value { .. } => Mode::Read,
         TypeExpr::Lifetime { inner, .. } => take_mark(&mut inner.0),
     }
 }
@@ -2151,15 +2198,33 @@ where
         .then(arm.repeated().delimited_by(just(Token::LBrace), just(Token::RBrace)))
 }
 
-/// Reports `x` without `;` at the end of a block, also in the arms of a `match` there: a
-/// forgotten `;`, or (`arm`: the block of an arm of a `match` with a value) an attempt to
-/// give a value.
-fn settle(b: &mut Block, arm: bool, emit: &mut dyn FnMut(PErr)) {
-    for (s, span) in b.iter_mut() {
+/// Whether a block gives a value: its last line is one without `;`, or a `match` with such
+/// an arm.
+fn gives_value(b: &Block) -> bool {
+    match b.last() {
+        Some((Stmt::Value(_), _)) => true,
+        Some((Stmt::Match { arms, .. }, _)) => arms.iter().any(|a| gives_value(&a.body)),
+        _ => false,
+    }
+}
+
+/// Decides what `x` without `;` at the end of a block means: the value of the block
+/// (`value`: an arm of a `match` with a value, like in Rust), or a forgotten `;`.
+fn settle(b: &mut Block, value: bool, emit: &mut dyn FnMut(PErr)) {
+    let last = b.len().saturating_sub(1);
+    for (i, (s, span)) in b.iter_mut().enumerate() {
+        let value = value && i == last;
         match s {
-            Stmt::Match { arms, .. } => arms.iter_mut().for_each(|a| settle_arm(a, false, emit)),
-            Stmt::Value(e) => {
-                emit(if arm { PErr::custom(e.1.clone(), ARM_BLOCK) } else { missing_semi(span.end) });
+            Stmt::Match { arms, .. } => {
+                let value = value && arms.iter().any(|a| gives_value(&a.body));
+                arms.iter_mut().for_each(|a| settle_arm(a, value, emit));
+                if value {
+                    let Stmt::Match { value, arms } = std::mem::replace(s, Stmt::Break) else { unreachable!() };
+                    *s = Stmt::Value((Expr::Match { value: Box::new(value), arms }, span.clone()));
+                }
+            }
+            Stmt::Value(_) if !value => {
+                emit(missing_semi(span.end));
                 let Stmt::Value(e) = std::mem::replace(s, Stmt::Break) else { unreachable!() };
                 *s = Stmt::Expr(e);
             }
@@ -2167,8 +2232,6 @@ fn settle(b: &mut Block, arm: bool, emit: &mut dyn FnMut(PErr)) {
         }
     }
 }
-
-const ARM_BLOCK: &str = "a block `{ ... }` of an arm gives no value: write the value right after `=>`, and put the steps before it into a function or a closure";
 
 fn settle_arm(a: &mut MatchArm, value: bool, emit: &mut dyn FnMut(PErr)) {
     if !a.short {
@@ -3402,6 +3465,7 @@ fn program(enums: EnumNames, generics: EnumNames, structs: EnumNames, methods: E
             asks_sizes: false,
             asks_traits: Default::default(),
             warnings: Vec::new(),
+            open_uses: Default::default(),
             vis: Visibility::default(),
             lifetimes: crate::tables::HashMap::default(),
         };
@@ -3491,7 +3555,9 @@ pub fn parse_module(mut tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNam
     let methods: HashSet<String> = generics.iter().chain(&extra.methods).cloned().collect();
     mark_of_trait(&mut tokens);
     mark_lengths(&mut tokens, &[&enums, &structs]);
-    let parser = program(Rc::new(enums), Rc::new(generics), Rc::new(structs), Rc::new(methods));
+    CALC.set(crate::const_args::find(&tokens, &generics));
+    let (generics, methods) = (Rc::new(generics), Rc::new(methods));
+    let parser = program(Rc::new(enums), generics.clone(), Rc::new(structs), methods.clone());
     let parse = |tokens: Vec<(Token, Span)>| parser.parse(Stream::from_iter(end..end + 1, tokens.into_iter()));
     TELL.set(false);
     if let Ok(p) = parse(tokens.clone()) {
@@ -3499,7 +3565,21 @@ pub fn parse_module(mut tokens: Vec<(Token, Span)>, end: usize, extra: &ExtraNam
     }
     // There is a mistake: once more, to say what it is.
     TELL.set(true);
-    parse(tokens).map_err(|errors| errors.into_iter().filter_map(|e| e.0).map(|e| to_diag(*e)).collect())
+    let mut errors: Vec<Diag> = match parse(tokens.clone()) {
+        Ok(p) => return Ok(p),
+        Err(errors) => errors.into_iter().filter_map(|e| e.0).map(|e| to_diag(*e)).collect(),
+    };
+    if let Some(d) = errors.first_mut() {
+        let at = d.span.start;
+        let calc = crate::const_args::cut_off(&tokens, &generics, at).or_else(|| crate::const_args::without_braces(&tokens, &generics, &methods, at));
+        if let Some(at) = calc.filter(|_| d.msg != CALC_MSG) {
+            *d = Diag::new(at, CALC_MSG);
+        }
+        if d.msg == CALC_MSG {
+            d.label("put `{ }` around this").help(CALC_HELP);
+        }
+    }
+    Err(errors)
 }
 
 /// The built-in `enum Option<T> { Some(T), None }`. Its spans are empty, so it

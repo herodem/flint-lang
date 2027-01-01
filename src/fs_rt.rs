@@ -5,20 +5,29 @@
 //! minus the system's error code.
 
 use super::*;
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::AtomicI64;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-thread_local! {
-    static FILES: RefCell<HashMap<i64, std::fs::File>> = RefCell::new(HashMap::default());
-    static DIRS: RefCell<HashMap<i64, std::fs::ReadDir>> = RefCell::new(HashMap::default());
-    static NEXT: RefCell<i64> = const { RefCell::new(3) };
-}
+// Open files and folders by their handles; every thread of the program may use them.
+static FILES: Mutex<BTreeMap<i64, Arc<File>>> = Mutex::new(BTreeMap::new());
+static DIRS: Mutex<BTreeMap<i64, std::fs::ReadDir>> = Mutex::new(BTreeMap::new());
+static NEXT: AtomicI64 = AtomicI64::new(4);
 
 fn new_handle() -> i64 {
-    NEXT.with(|n| {
-        let mut n = n.borrow_mut();
-        *n += 1;
-        *n
-    })
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What is in one of the tables above.
+pub(super) fn table<T>(t: &Mutex<T>) -> MutexGuard<'_, T> {
+    t.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The open file (it stays open while a thread reads it, also when another closes it).
+fn file(h: &Value) -> Option<Arc<File>> {
+    table(&FILES).get(&(num(h) as i64)).cloned()
 }
 
 /// The system's error code of an error (`EINVAL` when there is none).
@@ -192,10 +201,10 @@ impl Interpreter<'_> {
                 let mut o = std::fs::OpenOptions::new();
                 o.read(f & 1 != 0).write(f & 2 != 0).append(f & 4 != 0).truncate(f & 8 != 0).create(f & 16 != 0).create_new(f & 32 != 0);
                 int(
-                    match o.open(p) {
+                    match self.threads.away(|| o.open(p)) {
                         Ok(file) => {
                             let h = new_handle();
-                            FILES.with(|t| t.borrow_mut().insert(h, file));
+                            table(&FILES).insert(h, Arc::new(file));
                             h
                         }
                         Err(e) => -code(&e),
@@ -204,9 +213,8 @@ impl Interpreter<'_> {
                 )
             }
             "flint_fs_read" => {
-                let (h, n) = (num(&args[0]) as i64, num(&args[2]) as usize);
-                let mut buf = vec![0u8; n];
-                let r = FILES.with(|t| t.borrow_mut().get_mut(&h).map(|f| f.read(&mut buf)));
+                let mut buf = vec![0u8; num(&args[2]) as usize];
+                let r = file(&args[0]).map(|f| self.threads.away(|| (&*f).read(&mut buf)));
                 int(
                     match r {
                         Some(Ok(k)) => {
@@ -221,9 +229,8 @@ impl Interpreter<'_> {
                 )
             }
             "flint_fs_write" => {
-                let (h, n) = (num(&args[0]) as i64, num(&args[2]) as usize);
-                let Some(buf) = read_bytes(&args[1], n) else { return Some(int(-14, Type::I64)) };
-                let r = FILES.with(|t| t.borrow_mut().get_mut(&h).map(|f| f.write(&buf)));
+                let Some(buf) = read_bytes(&args[1], num(&args[2]) as usize) else { return Some(int(-14, Type::I64)) };
+                let r = file(&args[0]).map(|f| self.threads.away(|| (&*f).write(&buf)));
                 int(
                     match r {
                         Some(Ok(k)) => k as i64,
@@ -234,13 +241,13 @@ impl Interpreter<'_> {
                 )
             }
             "flint_fs_seek" => {
-                let (h, off, w) = (num(&args[0]) as i64, num(&args[1]) as i64, num(&args[2]));
+                let (off, w) = (num(&args[1]) as i64, num(&args[2]));
                 let pos = match w {
                     0 => SeekFrom::Start(off as u64),
                     1 => SeekFrom::Current(off),
                     _ => SeekFrom::End(off),
                 };
-                let r = FILES.with(|t| t.borrow_mut().get_mut(&h).map(|f| f.seek(pos)));
+                let r = file(&args[0]).map(|f| (&*f).seek(pos));
                 int(
                     match r {
                         Some(Ok(p)) => p as i64,
@@ -251,29 +258,22 @@ impl Interpreter<'_> {
                 )
             }
             "flint_fs_close" => {
-                let h = num(&args[0]) as i64;
-                FILES.with(|t| t.borrow_mut().remove(&h));
+                table(&FILES).remove(&(num(&args[0]) as i64));
                 int(0, Type::I32)
             }
-            "flint_fs_sync" => {
-                let h = num(&args[0]) as i64;
-                ok32(FILES.with(|t| t.borrow_mut().get_mut(&h).map(|f| f.sync_all())).unwrap_or(Ok(())))
-            }
+            "flint_fs_sync" => ok32(file(&args[0]).map_or(Ok(()), |f| self.threads.away(|| f.sync_all()))),
             "flint_fs_set_len" => {
-                let (h, n) = (num(&args[0]) as i64, num(&args[1]) as u64);
-                ok32(FILES.with(|t| t.borrow_mut().get_mut(&h).map(|f| f.set_len(n))).unwrap_or(Ok(())))
+                let n = num(&args[1]) as u64;
+                ok32(file(&args[0]).map_or(Ok(()), |f| f.set_len(n)))
             }
-            "flint_fs_fstat" => {
-                let h = num(&args[0]) as i64;
-                match FILES.with(|t| t.borrow().get(&h).map(|f| f.metadata())) {
-                    Some(Ok(m)) => {
-                        write_values(&args[1], &stat_values(&m), Type::I64);
-                        int(0, Type::I32)
-                    }
-                    Some(Err(e)) => int(code(&e), Type::I32),
-                    None => int(9, Type::I32),
+            "flint_fs_fstat" => match file(&args[0]).map(|f| f.metadata()) {
+                Some(Ok(m)) => {
+                    write_values(&args[1], &stat_values(&m), Type::I64);
+                    int(0, Type::I32)
                 }
-            }
+                Some(Err(e)) => int(code(&e), Type::I32),
+                None => int(9, Type::I32),
+            },
             "flint_fs_stat" => {
                 let Some(p) = path_arg(args, 0) else { return Some(int(if cfg!(windows) { 123 } else { 22 }, Type::I32)) };
                 let m = if num(&args[2]) != 0 { std::fs::metadata(p) } else { std::fs::symlink_metadata(p) };
@@ -303,7 +303,7 @@ impl Interpreter<'_> {
                     match std::fs::read_dir(p) {
                         Ok(d) => {
                             let h = new_handle();
-                            DIRS.with(|t| t.borrow_mut().insert(h, d));
+                            table(&DIRS).insert(h, d);
                             h
                         }
                         Err(e) => -code(&e),
@@ -313,7 +313,7 @@ impl Interpreter<'_> {
             }
             "flint_fs_readdir" => {
                 let (h, cap) = (num(&args[0]) as i64, num(&args[2]) as usize);
-                let next = DIRS.with(|t| t.borrow_mut().get_mut(&h).and_then(|d| d.next()));
+                let next = table(&DIRS).get_mut(&h).and_then(|d| d.next());
                 int(
                     match next {
                         None => 0,
@@ -340,8 +340,7 @@ impl Interpreter<'_> {
                 )
             }
             "flint_fs_closedir" => {
-                let h = num(&args[0]) as i64;
-                DIRS.with(|t| t.borrow_mut().remove(&h));
+                table(&DIRS).remove(&(num(&args[0]) as i64));
                 Value::Void
             }
             "flint_fs_kind" => int(kind_index(std::io::Error::from_raw_os_error(num(&args[0]) as i32).kind()) as i64, Type::I32),
@@ -387,8 +386,9 @@ impl Interpreter<'_> {
             }
             "flint_env_set" | "flint_env_remove" => {
                 let text = |p: usize| String::from_utf8_lossy(&read_bytes(&args[p], num(&args[p + 1]) as usize).unwrap_or_default()).to_string();
-                // SAFETY: the interpreter runs the program in one thread, and nothing else
-                // of `flint` reads the environment while a program runs.
+                // SAFETY: only the thread whose turn it is reads the environment, and nothing
+                // else of `flint` does while a program runs. What the system reads during
+                // `flint_net_lookup` is up to the program (`setVar` is `unsafe`).
                 unsafe {
                     if name == "flint_env_set" {
                         std::env::set_var(text(0), text(2));
@@ -398,7 +398,7 @@ impl Interpreter<'_> {
                 }
                 int(0, Type::I32)
             }
-            _ => return net_rt::net_fn(name, args),
+            _ => return net_rt::net_fn(&self.threads, name, args),
         })
     }
 }
